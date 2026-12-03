@@ -148,7 +148,7 @@ fn is_pure_literal(s: &str, ty: &Type) -> bool {
 /// Выражение уже заморожено во временной переменной или чистом литерале и не зависит от
 /// изменяемого состояния программы (последующие побочные эффекты не могут его исказить).
 fn is_frozen(code: &Code) -> bool {
-    if matches!(code.ty, Type::Unit | Type::Func(..)) {
+    if matches!(code.ty, Type::Unit) {
         return true;
     }
     if code.deferred_effect {
@@ -157,6 +157,9 @@ fn is_frozen(code: &Code) -> bool {
     let Val::Owned(s) = &code.val else {
         return false;
     };
+    if matches!(code.ty, Type::Func(..)) && s.starts_with('|') {
+        return true;
+    }
     is_temp_ident(s) || is_pure_literal(s, &code.ty)
 }
 
@@ -281,7 +284,12 @@ pub fn rust_type(ty: &Type) -> String {
         Type::Grid => "aoclang::Grid".to_string(),
         Type::Unit => "()".to_string(),
         Type::Null => "Option<()>".to_string(),
-        Type::Error | Type::Var(_) | Type::Func(_, _) => "()".to_string(),
+        Type::Error | Type::Var(_) => "()".to_string(),
+        Type::Func(params, ret) => {
+            let mut parts: Vec<String> = params.iter().map(rust_type).collect();
+            parts.push(rust_type(ret));
+            format!("aoclang::rt::Func{}<{}>", params.len(), parts.join(", "))
+        }
         Type::List(item) => format!("Vec<{}>", rust_type(item)),
         Type::Tuple(items) => {
             let parts = items.iter().map(rust_type).collect::<Vec<_>>().join(", ");
@@ -328,7 +336,16 @@ fn default_value(ty: &Type) -> String {
         ),
         Type::Opt(_) | Type::Null => "None".to_string(),
         Type::Grid => "aoclang::Grid::default()".to_string(),
-        Type::Unit | Type::Error | Type::Var(_) | Type::Func(_, _) => "()".to_string(),
+        Type::Func(params, ret) => {
+            let mut parts: Vec<String> = params.iter().map(rust_type).collect();
+            parts.push(rust_type(ret));
+            format!(
+                "aoclang::rt::Func{}::<{}>::empty()",
+                params.len(),
+                parts.join(", ")
+            )
+        }
+        Type::Unit | Type::Error | Type::Var(_) => "()".to_string(),
     }
 }
 
@@ -972,11 +989,6 @@ impl<'a> Gen<'a> {
             if params.contains(&local) {
                 continue;
             }
-            // функция-значение: тип замыкания нельзя выписать — объявляется без значения
-            if matches!(ty, Type::Func(..)) {
-                self.line(&format!("let mut {};", rust_ident(&local)));
-                continue;
-            }
             let declaration = format!(
                 "let mut {}: {} = {};",
                 rust_ident(&local),
@@ -1011,13 +1023,8 @@ impl<'a> Gen<'a> {
         self.line(&format!("fn aoc_part{number}(__ctx: &mut AocCommon) {{"));
         self.indent += 1;
         for (key, ty) in self.locals(&scope) {
-            // общая переменная живёт в структуре — у части её собственная копия; функция-значение
-            // объявляется там, где ей присваивают
+            // общая переменная живёт в структуре — у части её собственная копия
             if self.common.contains(&key) {
-                continue;
-            }
-            if matches!(ty, Type::Func(..)) {
-                self.line(&format!("let mut {};", rust_ident(&key)));
                 continue;
             }
             let declaration = format!(
@@ -1374,13 +1381,7 @@ impl<'a> Gen<'a> {
             ExprKind::Name(_) => {
                 let key = self.name_key(target);
                 let owner = self.owner_of(&key);
-                let var_ty = self.var_type(&owner, &key).clone();
                 self.emit(&code);
-                if matches!(var_ty, Type::Func(..)) {
-                    // переменная объявлена заранее без значения; тип замыкания задаёт первое присваивание
-                    self.line(&format!("{} = {};", rust_ident(&key), code.value()));
-                    return;
-                }
                 let target_ty = self.value_hint(&owner, &key);
                 let stored = self.stored(&target_ty, &code);
                 let place = self.owned_place(&owner, &key);
@@ -2245,7 +2246,8 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// Условие: значение приводится к логическому по правилам истинности.
+    /// Условие: значение приводится к логическому по правилам истинности (`null` всегда ложен,
+    /// присутствующее значение в `Option<T>` проверяется по тем же правилам, что и `T`).
     fn truth(&mut self, expr: &Expr) -> Code {
         let code = self.expr(expr);
         let probe = code.place();
@@ -2256,7 +2258,16 @@ impl<'a> Gen<'a> {
             Type::Str | Type::List(_) | Type::Dict(..) | Type::Set(_) | Type::Grid => {
                 format!("(!{probe}.is_empty())")
             }
-            Type::Opt(_) | Type::Null => format!("({probe}.is_some())"),
+            Type::Null => format!("({probe}.is_some())"),
+            Type::Opt(inner) => match inner.as_ref() {
+                Type::Bool => format!("(({probe}) == Some(true))"),
+                Type::Int => format!("(({probe}).is_some_and(|__v| __v != 0))"),
+                Type::Float => format!("(({probe}).is_some_and(|__v| __v != 0.0))"),
+                Type::Str | Type::List(_) | Type::Dict(..) | Type::Set(_) | Type::Grid => {
+                    format!("(({probe}).as_ref().is_some_and(|__v| !__v.is_empty()))")
+                }
+                _ => format!("({probe}.is_some())"),
+            },
             other => unreachable!("вывод типов не пропускает {other:?} в условии"),
         };
         Code {
@@ -2274,12 +2285,12 @@ impl<'a> Gen<'a> {
             // (x => x * 2)(3): вызов записанной прямо стрелочной функции
             return self.call_value(expr, func, args);
         };
-        if let Some(key) = self.function_key(name) {
-            return self.call_function(expr, &key, args);
-        }
-        // переменная, в которой хранится стрелочная функция: f = x => x * 2; f(3)
+        // переменная или параметр, в котором хранится функция-значение: f = x => x * 2; f(3)
         if self.analysis.names.contains_key(&func.id) && matches!(self.ty(func), Type::Func(..)) {
             return self.call_value(expr, func, args);
+        }
+        if let Some(key) = self.function_key(name) {
+            return self.call_function(expr, &key, args);
         }
         match name.as_str() {
             "print" => {
@@ -2658,7 +2669,7 @@ impl<'a> Gen<'a> {
                 }
             })
             .collect();
-        let text = format!("({})({})", func_code.place(), call_args.join(", "));
+        let text = format!("({}).call({})", func_code.place(), call_args.join(", "));
         self.result(text, ty, pre)
     }
 

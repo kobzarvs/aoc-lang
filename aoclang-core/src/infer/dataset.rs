@@ -118,6 +118,7 @@ impl<'a> Infer<'a> {
         match (a, b) {
             (Some(a), Some(b)) => match (&left, &right) {
                 (Type::List(_), Type::List(_)) => {
+                    self.cmp_sites.push((line, a.clone()));
                     self.unify(line, a, b);
                     Some(Type::List(Box::new(Type::Bool)))
                 }
@@ -128,10 +129,12 @@ impl<'a> Infer<'a> {
                 }
             },
             (Some(item), None) if matches!(left, Type::List(_)) => {
+                self.cmp_sites.push((line, item.clone()));
                 self.unify(line, item, &right);
                 Some(Type::List(Box::new(Type::Bool)))
             }
             (None, Some(item)) if matches!(right, Type::List(_)) => {
+                self.cmp_sites.push((line, item.clone()));
                 self.unify(line, &left, item);
                 Some(Type::List(Box::new(Type::Bool)))
             }

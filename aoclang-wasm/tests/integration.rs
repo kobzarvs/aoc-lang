@@ -476,8 +476,8 @@ fn runs_all_14_docs_playground_presets() {
     }
     assert_eq!(
         presets.len(),
-        14,
-        "expected 14 presets in docs/src/data/presets.json"
+        15,
+        "expected 15 presets in docs/src/data/presets.json"
     );
 }
 
@@ -491,11 +491,13 @@ part1:
     print(a ?? b ?? 99)
     print(a ?? 42)
 
-    // Opt(Bool) truthiness checks presence (Some(false) is truthy!)
-    flags = [false]
-    f = flags.find(x => not x)
-    print(1 if f else 0)
-    print(1 if f != null and f else 0)
+    // Opt<T> truthiness checks both non-null AND inner value truthiness
+    flags = [false, true]
+    f_false = flags.find(x => not x)
+    f_true = flags.find(x => x)
+    f_null = flags.find(x => x and not x)
+    print(1 if f_false else 0, 1 if f_true else 0, 1 if f_null else 0)
+    print(1 if not f_false else 0, 1 if f_true and not f_false else 0)
 
     // Chained comparison & bitwise
     x = 5
@@ -528,7 +530,7 @@ part2:
     assert!(res.ok, "{:?} {:?}", res.diagnostics, res.runtime_error);
     assert_eq!(
         res.part1.unwrap().output,
-        "4\n42\n1\n0\ntrue false\n2 7 5 16 -4\n[1, 2, 3]\n[10, 20, 30] [99]\n"
+        "4\n42\n0 1 0\n1 1\ntrue false\n2 7 5 16 -4\n[1, 2, 3]\n[10, 20, 30] [99]\n"
     );
     assert_eq!(res.part2.unwrap().output, "ok\n");
 
@@ -1132,4 +1134,33 @@ fn regression_finding_7_partial_stdout_preserved_across_sections() {
     let only2 = r_only2.part2.expect("part2");
     assert_eq!(only2.output, "hdr\n2\n");
     assert!(!only2.interrupted);
+}
+
+#[test]
+fn curried_lambdas_redux_thunk_and_common_closure_isolation() {
+    let src = r#"
+common:
+    seen = set()
+    fn mark(x):
+        seen.add(x)
+        return len(seen)
+    counter = x => mark(x)
+    thunk = ctx => next => x => next(x + ctx)
+
+part1:
+    add = x => y => x + y
+    step = thunk(10)(v => v * 3)
+    print(add(7)(8), step(4))
+    print(counter(100), counter(200), counter(100))
+
+part2:
+    // `part2` receives an isolated clone of `common.counter` (fresh `seen` set)
+    print(counter(100), counter(300))
+    adders = [1, 2, 3].map(k => x => x + k)
+    print([f(10) for f in adders])
+"#;
+    let res = run_program_result("curried_thunk", src, "", 500_000);
+    assert!(res.ok, "{:?} {:?}", res.diagnostics, res.runtime_error);
+    assert_eq!(res.part1.unwrap().output, "15 42\n1 2 2\n");
+    assert_eq!(res.part2.unwrap().output, "1 2\n[11, 12, 13]\n");
 }

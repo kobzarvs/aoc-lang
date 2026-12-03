@@ -526,6 +526,75 @@ where
     true
 }
 
+macro_rules! define_func_types {
+    ($(($Trait:ident, $Struct:ident $(, ($arg:ident, $T:ident))*)),* $(,)?) => {
+        $(
+            pub trait $Trait<$($T,)* R> {
+                fn call(&mut self $(, $arg: &$T)*) -> R;
+                fn clone_box(&self) -> Box<dyn $Trait<$($T,)* R>>;
+            }
+
+            impl<$($T,)* R, F> $Trait<$($T,)* R> for F
+            where
+                F: FnMut($(&$T),*) -> R + Clone + 'static,
+            {
+                fn call(&mut self $(, $arg: &$T)*) -> R {
+                    (self)($($arg),*)
+                }
+
+                fn clone_box(&self) -> Box<dyn $Trait<$($T,)* R>> {
+                    Box::new(self.clone())
+                }
+            }
+
+            pub struct $Struct<$($T: 'static,)* R: 'static>(
+                std::cell::RefCell<Box<dyn $Trait<$($T,)* R>>>,
+            );
+
+            impl<$($T: 'static,)* R: 'static> $Struct<$($T,)* R> {
+                pub fn new<F>(f: F) -> Self
+                where
+                    F: FnMut($(&$T),*) -> R + Clone + 'static,
+                {
+                    Self(std::cell::RefCell::new(Box::new(f)))
+                }
+
+                pub fn empty() -> Self {
+                    Self::new(|$(_: &$T),*| -> R {
+                        unreachable!("вызов неинициализированной стрелочной функции")
+                    })
+                }
+
+                pub fn call(&self $(, $arg: &$T)*) -> R {
+                    self.0.borrow_mut().call($($arg),*)
+                }
+            }
+
+            impl<$($T: 'static,)* R: 'static> Clone for $Struct<$($T,)* R> {
+                fn clone(&self) -> Self {
+                    Self(std::cell::RefCell::new(self.0.borrow().clone_box()))
+                }
+            }
+        )*
+    };
+}
+
+define_func_types! {
+    (CloneFn0, Func0),
+    (CloneFn1, Func1, (a0, T0)),
+    (CloneFn2, Func2, (a0, T0), (a1, T1)),
+    (CloneFn3, Func3, (a0, T0), (a1, T1), (a2, T2)),
+    (CloneFn4, Func4, (a0, T0), (a1, T1), (a2, T2), (a3, T3)),
+    (CloneFn5, Func5, (a0, T0), (a1, T1), (a2, T2), (a3, T3), (a4, T4)),
+    (CloneFn6, Func6, (a0, T0), (a1, T1), (a2, T2), (a3, T3), (a4, T4), (a5, T5)),
+    (CloneFn7, Func7, (a0, T0), (a1, T1), (a2, T2), (a3, T3), (a4, T4), (a5, T5), (a6, T6)),
+    (CloneFn8, Func8, (a0, T0), (a1, T1), (a2, T2), (a3, T3), (a4, T4), (a5, T5), (a6, T6), (a7, T7)),
+    (CloneFn9, Func9, (a0, T0), (a1, T1), (a2, T2), (a3, T3), (a4, T4), (a5, T5), (a6, T6), (a7, T7), (a8, T8)),
+    (CloneFn10, Func10, (a0, T0), (a1, T1), (a2, T2), (a3, T3), (a4, T4), (a5, T5), (a6, T6), (a7, T7), (a8, T8), (a9, T9)),
+    (CloneFn11, Func11, (a0, T0), (a1, T1), (a2, T2), (a3, T3), (a4, T4), (a5, T5), (a6, T6), (a7, T7), (a8, T8), (a9, T9), (a10, T10)),
+    (CloneFn12, Func12, (a0, T0), (a1, T1), (a2, T2), (a3, T3), (a4, T4), (a5, T5), (a6, T6), (a7, T7), (a8, T8), (a9, T9), (a10, T10), (a11, T11)),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

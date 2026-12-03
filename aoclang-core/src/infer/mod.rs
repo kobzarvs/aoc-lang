@@ -190,6 +190,7 @@ fn run(program: &Program, previous: Option<&Analysis>) -> (Analysis, Vec<Compile
         bindings: HashMap::new(),
         lambda_parents: HashMap::new(),
         key_sites: Vec::new(),
+        cmp_sites: Vec::new(),
         value_returns: HashSet::new(),
         pending_strip: Vec::new(),
         loop_depth: 0,
@@ -381,6 +382,8 @@ struct Infer<'a> {
     lambda_parents: HashMap<Scope, Scope>,
     /// Места, где тип должен подходить на роль ключа словаря или элемента множества.
     key_sites: Vec<(u32, Type)>,
+    /// Места, где значения типа сравниваются на равенство или порядок.
+    pub(super) cmp_sites: Vec<(u32, Type)>,
     /// Функции, в которых есть `return` со значением: остальные возвращают «отсутствие значения».
     value_returns: HashSet<(Scope, String)>,
     /// Отложенные ограничения «тип использования равен типу без „может отсутствовать"».
@@ -626,7 +629,7 @@ fn edit_distance(a: &str, b: &str) -> usize {
 
 /// Переводит внутреннее сообщение унификации в подсказку для решающего.
 /// Встречается ли функция-значение внутри типа.
-fn contains_func(ty: &Type) -> bool {
+pub(super) fn contains_func(ty: &Type) -> bool {
     match ty {
         Type::Func(..) => true,
         Type::List(item) | Type::Set(item) | Type::Opt(item) => contains_func(item),
@@ -634,6 +637,28 @@ fn contains_func(ty: &Type) -> bool {
         Type::Tuple(items) => items.iter().any(contains_func),
         _ => false,
     }
+}
+
+fn collect_free_tvars(ty: &Type, out: &mut HashSet<crate::types::TVar>) {
+    match ty {
+        Type::Var(v) => {
+            out.insert(*v);
+        }
+        Type::Func(ps, r) => {
+            for p in ps {
+                collect_free_tvars(p, out);
+            }
+            collect_free_tvars(r, out);
+        }
+        Type::Opt(inner) => collect_free_tvars(inner, out),
+        _ => {}
+    }
+}
+
+fn unresolved_func_sig(ty: &Type) -> bool {
+    let mut vars = HashSet::new();
+    collect_free_tvars(ty, &mut vars);
+    !vars.is_empty()
 }
 
 fn friendly(message: &str) -> String {
@@ -888,13 +913,15 @@ impl<'a> Infer<'a> {
         // показываются, только когда больше ничего не найдено
         let mut unresolved = Vec::new();
         let mut vars = HashMap::new();
+        let mut reported_lambda_tvars = HashSet::new();
         for (key, ty) in &self.vars {
             let resolved = self.table.resolve(ty);
             let line = *self.var_lines.get(key).unwrap_or(&1);
             if let Scope::Fn { name: owner, .. } = &key.0
                 && owner.starts_with('λ')
-                && matches!(resolved, Type::Var(_))
+                && unresolved_func_sig(&resolved)
             {
+                collect_free_tvars(&resolved, &mut reported_lambda_tvars);
                 let message = if key.1 == crate::parser::IMPLICIT_MATCH_ARG {
                     "не удалось вывести тип аргумента выражения match".to_string()
                 } else {
@@ -933,23 +960,14 @@ impl<'a> Infer<'a> {
                 key_errors.push(CompileError::new(*line, format!("ключом словаря и элементом множества может быть число, строка, символ, логическое значение или кортеж из них, а здесь {resolved}", resolved = name(&resolved))));
             }
         }
-        // функция-значение живёт только в простой переменной: тип замыкания нельзя выписать
-        // внутри типа коллекции или кортежа. Места хранения проверены при обходе; здесь
-        // проверяется переменная целиком — на случай, когда функция-значение попала в коллекцию
-        // через встроенную операцию (`repeat(g, 2)`, `[g] * 2`)
-        let mut func_errors = Vec::new();
-        for (key, ty) in &self.vars {
-            let resolved = self.table.resolve(ty);
-            let message = match &resolved {
-                Type::List(_) | Type::Set(_) | Type::Dict(..) => {
-                    Some("в коллекции не может храниться функция-значение")
-                }
-                Type::Tuple(_) => Some("в кортеже не может храниться функция-значение"),
-                _ => None,
-            };
-            if let Some(message) = message.filter(|_| contains_func(&resolved)) {
-                let line = *self.var_lines.get(key).unwrap_or(&1);
-                func_errors.push(CompileError::new(line, message));
+        let mut cmp_errors = Vec::new();
+        for (line, item) in &self.cmp_sites {
+            let resolved = self.table.resolve(item);
+            if contains_func(&resolved) {
+                cmp_errors.push(CompileError::new(
+                    *line,
+                    "функцию-значение нельзя сравнивать",
+                ));
             }
         }
         let mut functions = HashMap::new();
@@ -958,7 +976,13 @@ impl<'a> Infer<'a> {
             let params: Vec<Type> = info.params.iter().map(|p| self.table.resolve(p)).collect();
             let mut ret = self.table.resolve(&info.ret);
             let line = *self.fn_lines.get(key).unwrap_or(&1);
-            if params.iter().any(|p| matches!(p, Type::Var(_))) {
+            let has_unreported = params.iter().any(|p| {
+                let mut p_vars = HashSet::new();
+                collect_free_tvars(p, &mut p_vars);
+                matches!(p, Type::Var(_))
+                    || p_vars.iter().any(|v| !reported_lambda_tvars.contains(v))
+            });
+            if has_unreported {
                 let message = format!(
                     "не удалось вывести типы аргументов функции «{name}»: она ни разу не вызвана"
                 );
@@ -1004,7 +1028,7 @@ impl<'a> Infer<'a> {
         let mut errors = std::mem::take(&mut self.errors);
         errors.append(&mut key_errors);
         errors.append(&mut element_errors);
-        errors.append(&mut func_errors);
+        errors.append(&mut cmp_errors);
         // одно нарушение типа может проявиться в нескольких ограничениях: оставляем одно сообщение
         errors.sort_by_key(|e| (e.line, e.message.clone()));
         errors.dedup_by(|a, b| a.line == b.line && a.message == b.message);
@@ -1096,7 +1120,7 @@ impl<'a> Infer<'a> {
     /// Аргумент `print` или `str`: у функции-значения нет текста.
     fn text_argument(&mut self, scope: &Scope, expr: &Expr, state: &FlowState) -> Type {
         let ty = self.expr(scope, expr, state);
-        if matches!(self.resolved(&ty, Some(expr)), Type::Func(..)) {
+        if contains_func(&self.resolved(&ty, Some(expr))) {
             self.error(expr.line, "функцию-значение нельзя напечатать");
         }
         ty
@@ -1181,11 +1205,28 @@ impl<'a> Infer<'a> {
         match (&left, &right) {
             // параметр нужен с разными типами: функции пользователя имеют один набор типов
             (Some(var), None) | (None, Some(var)) if var.parameter.is_some() => {
-                let other = kind(if left.is_some() { b } else { a });
+                let (var_ty, other_ty) = if left.is_some() { (a, b) } else { (b, a) };
+                let other = kind(other_ty);
+                let owner = var.parameter.clone().expect("проверено");
+                if matches!(self.table.resolve_default(var_ty), Type::Func(..))
+                    && !matches!(self.table.resolve_default(other_ty), Type::Func(..))
+                    && known(&other)
+                {
+                    return if owner.starts_with('λ') {
+                        format!(
+                            "параметр «{}» стрелочной функции ожидает функцию, а передано {other}",
+                            var.name
+                        )
+                    } else {
+                        format!(
+                            "параметр «{}» функции «{owner}» ожидает функцию, а передано {other}",
+                            var.name
+                        )
+                    };
+                }
                 if !known(&other) || !known(&var.ty) {
                     return fallback;
                 }
-                let owner = var.parameter.clone().expect("проверено");
                 if owner.starts_with('λ') {
                     format!(
                         "параметр «{}» стрелочной функции нужен с разными типами: {} и {other}: \
@@ -1198,6 +1239,38 @@ impl<'a> Infer<'a> {
                          функция имеет один набор типов, дайте функции с другими типами второе имя",
                         var.name, var.ty
                     )
+                }
+            }
+            (Some(var), None) | (None, Some(var))
+                if matches!(
+                    (self.table.resolve_default(a), self.table.resolve_default(b)),
+                    (Type::Func(p1, _), Type::Func(p2, _)) if p1.len() != p2.len()
+                ) =>
+            {
+                let (var_ty, other_ty) = if left.is_some() { (a, b) } else { (b, a) };
+                if let (Type::Func(p1, _), Type::Func(p2, _)) = (
+                    self.table.resolve_default(var_ty),
+                    self.table.resolve_default(other_ty),
+                ) {
+                    format!(
+                        "«{}» в строке {} принимает {}, а здесь — {}",
+                        var.name,
+                        var.defined,
+                        crate::infer::collections::plural(
+                            p1.len(),
+                            "аргумент",
+                            "аргумента",
+                            "аргументов"
+                        ),
+                        crate::infer::collections::plural(
+                            p2.len(),
+                            "аргумент",
+                            "аргумента",
+                            "аргументов"
+                        ),
+                    )
+                } else {
+                    fallback
                 }
             }
             (Some(var), None) if known(&kind(b)) && known(&var.ty) => {
@@ -1342,6 +1415,20 @@ impl<'a> Infer<'a> {
     /// Операнд `not`, `and`, `or`: логическое значение или то, что приводится к нему по истинности.
     fn require_bool(&mut self, expr: &Expr, ty: &Type) {
         match self.resolved(ty, Some(expr)) {
+            Type::List(item) if matches!(*item, Type::Bool) => {
+                self.errors.push(CompileError::new(
+                    expr.line,
+                    "маска — не логическое значение: сведите её через all(…), any(…) или sum(…)",
+                ));
+            }
+            Type::Opt(inner)
+                if matches!(&*inner, Type::List(item) if matches!(**item, Type::Bool)) =>
+            {
+                self.errors.push(CompileError::new(
+                    expr.line,
+                    "маска — не логическое значение: сведите её через all(…), any(…) или sum(…)",
+                ));
+            }
             Type::Bool
             | Type::Int
             | Type::Float
@@ -1349,13 +1436,11 @@ impl<'a> Infer<'a> {
             | Type::List(_)
             | Type::Dict(..)
             | Type::Set(_)
+            | Type::Grid
+            | Type::Opt(_)
             | Type::Null
             | Type::Var(_)
             | Type::Error => {}
-            Type::Opt(_) => {
-                self.errors
-                    .push(CompileError::new(expr.line, friendly(" или null")));
-            }
             other => {
                 let what = self.type_name(&other);
                 let message = format!("ожидалось логическое значение, а получено {what}");
@@ -1501,9 +1586,8 @@ impl<'a> Infer<'a> {
                         let key = (Scope::from_section(*section), fname.clone());
                         self.value_returns.insert(key.clone());
                         let ty = self.expr(scope, expr, state);
-                        // тип замыкания нельзя выписать в типе результата функции
-                        if matches!(self.resolved(&ty, Some(expr)), Type::Func(..)) {
-                            self.error(stmt.line, "стрелочную функцию нельзя вернуть из функции");
+                        if let ExprKind::Name(ret_name) = &expr.kind {
+                            self.check_stored_lambda_use(stmt.line, scope, ret_name, state);
                         }
                         let may_return_null = if matches!(expr.kind, ExprKind::Null) {
                             // null не участвует в унификации, иначе необязательным стал бы тип параметра
@@ -1887,44 +1971,28 @@ impl<'a> Infer<'a> {
         state: &mut FlowState,
     ) {
         if let ExprKind::Lambda { .. } = &value_expr.kind {
-            if *scope == Scope::Common {
-                let message = "стрелочную функцию нельзя сохранить в общей переменной: сохраните её в переменной части задачи";
-                self.errors
-                    .push(CompileError::new(value_expr.line, message));
-            }
-            // у каждой стрелочной функции свой тип: одной переменной нельзя присвоить две разные
-            let assigned = self
-                .lambda_of_var
-                .entry((scope.clone(), internal.to_string()))
-                .or_default();
             self.stored_lambdas.insert(value_expr.id);
-            if assigned.insert(value_expr.id) && assigned.len() > 1 {
-                self.errors.push(CompileError::new(
-                    value_expr.line,
-                    format!("переменной «{}» присвоены две разные стрелочные функции: у каждой свой тип, используйте два имени", shown_name(name)),
-                ));
-            }
+            self.lambda_of_var
+                .entry((scope.clone(), internal.to_string()))
+                .or_default()
+                .insert(value_expr.id);
         } else if let ExprKind::Name(src) = &value_expr.kind
             && let Some((owner, src_internal, _)) = self.find_var(scope, src)
             && let Some(ids) = self.lambda_of_var.get(&(owner, src_internal)).cloned()
         {
-            if *scope == Scope::Common {
-                let message = "стрелочную функцию нельзя сохранить в общей переменной: сохраните её в переменной части задачи";
-                self.errors
-                    .push(CompileError::new(value_expr.line, message));
-            }
-            let assigned = self
-                .lambda_of_var
+            self.lambda_of_var
                 .entry((scope.clone(), internal.to_string()))
-                .or_default();
-            let before = assigned.len();
-            assigned.extend(ids);
-            if assigned.len() > before && assigned.len() > 1 {
-                self.errors.push(CompileError::new(
-                    value_expr.line,
-                    format!("переменной «{}» присвоены две разные стрелочные функции: у каждой свой тип, используйте два имени", shown_name(name)),
-                ));
-            }
+                .or_default()
+                .extend(ids);
+        } else if let ExprKind::Call { func, .. } = &value_expr.kind
+            && let ExprKind::Name(src) = &func.kind
+            && let Some((owner, src_internal, _)) = self.find_var(scope, src)
+            && let Some(ids) = self.lambda_of_var.get(&(owner, src_internal)).cloned()
+        {
+            self.lambda_of_var
+                .entry((scope.clone(), internal.to_string()))
+                .or_default()
+                .extend(ids);
         }
         let key = (scope.clone(), internal.to_string());
         let var = match self.vars.get(&key) {
@@ -2007,10 +2075,13 @@ impl<'a> Infer<'a> {
             }
             ExprKind::Compare { first, rest } => self.compare(scope, expr, first, rest, state),
             ExprKind::Boolean { op, operands } => {
-                // в `p != null and f(p)` правая часть знает, что p проверено;
+                // в `p != null and f(p)` и `p and f(p)` правая часть знает, что p проверено;
                 // в `p == null or f(p)` правая часть выполняется, только когда p не null
                 let mut current = state.clone();
                 for operand in operands {
+                    if matches!(operand.kind, ExprKind::Name(_)) {
+                        self.null_handled_uses.insert(operand.id);
+                    }
                     let ty = self.expr(scope, operand, &current);
                     self.require_bool(operand, &ty);
                     let (then, otherwise) = self.null_facts(scope, operand, &current);
@@ -2027,6 +2098,9 @@ impl<'a> Infer<'a> {
                 Type::Bool
             }
             ExprKind::Not(operand) => {
+                if matches!(operand.kind, ExprKind::Name(_)) {
+                    self.null_handled_uses.insert(operand.id);
+                }
                 let ty = self.expr(scope, operand, state);
                 self.require_bool(operand, &ty);
                 Type::Bool
@@ -2570,6 +2644,14 @@ impl<'a> Infer<'a> {
                     "маска — не логическое значение: сведите её через all(…), any(…) или sum(…)",
                 ));
             }
+            Type::Opt(inner)
+                if matches!(&*inner, Type::List(item) if matches!(**item, Type::Bool)) =>
+            {
+                self.errors.push(CompileError::new(
+                    cond.line,
+                    "маска — не логическое значение: сведите её через all(…), any(…) или sum(…)",
+                ));
+            }
             Type::Bool
             | Type::Int
             | Type::Float
@@ -2577,6 +2659,7 @@ impl<'a> Infer<'a> {
             | Type::List(_)
             | Type::Dict(..)
             | Type::Set(_)
+            | Type::Grid
             | Type::Opt(_)
             | Type::Null
             | Type::Var(_)
@@ -2837,18 +2920,27 @@ impl<'a> Infer<'a> {
         state: &FlowState,
     ) -> Type {
         let ExprKind::Name(fname) = &func.kind else {
-            // (x => x * 2)(3): вызов записанной прямо стрелочной функции
+            // (x => x * 2)(3), f(2)(3), fs[0](1): вызов выражения-функции
             let ty = self.expr(scope, func, state);
-            return self.call_value(expr, &ty, args, scope, state);
+            if self.unchecked(func, &ty) {
+                return Type::Error;
+            }
+            return self.call_value(expr, func, &ty, args, scope, state);
         };
         let key = self.function_key(scope, fname);
-        // переменная, в которой хранится стрелочная функция: f = x => x * 2; f(3)
+        // переменная или параметр, в котором хранится функция-значение: f = x => x * 2; f(3)
         let stored = match self.find_var(scope, fname) {
             Some((_, _, ty)) => {
-                // литерал `f = 5` ещё не получил тип по умолчанию — подставляем его
-                match self.table.resolve_default(&ty) {
-                    Type::Func(..) => true,
-                    Type::Var(_) | Type::Error => false,
+                if self.name_is_optional(scope, fname, state) && !state.nonnull.contains(fname) {
+                    return self.error(func.line, friendly(" или null"));
+                }
+                let resolved = match self.table.resolve_default(&ty) {
+                    Type::Opt(inner) if state.nonnull.contains(fname) => *inner,
+                    other => other,
+                };
+                match resolved {
+                    Type::Func(..) | Type::Var(_) => true,
+                    Type::Error => return Type::Error,
                     other => {
                         let what = name(&other);
                         return self.error(
@@ -2873,7 +2965,7 @@ impl<'a> Infer<'a> {
             // «может отсутствовать» должны быть проверены в месте вызова
             self.check_stored_lambda_use(func.line, scope, fname, state);
             let ty = self.expr(scope, func, state);
-            return self.call_value(expr, &ty, args, scope, state);
+            return self.call_value(expr, func, &ty, args, scope, state);
         }
         if let Some(key) = key {
             if self.building_const {
@@ -2913,16 +3005,8 @@ impl<'a> Infer<'a> {
             }
             for (arg, param) in args.iter().zip(&info.params) {
                 let ty = self.expr(scope, &arg.value, state);
-                // параметр функции пользователя не может быть функцией-значением: тип замыкания
-                // нельзя выписать в заголовке функции
-                if matches!(self.resolved(&ty, Some(&arg.value)), Type::Func(..)) {
-                    self.error(
-                        arg.value.line,
-                        format!(
-                            "функцию-значение нельзя передать параметру функции «{fname}»: параметры-функции пока не поддерживаются"
-                        ),
-                    );
-                    continue;
+                if let ExprKind::Name(arg_name) = &arg.value.kind {
+                    self.check_stored_lambda_use(arg.value.line, scope, arg_name, state);
                 }
                 // непроверенное значение «может отсутствовать» передавать можно (раздел 6):
                 // параметр функции становится таким же, и проверить его — уже дело самой функции
@@ -3064,9 +3148,10 @@ impl<'a> Infer<'a> {
                             &key_arg.value,
                             &key,
                             vec![item.clone()],
-                            key_type,
+                            key_type.clone(),
                             state,
                         );
+                        self.cmp_sites.push((key_arg.value.line, key_type));
                         return item;
                     }
                     return Type::Error;
@@ -3078,6 +3163,7 @@ impl<'a> Infer<'a> {
                         && let Type::List(item) = self.resolved(&ty, Some(&arg.value))
                     {
                         self.need_element(expr.line, &item, fname);
+                        self.cmp_sites.push((expr.line, (*item).clone()));
                         return *item;
                     }
                     if matches!(self.resolved(&ty, Some(&arg.value)), Type::List(_))
@@ -3182,16 +3268,6 @@ impl<'a> Infer<'a> {
                     let message = format!(
                         "функция «{other}» определена в {} и не видна в {here}",
                         section_name(*where_)
-                    );
-                    return self.error(func.line, message);
-                }
-                // параметр функции пользователя, вызванный как функция: параметры-функции не поддерживаются
-                if let Scope::Fn { name: owner, .. } = scope
-                    && !is_lambda(scope)
-                    && self.vars.contains_key(&(scope.clone(), other.to_string()))
-                {
-                    let message = format!(
-                        "параметр «{other}» функции «{owner}» вызывается как функция: параметры-функции пока не поддерживаются"
                     );
                     return self.error(func.line, message);
                 }

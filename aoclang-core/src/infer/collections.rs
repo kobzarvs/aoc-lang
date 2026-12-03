@@ -115,7 +115,7 @@ const METHODS: &[(&str, &[&str])] = &[
     ),
 ];
 
-fn plural(n: usize, one: &str, few: &str, many: &str) -> String {
+pub(super) fn plural(n: usize, one: &str, few: &str, many: &str) -> String {
     let word = match n {
         1 => one,
         2..=4 => few,
@@ -251,14 +251,6 @@ impl<'a> Infer<'a> {
             self.errors.push(CompileError::new(
                 line,
                 "в коллекции не может храниться null: проверьте значение на null до использования",
-            ));
-            return false;
-        }
-        // тип замыкания нельзя выписать в типе элемента: функция-значение живёт только в переменной
-        if matches!(self.resolved(ty, Some(expr)), Type::Func(..)) {
-            self.errors.push(CompileError::new(
-                line,
-                "в коллекции не может храниться функция-значение",
             ));
             return false;
         }
@@ -438,6 +430,9 @@ impl<'a> Infer<'a> {
         if self.unchecked(arg, ty) {
             return;
         }
+        if let ExprKind::Lambda { .. } = &arg.kind {
+            self.stored_lambdas.remove(&arg.id);
+        }
         if let ExprKind::Name(fname) = &arg.kind {
             self.check_stored_lambda_use(arg.line, scope, fname, state);
         }
@@ -445,7 +440,14 @@ impl<'a> Infer<'a> {
     }
 
     /// Опции `sort`/`sorted`: `key=` — функция от элемента, `reverse=` — логическое значение.
-    fn sort_options(&mut self, scope: &Scope, args: &[Arg], item: &Type, state: &FlowState) {
+    fn sort_options(
+        &mut self,
+        line: u32,
+        scope: &Scope,
+        args: &[Arg],
+        item: &Type,
+        state: &FlowState,
+    ) {
         if let Some(arg) = args.iter().find(|arg| arg.name.as_deref() == Some("key")) {
             let ty = self.expr(scope, &arg.value, state);
             let key = self.table.fresh();
@@ -455,9 +457,12 @@ impl<'a> Infer<'a> {
                 &arg.value,
                 &ty,
                 vec![item.clone()],
-                key,
+                key.clone(),
                 state,
             );
+            self.cmp_sites.push((arg.value.line, key));
+        } else {
+            self.cmp_sites.push((line, item.clone()));
         }
         if let Some(arg) = args
             .iter()
@@ -584,6 +589,9 @@ impl<'a> Infer<'a> {
         let item = self.table.fresh();
         for element in items {
             let ty = self.expr(scope, element, state);
+            if let ExprKind::Name(fname) = &element.kind {
+                self.check_stored_lambda_use(element.line, scope, fname, state);
+            }
             self.check_collection_item(expr.line, element, &ty);
             self.unify(element.line, &item, &ty);
         }
@@ -620,6 +628,9 @@ impl<'a> Infer<'a> {
             let kt = self.expr(scope, k, state);
             self.check_collection_item(expr.line, k, &kt);
             let vt = self.expr(scope, v, state);
+            if let ExprKind::Name(fname) = &v.kind {
+                self.check_stored_lambda_use(v.line, scope, fname, state);
+            }
             self.check_collection_item(expr.line, v, &vt);
             self.unify(k.line, &key, &kt);
             self.unify(v.line, &value, &vt);
@@ -638,18 +649,14 @@ impl<'a> Infer<'a> {
         if items.len() > 12 {
             self.error(expr.line, "кортеж может содержать не более 12 элементов");
         }
-        // внутри кортежа значение «может отсутствовать» допустимо: кортеж — запись, а не коллекция;
-        // функция-значение — нет: тип элемента кортежа тоже выписывается в коде
+        // внутри кортежа значение «может отсутствовать» допустимо: кортеж — запись, а не коллекция
         Type::Tuple(
             items
                 .iter()
                 .map(|item| {
                     let ty = self.expr(scope, item, state);
-                    if matches!(self.resolved(&ty, Some(item)), Type::Func(..)) {
-                        self.errors.push(CompileError::new(
-                            item.line,
-                            "в кортеже не может храниться функция-значение",
-                        ));
+                    if let ExprKind::Name(fname) = &item.kind {
+                        self.check_stored_lambda_use(item.line, scope, fname, state);
                     }
                     ty
                 })
@@ -893,7 +900,13 @@ impl<'a> Infer<'a> {
             return Type::Error;
         }
         match self.resolved_fresh(expr.line, &container_ty, Some(container)) {
-            Type::List(element) | Type::Set(element) => {
+            Type::List(element) => {
+                self.cmp_sites.push((expr.line, (*element).clone()));
+                if !self.unchecked(item, &item_ty) {
+                    self.unify(item.line, &element, &item_ty);
+                }
+            }
+            Type::Set(element) => {
                 if !self.unchecked(item, &item_ty) {
                     self.unify(item.line, &element, &item_ty);
                 }
@@ -989,8 +1002,8 @@ impl<'a> Infer<'a> {
                     .push(CompileError::new(expr.line, friendly(" или null")));
             }
             // у функции-значения нет сравнения: замыкания не сравниваются
-            let func = matches!(self.resolved(&left, Some(left_expr)), Type::Func(..))
-                || matches!(self.resolved(&right, Some(rhs)), Type::Func(..));
+            let func = super::contains_func(&self.resolved(&left, Some(left_expr)))
+                || super::contains_func(&self.resolved(&right, Some(rhs)));
             match op {
                 CmpOp::Eq | CmpOp::Ne if with_null => {}
                 _ if unchecked => {}
@@ -1759,6 +1772,15 @@ impl<'a> Infer<'a> {
         body: &Expr,
         state: &FlowState,
     ) -> Type {
+        if params.len() > 12 {
+            self.error(
+                expr.line,
+                "стрелочная функция может принимать не более 12 параметров",
+            );
+        }
+        // По умолчанию стрелочная функция — первоклассное значение со снимками захватов;
+        // если она передана прямо в stdlib-помощник (`unify_function`), пометка снимается.
+        self.stored_lambdas.insert(expr.id);
         let lambda_scope = Scope::Fn {
             section: Self::owner_section(scope),
             name: format!("λ{id}", id = expr.id),
@@ -1795,14 +1817,6 @@ impl<'a> Infer<'a> {
             types.push(ty);
         }
         let ret = self.expr(&lambda_scope, body, &inner);
-        // результат стрелочной функции не может быть стрелочной функцией (`x => y => …`):
-        // тип замыкания нельзя выписать в типе результата
-        if matches!(self.resolved(&ret, Some(body)), Type::Func(..)) {
-            self.error(
-                expr.line,
-                "стрелочная функция не может вернуть стрелочную функцию: запишите параметры вместе, (x, y) => x + y",
-            );
-        }
         // захваченные значения «может отсутствовать»: при вызове сохранённой функции они должны быть проверены
         let mut refs: Vec<(usize, String)> = Vec::new();
         let mut bound_lambdas = Vec::new();
@@ -1842,6 +1856,7 @@ impl<'a> Infer<'a> {
     pub(super) fn call_value(
         &mut self,
         expr: &Expr,
+        func: &Expr,
         func_ty: &Type,
         args: &[Arg],
         scope: &Scope,
@@ -1853,13 +1868,23 @@ impl<'a> Infer<'a> {
                 "у функции-значения аргументы только позиционные",
             );
         }
-        let kind = self.resolved_fresh(expr.line, func_ty, Some(expr));
-        let Type::Func(params, ret) = kind else {
-            return if matches!(kind, Type::Var(_)) {
-                self.silent()
-            } else {
-                self.error(expr.line, "это значение — не функция: вызвать его нельзя")
-            };
+        let kind = self.resolved_fresh(func.line, func_ty, Some(func));
+        let (params, ret) = match kind {
+            Type::Func(params, ret) => (params, *ret),
+            Type::Var(_) => {
+                let params: Vec<Type> = (0..args.len()).map(|_| self.table.fresh()).collect();
+                let ret = self.table.fresh();
+                self.unify(
+                    expr.line,
+                    func_ty,
+                    &Type::Func(params.clone(), Box::new(ret.clone())),
+                );
+                (params, ret)
+            }
+            Type::Error => return Type::Error,
+            _ => {
+                return self.error(expr.line, "это значение — не функция: вызвать его нельзя");
+            }
         };
         if args.len() != params.len() {
             return self.error(
@@ -1880,7 +1905,7 @@ impl<'a> Infer<'a> {
                 self.unify(arg.value.line, param, &ty);
             }
         }
-        (*ret).clone()
+        ret
     }
 
     // ---------------------------------------------------------------- обращение к полю
@@ -2099,6 +2124,9 @@ impl<'a> Infer<'a> {
             (Type::List(item), "append") => {
                 if self.arity(line, name, args, 1..=1, &[]) {
                     let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    if let ExprKind::Name(fname) = &arg_expr.kind {
+                        self.check_stored_lambda_use(arg_expr.line, scope, fname, state);
+                    }
                     if self.check_collection_item(line, &arg_expr, &ty) {
                         self.unify(line, item, &ty);
                     }
@@ -2129,6 +2157,9 @@ impl<'a> Infer<'a> {
                     let (arg_expr, ty) = self.arg(scope, args, 0, state);
                     self.integer_index(&arg_expr, &ty);
                     let (value_expr, value) = self.arg(scope, args, 1, state);
+                    if let ExprKind::Name(fname) = &value_expr.kind {
+                        self.check_stored_lambda_use(value_expr.line, scope, fname, state);
+                    }
                     if self.check_collection_item(line, &value_expr, &value) {
                         self.unify(line, item, &value);
                     }
@@ -2137,6 +2168,7 @@ impl<'a> Infer<'a> {
                 Type::Unit
             }
             (Type::List(item), "remove") => {
+                self.cmp_sites.push((line, (**item).clone()));
                 if self.arity(line, name, args, 1..=1, &[]) {
                     let (arg_expr, ty) = self.arg(scope, args, 0, state);
                     if !self.unchecked(&arg_expr, &ty) {
@@ -2147,6 +2179,7 @@ impl<'a> Infer<'a> {
                 Type::Unit
             }
             (Type::List(item), "index" | "count") => {
+                self.cmp_sites.push((line, (**item).clone()));
                 if self.arity(line, name, args, 1..=1, &[]) {
                     let (arg_expr, ty) = self.arg(scope, args, 0, state);
                     if !self.unchecked(&arg_expr, &ty) {
@@ -2158,7 +2191,7 @@ impl<'a> Infer<'a> {
             (Type::List(item), "sort") => {
                 self.need_element(line, item, name);
                 if self.arity(line, name, args, 0..=0, &["key", "reverse"]) {
-                    self.sort_options(scope, args, item, state);
+                    self.sort_options(line, scope, args, item, state);
                 }
                 self.mark_mutated(scope, recv);
                 Type::Unit
@@ -2166,7 +2199,7 @@ impl<'a> Infer<'a> {
             (Type::List(item), "sorted" | "sorted!") => {
                 self.need_element(line, item, name);
                 if self.arity(line, name, args, 0..=0, &["key", "reverse", "first"]) {
-                    self.sort_options(scope, args, item, state);
+                    self.sort_options(line, scope, args, item, state);
                     if let Some(first_arg) =
                         args.iter().find(|arg| arg.name.as_deref() == Some("first"))
                     {
@@ -2202,6 +2235,7 @@ impl<'a> Infer<'a> {
                 }
             }
             (Type::List(item), "rotate_to" | "roll_to" | "rotate_to!" | "roll_to!") => {
+                self.cmp_sites.push((line, (**item).clone()));
                 if self.arity(line, name, args, 1..=1, &["dir"]) {
                     let (arg_expr, ty) = self.arg(scope, args, 0, state);
                     if !self.unchecked(&arg_expr, &ty) {
@@ -2229,20 +2263,14 @@ impl<'a> Infer<'a> {
                         ret.clone(),
                         state,
                     );
-                    match self.resolved_preserving_opt(&ret, None) {
-                        Type::Opt(_) | Type::Null => {
-                            self.errors.push(CompileError::new(
-                                line,
-                                "в коллекции не может храниться null: проверьте значение на null до использования",
-                            ));
-                        }
-                        Type::Func(..) => {
-                            self.errors.push(CompileError::new(
-                                line,
-                                "в коллекции не может храниться функция-значение",
-                            ));
-                        }
-                        _ => {}
+                    if matches!(
+                        self.resolved_preserving_opt(&ret, None),
+                        Type::Opt(_) | Type::Null
+                    ) {
+                        self.errors.push(CompileError::new(
+                            line,
+                            "в коллекции не может храниться null: проверьте значение на null до использования",
+                        ));
                     }
                     return list(ret);
                 }
@@ -2306,20 +2334,14 @@ impl<'a> Infer<'a> {
                             state,
                         );
                         if name == "scan" {
-                            match self.resolved_preserving_opt(&acc, None) {
-                                Type::Opt(_) | Type::Null => {
-                                    self.errors.push(CompileError::new(
-                                        line,
-                                        "в коллекции не может храниться null: проверьте значение на null до использования",
-                                    ));
-                                }
-                                Type::Func(..) => {
-                                    self.errors.push(CompileError::new(
-                                        line,
-                                        "в коллекции не может храниться функция-значение",
-                                    ));
-                                }
-                                _ => {}
+                            if matches!(
+                                self.resolved_preserving_opt(&acc, None),
+                                Type::Opt(_) | Type::Null
+                            ) {
+                                self.errors.push(CompileError::new(
+                                    line,
+                                    "в коллекции не может храниться null: проверьте значение на null до использования",
+                                ));
                             }
                             return list(acc);
                         }
@@ -2438,6 +2460,7 @@ impl<'a> Infer<'a> {
             }
             (Type::List(item), "rle") => {
                 self.need_element(line, item, name);
+                self.cmp_sites.push((line, (**item).clone()));
                 self.arity(line, name, args, 0..=0, &[]);
                 list(Type::Tuple(vec![(**item).clone(), Type::Int]))
             }
@@ -2825,7 +2848,7 @@ impl<'a> Infer<'a> {
                     let (arg_expr, ty) = self.arg(scope, args, 0, state);
                     match self.list_element(line, name, &arg_expr, &ty) {
                         Some(item) => {
-                            self.sort_options(scope, args, &item, state);
+                            self.sort_options(line, scope, args, &item, state);
                             if let Some(first_arg) =
                                 args.iter().find(|arg| arg.name.as_deref() == Some("first"))
                             {
@@ -2928,6 +2951,7 @@ impl<'a> Infer<'a> {
                         }
                         match resolved {
                             Type::List(item) => {
+                                self.cmp_sites.push((line, (*item).clone()));
                                 if !self.unchecked(&val_expr, &val_ty) {
                                     self.unify(line, &item, &val_ty);
                                 }
@@ -3684,7 +3708,10 @@ impl<'a> Infer<'a> {
                 None => Type::Error,
             },
             "rle" => match self.element_arg(line, name, args, state, scope).1 {
-                Some(item) => list(Type::Tuple(vec![item, Type::Int])),
+                Some(item) => {
+                    self.cmp_sites.push((line, item.clone()));
+                    list(Type::Tuple(vec![item, Type::Int]))
+                }
                 None => Type::Error,
             },
             "count" => {
@@ -3775,6 +3802,7 @@ impl<'a> Infer<'a> {
                     let (step, step_ty) = self.arg(scope, args, 1, state);
                     let node = self.table.fresh();
                     self.unify(start.line, &node, &start_ty);
+                    self.cmp_sites.push((line, node.clone()));
                     self.unify_function(
                         scope,
                         step.line,

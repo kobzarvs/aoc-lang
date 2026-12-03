@@ -263,7 +263,10 @@ impl<'a> Evaluator<'a> {
             ev.common_vars = if is_last {
                 std::mem::take(&mut common_snapshot)
             } else {
-                common_snapshot.clone()
+                common_snapshot
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone().fork_closures()))
+                    .collect()
             };
             ev.steps = 0;
             ev.alloc_bytes = 0;
@@ -458,16 +461,7 @@ impl<'a> Evaluator<'a> {
         let mut locals_map = HashMap::new();
         for var_name in free_names {
             if let Some(val) = self.try_lookup_non_const_var(&var_name) {
-                let val = match val {
-                    Value::Closure(rc)
-                        if rc.is_stored
-                            && (rc.captured_locals.is_some() || rc.captured_common.is_some()) =>
-                    {
-                        Value::Closure(Rc::new(rc.fork_state()))
-                    }
-                    other => other,
-                };
-                locals_map.insert(var_name, val);
+                locals_map.insert(var_name, val.fork_closures());
             }
         }
         let captured_locals = if locals_map.is_empty() {
@@ -585,6 +579,8 @@ impl<'a> Evaluator<'a> {
             }
             ExprKind::Call { func, args } => {
                 if let ExprKind::Name(fn_name) = &func.kind
+                    && !bound.contains(fn_name)
+                    && !self.analysis.names.contains_key(&func.id)
                     && let Some(def) = self.resolve_user_fn_in(owner_section, fn_name)
                 {
                     let fn_scope = Scope::Fn {
@@ -753,16 +749,7 @@ impl<'a> Evaluator<'a> {
         if name == "_" {
             return;
         }
-        let value = match value {
-            Value::Closure(rc)
-                if rc.is_stored
-                    && Rc::strong_count(&rc) > 1
-                    && (rc.captured_locals.is_some() || rc.captured_common.is_some()) =>
-            {
-                Value::Closure(Rc::new(rc.fork_state()))
-            }
-            other => other,
-        };
+        let value = value.fork_if_shared();
         let frame_idx = self.frames.len() - 1;
         // 1. Check inner lexical scopes (loop/match/comp/lambda params) top-down.
         for si in (1..self.frames[frame_idx].scopes.len()).rev() {
@@ -957,6 +944,7 @@ impl<'a> Evaluator<'a> {
     }
 
     fn write_place(&mut self, place: &ResolvedPlace, value: Value) -> EvalResult<()> {
+        let value = value.fork_if_shared();
         if let Some((PlaceStep::Index(last_idx, line), parent_steps)) = place.steps.split_last() {
             let parent = ResolvedPlace {
                 root: place.root.clone(),
@@ -1594,10 +1582,8 @@ impl<'a> Evaluator<'a> {
     // -----------------------------------------------------------------------
 
     fn eval_truth(&mut self, expr: &Expr) -> EvalResult<bool> {
-        let ty = self.effective_type(expr);
-        let is_opt = matches!(ty, Type::Opt(_) | Type::Null);
         let val = self.eval_expr(expr)?;
-        Ok(val.is_truthy(is_opt))
+        Ok(val.is_truthy())
     }
 
     fn eval_expr(&mut self, expr: &Expr) -> EvalResult<Value> {
@@ -1722,7 +1708,7 @@ impl<'a> Evaluator<'a> {
             ExprKind::Tuple(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
-                    out.push(self.eval_expr(item)?);
+                    out.push(self.eval_expr(item)?.fork_if_shared());
                 }
                 Ok(Value::tuple(out))
             }
@@ -1734,7 +1720,7 @@ impl<'a> Evaluator<'a> {
                 )?;
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
-                    out.push(self.eval_expr(item)?);
+                    out.push(self.eval_expr(item)?.fork_if_shared());
                 }
                 Ok(Value::list(out))
             }
@@ -1759,7 +1745,7 @@ impl<'a> Evaluator<'a> {
                 let mut out = BTreeMap::new();
                 for (k, v) in pairs {
                     let kv = self.eval_expr(k)?;
-                    let vv = self.eval_expr(v)?;
+                    let vv = self.eval_expr(v)?.fork_if_shared();
                     out.insert(OrdValue(kv), vv);
                 }
                 Ok(Value::dict(out))
@@ -2960,17 +2946,7 @@ impl<'a> Evaluator<'a> {
         let mut base_scope = HashMap::with_capacity(def.params.len());
         for (p, v) in def.params.iter().zip(arg_vals) {
             if p != "_" {
-                let v = match v {
-                    Value::Closure(rc)
-                        if rc.is_stored
-                            && Rc::strong_count(&rc) > 1
-                            && (rc.captured_locals.is_some() || rc.captured_common.is_some()) =>
-                    {
-                        Value::Closure(Rc::new(rc.fork_state()))
-                    }
-                    other => other,
-                };
-                base_scope.insert(p.clone(), v);
+                base_scope.insert(p.clone(), v.fork_if_shared());
             }
         }
 
@@ -3089,6 +3065,8 @@ impl<'a> Evaluator<'a> {
 
     fn eval_call(&mut self, expr: &Expr, func: &Expr, args: &[Arg]) -> EvalResult<Value> {
         if let ExprKind::Name(name) = &func.kind
+            && !(self.analysis.names.contains_key(&func.id)
+                && matches!(self.effective_type(func), Type::Func(..)))
             && let Some(def) = self.resolve_user_fn(name)
         {
             return self.call_user_fn(def, args, expr.line);
@@ -6155,7 +6133,7 @@ fn apply_mut_method_direct(
             } else {
                 new_bytes
             };
-            Rc::make_mut(rc).push(pos.into_iter().next().unwrap());
+            Rc::make_mut(rc).push(pos.into_iter().next().unwrap().fork_if_shared());
             Ok(Value::Unit)
         }
         (Value::List(rc), "extend") => {
@@ -6168,7 +6146,7 @@ fn apply_mut_method_direct(
             } else {
                 new_bytes
             };
-            Rc::make_mut(rc).extend(other.iter().cloned());
+            Rc::make_mut(rc).extend(other.iter().cloned().map(Value::fork_if_shared));
             Ok(Value::Unit)
         }
         (Value::List(rc), "pop") => {
@@ -6195,7 +6173,7 @@ fn apply_mut_method_direct(
             } else {
                 new_bytes
             };
-            Rc::make_mut(rc).insert(idx, pos[1].clone());
+            Rc::make_mut(rc).insert(idx, pos[1].clone().fork_if_shared());
             Ok(Value::Unit)
         }
         (Value::List(rc), "remove") => {

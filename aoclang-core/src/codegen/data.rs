@@ -57,12 +57,37 @@ fn mutating_rotation(name: &str) -> bool {
     matches!(name, "rotate!" | "roll!" | "rotate_to!" | "roll_to!")
 }
 
-/// Функция-значение в роли аргумента: замыкание передаётся само, переменная — изменяемой ссылкой.
+/// Функция-значение в роли аргумента: встроенное замыкание передаётся само, первоклассная `FuncN` — через обёртку.
 pub(super) fn callback(code: &Code) -> String {
+    if let Val::Owned(s) = &code.val
+        && s.starts_with('|')
+    {
+        return s.clone();
+    }
+    let Type::Func(params, _) = &code.ty else {
+        return code.value();
+    };
+    let sig: Vec<String> = params
+        .iter()
+        .enumerate()
+        .map(|(i, p)| format!("__a{i}: &{}", rust_type(p)))
+        .collect();
+    let pass: Vec<String> = (0..params.len()).map(|i| format!("__a{i}")).collect();
     match &code.val {
-        Val::Place(s) => format!("&mut {s}"),
-        Val::Ref(s) => format!("&mut (*{s})"),
-        Val::Owned(s) => s.clone(),
+        Val::Place(s) => format!("|{}| ({s}).call({})", sig.join(", "), pass.join(", ")),
+        Val::Ref(s) if s.ends_with(".as_ref().unwrap()") => {
+            format!("|{}| (*({s})).call({})", sig.join(", "), pass.join(", "))
+        }
+        Val::Ref(s) => format!(
+            "{{ let __cb = (*({s})).clone(); move |{}| (__cb).call({}) }}",
+            sig.join(", "),
+            pass.join(", ")
+        ),
+        Val::Owned(s) => format!(
+            "{{ let __cb = {s}; move |{}| (__cb).call({}) }}",
+            sig.join(", "),
+            pass.join(", ")
+        ),
     }
 }
 
@@ -1140,10 +1165,6 @@ impl<'a> Gen<'a> {
             if params.contains(&key) {
                 continue;
             }
-            if matches!(ty, Type::Func(..)) {
-                self.line(&format!("let mut {};", rust_ident(&key)));
-                continue;
-            }
             let declaration = format!(
                 "let mut {}: {} = {};",
                 rust_ident(&key),
@@ -1169,13 +1190,14 @@ impl<'a> Gen<'a> {
         if !stored {
             return Code::owned(closure.replacen("move |", "|", 1), ty);
         }
-        // { let mut v_x = (v_x).clone(); …; move |…| { … } }
+        let wrapped = format!("aoclang::rt::Func{}::new({closure})", params.len());
+        // { let mut v_x = (v_x).clone(); …; aoclang::rt::FuncN::new(move |…| { … }) }
         let pad = INDENT.repeat(self.indent + 1);
         let mut block = String::from("{\n");
         for line in &snapshot_lines {
             let _ = writeln!(block, "{pad}{line}");
         }
-        let mut text = closure;
+        let mut text = wrapped;
         if !text.ends_with('\n') {
             text.push('\n');
         }
@@ -1270,6 +1292,8 @@ impl<'a> Gen<'a> {
             }
             ExprKind::Call { func, args } => {
                 if let ExprKind::Name(name) = &func.kind
+                    && !bound.contains(name)
+                    && !self.analysis.names.contains_key(&func.id)
                     && let Some(fn_key) = self.function_key(name)
                 {
                     if self.ctx_parameter(&fn_key).is_some() {

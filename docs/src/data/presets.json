@@ -48,6 +48,18 @@
     "initialPart2": "29\n"
   },
   {
+    "id": "tour-currying",
+    "title": "Каррирование и комбинаторы (x => y => x + y)",
+    "category": "Тур",
+    "blockName": "curried_combinators",
+    "description": "Первоклассные стрелочные функции, каррирование x => y => ..., middleware-обёртки в духе redux-thunk и таблицы операций в словарях.",
+    "hint": "Попробуйте добавить третью middleware-обёртку или новую операцию в словарь ops — все типы выведутся автоматически!",
+    "code": "common:\n    with_offset = offset => next => x => next(x + offset)\n    with_scale = factor => next => x => next(x * factor)\n\n    fn compose2(m1, m2, base):\n        return m1(m2(base))\n\npart1:\n    add = x => y => x + y\n    adders = [1, 10, 100].map(add)\n    ops = {\"+\": (a, b) => a + b, \"*\": (a, b) => a * b}\n    print(\"adders(5):\", [f(5) for f in adders])\n    print(\"ops[*](6, 7):\", ops[\"*\"](6, 7))\n\npart2:\n    pipeline = compose2(with_offset(3), with_scale(10), x => x - 1)\n    print(\"pipeline(4):\", pipeline(4))",
+    "input": "",
+    "initialPart1": "adders(5): [6, 15, 105]\nops[*](6, 7): 42\n",
+    "initialPart2": "pipeline(4): 69\n"
+  },
+  {
     "id": "algo-dijkstra",
     "title": "Дейкстра и все оптимальные пути (dijkstra_best)",
     "category": "Алгоритмы",

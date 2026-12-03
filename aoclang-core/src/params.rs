@@ -124,7 +124,7 @@ pub fn analyze(
                 .enumerate()
                 .map(|(index, _)| {
                     let ty = info.params.get(index).cloned().unwrap_or(Type::Error);
-                    if is_copy(&ty) || rebound.contains(&index) {
+                    if is_copy(&ty) || matches!(ty, Type::Func(..)) || rebound.contains(&index) {
                         ParamMode::Value
                     } else if changed.contains(&index) {
                         ParamMode::Mutate

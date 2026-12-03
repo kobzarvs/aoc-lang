@@ -104,19 +104,21 @@ pub struct Closure {
 
 impl Closure {
     pub fn fork_state(&self) -> Self {
+        let fork_map = |rc: &SharedEnv| -> SharedEnv {
+            let cloned: HashMap<String, Value> = rc
+                .borrow()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone().fork_closures()))
+                .collect();
+            Rc::new(RefCell::new(cloned))
+        };
         Self {
             expr_id: self.expr_id,
             params: Rc::clone(&self.params),
             body: Rc::clone(&self.body),
             is_stored: self.is_stored,
-            captured_locals: self
-                .captured_locals
-                .as_ref()
-                .map(|rc| Rc::new(RefCell::new(rc.borrow().clone()))),
-            captured_common: self
-                .captured_common
-                .as_ref()
-                .map(|rc| Rc::new(RefCell::new(rc.borrow().clone()))),
+            captured_locals: self.captured_locals.as_ref().map(fork_map),
+            captured_common: self.captured_common.as_ref().map(fork_map),
             owner_section: self.owner_section,
         }
     }
@@ -427,6 +429,75 @@ impl Value {
         Self::Closure(Rc::new(c))
     }
 
+    pub fn has_stateful_closure(&self) -> bool {
+        match self {
+            Value::Closure(rc) => {
+                rc.is_stored && (rc.captured_locals.is_some() || rc.captured_common.is_some())
+            }
+            Value::List(rc) | Value::Tuple(rc) => rc.iter().any(Value::has_stateful_closure),
+            Value::Dict(rc) => rc.values().any(Value::has_stateful_closure),
+            _ => false,
+        }
+    }
+
+    /// Deep-forks any stored closures holding captured state (matching native `FuncN::clone()`).
+    pub fn fork_closures(self) -> Self {
+        match self {
+            Value::Closure(rc)
+                if rc.is_stored
+                    && (rc.captured_locals.is_some() || rc.captured_common.is_some()) =>
+            {
+                Value::Closure(Rc::new(rc.fork_state()))
+            }
+            Value::List(rc) if rc.iter().any(Value::has_stateful_closure) => {
+                Value::list(rc.iter().cloned().map(Value::fork_closures).collect())
+            }
+            Value::Tuple(rc) if rc.iter().any(Value::has_stateful_closure) => {
+                Value::tuple(rc.iter().cloned().map(Value::fork_closures).collect())
+            }
+            Value::Dict(rc) if rc.values().any(Value::has_stateful_closure) => Value::dict(
+                rc.iter()
+                    .map(|(k, v)| (k.clone(), v.clone().fork_closures()))
+                    .collect(),
+            ),
+            other => other,
+        }
+    }
+
+    /// Forks stateful closures only when shared (`strong_count > 1`), avoiding extra work on fresh rvalues.
+    #[inline]
+    pub fn fork_if_shared(self) -> Self {
+        match self {
+            Value::Closure(rc)
+                if rc.is_stored
+                    && Rc::strong_count(&rc) > 1
+                    && (rc.captured_locals.is_some() || rc.captured_common.is_some()) =>
+            {
+                Value::Closure(Rc::new(rc.fork_state()))
+            }
+            Value::List(rc)
+                if Rc::strong_count(&rc) > 1 && rc.iter().any(Value::has_stateful_closure) =>
+            {
+                Value::list(rc.iter().cloned().map(Value::fork_closures).collect())
+            }
+            Value::Tuple(rc)
+                if Rc::strong_count(&rc) > 1 && rc.iter().any(Value::has_stateful_closure) =>
+            {
+                Value::tuple(rc.iter().cloned().map(Value::fork_closures).collect())
+            }
+            Value::Dict(rc)
+                if Rc::strong_count(&rc) > 1 && rc.values().any(Value::has_stateful_closure) =>
+            {
+                Value::dict(
+                    rc.iter()
+                        .map(|(k, v)| (k.clone(), v.clone().fork_closures()))
+                        .collect(),
+                )
+            }
+            other => other,
+        }
+    }
+
     fn tag(&self) -> u8 {
         match self {
             Value::Null => 0,
@@ -585,10 +656,7 @@ impl Value {
         }
     }
 
-    pub fn is_truthy(&self, is_optional_ty: bool) -> bool {
-        if is_optional_ty {
-            return !matches!(self, Value::Null);
-        }
+    pub fn is_truthy(&self) -> bool {
         match self {
             Value::Null => false,
             Value::Bool(b) => *b,

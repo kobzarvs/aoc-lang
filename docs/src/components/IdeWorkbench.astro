@@ -1,0 +1,2614 @@
+---
+import { PLAYGROUND_PRESETS, getPreset } from '../data/presets';
+import { withBase } from '../data/paths';
+import { REPO_URL } from '../data/site';
+import logoSvg from '../assets/images/aoclang-logo.svg';
+
+interface Props {
+  initialPreset?: string;
+}
+
+const { initialPreset = 'tour-parse' } = Astro.props;
+const defaultPreset = getPreset(initialPreset) || PLAYGROUND_PRESETS[0];
+
+const docsHomeUrl = withBase('/');
+const tourUrl = withBase('/guide/tour/');
+const refUrl = withBase('/reference/syntax/');
+const algoUrl = withBase('/algorithms/');
+const examplesUrl = withBase('/examples/');
+const wasmUrl = withBase('/wasm/aoclang_wasm.js');
+const wasmBgUrl = withBase('/wasm/aoclang_wasm_bg.wasm');
+const wasmWorkerUrl = withBase('/wasm-worker.js');
+const playgroundBaseUrl = withBase('/playground/');
+
+const categories = ['Тур', 'Алгоритмы', 'Примеры AoC'] as const;
+
+const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
+  .replace(/</g, '\\u003c')
+  .replace(/>/g, '\\u003e')
+  .replace(/&/g, '\\u0026')
+  .replace(/\u2028/g, '\\u2028')
+  .replace(/\u2029/g, '\\u2029');
+---
+
+<div
+  class="aoc-ide not-content"
+  data-aoc-ide
+  data-initial-preset={defaultPreset.id}
+  data-wasm-url={wasmUrl}
+  data-wasm-bg-url={wasmBgUrl}
+  data-wasm-worker-url={wasmWorkerUrl}
+  data-playground-url={playgroundBaseUrl}
+>
+  {/* 1. Top IDE Menubar */}
+  <header class="aoc-ide-header">
+    <div class="aoc-ide-header-left">
+      <a href={docsHomeUrl} class="aoc-ide-back-btn" title="Вернуться на главную страницу документации">
+        <span aria-hidden="true">←</span>
+        <span>Документация</span>
+      </a>
+
+      <a href={docsHomeUrl} class="aoc-ide-brand" title="aoclang — Главная">
+        <img src={logoSvg.src} alt="" width="22" height="22" />
+        <span class="aoc-ide-brand-name">aoclang</span>
+        <span class="aoc-ide-brand-tag">IDE</span>
+      </a>
+
+      <nav class="aoc-ide-docnav" aria-label="Разделы документации">
+        <a href={tourUrl}>Тур</a>
+        <a href={refUrl}>Справочник</a>
+        <a href={algoUrl}>Алгоритмы</a>
+        <a href={examplesUrl}>Примеры</a>
+      </nav>
+    </div>
+
+    <div class="aoc-ide-header-center">
+      <button
+        type="button"
+        class="aoc-ide-tool-btn is-active"
+        data-role="sidebar-toggle"
+        aria-expanded="true"
+        title="Показать или скрыть проводник примеров"
+      >
+        <span aria-hidden="true">☰</span>
+        <span>Примеры</span>
+      </button>
+
+      <label class="sr-only" for="aoc-ide-preset-select">Выбрать пример</label>
+      <select
+        id="aoc-ide-preset-select"
+        class="aoc-ide-preset-select"
+        data-role="preset-select"
+        aria-label="Выбрать готовый пример aoclang"
+      >
+        <option value="__custom__" hidden>Код по ссылке</option>
+        {categories.map((cat) => (
+          <optgroup label={cat}>
+            {PLAYGROUND_PRESETS.filter((p) => p.category === cat).map((p) => (
+              <option value={p.id} selected={p.id === defaultPreset.id}>
+                {p.title}
+              </option>
+            ))}
+          </optgroup>
+        ))}
+      </select>
+    </div>
+
+    <div class="aoc-ide-header-right">
+      <label class="sr-only" for="aoc-ide-steps-select">Лимит шагов выполнения</label>
+      <select
+        id="aoc-ide-steps-select"
+        class="aoc-ide-steps-select"
+        data-role="max-steps-select"
+        aria-label="Лимит шагов выполнения"
+        title="Максимальное число шагов интерпретатора на часть"
+      >
+        <option value="2000000">2M шагов</option>
+        <option value="5000000" selected>5M шагов</option>
+        <option value="25000000">25M шагов</option>
+      </select>
+
+      <button
+        type="button"
+        class="aoc-ide-run-btn"
+        data-role="run-btn"
+        title="Скомпилировать и запустить программу (Ctrl/Cmd + Enter)"
+      >
+        <span aria-hidden="true">▸</span>
+        <span>Запустить</span>
+      </button>
+
+      <button
+        type="button"
+        class="aoc-ide-stop-btn"
+        data-role="stop-btn"
+        title="Немедленно остановить выполнение Web Worker"
+        hidden
+      >
+        <span aria-hidden="true">■</span>
+        <span>Стоп</span>
+      </button>
+
+      <button
+        type="button"
+        class="aoc-ide-tool-btn"
+        data-role="share-btn"
+        title="Скопировать ссылку на текущий код и input.txt"
+      >
+        Поделиться
+      </button>
+
+      <a
+        href={REPO_URL}
+        target="_blank"
+        rel="noopener noreferrer"
+        class="aoc-ide-gh-link"
+        title="Репозиторий aoclang на GitHub"
+        aria-label="GitHub"
+      >
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true">
+          <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"></path>
+        </svg>
+      </a>
+    </div>
+  </header>
+
+  {/* Mobile Pane Switcher (only shown on narrow screens <= 960px) */}
+  <div class="aoc-ide-mobile-tabs" role="tablist" aria-label="Панели среды">
+    <button type="button" class="aoc-ide-mob-tab is-active" data-role="mob-tab" data-mob="editor">
+      solution.aoc
+    </button>
+    <button type="button" class="aoc-ide-mob-tab" data-role="mob-tab" data-mob="aux-input">
+      input.txt
+    </button>
+    <button type="button" class="aoc-ide-mob-tab" data-role="mob-tab" data-mob="aux-rust">
+      generated.rs
+    </button>
+    <button type="button" class="aoc-ide-mob-tab" data-role="mob-tab" data-mob="output">
+      Вывод
+    </button>
+  </div>
+
+  {/* 2. Main Multi-Pane Workbench */}
+  <div class="aoc-ide-workbench" data-role="workbench">
+    {/* Left Sidebar: Examples Explorer */}
+    <aside class="aoc-ide-sidebar" data-role="sidebar" aria-label="Проводник примеров">
+      <div class="aoc-ide-sidebar-head">
+        <span>Проводник примеров</span>
+      </div>
+
+      <div class="aoc-ide-tree" data-role="preset-tree">
+        <button
+          type="button"
+          class="aoc-ide-tree-item is-custom"
+          data-role="custom-tree-item"
+          hidden
+        >
+          <span class="aoc-ide-tree-icon" aria-hidden="true">★</span>
+          <span class="aoc-ide-tree-label">Код по ссылке</span>
+        </button>
+
+        {categories.map((cat) => (
+          <div class="aoc-ide-tree-group">
+            <div class="aoc-ide-tree-cat">{cat}</div>
+            {PLAYGROUND_PRESETS.filter((p) => p.category === cat).map((p) => (
+              <button
+                type="button"
+                class={`aoc-ide-tree-item${p.id === defaultPreset.id ? ' is-active' : ''}`}
+                data-role="tree-preset-btn"
+                data-preset-id={p.id}
+                title={p.description}
+              >
+                <span class="aoc-ide-tree-icon" aria-hidden="true">◇</span>
+                <span class="aoc-ide-tree-label">{p.title}</span>
+              </button>
+            ))}
+          </div>
+        ))}
+      </div>
+
+      <div class="aoc-ide-sidebar-foot">
+        <div class="aoc-ide-key-row">
+          <kbd>Ctrl/⌘</kbd>+<kbd>Enter</kbd>
+          <span>Запуск</span>
+        </div>
+        <div class="aoc-ide-key-row">
+          <kbd>Tab</kbd> / <kbd>⇧Tab</kbd>
+          <span>Отступ 4 пробела</span>
+        </div>
+      </div>
+    </aside>
+
+    {/* Center Pane: Code Editor (solution.aoc) */}
+    <section class="aoc-ide-editor-pane" data-role="editor-pane" aria-label="Редактор кода solution.aoc">
+      <div class="aoc-ide-pane-bar">
+        <div class="aoc-ide-pane-tabs">
+          <span class="aoc-ide-file-tab is-active">
+            <span class="aoc-ide-file-icon" aria-hidden="true">&lt;/&gt;</span>
+            <span>solution.aoc</span>
+          </span>
+          <span class="aoc-ide-block-pill" data-role="block-name-label">
+            aoc! &#123; {defaultPreset.blockName} &#125;
+          </span>
+        </div>
+
+        <div class="aoc-ide-pane-actions">
+          <button
+            type="button"
+            class="aoc-ide-mini-btn"
+            data-role="reset-preset-btn"
+            title="Восстановить исходный код и вход выбранного примера"
+          >
+            Сбросить
+          </button>
+          <button
+            type="button"
+            class="aoc-ide-mini-btn aoc-ide-zen-btn"
+            data-role="zen-btn"
+            aria-pressed="false"
+            title="Развернуть редактор на всю ширину или вернуть панели"
+          >
+            ⤢ Фокус
+          </button>
+        </div>
+      </div>
+
+      <div class="aoc-ide-editor-wrap">
+        <div class="aoc-ide-gutter" data-role="gutter" aria-hidden="true"></div>
+        <div class="aoc-ide-code-stage">
+          <pre class="aoc-ide-highlight" data-role="highlight" aria-hidden="true"></pre>
+          <textarea
+            class="aoc-ide-textarea"
+            data-role="code-input"
+            spellcheck="false"
+            autocomplete="off"
+            autocapitalize="off"
+            aria-label="Исходный код aoclang"
+          >{defaultPreset.code}</textarea>
+        </div>
+      </div>
+    </section>
+
+    {/* Draggable Vertical Splitter */}
+    <div
+      class="aoc-ide-splitter-v"
+      data-role="splitter-v"
+      role="separator"
+      aria-orientation="vertical"
+      title="Потяните для изменения ширины панелей (двойной клик — сброс)"
+    ></div>
+
+    {/* Right Dock: Top (input.txt / generated.rs) + Bottom (Output & Diagnostics) */}
+    <div class="aoc-ide-right-dock" data-role="right-dock">
+      {/* Top-Right Pane: input.txt & generated.rs */}
+      <section class="aoc-ide-aux-pane" data-role="aux-pane" aria-label="Входные данные и сгенерированный Rust">
+        <div class="aoc-ide-pane-bar">
+          <div class="aoc-ide-pane-tabs" role="tablist" aria-label="Дополнительные файлы">
+            <button
+              id="aoc-ide-tab-input"
+              type="button"
+              role="tab"
+              aria-selected="true"
+              aria-controls="aoc-ide-panel-input"
+              class="aoc-ide-aux-tab is-active"
+              data-role="aux-tab"
+              data-aux="input"
+            >
+              <span>input.txt</span>
+              <span class="aoc-ide-badge" data-role="input-lines-badge"></span>
+            </button>
+            <button
+              id="aoc-ide-tab-rust"
+              type="button"
+              role="tab"
+              aria-selected="false"
+              aria-controls="aoc-ide-panel-rust"
+              class="aoc-ide-aux-tab"
+              data-role="aux-tab"
+              data-aux="rust"
+            >
+              <span>generated.rs</span>
+            </button>
+          </div>
+
+          <div class="aoc-ide-pane-actions">
+            <label class="aoc-ide-mini-btn" data-role="upload-label">
+              Загрузить файл…
+              <input type="file" accept=".txt,.in,.dat,text/plain" data-role="file-upload" hidden />
+            </label>
+            <button
+              type="button"
+              class="aoc-ide-mini-btn"
+              data-role="copy-rust-btn"
+              disabled
+              hidden
+            >
+              Копировать Rust
+            </button>
+          </div>
+        </div>
+
+        <div
+          id="aoc-ide-panel-input"
+          role="tabpanel"
+          aria-labelledby="aoc-ide-tab-input"
+          class="aoc-ide-aux-body is-active"
+          data-role="aux-panel"
+          data-aux-panel="input"
+        >
+          <textarea
+            class="aoc-ide-plain-textarea"
+            data-role="puzzle-input"
+            spellcheck="false"
+            placeholder="Вставьте входные данные задачи (читаются функцией input())…"
+            aria-label="Входные данные задачи input.txt"
+          >{defaultPreset.input}</textarea>
+        </div>
+
+        <div
+          id="aoc-ide-panel-rust"
+          role="tabpanel"
+          aria-labelledby="aoc-ide-tab-rust"
+          class="aoc-ide-aux-body"
+          data-role="aux-panel"
+          data-aux-panel="rust"
+          hidden
+        >
+          <pre class="aoc-ide-rust-view" data-role="rust-output">// Инициализация компилятора aoclang-core…</pre>
+        </div>
+      </section>
+
+      {/* Draggable Horizontal Splitter */}
+      <div
+        class="aoc-ide-splitter-h"
+        data-role="splitter-h"
+        role="separator"
+        aria-orientation="horizontal"
+        title="Потяните для изменения высоты вывода (двойной клик — сброс)"
+      ></div>
+
+      {/* Bottom-Right Pane: Output, Diagnostics & Timing */}
+      <section class="aoc-ide-output-pane" data-role="output-pane" aria-label="Вывод программы и диагностика">
+        <div class="aoc-ide-pane-bar aoc-ide-output-bar">
+          <div class="aoc-ide-output-title">
+            <span class="aoc-ide-console-icon" aria-hidden="true">›_</span>
+            <span>Вывод и диагностика</span>
+          </div>
+          <div class="aoc-ide-timing" data-role="timing-badge"></div>
+        </div>
+
+        <div class="aoc-ide-output-scroll">
+          <div class="aoc-ide-diag-list" data-role="diagnostics" hidden></div>
+          <div class="aoc-ide-runtime-err" data-role="runtime-error" hidden></div>
+
+          <div class="aoc-ide-parts" data-role="parts-grid">
+            <div class="aoc-ide-part-box aoc-ide-part-box--wide is-interrupted" data-role="common-box" hidden>
+              <div class="aoc-ide-part-head">
+                <span class="aoc-ide-part-label" data-role="common-label">const / common · до ошибки</span>
+              </div>
+              <pre class="aoc-ide-part-out" data-role="common-out"></pre>
+            </div>
+
+            <div class="aoc-ide-part-box" data-role="part1-box">
+              <div class="aoc-ide-part-head">
+                <span class="aoc-ide-part-label" data-role="part1-label">part1</span>
+                <span class="aoc-ide-part-ms" data-role="part1-ms"></span>
+              </div>
+              <pre class="aoc-ide-part-out" data-role="part1-out">—</pre>
+            </div>
+
+            <div class="aoc-ide-part-box" data-role="part2-box">
+              <div class="aoc-ide-part-head">
+                <span class="aoc-ide-part-label" data-role="part2-label">part2</span>
+                <span class="aoc-ide-part-ms" data-role="part2-ms"></span>
+              </div>
+              <pre class="aoc-ide-part-out" data-role="part2-out">—</pre>
+            </div>
+          </div>
+
+          <div class="aoc-ide-hint" data-role="hint-box">
+            <span class="aoc-ide-hint-star" aria-hidden="true">★</span>
+            <span data-role="hint-text">{defaultPreset.hint}</span>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  {/* 3. Bottom IDE Status Bar */}
+  <footer class="aoc-ide-statusbar" aria-label="Строка состояния IDE">
+    <div class="aoc-ide-status-left">
+      <span class="aoc-ide-status-dot" data-role="status-dot"></span>
+      <span class="aoc-ide-status-msg" data-role="status-text">Инициализация WASM-движка…</span>
+    </div>
+    <div class="aoc-ide-status-right">
+      <span data-role="cursor-pos">Стр 1, Стб 1</span>
+      <span class="aoc-ide-status-sep" aria-hidden="true">·</span>
+      <span>Пробелы: 4</span>
+      <span class="aoc-ide-status-sep" aria-hidden="true">·</span>
+      <span>UTF-8</span>
+      <span class="aoc-ide-status-sep" aria-hidden="true">·</span>
+      <span>aoclang-core (WASM)</span>
+    </div>
+  </footer>
+
+  <script
+    type="application/json"
+    data-role="presets-json"
+    set:html={serializedPresetsJson}
+  />
+</div>
+
+<script>
+  interface PresetItem {
+    id: string;
+    title: string;
+    category: string;
+    blockName: string;
+    description: string;
+    hint: string;
+    code: string;
+    input: string;
+  }
+
+  interface DiagnosticItem {
+    line: number;
+    message: string;
+  }
+
+  interface PartResult {
+    output: string;
+    ms: number;
+    interrupted?: boolean;
+  }
+
+  interface RunResult {
+    ok: boolean;
+    diagnostics: DiagnosticItem[];
+    generated_rust: string;
+    setup_output?: string | null;
+    part1: PartResult | null;
+    part2: PartResult | null;
+    runtime_error: string | null;
+    runtime_error_line?: number | null;
+  }
+
+  interface CheckResult {
+    ok: boolean;
+    diagnostics: DiagnosticItem[];
+    generated_rust: string;
+  }
+
+  interface WorkerFailure {
+    stage: 'init' | 'trap' | 'cancelled';
+    errorName: string;
+    errorMessage: string;
+  }
+
+  interface WorkerResponseMessage {
+    id: number;
+    ok: boolean;
+    json?: string;
+    stage?: 'init' | 'trap';
+    errorName?: string;
+    errorMessage?: string;
+  }
+
+  const VALID_BLOCK_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+  const PLACEHOLDER_RUST_INITIAL = '// Нажмите «Запустить» для генерации Rust…';
+  const PLACEHOLDER_RUST_ERROR = '// Код Rust появится после успешной компиляции без ошибок.';
+
+  let cachedWasmModulePromise: Promise<WebAssembly.Module> | null = null;
+
+  function getCompiledWasmModule(wasmBgHref: string): Promise<WebAssembly.Module> {
+    if (!cachedWasmModulePromise) {
+      cachedWasmModulePromise = (async () => {
+        const resp = await fetch(wasmBgHref);
+        if (!resp.ok) {
+          throw new Error(`HTTP ${resp.status} ${resp.statusText}`);
+        }
+        if (typeof WebAssembly.compileStreaming === 'function') {
+          try {
+            return await WebAssembly.compileStreaming(resp.clone());
+          } catch {
+            // fallback below
+          }
+        }
+        const bytes = await resp.arrayBuffer();
+        return await WebAssembly.compile(bytes);
+      })();
+      cachedWasmModulePromise.catch(() => {
+        cachedWasmModulePromise = null;
+      });
+    }
+    return cachedWasmModulePromise;
+  }
+
+  function isWorkerFailure(err: unknown): err is WorkerFailure {
+    return Boolean(err && typeof err === 'object' && 'stage' in err && 'errorMessage' in err);
+  }
+
+  function escapeHtml(str: string): string {
+    return str
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+  }
+
+  const KW_FLOW = new Set([
+    'if', 'elif', 'else', 'match', 'case', 'while', 'for', 'return',
+    'break', 'continue', 'pass', 'assert', 'fn', 'in', 'and', 'or', 'not',
+  ]);
+  const KW_SECTIONS = new Set(['const', 'common', 'part1', 'part2']);
+  const KW_CONST = new Set([
+    'true', 'false', 'null', 'None',
+    'NORTH', 'EAST', 'SOUTH', 'WEST', 'DIRS4', 'DIRS8',
+    'LEFT', 'RIGHT', 'FORWARD', 'BACK',
+  ]);
+
+  function highlightAocLine(line: string): string {
+    let out = '';
+    let i = 0;
+    const n = line.length;
+
+    while (i < n) {
+      if (line[i] === '/' && line[i + 1] === '/') {
+        out += `<span class="tok-cm">${escapeHtml(line.slice(i))}</span>`;
+        break;
+      }
+
+      if (line[i] === '"') {
+        let j = i + 1;
+        while (j < n && line[j] !== '"') {
+          if (line[j] === '\\' && j + 1 < n) j += 2;
+          else j += 1;
+        }
+        if (j < n) j += 1;
+        const rawStr = escapeHtml(line.slice(i, j)).replace(
+          /\{(int|uint|float|ident|word|char|rest|ws|_)\}/g,
+          '<span class="tok-ph">{$1}</span>'
+        );
+        out += `<span class="tok-str">${rawStr}</span>`;
+        i = j;
+        continue;
+      }
+
+      if (/[0-9]/.test(line[i])) {
+        let j = i;
+        while (j < n && /[0-9.]/.test(line[j])) {
+          if (line[j] === '.' && line[j + 1] === '.') break;
+          j += 1;
+        }
+        out += `<span class="tok-num">${escapeHtml(line.slice(i, j))}</span>`;
+        i = j;
+        continue;
+      }
+
+      if (/[A-Za-z_]/.test(line[i])) {
+        let j = i;
+        while (j < n && /[A-Za-z0-9_]/.test(line[j])) j += 1;
+        if (j < n && line[j] === '!' && (line.slice(i, j) === 'aoc' || line[j + 1] === '(')) {
+          j += 1;
+        }
+        const word = line.slice(i, j);
+        const restAfter = line.slice(j);
+        const beforeTrim = line.slice(0, i).trim();
+
+        if (word === 'aoc!') {
+          out += `<span class="tok-sec">${escapeHtml(word)}</span>`;
+        } else if (KW_SECTIONS.has(word) && beforeTrim === '' && /^\s*:/.test(restAfter)) {
+          out += `<span class="tok-sec">${escapeHtml(word)}</span>`;
+        } else if (KW_FLOW.has(word)) {
+          out += `<span class="tok-kw">${escapeHtml(word)}</span>`;
+        } else if (KW_CONST.has(word)) {
+          out += `<span class="tok-const">${escapeHtml(word)}</span>`;
+        } else if (/^\s*\(/.test(restAfter)) {
+          out += `<span class="tok-fn">${escapeHtml(word)}</span>`;
+        } else if (/^[A-Z]/.test(word)) {
+          out += `<span class="tok-type">${escapeHtml(word)}</span>`;
+        } else {
+          out += escapeHtml(word);
+        }
+        i = j;
+        continue;
+      }
+
+      const two = line.slice(i, i + 2);
+      const three = line.slice(i, i + 3);
+      if (three === '..=') {
+        out += `<span class="tok-op">..=</span>`;
+        i += 3;
+        continue;
+      }
+      if (
+        two === '=>' || two === '..' || two === '??' || two === '++' ||
+        two === '--' || two === '**' || two === '==' || two === '!=' ||
+        two === '<=' || two === '>=' || two === '+=' || two === '-=' ||
+        two === '*=' || two === '/=' || two === '%=' || two === '<<' || two === '>>'
+      ) {
+        out += `<span class="tok-op">${escapeHtml(two)}</span>`;
+        i += 2;
+        continue;
+      }
+
+      if (/[+\-*/%<>=&|^!:]/.test(line[i])) {
+        out += `<span class="tok-op">${escapeHtml(line[i])}</span>`;
+        i += 1;
+        continue;
+      }
+
+      out += escapeHtml(line[i]);
+      i += 1;
+    }
+
+    return out || '&nbsp;';
+  }
+
+  function encodeBase64Url(text: string): string {
+    const bytes = new TextEncoder().encode(text);
+    let binary = '';
+    for (let i = 0; i < bytes.length; i++) {
+      binary += String.fromCharCode(bytes[i]);
+    }
+    return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  function decodeBase64Url(b64: string): string | null {
+    try {
+      const normalized = b64.replace(/-/g, '+').replace(/_/g, '/');
+      const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
+      const binary = atob(padded);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      return new TextDecoder().decode(bytes);
+    } catch {
+      return null;
+    }
+  }
+
+  function formatMs(ms: number): string {
+    if (ms < 0.01) return '< 0.01 ms';
+    if (ms < 10) return `${ms.toFixed(2)} ms`;
+    return `${ms.toFixed(1)} ms`;
+  }
+
+  function initIde(root: HTMLElement) {
+    if (root.dataset.initialized === '1') return;
+    root.dataset.initialized = '1';
+
+    const wasmUrl = root.dataset.wasmUrl || '/wasm/aoclang_wasm.js';
+    const wasmBgUrl = root.dataset.wasmBgUrl || '/wasm/aoclang_wasm_bg.wasm';
+    const wasmWorkerUrl = root.dataset.wasmWorkerUrl || '/wasm-worker.js';
+    const playgroundUrl = root.dataset.playgroundUrl || '/playground/';
+
+    const wasmJsHref = new URL(wasmUrl, window.location.origin).href;
+    const wasmBgHref = new URL(wasmBgUrl, window.location.origin).href;
+    const wasmWorkerHref = new URL(wasmWorkerUrl, window.location.origin).href;
+
+    const presetsEl = root.querySelector<HTMLScriptElement>('[data-role="presets-json"]');
+    const presets: PresetItem[] = presetsEl ? JSON.parse(presetsEl.textContent || '[]') : [];
+
+    const workbench = root.querySelector<HTMLElement>('[data-role="workbench"]')!;
+    const sidebar = root.querySelector<HTMLElement>('[data-role="sidebar"]')!;
+    const sidebarToggle = root.querySelector<HTMLButtonElement>('[data-role="sidebar-toggle"]')!;
+    const zenBtn = root.querySelector<HTMLButtonElement>('[data-role="zen-btn"]')!;
+    const rightDock = root.querySelector<HTMLElement>('[data-role="right-dock"]')!;
+    const splitterV = root.querySelector<HTMLElement>('[data-role="splitter-v"]')!;
+    const splitterH = root.querySelector<HTMLElement>('[data-role="splitter-h"]')!;
+
+    const presetSelect = root.querySelector<HTMLSelectElement>('[data-role="preset-select"]')!;
+    const treePresetBtns = Array.from(
+      root.querySelectorAll<HTMLButtonElement>('[data-role="tree-preset-btn"]')
+    );
+    const customTreeItem = root.querySelector<HTMLButtonElement>('[data-role="custom-tree-item"]')!;
+
+    const maxStepsSelect = root.querySelector<HTMLSelectElement>('[data-role="max-steps-select"]')!;
+    const runBtn = root.querySelector<HTMLButtonElement>('[data-role="run-btn"]')!;
+    const stopBtn = root.querySelector<HTMLButtonElement>('[data-role="stop-btn"]')!;
+    const shareBtn = root.querySelector<HTMLButtonElement>('[data-role="share-btn"]')!;
+    const resetPresetBtn = root.querySelector<HTMLButtonElement>('[data-role="reset-preset-btn"]')!;
+
+    const statusDot = root.querySelector<HTMLElement>('[data-role="status-dot"]')!;
+    const statusText = root.querySelector<HTMLElement>('[data-role="status-text"]')!;
+    const cursorPosEl = root.querySelector<HTMLElement>('[data-role="cursor-pos"]')!;
+    const timingBadge = root.querySelector<HTMLElement>('[data-role="timing-badge"]')!;
+    const blockNameLabel = root.querySelector<HTMLElement>('[data-role="block-name-label"]')!;
+    const inputLinesBadge = root.querySelector<HTMLElement>('[data-role="input-lines-badge"]')!;
+
+    const auxTabBtns = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-role="aux-tab"]'));
+    const auxPanels = Array.from(root.querySelectorAll<HTMLElement>('[data-role="aux-panel"]'));
+    const uploadLabel = root.querySelector<HTMLElement>('[data-role="upload-label"]')!;
+    const fileUpload = root.querySelector<HTMLInputElement>('[data-role="file-upload"]')!;
+    const copyRustBtn = root.querySelector<HTMLButtonElement>('[data-role="copy-rust-btn"]')!;
+
+    const mobTabBtns = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-role="mob-tab"]'));
+
+    const gutter = root.querySelector<HTMLElement>('[data-role="gutter"]')!;
+    const highlight = root.querySelector<HTMLElement>('[data-role="highlight"]')!;
+    const codeInput = root.querySelector<HTMLTextAreaElement>('[data-role="code-input"]')!;
+    const puzzleInput = root.querySelector<HTMLTextAreaElement>('[data-role="puzzle-input"]')!;
+    const rustOutput = root.querySelector<HTMLElement>('[data-role="rust-output"]')!;
+
+    const diagEl = root.querySelector<HTMLElement>('[data-role="diagnostics"]')!;
+    const runtimeErrEl = root.querySelector<HTMLElement>('[data-role="runtime-error"]')!;
+    const partsGrid = root.querySelector<HTMLElement>('[data-role="parts-grid"]')!;
+    const commonBox = root.querySelector<HTMLElement>('[data-role="common-box"]')!;
+    const commonOut = root.querySelector<HTMLElement>('[data-role="common-out"]')!;
+    const part1Box = root.querySelector<HTMLElement>('[data-role="part1-box"]')!;
+    const part2Box = root.querySelector<HTMLElement>('[data-role="part2-box"]')!;
+    const part1Label = root.querySelector<HTMLElement>('[data-role="part1-label"]')!;
+    const part2Label = root.querySelector<HTMLElement>('[data-role="part2-label"]')!;
+    const part1Out = root.querySelector<HTMLElement>('[data-role="part1-out"]')!;
+    const part2Out = root.querySelector<HTMLElement>('[data-role="part2-out"]')!;
+    const part1Ms = root.querySelector<HTMLElement>('[data-role="part1-ms"]')!;
+    const part2Ms = root.querySelector<HTMLElement>('[data-role="part2-ms"]')!;
+    const hintText = root.querySelector<HTMLElement>('[data-role="hint-text"]')!;
+
+    let currentBlockName = presets.find((p) => p.id === presetSelect.value)?.blockName || 'day01';
+    let errorLines = new Set<number>();
+    let checkTimer: number | null = null;
+    let isRunning = false;
+    let codeEditedDuringRun = false;
+    let pendingCheckAfterRun = false;
+    let checkSeq = 0;
+    let runSeq = 0;
+
+    let activeWorker: Worker | null = null;
+    let nextWorkerReqId = 1;
+    const pendingWorkerReqs = new Map<
+      number,
+      { resolve: (json: string) => void; reject: (reason: WorkerFailure) => void }
+    >();
+
+    function terminateActiveWorker(failure?: WorkerFailure) {
+      if (activeWorker) {
+        activeWorker.terminate();
+        activeWorker = null;
+      }
+      if (failure && pendingWorkerReqs.size > 0) {
+        const entries = Array.from(pendingWorkerReqs.values());
+        pendingWorkerReqs.clear();
+        entries.forEach((entry) => entry.reject(failure));
+      }
+    }
+
+    async function ensureWorker(): Promise<Worker> {
+      let wasmModule: WebAssembly.Module;
+      try {
+        wasmModule = await getCompiledWasmModule(wasmBgHref);
+      } catch (err) {
+        throw {
+          stage: 'init',
+          errorName: err instanceof Error ? err.name : 'Error',
+          errorMessage: err instanceof Error ? err.message : String(err),
+        } satisfies WorkerFailure;
+      }
+
+      if (!activeWorker) {
+        let worker: Worker;
+        try {
+          worker = new Worker(wasmWorkerHref, { type: 'module' });
+        } catch (err) {
+          throw {
+            stage: 'init',
+            errorName: err instanceof Error ? err.name : 'Error',
+            errorMessage: err instanceof Error ? err.message : String(err),
+          } satisfies WorkerFailure;
+        }
+
+        worker.addEventListener('message', (ev: MessageEvent<WorkerResponseMessage>) => {
+          const msg = ev.data;
+          if (!msg || typeof msg.id !== 'number') return;
+          const pending = pendingWorkerReqs.get(msg.id);
+          if (!pending) return;
+          pendingWorkerReqs.delete(msg.id);
+
+          if (msg.ok && typeof msg.json === 'string') {
+            pending.resolve(msg.json);
+          } else {
+            const stage = msg.stage === 'init' ? 'init' : 'trap';
+            const failure: WorkerFailure = {
+              stage,
+              errorName: msg.errorName || 'RuntimeError',
+              errorMessage: msg.errorMessage || 'неизвестная ошибка WebAssembly',
+            };
+            terminateActiveWorker(failure);
+            pending.reject(failure);
+          }
+        });
+
+        worker.addEventListener('error', (ev: ErrorEvent) => {
+          ev.preventDefault();
+          terminateActiveWorker({
+            stage: 'trap',
+            errorName: 'WorkerError',
+            errorMessage: ev.message || 'необработанное исключение в Web Worker',
+          });
+        });
+
+        try {
+          worker.postMessage({
+            type: 'init',
+            wasmJsUrl: wasmJsHref,
+            wasmBgUrl: wasmBgHref,
+            wasmModule,
+          });
+        } catch {
+          worker.postMessage({
+            type: 'init',
+            wasmJsUrl: wasmJsHref,
+            wasmBgUrl: wasmBgHref,
+            wasmModule: null,
+          });
+        }
+
+        activeWorker = worker;
+      }
+
+      return activeWorker;
+    }
+
+    async function callWorker(
+      payload:
+        | { kind: 'check'; name: string; source: string }
+        | { kind: 'run'; name: string; source: string; input: string; maxSteps: number }
+    ): Promise<string> {
+      const worker = await ensureWorker();
+      const id = nextWorkerReqId++;
+      return new Promise<string>((resolve, reject) => {
+        pendingWorkerReqs.set(id, { resolve, reject });
+        worker.postMessage({
+          type: 'request',
+          id,
+          wasmJsUrl: wasmJsHref,
+          wasmBgUrl: wasmBgHref,
+          ...payload,
+        });
+      });
+    }
+
+    function syncPresetTreeSelection(activeId: string) {
+      const isCustom = activeId === '__custom__';
+      customTreeItem.hidden = !isCustom;
+      customTreeItem.classList.toggle('is-active', isCustom);
+      treePresetBtns.forEach((btn) => {
+        btn.classList.toggle('is-active', btn.dataset.presetId === activeId);
+      });
+    }
+
+    function updateGeneratedRust(rustCode: string, placeholder = PLACEHOLDER_RUST_ERROR) {
+      const hasRust = rustCode.length > 0;
+      rustOutput.textContent = hasRust ? rustCode : placeholder;
+      copyRustBtn.disabled = !hasRust;
+    }
+
+    function updateInputBadge() {
+      const text = puzzleInput.value;
+      const count = text.length === 0 ? 0 : text.split('\n').length;
+      inputLinesBadge.textContent = `${count}`;
+    }
+
+    function updateCursorPos() {
+      const pos = codeInput.selectionStart || 0;
+      const before = codeInput.value.slice(0, pos);
+      const lines = before.split('\n');
+      const ln = lines.length;
+      const col = (lines[lines.length - 1]?.length || 0) + 1;
+      cursorPosEl.textContent = `Стр ${ln}, Стб ${col}`;
+    }
+
+    function renderEditor() {
+      const lines = codeInput.value.split('\n');
+      gutter.innerHTML = lines
+        .map((_, idx) => {
+          const ln = idx + 1;
+          const errClass = errorLines.has(ln) ? ' is-error' : '';
+          return `<div class="aoc-ide-ln${errClass}">${ln}</div>`;
+        })
+        .join('');
+
+      highlight.innerHTML = lines
+        .map((line, idx) => {
+          const ln = idx + 1;
+          const errClass = errorLines.has(ln) ? ' is-error-line' : '';
+          return `<div class="aoc-ide-code-line${errClass}">${highlightAocLine(line)}</div>`;
+        })
+        .join('');
+    }
+
+    function syncScroll() {
+      highlight.scrollTop = codeInput.scrollTop;
+      highlight.scrollLeft = codeInput.scrollLeft;
+      gutter.scrollTop = codeInput.scrollTop;
+    }
+
+    function switchAuxTab(target: 'input' | 'rust', focusTab = false) {
+      auxTabBtns.forEach((btn) => {
+        const active = btn.dataset.aux === target;
+        btn.classList.toggle('is-active', active);
+        btn.setAttribute('aria-selected', active ? 'true' : 'false');
+        if (active && focusTab) btn.focus();
+      });
+      auxPanels.forEach((panel) => {
+        const active = panel.dataset.auxPanel === target;
+        panel.classList.toggle('is-active', active);
+        panel.hidden = !active;
+      });
+      uploadLabel.hidden = target !== 'input';
+      copyRustBtn.hidden = target !== 'rust';
+      if (target === 'rust') {
+        void runCheckOnly();
+      }
+    }
+
+    function switchMobileView(view: string) {
+      workbench.dataset.mobView = view;
+      mobTabBtns.forEach((b) => {
+        b.classList.toggle('is-active', b.dataset.mob === view);
+      });
+      if (view === 'aux-input') switchAuxTab('input');
+      if (view === 'aux-rust') switchAuxTab('rust');
+    }
+
+    function jumpToLine(lineNumber: number) {
+      if (window.innerWidth <= 960) {
+        switchMobileView('editor');
+      }
+      const lines = codeInput.value.split('\n');
+      const clamped = Math.max(1, Math.min(lineNumber, lines.length));
+      let offset = 0;
+      for (let i = 0; i < clamped - 1; i++) {
+        offset += lines[i].length + 1;
+      }
+      codeInput.focus();
+      codeInput.setSelectionRange(offset, offset + lines[clamped - 1].length);
+      const lineHeight = parseFloat(window.getComputedStyle(codeInput).lineHeight) || 22.4;
+      codeInput.scrollTop = Math.max(0, (clamped - 3) * lineHeight);
+      syncScroll();
+      updateCursorPos();
+    }
+
+    function setStatus(state: 'loading' | 'ready' | 'ok' | 'error', text: string) {
+      statusDot.dataset.state = state;
+      statusText.textContent = text;
+    }
+
+    function clearRuntimeBanner() {
+      runtimeErrEl.hidden = true;
+      runtimeErrEl.innerHTML = '';
+    }
+
+    function renderRuntimeBanner(
+      prefix: string,
+      message: string,
+      explicitLine?: number | null
+    ) {
+      let lineNum = typeof explicitLine === 'number' && explicitLine > 0 ? explicitLine : 0;
+      if (lineNum === 0) {
+        const match = message.match(/строка\s+(\d+)/i);
+        if (match) lineNum = Number(match[1]) || 0;
+      }
+
+      if (lineNum > 0) {
+        errorLines.add(lineNum);
+        renderEditor();
+      }
+
+      runtimeErrEl.hidden = false;
+      runtimeErrEl.innerHTML = '';
+
+      if (lineNum > 0) {
+        const lineBtn = document.createElement('button');
+        lineBtn.type = 'button';
+        lineBtn.className = 'aoc-ide-runtime-line-btn';
+        lineBtn.textContent = `Строка ${lineNum}`;
+        lineBtn.addEventListener('click', () => jumpToLine(lineNum));
+        runtimeErrEl.appendChild(lineBtn);
+      }
+
+      const span = document.createElement('span');
+      span.className = 'aoc-ide-runtime-msg';
+      span.textContent = prefix ? `${prefix}${message}` : message;
+      runtimeErrEl.appendChild(span);
+    }
+
+    function renderDiagnostics(diags: DiagnosticItem[]) {
+      errorLines = new Set(diags.map((d) => d.line).filter((n) => n > 0));
+      renderEditor();
+
+      if (diags.length === 0) {
+        diagEl.hidden = true;
+        diagEl.innerHTML = '';
+        return;
+      }
+
+      diagEl.hidden = false;
+      diagEl.innerHTML = '';
+      diags.forEach((d) => {
+        const row = document.createElement('div');
+        row.className = 'aoc-ide-diag-item';
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'aoc-ide-diag-line-btn';
+        btn.textContent = d.line > 0 ? `Строка ${d.line}` : 'Ошибка';
+        btn.addEventListener('click', () => {
+          if (d.line > 0) jumpToLine(d.line);
+        });
+        const msg = document.createElement('span');
+        msg.className = 'aoc-ide-diag-msg';
+        msg.textContent = d.message;
+        row.appendChild(btn);
+        row.appendChild(msg);
+        diagEl.appendChild(row);
+      });
+    }
+
+    function applyPreset(preset: PresetItem) {
+      currentBlockName = preset.blockName;
+      blockNameLabel.textContent = `aoc! { ${preset.blockName} }`;
+      codeInput.value = preset.code;
+      puzzleInput.value = preset.input;
+      hintText.textContent = preset.hint;
+      presetSelect.value = preset.id;
+      syncPresetTreeSelection(preset.id);
+      errorLines.clear();
+      updateGeneratedRust('', PLACEHOLDER_RUST_INITIAL);
+      renderEditor();
+      updateInputBadge();
+      updateCursorPos();
+    }
+
+    function buildShareUrl(): string {
+      const url = new URL(playgroundUrl, window.location.origin);
+      const params = new URLSearchParams();
+      params.set('code', encodeBase64Url(codeInput.value));
+      params.set('input', encodeBase64Url(puzzleInput.value));
+      params.set('name', currentBlockName);
+      url.hash = params.toString();
+      return url.toString();
+    }
+
+    function reportWorkerFailure(err: unknown) {
+      if (isWorkerFailure(err)) {
+        if (err.stage === 'cancelled') {
+          setStatus('ready', 'Выполнение остановлено пользователем');
+          renderRuntimeBanner(
+            '',
+            'Выполнение остановлено пользователем. Нажмите «Запустить», чтобы выполнить заново.'
+          );
+          return;
+        }
+        if (err.stage === 'trap') {
+          const detail = `${err.errorName}: ${err.errorMessage}`;
+          const isStack =
+            err.errorName === 'RangeError' ||
+            /call stack|out of bounds/i.test(err.errorMessage);
+          const hint = isStack
+            ? 'вероятно, превышена глубина рекурсии или стек WebAssembly'
+            : 'нехватка памяти или внутренняя ловушка WebAssembly';
+          setStatus('error', 'Аварийная остановка WASM (воркер перезапущен)');
+          renderRuntimeBanner(
+            '',
+            `Выполнение прервано ловушкой WebAssembly (${detail} — ${hint}). Изолированный воркер перезапущен.`
+          );
+          return;
+        }
+        setStatus('error', 'WASM-модуль недоступен');
+        renderRuntimeBanner('', `Не удалось загрузить WASM (${wasmBgUrl}): ${err.errorMessage}`);
+        return;
+      }
+
+      const msg = err instanceof Error ? err.message : String(err);
+      setStatus('error', 'WASM-модуль недоступен');
+      renderRuntimeBanner('', `Не удалось инициализировать WASM: ${msg}`);
+    }
+
+    async function runCheckOnly() {
+      if (isRunning) {
+        pendingCheckAfterRun = true;
+        return;
+      }
+      const mySeq = ++checkSeq;
+      try {
+        const raw = await callWorker({
+          kind: 'check',
+          name: currentBlockName,
+          source: codeInput.value,
+        });
+        if (mySeq !== checkSeq || isRunning) return;
+        const res = JSON.parse(raw) as CheckResult;
+        updateGeneratedRust(res.generated_rust || '');
+        renderDiagnostics(res.diagnostics || []);
+        if (res.ok) {
+          setStatus('ready', 'Проверка компилятора: без ошибок');
+        } else {
+          setStatus('error', `Ошибок компиляции: ${res.diagnostics.length}`);
+        }
+      } catch (err) {
+        if (mySeq !== checkSeq || isRunning) return;
+        if (isWorkerFailure(err) && err.stage === 'trap') {
+          updateGeneratedRust('');
+          reportWorkerFailure(err);
+        }
+      }
+    }
+
+    async function runCode() {
+      if (checkTimer !== null) {
+        window.clearTimeout(checkTimer);
+        checkTimer = null;
+      }
+      if (isRunning) {
+        terminateActiveWorker({
+          stage: 'cancelled',
+          errorName: 'AbortError',
+          errorMessage: 'Предыдущий запуск прерван',
+        });
+      }
+
+      isRunning = true;
+      codeEditedDuringRun = false;
+      pendingCheckAfterRun = false;
+      const myRunSeq = ++runSeq;
+      checkSeq++;
+
+      runBtn.disabled = true;
+      stopBtn.hidden = false;
+      setStatus('loading', 'Компиляция aoclang-core и выполнение…');
+      clearRuntimeBanner();
+
+      if (window.innerWidth <= 960) {
+        switchMobileView('output');
+      }
+
+      const maxSteps = Number(maxStepsSelect.value) || 5000000;
+
+      try {
+        const raw = await callWorker({
+          kind: 'run',
+          name: currentBlockName,
+          source: codeInput.value,
+          input: puzzleInput.value,
+          maxSteps,
+        });
+        if (myRunSeq !== runSeq) return;
+
+        const res = JSON.parse(raw) as RunResult;
+
+        updateGeneratedRust(res.generated_rust || '');
+        renderDiagnostics(res.diagnostics || []);
+
+        if (!res.ok && res.diagnostics && res.diagnostics.length > 0) {
+          commonBox.hidden = true;
+          partsGrid.hidden = true;
+          timingBadge.textContent = '';
+          setStatus('error', `Ошибка компиляции (${res.diagnostics.length})`);
+          return;
+        }
+
+        const timings: string[] = [];
+
+        if (res.setup_output && res.setup_output.length > 0) {
+          commonBox.hidden = false;
+          commonOut.textContent = res.setup_output.trimEnd() || res.setup_output;
+        } else {
+          commonBox.hidden = true;
+          commonOut.textContent = '';
+        }
+
+        if (res.part1 && (!res.part1.interrupted || res.part1.output.length > 0)) {
+          part1Box.hidden = false;
+          const interrupted = Boolean(res.part1.interrupted);
+          part1Box.classList.toggle('is-interrupted', interrupted);
+          part1Label.textContent = interrupted ? 'part1 · прервано' : 'part1';
+          part1Out.textContent = interrupted
+            ? res.part1.output.trimEnd() || res.part1.output
+            : res.part1.output.trimEnd() || '(нет вывода)';
+          part1Ms.textContent = formatMs(res.part1.ms);
+          timings.push(`part1: ${formatMs(res.part1.ms)}`);
+        } else {
+          part1Box.hidden = true;
+          part1Box.classList.remove('is-interrupted');
+          part1Label.textContent = 'part1';
+        }
+
+        if (res.part2 && (!res.part2.interrupted || res.part2.output.length > 0)) {
+          part2Box.hidden = false;
+          const interrupted = Boolean(res.part2.interrupted);
+          part2Box.classList.toggle('is-interrupted', interrupted);
+          part2Label.textContent = interrupted ? 'part2 · прервано' : 'part2';
+          part2Out.textContent = interrupted
+            ? res.part2.output.trimEnd() || res.part2.output
+            : res.part2.output.trimEnd() || '(нет вывода)';
+          part2Ms.textContent = formatMs(res.part2.ms);
+          timings.push(`part2: ${formatMs(res.part2.ms)}`);
+        } else {
+          part2Box.hidden = true;
+          part2Box.classList.remove('is-interrupted');
+          part2Label.textContent = 'part2';
+        }
+
+        partsGrid.hidden = commonBox.hidden && part1Box.hidden && part2Box.hidden;
+        timingBadge.textContent = timings.join('  ·  ');
+
+        if (res.runtime_error) {
+          renderRuntimeBanner('Ошибка выполнения: ', res.runtime_error, res.runtime_error_line);
+          setStatus('error', 'Остановлено во время выполнения');
+        } else {
+          setStatus('ok', 'Выполнено успешно (WASM)');
+        }
+      } catch (err) {
+        if (myRunSeq !== runSeq) return;
+        reportWorkerFailure(err);
+      } finally {
+        if (myRunSeq === runSeq) {
+          isRunning = false;
+          runBtn.disabled = false;
+          stopBtn.hidden = true;
+          if (pendingCheckAfterRun || codeEditedDuringRun) {
+            pendingCheckAfterRun = false;
+            codeEditedDuringRun = false;
+            void runCheckOnly();
+          }
+        }
+      }
+    }
+
+    function hydrateFromUrl() {
+      const hash = window.location.hash.replace(/^#/, '');
+      if (hash) {
+        const hp = new URLSearchParams(hash);
+        const encCode = hp.get('code');
+        if (encCode) {
+          const decodedCode = decodeBase64Url(encCode);
+          if (decodedCode !== null) {
+            codeInput.value = decodedCode;
+            const encInput = hp.get('input');
+            if (encInput !== null) {
+              const decodedInput = decodeBase64Url(encInput);
+              if (decodedInput !== null) puzzleInput.value = decodedInput;
+            }
+            const rawName = (hp.get('name') || '').trim();
+            currentBlockName = VALID_BLOCK_NAME_RE.test(rawName) ? rawName : 'solution';
+            blockNameLabel.textContent = `aoc! { ${currentBlockName} }`;
+            presetSelect.value = '__custom__';
+            syncPresetTreeSelection('__custom__');
+
+            const rawTitle = (hp.get('title') || '')
+              .replace(/[\u0000-\u001f\u007f]/g, '')
+              .trim()
+              .slice(0, 120);
+            hintText.textContent = rawTitle
+              ? `Загружен пример «${rawTitle}». Редактируйте код или input.txt и нажмите Ctrl/⌘+Enter.`
+              : 'Загружен код по ссылке. Вы можете редактировать решение и входные данные прямо здесь.';
+
+            errorLines.clear();
+            updateGeneratedRust('', PLACEHOLDER_RUST_INITIAL);
+            renderEditor();
+            updateInputBadge();
+            updateCursorPos();
+            return;
+          }
+        }
+      }
+
+      const qp = new URLSearchParams(window.location.search);
+      const presetId = qp.get('preset') || qp.get('example');
+      if (presetId) {
+        const found = presets.find((p) => p.id === presetId);
+        if (found) applyPreset(found);
+      }
+    }
+
+    // Sidebar toggle & Zen Focus mode
+    sidebarToggle.addEventListener('click', () => {
+      const collapsed = workbench.classList.toggle('is-sidebar-collapsed');
+      sidebarToggle.classList.toggle('is-active', !collapsed);
+      sidebarToggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+      sidebar.hidden = collapsed;
+    });
+
+    zenBtn.addEventListener('click', () => {
+      const zen = workbench.classList.toggle('is-zen');
+      zenBtn.classList.toggle('is-active', zen);
+      zenBtn.setAttribute('aria-pressed', zen ? 'true' : 'false');
+      zenBtn.textContent = zen ? '⤡ Панели' : '⤢ Фокус';
+    });
+
+    // Draggable Vertical Splitter (Editor <-> Right Dock)
+    splitterV.addEventListener('pointerdown', (e) => {
+      if (window.innerWidth <= 960) return;
+      e.preventDefault();
+      splitterV.setPointerCapture(e.pointerId);
+      splitterV.classList.add('is-dragging');
+      const onMove = (ev: PointerEvent) => {
+        const rect = workbench.getBoundingClientRect();
+        const rightWidth = rect.right - ev.clientX;
+        const pct = Math.min(65, Math.max(24, (rightWidth / rect.width) * 100));
+        workbench.style.setProperty('--ide-right-w', `${pct.toFixed(2)}%`);
+      };
+      const onUp = () => {
+        splitterV.classList.remove('is-dragging');
+        splitterV.removeEventListener('pointermove', onMove);
+        splitterV.removeEventListener('pointerup', onUp);
+        splitterV.removeEventListener('pointercancel', onUp);
+      };
+      splitterV.addEventListener('pointermove', onMove);
+      splitterV.addEventListener('pointerup', onUp);
+      splitterV.addEventListener('pointercancel', onUp);
+    });
+
+    splitterV.addEventListener('dblclick', () => {
+      workbench.style.removeProperty('--ide-right-w');
+    });
+
+    // Draggable Horizontal Splitter (Aux Pane <-> Output Pane)
+    splitterH.addEventListener('pointerdown', (e) => {
+      if (window.innerWidth <= 960) return;
+      e.preventDefault();
+      splitterH.setPointerCapture(e.pointerId);
+      splitterH.classList.add('is-dragging');
+      const onMove = (ev: PointerEvent) => {
+        const rect = rightDock.getBoundingClientRect();
+        const topHeight = ev.clientY - rect.top;
+        const pct = Math.min(76, Math.max(22, (topHeight / rect.height) * 100));
+        rightDock.style.setProperty('--ide-aux-h', `${pct.toFixed(2)}%`);
+      };
+      const onUp = () => {
+        splitterH.classList.remove('is-dragging');
+        splitterH.removeEventListener('pointermove', onMove);
+        splitterH.removeEventListener('pointerup', onUp);
+        splitterH.removeEventListener('pointercancel', onUp);
+      };
+      splitterH.addEventListener('pointermove', onMove);
+      splitterH.addEventListener('pointerup', onUp);
+      splitterH.addEventListener('pointercancel', onUp);
+    });
+
+    splitterH.addEventListener('dblclick', () => {
+      rightDock.style.removeProperty('--ide-aux-h');
+    });
+
+    // Aux tabs (input.txt | generated.rs)
+    auxTabBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = btn.dataset.aux === 'rust' ? 'rust' : 'input';
+        switchAuxTab(target);
+      });
+    });
+
+    // Mobile view tabs
+    mobTabBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (btn.dataset.mob) switchMobileView(btn.dataset.mob);
+      });
+    });
+
+    // Preset select & Explorer tree clicks
+    presetSelect.addEventListener('change', () => {
+      const found = presets.find((p) => p.id === presetSelect.value);
+      if (found) {
+        applyPreset(found);
+        void runCode();
+      }
+    });
+
+    treePresetBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const found = presets.find((p) => p.id === btn.dataset.presetId);
+        if (found) {
+          applyPreset(found);
+          void runCode();
+        }
+      });
+    });
+
+    resetPresetBtn.addEventListener('click', () => {
+      const found = presets.find((p) => p.id === presetSelect.value) || presets[0];
+      if (found) {
+        applyPreset(found);
+        void runCode();
+      }
+    });
+
+    runBtn.addEventListener('click', () => {
+      void runCode();
+    });
+
+    stopBtn.addEventListener('click', () => {
+      if (!isRunning) return;
+      terminateActiveWorker({
+        stage: 'cancelled',
+        errorName: 'AbortError',
+        errorMessage: 'Выполнение остановлено пользователем',
+      });
+    });
+
+    shareBtn.addEventListener('click', async () => {
+      const shareUrl = buildShareUrl();
+      try {
+        window.history.replaceState(null, '', shareUrl);
+      } catch {
+        // ignore
+      }
+      try {
+        await navigator.clipboard.writeText(shareUrl);
+        const prev = shareBtn.textContent;
+        shareBtn.textContent = 'Скопировано ✓';
+        setTimeout(() => {
+          shareBtn.textContent = prev || 'Поделиться';
+        }, 1800);
+      } catch {
+        window.prompt('Скопируйте ссылку:', shareUrl);
+      }
+    });
+
+    copyRustBtn.addEventListener('click', async () => {
+      if (copyRustBtn.disabled) return;
+      try {
+        await navigator.clipboard.writeText(rustOutput.textContent || '');
+        const prev = copyRustBtn.textContent;
+        copyRustBtn.textContent = 'Скопировано ✓';
+        setTimeout(() => {
+          copyRustBtn.textContent = prev || 'Копировать Rust';
+        }, 1600);
+      } catch {
+        // ignore
+      }
+    });
+
+    fileUpload.addEventListener('change', async () => {
+      const file = fileUpload.files?.[0];
+      if (!file) return;
+      puzzleInput.value = await file.text();
+      updateInputBadge();
+      switchAuxTab('input');
+      void runCode();
+    });
+
+    puzzleInput.addEventListener('input', () => {
+      updateInputBadge();
+    });
+
+    codeInput.addEventListener('scroll', syncScroll);
+    codeInput.addEventListener('click', updateCursorPos);
+    codeInput.addEventListener('keyup', updateCursorPos);
+    codeInput.addEventListener('select', updateCursorPos);
+
+    codeInput.addEventListener('input', () => {
+      renderEditor();
+      updateCursorPos();
+      if (isRunning) {
+        codeEditedDuringRun = true;
+        pendingCheckAfterRun = true;
+        return;
+      }
+      if (checkTimer !== null) window.clearTimeout(checkTimer);
+      checkTimer = window.setTimeout(() => {
+        checkTimer = null;
+        void runCheckOnly();
+      }, 500);
+    });
+
+    codeInput.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        void runCode();
+        return;
+      }
+
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        const start = codeInput.selectionStart;
+        const end = codeInput.selectionEnd;
+        const val = codeInput.value;
+        if (!e.shiftKey) {
+          codeInput.value = val.slice(0, start) + '    ' + val.slice(end);
+          codeInput.selectionStart = codeInput.selectionEnd = start + 4;
+        } else {
+          const lineStart = val.lastIndexOf('\n', start - 1) + 1;
+          const linePrefix = val.slice(lineStart, lineStart + 4);
+          const spaces = linePrefix.match(/^ {1,4}/)?.[0].length || 0;
+          if (spaces > 0) {
+            codeInput.value = val.slice(0, lineStart) + val.slice(lineStart + spaces);
+            codeInput.selectionStart = Math.max(lineStart, start - spaces);
+            codeInput.selectionEnd = Math.max(lineStart, end - spaces);
+          }
+        }
+        renderEditor();
+        updateCursorPos();
+        return;
+      }
+
+      if (e.key === 'Enter' && !e.shiftKey && !e.altKey) {
+        const start = codeInput.selectionStart;
+        const end = codeInput.selectionEnd;
+        const val = codeInput.value;
+        const lineStart = val.lastIndexOf('\n', start - 1) + 1;
+        const currentLine = val.slice(lineStart, start);
+        const baseIndent = currentLine.match(/^ */)?.[0] || '';
+        const extra = currentLine.trimEnd().endsWith(':') ? '    ' : '';
+        if (baseIndent.length > 0 || extra.length > 0) {
+          e.preventDefault();
+          const insert = '\n' + baseIndent + extra;
+          codeInput.value = val.slice(0, start) + insert + val.slice(end);
+          codeInput.selectionStart = codeInput.selectionEnd = start + insert.length;
+          renderEditor();
+          updateCursorPos();
+        }
+      }
+    });
+
+    puzzleInput.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        void runCode();
+      }
+    });
+
+    hydrateFromUrl();
+    renderEditor();
+    updateInputBadge();
+    updateCursorPos();
+    workbench.dataset.mobView = 'editor';
+    void runCode();
+  }
+
+  document.querySelectorAll<HTMLElement>('[data-aoc-ide]').forEach(initIde);
+</script>
+
+<style>
+  .aoc-ide [hidden] {
+    display: none !important;
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+  }
+
+  /* Full-Viewport IDE Shell */
+  .aoc-ide {
+    position: fixed;
+    inset: 0;
+    z-index: 100;
+    width: 100vw;
+    height: 100dvh;
+    display: flex;
+    flex-direction: column;
+    background: #121712;
+    color: #ecefe4;
+    color-scheme: dark;
+    font-family: var(--sl-font);
+    overflow: hidden;
+  }
+
+  .aoc-ide *,
+  .aoc-ide *::before,
+  .aoc-ide *::after {
+    box-sizing: border-box;
+  }
+
+  /* 1. Top IDE Menubar */
+  .aoc-ide-header {
+    height: 48px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0 0.85rem;
+    background: #171e17;
+    border-bottom: 1px solid #2b372b;
+  }
+
+  .aoc-ide-header-left,
+  .aoc-ide-header-center,
+  .aoc-ide-header-right {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+    min-width: 0;
+  }
+
+  .aoc-ide-header-center {
+    flex: 1 1 auto;
+    justify-content: center;
+    max-width: 34rem;
+  }
+
+  .aoc-ide-back-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.34rem 0.72rem;
+    background: #222e21;
+    color: #e9f2dc !important;
+    border: 1px solid #41583e;
+    border-radius: 4px;
+    font-size: 0.8125rem;
+    font-weight: 600;
+    text-decoration: none !important;
+    white-space: nowrap;
+    transition: background-color 0.12s ease, border-color 0.12s ease;
+  }
+
+  .aoc-ide-back-btn:hover {
+    background: #2b3c29;
+    border-color: #8cc63f;
+    color: #ffffff !important;
+  }
+
+  .aoc-ide-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    padding: 0.2rem 0.35rem;
+    text-decoration: none !important;
+    color: #ecefe4 !important;
+    white-space: nowrap;
+  }
+
+  .aoc-ide-brand img {
+    width: 22px;
+    height: 22px;
+    display: block;
+  }
+
+  .aoc-ide-brand-name {
+    font-family: var(--aoc-font-serif);
+    font-weight: 700;
+    font-size: 1.05rem;
+    letter-spacing: -0.02em;
+  }
+
+  .aoc-ide-brand-tag {
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    font-weight: 600;
+    padding: 0.08rem 0.38rem;
+    border-radius: 3px;
+    background: rgba(218, 250, 123, 0.14);
+    border: 1px solid rgba(218, 250, 123, 0.35);
+    color: #dafa7b;
+  }
+
+  .aoc-ide-docnav {
+    display: flex;
+    align-items: center;
+    gap: 0.15rem;
+    margin-left: 0.25rem;
+    padding-left: 0.6rem;
+    border-left: 1px solid #2b372b;
+  }
+
+  .aoc-ide-docnav a {
+    padding: 0.3rem 0.55rem;
+    border-radius: 4px;
+    font-size: 0.8125rem;
+    font-weight: 500;
+    color: #b7c4b0 !important;
+    text-decoration: none !important;
+    white-space: nowrap;
+  }
+
+  .aoc-ide-docnav a:hover {
+    color: #f0f4e8 !important;
+    background: #212a21;
+  }
+
+  .aoc-ide-tool-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.34rem 0.68rem;
+    background: #212a21;
+    color: #dde5d5;
+    border: 1px solid #354435;
+    border-radius: 4px;
+    font-family: var(--sl-font);
+    font-size: 0.8125rem;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .aoc-ide-tool-btn:hover {
+    background: #2a362a;
+    border-color: #4f644f;
+  }
+
+  .aoc-ide-tool-btn.is-active {
+    background: #263524;
+    border-color: #5c7c54;
+    color: #dafa7b;
+  }
+
+  .aoc-ide-preset-select {
+    flex: 1 1 auto;
+    min-width: 10rem;
+    max-width: 24rem;
+    padding: 0.34rem 0.6rem;
+    background: #202820;
+    color: #eef1e6;
+    border: 1px solid #364536;
+    border-radius: 4px;
+    font-family: var(--sl-font);
+    font-size: 0.8125rem;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .aoc-ide-steps-select {
+    padding: 0.34rem 0.5rem;
+    background: #1c241c;
+    color: #c8d4c0;
+    border: 1px solid #334133;
+    border-radius: 4px;
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .aoc-ide-run-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.38rem;
+    padding: 0.36rem 0.9rem;
+    background: #dafa7b;
+    color: #131a12 !important;
+    border: 1px solid #a8cd48;
+    border-radius: 4px;
+    font-family: var(--sl-font);
+    font-size: 0.875rem;
+    font-weight: 700;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: filter 0.12s ease;
+  }
+
+  .aoc-ide-run-btn:hover:not(:disabled) {
+    filter: brightness(1.06);
+  }
+
+  .aoc-ide-run-btn:disabled {
+    opacity: 0.65;
+    cursor: wait;
+  }
+
+  .aoc-ide-stop-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.36rem 0.8rem;
+    background: rgba(248, 113, 113, 0.22);
+    color: #fecaca !important;
+    border: 1px solid rgba(248, 113, 113, 0.65);
+    border-radius: 4px;
+    font-family: var(--sl-font);
+    font-size: 0.8125rem;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .aoc-ide-gh-link {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    border-radius: 4px;
+    color: #b7c4b0 !important;
+    border: 1px solid transparent;
+  }
+
+  .aoc-ide-gh-link:hover {
+    color: #ffffff !important;
+    background: #222c22;
+    border-color: #364536;
+  }
+
+  /* Mobile tabs bar (hidden on desktop) */
+  .aoc-ide-mobile-tabs {
+    display: none;
+    background: #151b15;
+    border-bottom: 1px solid #2a362a;
+    padding: 0 0.5rem;
+    gap: 0.2rem;
+    overflow-x: auto;
+    flex-shrink: 0;
+  }
+
+  .aoc-ide-mob-tab {
+    padding: 0.5rem 0.75rem;
+    background: transparent;
+    border: none;
+    border-bottom: 2px solid transparent;
+    color: #9fad98;
+    font-family: var(--sl-font-mono);
+    font-size: 0.8125rem;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .aoc-ide-mob-tab.is-active {
+    color: #dafa7b;
+    border-bottom-color: #dafa7b;
+  }
+
+  /* 2. Multi-Pane Workbench */
+  .aoc-ide-workbench {
+    --ide-right-w: 42%;
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    width: 100%;
+    overflow: hidden;
+  }
+
+  /* Left Explorer Sidebar */
+  .aoc-ide-sidebar {
+    width: 248px;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    background: #151b15;
+    border-right: 1px solid #283328;
+    min-height: 0;
+  }
+
+  .aoc-ide-sidebar-head {
+    height: 36px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    padding: 0 0.85rem;
+    border-bottom: 1px solid #242e24;
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: #95a48f;
+  }
+
+  .aoc-ide-tree {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    padding: 0.45rem 0;
+  }
+
+  .aoc-ide-tree-group {
+    margin-bottom: 0.55rem;
+  }
+
+  .aoc-ide-tree-cat {
+    padding: 0.3rem 0.85rem 0.2rem;
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: #7e8f78;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+
+  .aoc-ide-tree-item {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    padding: 0.38rem 0.85rem;
+    background: transparent;
+    border: none;
+    border-left: 3px solid transparent;
+    color: #cad4c3;
+    font-family: var(--sl-font);
+    font-size: 0.8125rem;
+    text-align: left;
+    cursor: pointer;
+    line-height: 1.35;
+  }
+
+  .aoc-ide-tree-item:hover {
+    background: #1d261d;
+    color: #f2f6eb;
+  }
+
+  .aoc-ide-tree-item.is-active {
+    background: rgba(218, 250, 123, 0.1);
+    border-left-color: #dafa7b;
+    color: #dafa7b;
+    font-weight: 600;
+  }
+
+  .aoc-ide-tree-icon {
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    color: #84967d;
+    flex-shrink: 0;
+  }
+
+  .aoc-ide-tree-item.is-active .aoc-ide-tree-icon {
+    color: #dafa7b;
+  }
+
+  .aoc-ide-tree-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .aoc-ide-sidebar-foot {
+    flex-shrink: 0;
+    padding: 0.55rem 0.8rem;
+    border-top: 1px solid #242e24;
+    background: #131913;
+    display: grid;
+    gap: 0.32rem;
+  }
+
+  .aoc-ide-key-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.4rem;
+    font-size: 0.75rem;
+    color: #93a28d;
+  }
+
+  .aoc-ide-key-row kbd {
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    padding: 0.05rem 0.32rem;
+    background: #1f281f;
+    border: 1px solid #334233;
+    border-radius: 3px;
+    color: #dce5d5;
+  }
+
+  /* Center Code Editor Pane */
+  .aoc-ide-editor-pane {
+    flex: 1 1 0;
+    min-width: 280px;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    background: #192019;
+  }
+
+  .aoc-ide-pane-bar {
+    height: 36px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0 0.65rem;
+    background: #161c16;
+    border-bottom: 1px solid #283328;
+  }
+
+  .aoc-ide-pane-tabs {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    height: 100%;
+    min-width: 0;
+  }
+
+  .aoc-ide-file-tab {
+    height: 100%;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0 0.65rem;
+    border-bottom: 2px solid #dafa7b;
+    color: #dafa7b;
+    font-family: var(--sl-font-mono);
+    font-size: 0.8125rem;
+    font-weight: 600;
+    background: rgba(218, 250, 123, 0.06);
+  }
+
+  .aoc-ide-file-icon {
+    font-size: 0.75rem;
+    opacity: 0.85;
+  }
+
+  .aoc-ide-block-pill {
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    padding: 0.12rem 0.5rem;
+    border-radius: 3px;
+    background: #212b21;
+    border: 1px solid #314031;
+    color: #b7c6b0;
+    white-space: nowrap;
+  }
+
+  .aoc-ide-pane-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+  }
+
+  .aoc-ide-mini-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    padding: 0.2rem 0.58rem;
+    background: #232e23;
+    color: #dfe7d7;
+    border: 1px solid #384838;
+    border-radius: 3px;
+    font-family: var(--sl-font);
+    font-size: 0.75rem;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .aoc-ide-mini-btn:hover:not(:disabled) {
+    background: #2d3b2d;
+    border-color: #526852;
+  }
+
+  .aoc-ide-mini-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .aoc-ide-mini-btn.is-active {
+    background: #2a3c27;
+    border-color: #8cc63f;
+    color: #dafa7b;
+  }
+
+  /* Editor surface */
+  .aoc-ide-editor-wrap {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: 3.25rem minmax(0, 1fr);
+    background: #1a211a;
+  }
+
+  .aoc-ide-gutter {
+    padding: 0.85rem 0.55rem 0.85rem 0.25rem;
+    background: #151b15;
+    border-right: 1px solid #253025;
+    text-align: right;
+    overflow: hidden;
+    user-select: none;
+    font-family: var(--sl-font-mono);
+    font-size: 0.875rem;
+    line-height: 1.6;
+    color: #6d7d69;
+  }
+
+  .aoc-ide-gutter :global(.aoc-ide-ln) {
+    height: 1.6em;
+    padding-right: 0.2rem;
+  }
+
+  .aoc-ide-gutter :global(.aoc-ide-ln.is-error) {
+    color: #fca5a5;
+    background: rgba(248, 113, 113, 0.22);
+    border-radius: 2px;
+    font-weight: 600;
+  }
+
+  .aoc-ide-code-stage {
+    position: relative;
+    overflow: hidden;
+    height: 100%;
+    min-height: 0;
+  }
+
+  .aoc-ide-highlight,
+  .aoc-ide-textarea {
+    position: absolute;
+    inset: 0;
+    margin: 0;
+    padding: 0.85rem 1.05rem;
+    font-family: var(--sl-font-mono);
+    font-size: 0.875rem;
+    line-height: 1.6;
+    tab-size: 4;
+    white-space: pre;
+    overflow: auto;
+    border: none;
+    width: 100%;
+    height: 100%;
+    font-variant-ligatures: none;
+    font-feature-settings: "liga" 0, "calt" 0;
+  }
+
+  .aoc-ide-highlight {
+    pointer-events: none;
+    color: #eef1e6;
+    background: transparent;
+  }
+
+  .aoc-ide-highlight :global(.aoc-ide-code-line) {
+    min-height: 1.6em;
+  }
+
+  .aoc-ide-highlight :global(.aoc-ide-code-line.is-error-line) {
+    background: rgba(248, 113, 113, 0.16);
+    box-shadow: inset 3px 0 0 #f87171;
+  }
+
+  .aoc-ide-textarea {
+    background: transparent;
+    color: transparent;
+    caret-color: #dafa7b;
+    resize: none;
+    outline: none;
+  }
+
+  .aoc-ide-textarea::selection {
+    background: rgba(218, 250, 123, 0.24);
+  }
+
+  /* Syntax colors */
+  .aoc-ide-highlight :global(.tok-cm) {
+    color: #82947d;
+    font-style: italic;
+  }
+  .aoc-ide-highlight :global(.tok-sec) {
+    color: #dafa7b;
+    font-weight: 600;
+  }
+  .aoc-ide-highlight :global(.tok-kw) {
+    color: #8fd182;
+    font-weight: 600;
+  }
+  .aoc-ide-highlight :global(.tok-const) {
+    color: #f6b756;
+    font-weight: 500;
+  }
+  .aoc-ide-highlight :global(.tok-fn) {
+    color: #8cd8d0;
+  }
+  .aoc-ide-highlight :global(.tok-type) {
+    color: #e6c677;
+    font-weight: 600;
+  }
+  .aoc-ide-highlight :global(.tok-str) {
+    color: #f0d696;
+  }
+  .aoc-ide-highlight :global(.tok-ph) {
+    color: #dafa7b;
+    font-weight: 600;
+  }
+  .aoc-ide-highlight :global(.tok-num) {
+    color: #f4a261;
+  }
+  .aoc-ide-highlight :global(.tok-op) {
+    color: #b7d89c;
+  }
+
+  /* Splitters */
+  .aoc-ide-splitter-v {
+    width: 5px;
+    flex-shrink: 0;
+    background: #141914;
+    border-left: 1px solid #273227;
+    border-right: 1px solid #273227;
+    cursor: col-resize;
+    transition: background-color 0.12s ease;
+  }
+
+  .aoc-ide-splitter-v:hover,
+  .aoc-ide-splitter-v.is-dragging {
+    background: #8cc63f;
+  }
+
+  .aoc-ide-splitter-h {
+    height: 5px;
+    flex-shrink: 0;
+    background: #141914;
+    border-top: 1px solid #273227;
+    border-bottom: 1px solid #273227;
+    cursor: row-resize;
+    transition: background-color 0.12s ease;
+  }
+
+  .aoc-ide-splitter-h:hover,
+  .aoc-ide-splitter-h.is-dragging {
+    background: #8cc63f;
+  }
+
+  /* Right Split Dock */
+  .aoc-ide-right-dock {
+    --ide-aux-h: 48%;
+    width: var(--ide-right-w);
+    min-width: 280px;
+    min-height: 0;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    background: #161c16;
+  }
+
+  /* Zen mode hides sidebar & right dock so code editor fills 100% */
+  .aoc-ide-workbench.is-zen .aoc-ide-sidebar,
+  .aoc-ide-workbench.is-zen .aoc-ide-splitter-v,
+  .aoc-ide-workbench.is-zen .aoc-ide-right-dock {
+    display: none !important;
+  }
+
+  /* Top-Right Aux Pane (input.txt | generated.rs) */
+  .aoc-ide-aux-pane {
+    height: var(--ide-aux-h);
+    min-height: 130px;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    background: #192019;
+  }
+
+  .aoc-ide-aux-tab {
+    height: 100%;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0 0.7rem;
+    background: transparent;
+    border: none;
+    border-bottom: 2px solid transparent;
+    color: #9ba995;
+    font-family: var(--sl-font-mono);
+    font-size: 0.8125rem;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .aoc-ide-aux-tab:hover {
+    color: #eef1e6;
+  }
+
+  .aoc-ide-aux-tab.is-active {
+    color: #dafa7b;
+    border-bottom-color: #dafa7b;
+    background: rgba(218, 250, 123, 0.06);
+    font-weight: 600;
+  }
+
+  .aoc-ide-badge {
+    font-size: 0.75rem;
+    padding: 0.04rem 0.35rem;
+    border-radius: 3px;
+    background: #263126;
+    color: #bdcbb6;
+  }
+
+  .aoc-ide-aux-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: none;
+  }
+
+  .aoc-ide-aux-body.is-active {
+    display: flex;
+  }
+
+  .aoc-ide-plain-textarea,
+  .aoc-ide-rust-view {
+    flex: 1 1 auto;
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+    margin: 0;
+    padding: 0.75rem 0.95rem;
+    background: #1a211a;
+    color: #e9eee1;
+    border: none;
+    outline: none;
+    resize: none;
+    overflow: auto;
+    font-family: var(--sl-font-mono);
+    font-size: 0.875rem;
+    line-height: 1.55;
+    font-variant-ligatures: none;
+    font-feature-settings: "liga" 0, "calt" 0;
+  }
+
+  .aoc-ide-rust-view {
+    color: #cde3c3;
+    white-space: pre;
+  }
+
+  /* Bottom-Right Output & Diagnostics Pane */
+  .aoc-ide-output-pane {
+    flex: 1 1 auto;
+    min-height: 140px;
+    display: flex;
+    flex-direction: column;
+    background: #141a14;
+  }
+
+  .aoc-ide-output-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    font-family: var(--sl-font-mono);
+    font-size: 0.8125rem;
+    font-weight: 600;
+    color: #d6e0ce;
+  }
+
+  .aoc-ide-console-icon {
+    color: #dafa7b;
+    font-weight: 700;
+  }
+
+  .aoc-ide-timing {
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    color: #dafa7b;
+  }
+
+  .aoc-ide-output-scroll {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 0.75rem 0.85rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+  }
+
+  .aoc-ide-diag-list {
+    display: grid;
+    gap: 0.4rem;
+  }
+
+  .aoc-ide-diag-list :global(.aoc-ide-diag-item) {
+    display: flex;
+    align-items: baseline;
+    gap: 0.55rem;
+    padding: 0.5rem 0.65rem;
+    background: rgba(248, 113, 113, 0.14);
+    border: 1px solid rgba(248, 113, 113, 0.42);
+    border-radius: 4px;
+    font-size: 0.8125rem;
+    color: #fecaca;
+  }
+
+  .aoc-ide-diag-list :global(.aoc-ide-diag-line-btn) {
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    font-weight: 600;
+    padding: 0.14rem 0.45rem;
+    background: rgba(248, 113, 113, 0.25);
+    color: #fff;
+    border: 1px solid rgba(248, 113, 113, 0.5);
+    border-radius: 3px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .aoc-ide-runtime-err {
+    display: flex;
+    align-items: baseline;
+    gap: 0.55rem;
+    padding: 0.55rem 0.7rem;
+    background: rgba(245, 158, 11, 0.15);
+    border: 1px solid rgba(245, 158, 11, 0.45);
+    border-radius: 4px;
+    font-family: var(--sl-font-mono);
+    font-size: 0.8125rem;
+    color: #fde68a;
+    white-space: pre-wrap;
+  }
+
+  .aoc-ide-runtime-err :global(.aoc-ide-runtime-line-btn) {
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    font-weight: 600;
+    padding: 0.14rem 0.45rem;
+    background: rgba(245, 158, 11, 0.28);
+    color: #fef3c7;
+    border: 1px solid rgba(245, 158, 11, 0.6);
+    border-radius: 3px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .aoc-ide-parts {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.6rem;
+  }
+
+  .aoc-ide-part-box {
+    background: #1b231b;
+    border: 1px solid #2c382c;
+    border-radius: 4px;
+    padding: 0.55rem 0.75rem;
+  }
+
+  .aoc-ide-part-box--wide {
+    grid-column: 1 / -1;
+  }
+
+  .aoc-ide-part-box.is-interrupted {
+    border-color: rgba(245, 158, 11, 0.5);
+    background: #211f17;
+  }
+
+  .aoc-ide-part-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 0.3rem;
+  }
+
+  .aoc-ide-part-label {
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: #f6b756;
+  }
+
+  .aoc-ide-part-ms {
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    color: #9aa894;
+  }
+
+  .aoc-ide-part-out {
+    margin: 0;
+    font-family: var(--sl-font-mono);
+    font-size: 0.875rem;
+    line-height: 1.5;
+    color: #f1f6e8;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .aoc-ide-hint {
+    margin-top: auto;
+    padding-top: 0.55rem;
+    border-top: 1px dashed #293629;
+    display: flex;
+    align-items: baseline;
+    gap: 0.45rem;
+    font-size: 0.8125rem;
+    line-height: 1.45;
+    color: #adbca7;
+  }
+
+  .aoc-ide-hint-star {
+    color: #f59e0b;
+    flex-shrink: 0;
+  }
+
+  /* 3. Bottom Status Bar (strictly >= 12px / 0.75rem) */
+  .aoc-ide-statusbar {
+    height: 28px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0 0.85rem;
+    background: #131913;
+    border-top: 1px solid #283328;
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    color: #a9b8a3;
+  }
+
+  .aoc-ide-status-left,
+  .aoc-ide-status-right {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    min-width: 0;
+    white-space: nowrap;
+  }
+
+  .aoc-ide-status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #8a9984;
+    flex-shrink: 0;
+  }
+
+  .aoc-ide-status-dot[data-state='ok'],
+  .aoc-ide-status-dot[data-state='ready'] {
+    background: #dafa7b;
+    box-shadow: 0 0 6px rgba(218, 250, 123, 0.55);
+  }
+
+  .aoc-ide-status-dot[data-state='loading'] {
+    background: #f59e0b;
+  }
+
+  .aoc-ide-status-dot[data-state='error'] {
+    background: #f87171;
+  }
+
+  .aoc-ide-status-msg {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .aoc-ide-status-sep {
+    opacity: 0.5;
+  }
+
+  /* Responsive adjustments */
+  @media (max-width: 1200px) {
+    .aoc-ide-docnav {
+      display: none;
+    }
+  }
+
+  @media (max-width: 960px) {
+    .aoc-ide-header {
+      flex-wrap: wrap;
+      height: auto;
+      padding: 0.45rem 0.65rem;
+    }
+
+    .aoc-ide-tool-btn[data-role='sidebar-toggle'],
+    .aoc-ide-zen-btn,
+    .aoc-ide-sidebar,
+    .aoc-ide-splitter-v,
+    .aoc-ide-splitter-h {
+      display: none !important;
+    }
+
+    .aoc-ide-mobile-tabs {
+      display: flex;
+    }
+
+    .aoc-ide-workbench {
+      display: block;
+      position: relative;
+    }
+
+    .aoc-ide-editor-pane,
+    .aoc-ide-right-dock,
+    .aoc-ide-aux-pane,
+    .aoc-ide-output-pane {
+      width: 100% !important;
+      height: 100% !important;
+      min-width: 0;
+    }
+
+    .aoc-ide-workbench[data-mob-view='editor'] .aoc-ide-right-dock {
+      display: none;
+    }
+
+    .aoc-ide-workbench[data-mob-view='aux-input'] .aoc-ide-editor-pane,
+    .aoc-ide-workbench[data-mob-view='aux-input'] .aoc-ide-output-pane,
+    .aoc-ide-workbench[data-mob-view='aux-rust'] .aoc-ide-editor-pane,
+    .aoc-ide-workbench[data-mob-view='aux-rust'] .aoc-ide-output-pane {
+      display: none;
+    }
+
+    .aoc-ide-workbench[data-mob-view='output'] .aoc-ide-editor-pane,
+    .aoc-ide-workbench[data-mob-view='output'] .aoc-ide-aux-pane {
+      display: none;
+    }
+
+    .aoc-ide-status-right {
+      display: none;
+    }
+  }
+</style>

@@ -11,53 +11,608 @@ interface Props {
   label?: string;
 }
 
-const { preset, title, code, input, name, label = 'Открыть в Playground' } = Astro.props;
+const { preset, title, code, input, name } = Astro.props;
 
 function toBase64Url(value: string): string {
   return Buffer.from(value, 'utf-8').toString('base64url');
 }
 
 const presetObj = preset ? getPreset(preset) : undefined;
-const displayTitle = title || presetObj?.title || (name ? `Пример: ${name}` : 'Интерактивный запуск в браузере');
+const resolvedCode = code ?? presetObj?.code ?? '';
+const resolvedInput = input ?? presetObj?.input ?? '';
+const resolvedName = name || presetObj?.blockName || 'demo';
+const displayTitle =
+  title || presetObj?.title || (name ? `Пример: ${name}` : 'Пример на aoclang');
 
-let href = withBase('/playground/');
+const playgroundBaseUrl = withBase('/playground/');
+const wasmUrl = withBase('/wasm/aoclang_wasm.js');
+const wasmBgUrl = withBase('/wasm/aoclang_wasm_bg.wasm');
+const wasmWorkerUrl = withBase('/wasm-worker.js');
+
+let defaultHref = playgroundBaseUrl;
 if (code) {
   const params = new URLSearchParams();
   params.set('code', toBase64Url(code));
   if (input !== undefined) params.set('input', toBase64Url(input));
   if (name) params.set('name', name);
   if (title) params.set('title', title);
-  href = `${href}#${params.toString()}`;
+  defaultHref = `${playgroundBaseUrl}#${params.toString()}`;
 } else if (preset) {
-  href = `${href}?preset=${encodeURIComponent(preset)}`;
+  defaultHref = `${playgroundBaseUrl}?preset=${encodeURIComponent(preset)}`;
 }
+
+const canRunInline = resolvedCode.trim().length > 0;
+const inputLineCount = resolvedInput.length === 0 ? 0 : resolvedInput.split('\n').length;
+
+const serializedPayload = JSON.stringify({
+  name: resolvedName,
+  title: displayTitle,
+  code: resolvedCode,
+  input: resolvedInput,
+  defaultHref,
+})
+  .replace(/</g, '\\u003c')
+  .replace(/>/g, '\\u003e')
+  .replace(/&/g, '\\u0026')
+  .replace(/\u2028/g, '\\u2028')
+  .replace(/\u2029/g, '\\u2029');
 ---
 
-<div class="aoc-try-bar not-content">
-  <div class="aoc-try-meta">
-    <span class="aoc-try-pill">WASM</span>
-    <span class="aoc-try-title">{displayTitle}</span>
+<div
+  class="aoc-try not-content"
+  data-aoc-try
+  data-wasm-url={wasmUrl}
+  data-wasm-bg-url={wasmBgUrl}
+  data-wasm-worker-url={wasmWorkerUrl}
+  data-playground-url={playgroundBaseUrl}
+>
+  <div class="aoc-try-bar">
+    <div class="aoc-try-meta">
+      <span class="aoc-try-pill">WASM</span>
+      <span class="aoc-try-title">{displayTitle}</span>
+    </div>
+
+    <div class="aoc-try-actions">
+      {canRunInline && (
+        <button
+          type="button"
+          class="aoc-try-run-btn"
+          data-role="run-inline-btn"
+          title="Скомпилировать и выполнить прямо на этой странице"
+        >
+          <span aria-hidden="true" data-role="run-icon">▸</span>
+          <span data-role="run-label">Запустить</span>
+        </button>
+      )}
+
+      {canRunInline && (
+        <button
+          type="button"
+          class="aoc-try-stop-btn"
+          data-role="stop-inline-btn"
+          hidden
+          title="Остановить выполнение"
+        >
+          <span aria-hidden="true">■</span>
+          <span>Стоп</span>
+        </button>
+      )}
+
+      <a
+        class="aoc-try-open-btn"
+        href={defaultHref}
+        data-role="open-ide-link"
+        title="Открыть этот пример в полноэкранной IDE Playground"
+      >
+        <span>Открыть в Playground</span>
+        <span aria-hidden="true">↗</span>
+      </a>
+    </div>
   </div>
-  <a class="aoc-try-btn" href={href}>
-    <span aria-hidden="true">▸</span>
-    <span>{label}</span>
-  </a>
+
+  {canRunInline && (
+    <div class="aoc-try-drawer" data-role="drawer" hidden>
+      <div class="aoc-try-drawer-head">
+        <div class="aoc-try-status">
+          <span class="aoc-try-dot" data-role="status-dot"></span>
+          <span class="aoc-try-status-text" data-role="status-text">Выполнение…</span>
+        </div>
+
+        <div class="aoc-try-drawer-tools">
+          <span class="aoc-try-timing" data-role="timing-badge"></span>
+          <button
+            type="button"
+            class="aoc-try-mini-btn"
+            data-role="toggle-input-btn"
+            aria-expanded="false"
+          >
+            Вход ({inputLineCount}) ▾
+          </button>
+          <button
+            type="button"
+            class="aoc-try-mini-btn"
+            data-role="close-drawer-btn"
+            title="Скрыть блок вывода"
+          >
+            ✕ Скрыть
+          </button>
+        </div>
+      </div>
+
+      <div class="aoc-try-input-panel" data-role="input-panel" hidden>
+        <div class="aoc-try-input-bar">
+          <span>Входные данные <code>input.txt</code> (Ctrl/⌘ + Enter — перезапустить):</span>
+          <button type="button" class="aoc-try-mini-btn" data-role="reset-input-btn">
+            Сбросить вход
+          </button>
+        </div>
+        <textarea
+          class="aoc-try-input-area"
+          data-role="inline-input"
+          spellcheck="false"
+          aria-label="Входные данные input.txt для быстрого запуска"
+        >{resolvedInput}</textarea>
+      </div>
+
+      <div class="aoc-try-err" data-role="error-banner" hidden></div>
+
+      <div class="aoc-try-parts" data-role="parts-grid">
+        <div class="aoc-try-part aoc-try-part--wide is-interrupted" data-role="common-box" hidden>
+          <div class="aoc-try-part-head">
+            <span class="aoc-try-part-label">const / common · до ошибки</span>
+          </div>
+          <pre class="aoc-try-part-out" data-role="common-out"></pre>
+        </div>
+
+        <div class="aoc-try-part" data-role="part1-box">
+          <div class="aoc-try-part-head">
+            <span class="aoc-try-part-label" data-role="part1-label">part1</span>
+            <span class="aoc-try-part-ms" data-role="part1-ms"></span>
+          </div>
+          <pre class="aoc-try-part-out" data-role="part1-out">—</pre>
+        </div>
+
+        <div class="aoc-try-part" data-role="part2-box">
+          <div class="aoc-try-part-head">
+            <span class="aoc-try-part-label" data-role="part2-label">part2</span>
+            <span class="aoc-try-part-ms" data-role="part2-ms"></span>
+          </div>
+          <pre class="aoc-try-part-out" data-role="part2-out">—</pre>
+        </div>
+      </div>
+    </div>
+  )}
+
+  <script
+    type="application/json"
+    data-role="try-payload"
+    set:html={serializedPayload}
+  />
 </div>
 
+<script>
+  interface TryPayload {
+    name: string;
+    title: string;
+    code: string;
+    input: string;
+    defaultHref: string;
+  }
+
+  interface DiagnosticItem {
+    line: number;
+    message: string;
+  }
+
+  interface PartResult {
+    output: string;
+    ms: number;
+    interrupted?: boolean;
+  }
+
+  interface RunResult {
+    ok: boolean;
+    diagnostics: DiagnosticItem[];
+    setup_output?: string | null;
+    part1: PartResult | null;
+    part2: PartResult | null;
+    runtime_error: string | null;
+  }
+
+  interface WorkerFailure {
+    stage: 'init' | 'trap' | 'cancelled';
+    errorName: string;
+    errorMessage: string;
+  }
+
+  interface WorkerResponseMessage {
+    id: number;
+    ok: boolean;
+    json?: string;
+    stage?: 'init' | 'trap';
+    errorName?: string;
+    errorMessage?: string;
+  }
+
+  // Shared singleton WebAssembly.Module + Worker across all inline runners on the page
+  let sharedModulePromise: Promise<WebAssembly.Module> | null = null;
+  let sharedWorker: Worker | null = null;
+  let nextReqId = 1;
+  const pendingReqs = new Map<
+    number,
+    { resolve: (json: string) => void; reject: (err: WorkerFailure) => void }
+  >();
+
+  function getSharedModule(wasmBgHref: string): Promise<WebAssembly.Module> {
+    if (!sharedModulePromise) {
+      sharedModulePromise = (async () => {
+        const resp = await fetch(wasmBgHref);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status} ${resp.statusText}`);
+        if (typeof WebAssembly.compileStreaming === 'function') {
+          try {
+            return await WebAssembly.compileStreaming(resp.clone());
+          } catch {
+            // fallback
+          }
+        }
+        return await WebAssembly.compile(await resp.arrayBuffer());
+      })();
+      sharedModulePromise.catch(() => {
+        sharedModulePromise = null;
+      });
+    }
+    return sharedModulePromise;
+  }
+
+  function resetSharedWorker(failure?: WorkerFailure) {
+    if (sharedWorker) {
+      sharedWorker.terminate();
+      sharedWorker = null;
+    }
+    if (failure && pendingReqs.size > 0) {
+      const all = Array.from(pendingReqs.values());
+      pendingReqs.clear();
+      all.forEach((p) => p.reject(failure));
+    }
+  }
+
+  async function runInSharedWorker(
+    wasmJsHref: string,
+    wasmBgHref: string,
+    wasmWorkerHref: string,
+    name: string,
+    source: string,
+    input: string
+  ): Promise<string> {
+    let wasmModule: WebAssembly.Module;
+    try {
+      wasmModule = await getSharedModule(wasmBgHref);
+    } catch (err) {
+      throw {
+        stage: 'init',
+        errorName: err instanceof Error ? err.name : 'Error',
+        errorMessage: err instanceof Error ? err.message : String(err),
+      } satisfies WorkerFailure;
+    }
+
+    if (!sharedWorker) {
+      const worker = new Worker(wasmWorkerHref, { type: 'module' });
+      worker.addEventListener('message', (ev: MessageEvent<WorkerResponseMessage>) => {
+        const msg = ev.data;
+        if (!msg || typeof msg.id !== 'number') return;
+        const pending = pendingReqs.get(msg.id);
+        if (!pending) return;
+        pendingReqs.delete(msg.id);
+
+        if (msg.ok && typeof msg.json === 'string') {
+          pending.resolve(msg.json);
+        } else {
+          const failure: WorkerFailure = {
+            stage: msg.stage === 'init' ? 'init' : 'trap',
+            errorName: msg.errorName || 'RuntimeError',
+            errorMessage: msg.errorMessage || 'неизвестная ошибка WebAssembly',
+          };
+          resetSharedWorker(failure);
+          pending.reject(failure);
+        }
+      });
+      worker.addEventListener('error', (ev: ErrorEvent) => {
+        ev.preventDefault();
+        resetSharedWorker({
+          stage: 'trap',
+          errorName: 'WorkerError',
+          errorMessage: ev.message || 'ошибка Web Worker',
+        });
+      });
+
+      try {
+        worker.postMessage({
+          type: 'init',
+          wasmJsUrl: wasmJsHref,
+          wasmBgUrl: wasmBgHref,
+          wasmModule,
+        });
+      } catch {
+        worker.postMessage({
+          type: 'init',
+          wasmJsUrl: wasmJsHref,
+          wasmBgUrl: wasmBgHref,
+          wasmModule: null,
+        });
+      }
+      sharedWorker = worker;
+    }
+
+    const id = nextReqId++;
+    return new Promise<string>((resolve, reject) => {
+      pendingReqs.set(id, { resolve, reject });
+      sharedWorker!.postMessage({
+        type: 'request',
+        id,
+        kind: 'run',
+        name,
+        source,
+        input,
+        maxSteps: 5000000,
+        wasmJsUrl: wasmJsHref,
+        wasmBgUrl: wasmBgHref,
+      });
+    });
+  }
+
+  function encodeBase64Url(text: string): string {
+    const bytes = new TextEncoder().encode(text);
+    let binary = '';
+    for (let i = 0; i < bytes.length; i++) {
+      binary += String.fromCharCode(bytes[i]);
+    }
+    return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  function formatMs(ms: number): string {
+    if (ms < 0.01) return '< 0.01 ms';
+    if (ms < 10) return `${ms.toFixed(2)} ms`;
+    return `${ms.toFixed(1)} ms`;
+  }
+
+  function initTryBlock(root: HTMLElement) {
+    if (root.dataset.initialized === '1') return;
+    root.dataset.initialized = '1';
+
+    const payloadEl = root.querySelector<HTMLScriptElement>('[data-role="try-payload"]');
+    if (!payloadEl?.textContent) return;
+    const payload = JSON.parse(payloadEl.textContent) as TryPayload;
+
+    const runBtn = root.querySelector<HTMLButtonElement>('[data-role="run-inline-btn"]');
+    const stopBtn = root.querySelector<HTMLButtonElement>('[data-role="stop-inline-btn"]');
+    const openLink = root.querySelector<HTMLAnchorElement>('[data-role="open-ide-link"]');
+    const drawer = root.querySelector<HTMLElement>('[data-role="drawer"]');
+    if (!runBtn || !stopBtn || !drawer || !openLink) return;
+
+    const runIcon = root.querySelector<HTMLElement>('[data-role="run-icon"]')!;
+    const runLabel = root.querySelector<HTMLElement>('[data-role="run-label"]')!;
+    const statusDot = root.querySelector<HTMLElement>('[data-role="status-dot"]')!;
+    const statusText = root.querySelector<HTMLElement>('[data-role="status-text"]')!;
+    const timingBadge = root.querySelector<HTMLElement>('[data-role="timing-badge"]')!;
+    const toggleInputBtn = root.querySelector<HTMLButtonElement>('[data-role="toggle-input-btn"]')!;
+    const closeDrawerBtn = root.querySelector<HTMLButtonElement>('[data-role="close-drawer-btn"]')!;
+    const inputPanel = root.querySelector<HTMLElement>('[data-role="input-panel"]')!;
+    const inlineInput = root.querySelector<HTMLTextAreaElement>('[data-role="inline-input"]')!;
+    const resetInputBtn = root.querySelector<HTMLButtonElement>('[data-role="reset-input-btn"]')!;
+    const errBanner = root.querySelector<HTMLElement>('[data-role="error-banner"]')!;
+    const partsGrid = root.querySelector<HTMLElement>('[data-role="parts-grid"]')!;
+    const commonBox = root.querySelector<HTMLElement>('[data-role="common-box"]')!;
+    const commonOut = root.querySelector<HTMLElement>('[data-role="common-out"]')!;
+    const part1Box = root.querySelector<HTMLElement>('[data-role="part1-box"]')!;
+    const part2Box = root.querySelector<HTMLElement>('[data-role="part2-box"]')!;
+    const part1Label = root.querySelector<HTMLElement>('[data-role="part1-label"]')!;
+    const part2Label = root.querySelector<HTMLElement>('[data-role="part2-label"]')!;
+    const part1Out = root.querySelector<HTMLElement>('[data-role="part1-out"]')!;
+    const part2Out = root.querySelector<HTMLElement>('[data-role="part2-out"]')!;
+    const part1Ms = root.querySelector<HTMLElement>('[data-role="part1-ms"]')!;
+    const part2Ms = root.querySelector<HTMLElement>('[data-role="part2-ms"]')!;
+
+    const wasmJsHref = new URL(root.dataset.wasmUrl || '/wasm/aoclang_wasm.js', window.location.origin).href;
+    const wasmBgHref = new URL(root.dataset.wasmBgUrl || '/wasm/aoclang_wasm_bg.wasm', window.location.origin).href;
+    const wasmWorkerHref = new URL(root.dataset.wasmWorkerUrl || '/wasm-worker.js', window.location.origin).href;
+    const playgroundUrl = root.dataset.playgroundUrl || '/playground/';
+
+    let isRunning = false;
+    let runSeq = 0;
+
+    function syncInputMeta() {
+      const currentInput = inlineInput.value;
+      const lines = currentInput.length === 0 ? 0 : currentInput.split('\n').length;
+      const open = !inputPanel.hidden;
+      toggleInputBtn.textContent = `Вход (${lines}) ${open ? '▴' : '▾'}`;
+
+      if (currentInput !== payload.input) {
+        const params = new URLSearchParams();
+        params.set('code', encodeBase64Url(payload.code));
+        params.set('input', encodeBase64Url(currentInput));
+        params.set('name', payload.name);
+        params.set('title', payload.title);
+        openLink!.href = `${playgroundUrl}#${params.toString()}`;
+      } else {
+        openLink!.href = payload.defaultHref;
+      }
+    }
+
+    async function executeInline() {
+      if (isRunning) return;
+      isRunning = true;
+      const mySeq = ++runSeq;
+
+      drawer!.hidden = false;
+      runBtn!.disabled = true;
+      stopBtn!.hidden = false;
+      errBanner.hidden = true;
+      errBanner.textContent = '';
+      statusDot.dataset.state = 'loading';
+      statusText.textContent = 'Компиляция и выполнение в WASM…';
+
+      try {
+        const raw = await runInSharedWorker(
+          wasmJsHref,
+          wasmBgHref,
+          wasmWorkerHref,
+          payload.name,
+          payload.code,
+          inlineInput.value
+        );
+        if (mySeq !== runSeq) return;
+
+        const res = JSON.parse(raw) as RunResult;
+
+        if (!res.ok && res.diagnostics && res.diagnostics.length > 0) {
+          partsGrid.hidden = true;
+          timingBadge.textContent = '';
+          errBanner.hidden = false;
+          errBanner.textContent = res.diagnostics
+            .map((d) => (d.line > 0 ? `Строка ${d.line}: ${d.message}` : d.message))
+            .join('\n');
+          statusDot.dataset.state = 'error';
+          statusText.textContent = `Ошибка компиляции (${res.diagnostics.length})`;
+          return;
+        }
+
+        const timings: string[] = [];
+
+        if (res.setup_output && res.setup_output.length > 0) {
+          commonBox.hidden = false;
+          commonOut.textContent = res.setup_output.trimEnd() || res.setup_output;
+        } else {
+          commonBox.hidden = true;
+        }
+
+        if (res.part1 && (!res.part1.interrupted || res.part1.output.length > 0)) {
+          part1Box.hidden = false;
+          const interrupted = Boolean(res.part1.interrupted);
+          part1Box.classList.toggle('is-interrupted', interrupted);
+          part1Label.textContent = interrupted ? 'part1 · прервано' : 'part1';
+          part1Out.textContent = res.part1.output.trimEnd() || '(нет вывода)';
+          part1Ms.textContent = formatMs(res.part1.ms);
+          timings.push(`part1: ${formatMs(res.part1.ms)}`);
+        } else {
+          part1Box.hidden = true;
+        }
+
+        if (res.part2 && (!res.part2.interrupted || res.part2.output.length > 0)) {
+          part2Box.hidden = false;
+          const interrupted = Boolean(res.part2.interrupted);
+          part2Box.classList.toggle('is-interrupted', interrupted);
+          part2Label.textContent = interrupted ? 'part2 · прервано' : 'part2';
+          part2Out.textContent = res.part2.output.trimEnd() || '(нет вывода)';
+          part2Ms.textContent = formatMs(res.part2.ms);
+          timings.push(`part2: ${formatMs(res.part2.ms)}`);
+        } else {
+          part2Box.hidden = true;
+        }
+
+        partsGrid.hidden = commonBox.hidden && part1Box.hidden && part2Box.hidden;
+        timingBadge.textContent = timings.join('  ·  ');
+
+        if (res.runtime_error) {
+          errBanner.hidden = false;
+          errBanner.textContent = `Ошибка выполнения: ${res.runtime_error}`;
+          statusDot.dataset.state = 'error';
+          statusText.textContent = 'Остановлено во время выполнения';
+        } else {
+          statusDot.dataset.state = 'ok';
+          statusText.textContent = 'Выполнено прямо на странице (WASM)';
+        }
+
+        runIcon.textContent = '↻';
+        runLabel.textContent = 'Перезапустить';
+      } catch (err) {
+        if (mySeq !== runSeq) return;
+        const msg =
+          err && typeof err === 'object' && 'errorMessage' in err
+            ? String((err as WorkerFailure).errorMessage)
+            : String(err);
+        errBanner.hidden = false;
+        errBanner.textContent = msg;
+        statusDot.dataset.state = 'error';
+        statusText.textContent = 'Выполнение прервано';
+      } finally {
+        if (mySeq === runSeq) {
+          isRunning = false;
+          runBtn!.disabled = false;
+          stopBtn!.hidden = true;
+        }
+      }
+    }
+
+    runBtn.addEventListener('click', () => {
+      void executeInline();
+    });
+
+    stopBtn.addEventListener('click', () => {
+      if (!isRunning) return;
+      runSeq++;
+      isRunning = false;
+      runBtn.disabled = false;
+      stopBtn.hidden = true;
+      resetSharedWorker({
+        stage: 'cancelled',
+        errorName: 'AbortError',
+        errorMessage: 'Выполнение остановлено пользователем',
+      });
+      statusDot.dataset.state = 'error';
+      statusText.textContent = 'Выполнение остановлено';
+    });
+
+    toggleInputBtn.addEventListener('click', () => {
+      const nextHidden = !inputPanel.hidden;
+      inputPanel.hidden = nextHidden;
+      toggleInputBtn.setAttribute('aria-expanded', nextHidden ? 'false' : 'true');
+      syncInputMeta();
+    });
+
+    closeDrawerBtn.addEventListener('click', () => {
+      drawer.hidden = true;
+    });
+
+    resetInputBtn.addEventListener('click', () => {
+      inlineInput.value = payload.input;
+      syncInputMeta();
+      void executeInline();
+    });
+
+    inlineInput.addEventListener('input', syncInputMeta);
+    inlineInput.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        void executeInline();
+      }
+    });
+  }
+
+  document.querySelectorAll<HTMLElement>('[data-aoc-try]').forEach(initTryBlock);
+</script>
+
 <style>
-  .aoc-try-bar {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.75rem 1rem;
-    margin: 1.15rem 0 1.5rem;
-    padding: 0.7rem 1rem;
+  .aoc-try [hidden] {
+    display: none !important;
+  }
+
+  .aoc-try {
+    margin: 1rem 0 1.5rem;
     background: var(--aoc-card);
     border: 1px solid var(--aoc-border-strong);
     border-left: 4px solid var(--aoc-emerald);
     border-radius: 4px;
     box-shadow: var(--aoc-shadow-card);
+    overflow: hidden;
+  }
+
+  .aoc-try-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.7rem 1rem;
+    padding: 0.65rem 0.95rem;
   }
 
   .aoc-try-meta {
@@ -74,7 +629,7 @@ if (code) {
     color: var(--aoc-gold);
     background: var(--aoc-gold-soft);
     border: 1px solid var(--aoc-border);
-    padding: 0.15rem 0.5rem;
+    padding: 0.14rem 0.48rem;
     border-radius: 3px;
     flex-shrink: 0;
   }
@@ -86,11 +641,18 @@ if (code) {
     line-height: 1.35;
   }
 
-  .aoc-try-btn {
+  .aoc-try-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
+  .aoc-try-run-btn {
     display: inline-flex;
     align-items: center;
-    gap: 0.45rem;
-    padding: 0.48rem 0.95rem;
+    gap: 0.4rem;
+    padding: 0.44rem 0.9rem;
     background: var(--aoc-terminal-bg);
     color: var(--aoc-chartreuse) !important;
     border: 1px solid var(--aoc-terminal-border);
@@ -98,13 +660,257 @@ if (code) {
     font-family: var(--sl-font);
     font-size: 0.875rem;
     font-weight: 600;
-    text-decoration: none !important;
+    cursor: pointer;
     white-space: nowrap;
-    transition: transform 0.14s ease, filter 0.14s ease;
+    transition: transform 0.12s ease, filter 0.12s ease;
   }
 
-  .aoc-try-btn:hover {
-    transform: translate(-1px, -1px);
+  .aoc-try-run-btn:hover:not(:disabled) {
+    transform: translateY(-1px);
     filter: brightness(1.08);
+  }
+
+  .aoc-try-run-btn:disabled {
+    opacity: 0.65;
+    cursor: wait;
+  }
+
+  .aoc-try-stop-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.44rem 0.8rem;
+    background: var(--aoc-danger-soft);
+    color: var(--aoc-danger) !important;
+    border: 1px solid var(--aoc-danger);
+    border-radius: 4px;
+    font-family: var(--sl-font);
+    font-size: 0.8125rem;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .aoc-try-open-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.38rem;
+    padding: 0.44rem 0.85rem;
+    background: var(--aoc-card-alt);
+    color: var(--aoc-ink) !important;
+    border: 1px solid var(--aoc-border-strong);
+    border-radius: 4px;
+    font-family: var(--sl-font);
+    font-size: 0.875rem;
+    font-weight: 600;
+    text-decoration: none !important;
+    white-space: nowrap;
+    transition: background-color 0.12s ease, border-color 0.12s ease;
+  }
+
+  .aoc-try-open-btn:hover {
+    border-color: var(--aoc-emerald);
+    background: var(--aoc-emerald-soft);
+  }
+
+  /* Inline Output Drawer */
+  .aoc-try-drawer {
+    color-scheme: dark;
+    background: #151b15;
+    color: #eef1e6;
+    border-top: 1px solid #2a362a;
+    padding: 0.7rem 0.95rem 0.85rem;
+  }
+
+  .aoc-try-drawer-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    margin-bottom: 0.6rem;
+  }
+
+  .aoc-try-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+  }
+
+  .aoc-try-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #8a9984;
+    flex-shrink: 0;
+  }
+
+  .aoc-try-dot[data-state='ok'] {
+    background: #dafa7b;
+    box-shadow: 0 0 6px rgba(218, 250, 123, 0.5);
+  }
+
+  .aoc-try-dot[data-state='loading'] {
+    background: #f59e0b;
+  }
+
+  .aoc-try-dot[data-state='error'] {
+    background: #f87171;
+  }
+
+  .aoc-try-status-text {
+    font-size: 0.8125rem;
+    font-weight: 600;
+    color: #d6e0ce;
+  }
+
+  .aoc-try-drawer-tools {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.45rem;
+  }
+
+  .aoc-try-timing {
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    color: #dafa7b;
+    margin-right: 0.2rem;
+  }
+
+  .aoc-try-mini-btn {
+    padding: 0.2rem 0.55rem;
+    background: #222c22;
+    color: #dce5d5;
+    border: 1px solid #374637;
+    border-radius: 3px;
+    font-family: var(--sl-font);
+    font-size: 0.75rem;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .aoc-try-mini-btn:hover {
+    background: #2c392c;
+    border-color: #516751;
+  }
+
+  .aoc-try-input-panel {
+    margin-bottom: 0.65rem;
+    background: #1a221a;
+    border: 1px solid #2d3a2d;
+    border-radius: 4px;
+    overflow: hidden;
+  }
+
+  .aoc-try-input-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0.4rem 0.65rem;
+    background: #182018;
+    border-bottom: 1px solid #293529;
+    font-size: 0.75rem;
+    color: #bdcbb6;
+  }
+
+  .aoc-try-input-bar code {
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    color: #dafa7b;
+    background: transparent !important;
+    border: none !important;
+    padding: 0 !important;
+  }
+
+  .aoc-try-input-area {
+    display: block;
+    width: 100%;
+    height: 120px;
+    margin: 0;
+    padding: 0.55rem 0.75rem;
+    background: #1b231b;
+    color: #eef1e6;
+    border: none;
+    outline: none;
+    resize: vertical;
+    font-family: var(--sl-font-mono);
+    font-size: 0.8125rem;
+    line-height: 1.5;
+    box-sizing: border-box;
+  }
+
+  .aoc-try-err {
+    padding: 0.5rem 0.7rem;
+    margin-bottom: 0.6rem;
+    background: rgba(248, 113, 113, 0.14);
+    border: 1px solid rgba(248, 113, 113, 0.45);
+    border-radius: 4px;
+    font-family: var(--sl-font-mono);
+    font-size: 0.8125rem;
+    color: #fecaca;
+    white-space: pre-wrap;
+  }
+
+  .aoc-try-parts {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.6rem;
+  }
+
+  @media (max-width: 640px) {
+    .aoc-try-parts {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .aoc-try-part {
+    background: #1c241c;
+    border: 1px solid #2e3b2e;
+    border-radius: 4px;
+    padding: 0.5rem 0.7rem;
+  }
+
+  .aoc-try-part--wide {
+    grid-column: 1 / -1;
+  }
+
+  .aoc-try-part.is-interrupted {
+    border-color: rgba(245, 158, 11, 0.5);
+    background: #222017;
+  }
+
+  .aoc-try-part-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 0.25rem;
+  }
+
+  .aoc-try-part-label {
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: #f6b756;
+  }
+
+  .aoc-try-part-ms {
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    color: #9ba995;
+  }
+
+  .aoc-try-part-out {
+    margin: 0;
+    font-family: var(--sl-font-mono);
+    font-size: 0.875rem;
+    line-height: 1.5;
+    color: #f2f6e9;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 160px;
+    overflow: auto;
   }
 </style>

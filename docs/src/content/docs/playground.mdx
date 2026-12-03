@@ -1,108 +1,36 @@
 ---
-title: Playground
-description: Интерактивная песочница aoclang в браузере — компиляция через WebAssembly (aoclang-core), запуск обеих частей, свой input.txt и просмотр generated.rs.
+title: Playground IDE
+description: Полноэкранная браузерная среда разработки aoclang — компиляция через WebAssembly (aoclang-core), редактор кода, input.txt, generated.rs и замер выполнения обеих частей.
 template: splash
 sidebar:
   order: 2
 ---
 
-import Playground from '../../components/Playground.astro';
+import IdeWorkbench from '../../components/IdeWorkbench.astro';
 
-<div class="aoc-pg-intro not-content">
-  <div class="aoc-pg-intro-head">
-    <span class="aoc-pg-eyebrow">WebAssembly · aoclang-core</span>
-    <h1>Интерактивная песочница <em>aoclang</em></h1>
-    <p>
-      Код компилируется настоящим фронтендом <code>aoclang-core</code> (лексер, парсер, вывод типов, проверка <code>null</code> и кодогенерация Rust) прямо в вашем браузере.
-    </p>
-  </div>
-</div>
+<IdeWorkbench />
 
-<Playground mode="full" />
+<style is:global>{`
+  /* Lock Starlight chrome so the IDE Workbench owns 100% of the viewport */
+  html:has(.aoc-ide),
+  body:has(.aoc-ide) {
+    height: 100dvh !important;
+    overflow: hidden !important;
+  }
 
-<section class="aoc-pg-tips not-content" aria-label="Подсказки и горячие клавиши песочницы">
-  <div class="aoc-pg-tip-card">
-    <div class="aoc-pg-tip-key"><kbd>Ctrl</kbd> / <kbd>Cmd</kbd> + <kbd>Enter</kbd></div>
-    <p>Скомпилировать и выполнить обе секции <code>part1</code> и <code>part2</code> с замером времени.</p>
-  </div>
-  <div class="aoc-pg-tip-card">
-    <div class="aoc-pg-tip-key">Вкладка <code>input.txt</code></div>
-    <p>Редактируйте вход задачи прямо в окне или загрузите локальный файл с диска. Вызовы <code>input()</code>, <code>input(2026)</code> и <code>input("...")</code> читают эту вкладку.</p>
-  </div>
-  <div class="aoc-pg-tip-card">
-    <div class="aoc-pg-tip-key">Вкладка <code>generated.rs</code></div>
-    <p>Показывает точный нативный Rust-код, который процедурный макрос <code>aoc!</code> отдаёт компилятору <code>rustc</code>.</p>
-  </div>
-  <div class="aoc-pg-tip-card">
-    <div class="aoc-pg-tip-key">Поделиться ссылкой</div>
-    <p>Кодирует текущую программу и <code>input.txt</code> в хэш URL — отправьте ссылку, чтобы другой человек открыл ровно ваш пример.</p>
-  </div>
-</section>
+  body:has(.aoc-ide) > .page > header.header,
+  body:has(.aoc-ide) .content-panel:first-of-type,
+  body:has(.aoc-ide) footer:not(.aoc-ide-statusbar) {
+    display: none !important;
+  }
 
-<style>{`
-  .aoc-pg-intro {
-    margin: 0 0 1.25rem;
-  }
-  .aoc-pg-eyebrow {
-    display: inline-block;
-    font-family: var(--sl-font-mono);
-    font-size: 0.75rem;
-    font-weight: 600;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: var(--aoc-emerald);
-    background: var(--aoc-card-alt);
-    border: 1px solid var(--aoc-border);
-    padding: 0.2rem 0.6rem;
-    border-radius: 3px;
-    margin-bottom: 0.55rem;
-  }
-  .aoc-pg-intro-head h1 {
-    margin: 0 0 0.45rem;
-    font-family: var(--aoc-font-serif);
-    font-size: clamp(1.75rem, 3vw, 2.35rem);
-    line-height: 1.18;
-    color: var(--aoc-ink);
-  }
-  .aoc-pg-intro-head p {
-    margin: 0;
-    max-width: 72ch;
-    font-size: 1rem;
-    line-height: 1.55;
-    color: var(--aoc-muted);
-  }
-  .aoc-pg-tips {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-    gap: 0.9rem;
-    margin: 1.5rem 0 0.5rem;
-  }
-  .aoc-pg-tip-card {
-    padding: 0.95rem 1.05rem;
-    background: var(--aoc-card);
-    border: 1px solid var(--aoc-border);
-    border-radius: 5px;
-  }
-  .aoc-pg-tip-key {
-    font-family: var(--sl-font-mono);
-    font-size: 0.875rem;
-    font-weight: 600;
-    color: var(--aoc-emerald);
-    margin-bottom: 0.4rem;
-  }
-  .aoc-pg-tip-key kbd {
-    font-family: var(--sl-font-mono);
-    font-size: 0.8125rem;
-    padding: 0.1rem 0.4rem;
-    border-radius: 3px;
-    border: 1px solid var(--aoc-border-strong);
-    background: var(--aoc-card-alt);
-    color: var(--aoc-ink);
-  }
-  .aoc-pg-tip-card p {
-    margin: 0;
-    font-size: 0.875rem;
-    line-height: 1.5;
-    color: var(--aoc-muted);
+  body:has(.aoc-ide) .main-frame,
+  body:has(.aoc-ide) .content-panel,
+  body:has(.aoc-ide) .sl-container,
+  body:has(.aoc-ide) .sl-markdown-content {
+    padding: 0 !important;
+    margin: 0 !important;
+    max-width: none !important;
+    border: none !important;
   }
 `}</style>

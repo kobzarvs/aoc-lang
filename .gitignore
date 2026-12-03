@@ -27,7 +27,7 @@ session.txt
 .idea/
 .vscode/
 
-# Персональные инструкции, созданные AWS Agent Toolkit на этой машине
+# Локальные инструкции агентов
 /AGENTS.md
 /GEMINI.md
 

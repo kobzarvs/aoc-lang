@@ -40,7 +40,8 @@ fn check(name: &str, program: &str) -> (bool, String) {
     let output = Command::new(env!("CARGO"))
         .current_dir(&dir)
         .env("CARGO_TARGET_DIR", lang_dir().join("target/e2e"))
-        .args(["check", "--offline"])
+        .env("CARGO_TERM_COLOR", "never")
+        .args(["check", "--offline", "--color", "never"])
         .output()
         .expect("cargo запущен");
     let _ = std::fs::remove_dir_all(&dir);
@@ -140,7 +141,8 @@ fn run_program(name: &str, program: &str) -> (bool, String, String) {
     let output = Command::new(env!("CARGO"))
         .current_dir(&dir)
         .env("CARGO_TARGET_DIR", lang_dir().join("target/e2e"))
-        .args(["run", "--quiet", "--offline"])
+        .env("CARGO_TERM_COLOR", "never")
+        .args(["run", "--quiet", "--offline", "--color", "never"])
         .output()
         .expect("cargo запущен");
     let _ = std::fs::remove_dir_all(&dir);

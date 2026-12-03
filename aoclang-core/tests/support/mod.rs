@@ -112,6 +112,7 @@ fn cargo(dir: &Path, args: &[&str]) -> std::process::Output {
         .current_dir(dir)
         .args(args)
         .env("CARGO_TARGET_DIR", shared_target())
+        .env("CARGO_TERM_COLOR", "never")
         .output()
         .expect("cargo запущен")
 }
@@ -151,8 +152,9 @@ pub fn run_all(programs: &[Program]) {
     let build = Command::new(env!("CARGO"))
         .current_dir(&dir)
         .env("CARGO_TARGET_DIR", shared_target())
+        .env("CARGO_TERM_COLOR", "never")
         .env("AOCLANG_DUMP", &dump)
-        .args(["build", "--offline"])
+        .args(["build", "--offline", "--color", "never"])
         .output()
         .expect("cargo запущен");
     assert!(

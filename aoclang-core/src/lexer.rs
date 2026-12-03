@@ -42,13 +42,13 @@ fn top(indents: &[u32]) -> u32 {
     *indents.last().expect("стек отступов не пуст")
 }
 
-/// Ширина начального отступа; табуляция доводит позицию до кратной восьми.
+/// Ширина начального отступа; табуляция доводит позицию до кратной четырём (4 колонки).
 fn leading_indent(chars: &[char]) -> (u32, usize) {
     let (mut width, mut i) = (0u32, 0usize);
     while i < chars.len() {
         match chars[i] {
             ' ' => width += 1,
-            '\t' => width += 8 - width % 8,
+            '\t' => width += 4 - width % 4,
             _ => break,
         }
         i += 1;
@@ -510,10 +510,15 @@ mod tests {
     }
 
     #[test]
-    fn tab_counts_eight_columns() {
-        let toks = lex("if x:\n\ty = 1\nelse:\n\ty = 2\n").unwrap();
+    fn tab_counts_four_columns() {
+        let toks = lex("if x:\n\ty = 1\n    z = 2\nelse:\n\t\tw = 3\n        q = 4\n").unwrap();
         assert_eq!(toks.iter().filter(|t| t.tok == Tok::Indent).count(), 2);
         assert_eq!(toks.iter().filter(|t| t.tok == Tok::Dedent).count(), 2);
+        // рассогласование: 2 пробела против 1 табуляции (4 колонки)
+        assert_eq!(
+            err("if x:\n\ty = 1\n  z = 2\n").message,
+            "отступ не совпадает ни с одним из открытых блоков"
+        );
     }
 
     #[test]

@@ -79,23 +79,31 @@ pub struct Grid {
 
 impl Grid {
     pub fn from_lines(lines: &[String], line: u32) -> Grid {
+        Self::try_from_lines(lines).unwrap_or_else(|message| fail(line, message))
+    }
+
+    fn checked_grid_total(w: usize, h: usize) -> Result<usize, String> {
+        w.checked_mul(h)
+            .ok_or_else(|| "размер сетки слишком велик".to_string())
+    }
+
+    fn try_from_lines(lines: &[String]) -> Result<Grid, String> {
         let w = lines.first().map(|line| line.chars().count()).unwrap_or(0);
         let h = lines.len();
-        let mut cells = Vec::with_capacity(w * h);
         for text in lines {
-            let row: Vec<char> = text.chars().collect();
-            if row.len() != w {
-                fail(
-                    line,
-                    format!(
-                        "сетка не прямоугольна: строка из {} символов там, где остальные по {w}",
-                        row.len()
-                    ),
-                );
+            let row_len = text.chars().count();
+            if row_len != w {
+                return Err(format!(
+                    "сетка не прямоугольна: строка из {row_len} символов там, где остальные по {w}"
+                ));
             }
-            cells.extend(row);
         }
-        Grid { cells, w, h }
+        let total = Self::checked_grid_total(w, h)?;
+        let mut cells = Vec::with_capacity(total);
+        for text in lines {
+            cells.extend(text.chars());
+        }
+        Ok(Grid { cells, w, h })
     }
 
     /// Сетка из целого текста: по строкам, без завершающего перевода.
@@ -108,14 +116,29 @@ impl Grid {
         self.w == 0 || self.h == 0
     }
 
-    fn index(&self, x: i64, y: i64, line: u32) -> usize {
-        if x < 0 || y < 0 || x as usize >= self.w || y as usize >= self.h {
-            fail(
-                line,
-                format!("координаты ({x}, {y}) вне сетки {}×{}", self.w, self.h),
-            );
+    fn coords(&self, x: i64, y: i64) -> Option<(usize, usize)> {
+        let ux = usize::try_from(x).ok()?;
+        let uy = usize::try_from(y).ok()?;
+        if ux < self.w && uy < self.h {
+            Some((ux, uy))
+        } else {
+            None
         }
-        y as usize * self.w + x as usize
+    }
+
+    fn try_index(&self, x: i64, y: i64) -> Result<usize, String> {
+        let Some((ux, uy)) = self.coords(x, y) else {
+            return Err(format!(
+                "координаты ({x}, {y}) вне сетки {}×{}",
+                self.w, self.h
+            ));
+        };
+        Ok(uy * self.w + ux)
+    }
+
+    fn index(&self, x: i64, y: i64, line: u32) -> usize {
+        self.try_index(x, y)
+            .unwrap_or_else(|message| fail(line, message))
     }
 
     pub fn get(&self, x: i64, y: i64, line: u32) -> char {
@@ -129,13 +152,13 @@ impl Grid {
 
     /// Есть ли клетка с такими координатами.
     pub fn has(&self, x: i64, y: i64) -> bool {
-        x >= 0 && y >= 0 && (x as usize) < self.w && (y as usize) < self.h
+        self.coords(x, y).is_some()
     }
 
     /// Символ по координатам или пробел за пределами сетки.
     pub fn at(&self, x: i64, y: i64) -> char {
-        if self.has(x, y) {
-            self.cells[y as usize * self.w + x as usize]
+        if let Some((ux, uy)) = self.coords(x, y) {
+            self.cells[uy * self.w + ux]
         } else {
             ' '
         }
@@ -143,8 +166,8 @@ impl Grid {
 
     /// Символ по координатам или `default` за пределами сетки.
     pub fn get_or(&self, x: i64, y: i64, default: char) -> char {
-        if self.has(x, y) {
-            self.cells[y as usize * self.w + x as usize]
+        if let Some((ux, uy)) = self.coords(x, y) {
+            self.cells[uy * self.w + ux]
         } else {
             default
         }
@@ -640,5 +663,34 @@ mod tests {
             1,
         );
         assert_eq!(wd8[&(2, 2)], 3); // (0,0)->(0,1)->(1,2)->(2,2) = 3 (через стену # нельзя)
+    }
+
+    #[test]
+    fn ragged_overflow_and_large_coordinates() {
+        let ragged = vec!["a".repeat(100_000), "b".to_string()];
+        let err = Grid::try_from_lines(&ragged).expect_err("рваная сетка должна отклоняться");
+        assert!(err.contains("сетка не прямоугольна"), "{err}");
+
+        assert_eq!(
+            Grid::checked_grid_total(usize::MAX, 2).unwrap_err(),
+            "размер сетки слишком велик"
+        );
+
+        let g = Grid::from_text("ab\ncd", 1);
+        let huge = 1i64 << 32;
+        for (x, y) in [
+            (huge, 0),
+            (0, huge),
+            (huge + 1, 1),
+            (i64::MAX, 0),
+            (i64::MIN, 0),
+            (-1, 0),
+        ] {
+            assert!(!g.has(x, y), "({x}, {y}) не должно попадать в сетку");
+            assert_eq!(g.at(x, y), ' ');
+            assert_eq!(g.get_or(x, y, '?'), '?');
+            assert!(g.try_index(x, y).is_err());
+        }
+        assert_eq!(g.try_index(1, 1), Ok(3));
     }
 }

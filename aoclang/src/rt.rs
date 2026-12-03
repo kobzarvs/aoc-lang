@@ -410,7 +410,11 @@ pub fn max_val<T: PartialOrd>(a: T, b: T) -> T {
 
 /// Число повторов строки или списка: отрицательное считается нулём.
 pub fn repeat_count(n: i64) -> usize {
-    n.max(0) as usize
+    if n <= 0 {
+        0
+    } else {
+        usize::try_from(n).expect("количество повторений слишком велико")
+    }
 }
 
 /// Код первого символа строки; пустая строка останавливает программу.
@@ -729,5 +733,20 @@ mod tests {
         assert!(!in_range(3, 5, 2, true));
         assert!(!in_range(5, 5, 5, false));
         assert!(in_range(5, 5, 5, true));
+    }
+
+    #[test]
+    fn repeat_count_handles_nonpositive_and_valid_counts() {
+        assert_eq!(repeat_count(0), 0);
+        assert_eq!(repeat_count(-1), 0);
+        assert_eq!(repeat_count(i64::MIN), 0);
+        assert_eq!(repeat_count(7), 7);
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    #[should_panic(expected = "количество повторений слишком велико")]
+    fn repeat_count_rejects_overflow_on_32_bit() {
+        let _ = repeat_count(1i64 << 32);
     }
 }

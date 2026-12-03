@@ -1,0 +1,40 @@
+# Сборка Cargo, временные проекты тестов и пакеты расширения
+target/
+*.vsix
+__pycache__/
+*.pyc
+
+# Локальные настройки и cookie Advent of Code
+.env
+.env.*
+!.env.example
+.envrc
+session.txt
+.DS_Store
+.idea/
+.vscode/
+
+# Персональные инструкции, созданные AWS Agent Toolkit на этой машине
+/AGENTS.md
+/GEMINI.md
+
+# Входы пользователя и временные файлы загрузчика
+input.txt
+[Dd][Aa][Yy]*[0-9].txt
+[Tt][Aa][Ss][Kk]*[0-9].txt
+[Dd][0-9].txt
+[Dd][0-9][0-9].txt
+[Tt][0-9].txt
+[Tt][0-9][0-9].txt
+[DdTt]_[0-9].txt
+[DdTt]_[0-9][0-9].txt
+[Yy][0-9][0-9][0-9][0-9]*[0-9].txt
+*.txt.*.tmp
+
+# Входы из условий задач для штатных сквозных тестов
+!/examples/y2015d0[12].txt
+!/examples/y2020d03.txt
+!/examples/y2020d10.txt
+!/examples/y2021d0[126].txt
+!/examples/y2022d01.txt
+!/examples/y2022d12.txt

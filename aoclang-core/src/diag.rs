@@ -5,6 +5,7 @@
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompileError {
     pub line: u32,
+    pub col: Option<u32>,
     pub message: String,
 }
 
@@ -12,6 +13,15 @@ impl CompileError {
     pub fn new(line: u32, message: impl Into<String>) -> Self {
         Self {
             line,
+            col: None,
+            message: message.into(),
+        }
+    }
+
+    pub fn with_col(line: u32, col: u32, message: impl Into<String>) -> Self {
+        Self {
+            line,
+            col: Some(col),
             message: message.into(),
         }
     }

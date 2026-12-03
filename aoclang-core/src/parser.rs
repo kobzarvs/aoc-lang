@@ -94,7 +94,8 @@ impl<'a> Parser<'a> {
     }
 
     fn error<T>(&self, message: impl Into<String>) -> PResult<T> {
-        Err(CompileError::new(self.peek().line, message.into()))
+        let tok = self.peek();
+        Err(CompileError::with_col(tok.line, tok.col, message.into()))
     }
 
     fn expected<T>(&self, what: &str) -> PResult<T> {
@@ -1373,13 +1374,14 @@ impl<'a> Parser<'a> {
 
     fn primary(&mut self) -> PResult<Expr> {
         let line = self.peek().line;
+        let col = self.peek().col;
         let kind = match self.peek().tok.clone() {
             Tok::Int(text) => {
                 self.bump();
                 let digits = text.replace('_', "");
-                let value = digits
-                    .parse::<i64>()
-                    .map_err(|_| CompileError::new(line, "целое не помещается в 64 бита"))?;
+                let value = digits.parse::<i64>().map_err(|_| {
+                    CompileError::with_col(line, col, "целое не помещается в 64 бита")
+                })?;
                 ExprKind::Int(value)
             }
             Tok::Float(text) => {
@@ -1387,7 +1389,7 @@ impl<'a> Parser<'a> {
                 let value: f64 = text
                     .replace('_', "")
                     .parse()
-                    .map_err(|_| CompileError::new(line, "неверное дробное число"))?;
+                    .map_err(|_| CompileError::with_col(line, col, "неверное дробное число"))?;
                 ExprKind::Float(value)
             }
             Tok::Str(text) => {
@@ -1529,8 +1531,9 @@ impl<'a> Parser<'a> {
                 }
             }
             other => {
-                return Err(CompileError::new(
+                return Err(CompileError::with_col(
                     line,
+                    col,
                     format!("неожиданный {}", describe(&other)),
                 ));
             }

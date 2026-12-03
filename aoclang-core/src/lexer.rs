@@ -213,19 +213,24 @@ fn lex_line(
             let found = PUNCT.iter().copied().find(|p| {
                 rest.len() >= p.len() && p.bytes().enumerate().all(|(k, b)| rest[k] == b as char)
             });
-            let punct = found
-                .ok_or_else(|| CompileError::new(line, format!("неизвестный символ {c:?}")))?;
+            let punct = found.ok_or_else(|| {
+                CompileError::with_col(line, col, format!("неизвестный символ {c:?}"))
+            })?;
             match punct {
                 "(" | "[" | "{" => {
                     depth += 1;
                     if depth > MAX_NESTING {
-                        return Err(CompileError::new(line, "слишком глубокая вложенность скобок"));
+                        return Err(CompileError::with_col(
+                            line,
+                            col,
+                            "слишком глубокая вложенность скобок",
+                        ));
                     }
                 }
                 ")" | "]" | "}" => {
-                    depth = depth
-                        .checked_sub(1)
-                        .ok_or_else(|| CompileError::new(line, "лишняя закрывающая скобка"))?;
+                    depth = depth.checked_sub(1).ok_or_else(|| {
+                        CompileError::with_col(line, col, "лишняя закрывающая скобка")
+                    })?;
                 }
                 _ => {}
             }

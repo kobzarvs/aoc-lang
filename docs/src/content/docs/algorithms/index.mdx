@@ -1,0 +1,195 @@
+---
+title: Навигатор алгоритмов
+description: Интерактивный подбор алгоритма и встроенных приёмов aoclang по формату входа, вопросу задачи и ограничениям из практики 126 задач Advent of Code.
+sidebar:
+  order: 1
+---
+
+import AlgoSelector from '../../../components/AlgoSelector.astro';
+import { Card, CardGrid, Aside, Badge } from '@astrojs/starlight/components';
+
+Олимпиадные задачи и головоломки уровня **Advent of Code** редко требуют изобретать неизвестную науке структуру данных. Как показывает анализ **126 реальных задач (2015–2025)**, почти каждое решение складывается из двух шагов: узнать классический класс задачи по формулировке условия — и подобрать правильное представление состояния.
+
+В `aoclang` базовый инструментарий для всех этих классов встроен прямо в стандартную библиотеку и компилируется в нативный Rust без лишнего каркаса.
+
+---
+
+## Интерактивный селектор задачи
+
+Отметьте формат входных данных, цель вопроса или типичный поворот второй части — навигатор подскажет подходящие встроенные функции `aoclang` и нужный раздел справочника.
+
+<AlgoSelector />
+
+---
+
+## Карта разделов справочника
+
+Каждый раздел построен по единой схеме: **сигналы условия → визуальная интуиция → матрица выбора и сложность → живые примеры в Playground → подводные камни**.
+
+<CardGrid>
+  <Card title="Сетки 2D и навигация" icon="matrix">
+    Прямоугольные карты `Grid`, система координат с осью `y` вниз, векторы `NORTH/EAST/SOUTH/WEST`, повороты на 90°, обходы `g.bfs`, `g.bfs_multi`, `g.dijkstra`, `g.path` и заливка областей `g.regions`.
+    [Открыть раздел →](./grids-and-directions/)
+  </Card>
+  <Card title="Графы и поиск пути" icon="random">
+    Явные (`graph`, `digraph`, `wgraph`, `wdigraph`) и неявные графы состояний через замыкания `neighbors`. Сравнение `bfs`, `dijkstra_path`, `dijkstra_best`, `astar`, `toposort`, `count_paths` и `max_clique`.
+    [Открыть раздел →](./graphs-and-pathfinding/)
+  </Card>
+  <Card title="Интервалы, окна и бинарный поиск" icon="bars">
+    Полуоткрытая конвенция `[lo, hi)`, слияние и вычитание диапазонов миллиардных координат (`merge_intervals`, `subtract_intervals`, `covered_len`), бинарный поиск по ответу `bsearch`, `windows`, `cumsum`, `diff` и `rle`.
+    [Открыть раздел →](./intervals-and-search/)
+  </Card>
+  <Card title="Симуляция, автоматы и циклы" icon="rocket">
+    Клеточные автоматы до стабилизации (`fixpoint`), мгновенный прыжок на $10^9$ шагов (`cycle` + `repeat`), переход от списка объектов к гистограмме состояний.
+    [Открыть раздел →](./simulation-and-cycles/)
+  </Card>
+  <Card title="Теория чисел, СЛАУ и геометрия" icon="puzzle">
+    Синхронизация периодов (`gcd`, `lcm`, `crt`), модульная арифметика (`mod_pow`, `mod_inv`), системы уравнений `solve`, полиномиальная экстраполяция `extrapolate`, точные площади `shoelace2` и теорема Пика.
+    [Открыть раздел →](./math-and-geometry/)
+  </Card>
+  <Card title="Комбинаторика и перебор" icon="list-format">
+    Различия `permutations`, `combinations`, `comb_rep`, `choices`, `subsets`, `product`, `all_pairs`, точные границы перебора в Rust, лимит 64 МиБ и переход к отсечению и ДП.
+    [Открыть раздел →](./combinatorics/)
+  </Card>
+  <Card title="Повороты Part 2 и оптимизация" icon="star">
+    Шесть типичных поворотов второй части AoC, четыре причины медленных решений на реальных задачах и готовые рецепты ускорения в `aoclang`.
+    [Открыть раздел →](./part2-patterns/)
+  </Card>
+</CardGrid>
+
+---
+
+## Из чего реально состоят задачи Advent of Code
+
+Эмпирическое распределение по **126 задачам** (2015–2025): одна задача может одновременно относиться к основной и вторичной областям, а в столбцах ниже показаны доли основных областей и частоты конкретных приёмов.
+
+<figure style={{ margin: '1.5rem 0', border: '1px solid var(--sl-color-hairline, #cfd0c0)', borderRadius: '10px', overflow: 'hidden', background: '#fbf9f3' }}>
+  <svg viewBox="0 0 780 350" role="img" aria-label="Диаграмма распределения областей знаний и приёмов по 126 задачам Advent of Code" style={{ width: '100%', height: 'auto', display: 'block' }}>
+    <rect x="0" y="0" width="780" height="350" fill="#fbf9f3" />
+    <text x="24" y="34" fill="#1f241c" font-size="16" font-weight="700" font-family="IBM Plex Sans, system-ui, sans-serif">Основные области знаний (126 задач AoC, 2015–2025)</text>
+    <text x="415" y="34" fill="#1f241c" font-size="16" font-weight="700" font-family="IBM Plex Sans, system-ui, sans-serif">Топ приёмов в решениях</text>
+    <line x1="392" y1="20" x2="392" y2="328" stroke="#cfd0c0" stroke-width="1" stroke-dasharray="4 4" />
+
+    {/* Left chart: Domains */}
+    <text x="24" y="68" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Строки / парсинг</text>
+    <rect x="195" y="54" width="144" height="18" rx="3" fill="#2f5a2e" />
+    <text x="346" y="68" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">19%</text>
+
+    <text x="24" y="98" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Симуляция / автоматы</text>
+    <rect x="195" y="84" width="129" height="18" rx="3" fill="#2f5a2e" />
+    <text x="331" y="98" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">17%</text>
+
+    <text x="24" y="128" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Геометрия / сетки</text>
+    <rect x="195" y="114" width="121" height="18" rx="3" fill="#2f5a2e" />
+    <text x="323" y="128" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">16%</text>
+
+    <text x="24" y="158" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Математика / числа</text>
+    <rect x="195" y="144" width="76" height="18" rx="3" fill="#c96f08" />
+    <text x="278" y="158" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">10%</text>
+
+    <text x="24" y="188" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Графы и поиск пути</text>
+    <rect x="195" y="174" width="76" height="18" rx="3" fill="#c96f08" />
+    <text x="278" y="188" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">10%</text>
+
+    <text x="24" y="218" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Биты и кодирование</text>
+    <rect x="195" y="204" width="46" height="18" rx="3" fill="#53584b" />
+    <text x="248" y="218" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">6%</text>
+
+    <text x="24" y="248" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Алгебра и статистика</text>
+    <rect x="195" y="234" width="38" height="18" rx="3" fill="#53584b" />
+    <text x="240" y="248" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">5%</text>
+
+    <text x="24" y="278" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Интервалы / ДП / комб.</text>
+    <rect x="195" y="264" width="53" height="18" rx="3" fill="#53584b" />
+    <text x="255" y="278" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">7%</text>
+
+    <text x="24" y="308" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Прочее (логика, СД)</text>
+    <rect x="195" y="294" width="76" height="18" rx="3" fill="#8c9180" />
+    <text x="278" y="308" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">10%</text>
+
+    {/* Right chart: Top techniques */}
+    <text x="415" y="68" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Парсинг (split/nums)</text>
+    <rect x="582" y="54" width="144" height="18" rx="3" fill="#2f5a2e" />
+    <text x="733" y="68" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">32%</text>
+
+    <text x="415" y="98" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Свёртка (sum/fold)</text>
+    <rect x="582" y="84" width="139" height="18" rx="3" fill="#2f5a2e" />
+    <text x="728" y="98" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">31%</text>
+
+    <text x="415" y="128" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Полный перебор</text>
+    <rect x="582" y="114" width="104" height="18" rx="3" fill="#c96f08" />
+    <text x="693" y="128" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">23%</text>
+
+    <text x="415" y="158" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Пошаговая симуляция</text>
+    <rect x="582" y="144" width="81" height="18" rx="3" fill="#c96f08" />
+    <text x="670" y="158" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">18%</text>
+
+    <text x="415" y="188" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Векторы направлений</text>
+    <rect x="582" y="174" width="76" height="18" rx="3" fill="#2f5a2e" />
+    <text x="665" y="188" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">17%</text>
+
+    <text x="415" y="218" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Подсчёт частот</text>
+    <rect x="582" y="204" width="68" height="18" rx="3" fill="#53584b" />
+    <text x="657" y="218" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">15%</text>
+
+    <text x="415" y="248" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Сортировка и Set</text>
+    <rect x="582" y="234" width="63" height="18" rx="3" fill="#53584b" />
+    <text x="652" y="248" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">14%</text>
+
+    <text x="415" y="278" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Пары и окна (zip)</text>
+    <rect x="582" y="264" width="59" height="18" rx="3" fill="#53584b" />
+    <text x="648" y="278" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">13%</text>
+
+    <text x="415" y="308" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Ходьба по сетке</text>
+    <rect x="582" y="294" width="59" height="18" rx="3" fill="#53584b" />
+    <text x="648" y="308" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">13%</text>
+  </svg>
+  <figcaption style={{ padding: '0.65rem 1rem', fontSize: '0.875rem', color: '#53584b', borderTop: '1px solid #e3e2d5', background: '#f5f2e9' }}>
+    Эмпирическая статистика корпуса из 126 задач Advent of Code (2015–2025). Почти 72% задач приходятся на парсинг, симуляцию, 2D-геометрию, математику и графы.
+  </figcaption>
+</figure>
+
+---
+
+## Сводная шпаргалка: от признака условия к функции `aoclang`
+
+| Признак в условии задачи | Встроенный приём `aoclang` | Оценка сложности | Раздел |
+|---|---|---|---|
+| Карта символов, ходьба, повороты на 90° | `Grid`, `DIRS4`/`DIRS8`, `turn_left`/`turn_right` | $O(W \cdot H)$ | [Сетки 2D](./grids-and-directions/) |
+| Кратчайший путь при равных шагах | `g.path`, `g.bfs`, `g.bfs_multi`, `bfs`, `path` | $O((V + E)\log V)$ | [Сетки](./grids-and-directions/) / [Графы](./graphs-and-pathfinding/) |
+| Связные острова, области, заливка | `g.regions(diag=)`, `components(nodes, nb)` | $O((V + E)\log V)$ | [Сетки](./grids-and-directions/) / [Графы](./graphs-and-pathfinding/) |
+| Кратчайший путь со стоимостью шагов / поворотов | `g.dijkstra`, `dijkstra_path`, `dijkstra_best` | $O((V + E)\log V)$ | [Графы](./graphs-and-pathfinding/) |
+| Большая карта, известна оценка до цели | `astar(start, goal, nb, h)` | Зависит от $h(v)$ | [Графы](./graphs-and-pathfinding/) |
+| Порядок выполнения зависимостей | `toposort(nodes, edges)` | $O((V + E)\log V)$ | [Графы](./graphs-and-pathfinding/) |
+| Сколько всех путей в DAG (без циклов) | `count_paths(start, goal, nb)` | $O((V + E)\log V)$ | [Графы](./graphs-and-pathfinding/) |
+| Максимальная группа «каждый с каждым» | `max_clique(adj)` | Брон — Кербош | [Графы](./graphs-and-pathfinding/) |
+| Покрытие/объединение миллиардных диапазонов | `merge_intervals`, `subtract_intervals`, `covered_len` | $O(n \log n)$ | [Интервалы](./intervals-and-search/) |
+| Минимальное $x$, при котором условие выполнено | `bsearch(lo, hi, pred)` | $O(\log(\text{hi}-\text{lo}) \cdot T_{\text{pred}})$ | [Интервалы](./intervals-and-search/) |
+| Серии, окна, разности, префиксные суммы | `windows`, `chunks`, `diff`, `cumsum`, `rle` | $O(n)$ | [Интервалы](./intervals-and-search/) |
+| «Повторяйте, пока ничего не меняется» | `fixpoint(state, step)` | $O(k \cdot T_{\text{step}})$ | [Симуляция](./simulation-and-cycles/) |
+| «Что будет после $10^9$ шагов?» | `cycle(state, step)` + `repeat(state, step, k)` | $O((\mu + \lambda)\log(\mu + \lambda))$ | [Симуляция](./simulation-and-cycles/) |
+| Синхронизация периодов и сравнений по модулю | `lcm(xs)`, `crt(r1, m1, r2, m2)` | $O(n \log M)$ | [Математика](./math-and-geometry/) |
+| Огромные степени или деление по модулю | `mod_pow(a, e, m)`, `mod_inv(a, m)` | $O(\log e)$, $O(\log m)$ | [Математика](./math-and-geometry/) |
+| Следующий член полиномиального ряда | `extrapolate(ys, x)` | $O(n^2)$ | [Математика](./math-and-geometry/) |
+| Система линейных уравнений $Ax = b$ | `solve(a, b)` | $O(n^3)$ | [Математика](./math-and-geometry/) |
+| Точная площадь многоугольника и точки внутри | `shoelace2(pts)` + теорема Пика | $O(n)$ | [Математика](./math-and-geometry/) |
+| Перебор порядков, выборок, операторов | `permutations`, `combinations`, `choices`, `subsets` | $O(n!)$ / $O(k^n)$ / $O(2^n)$ | [Комбинаторика](./combinatorics/) |
+
+---
+
+## Быстрая прикидка по размеру входа
+
+Скомпилированный `aoclang` выполняется со скоростью нативного Rust — порядка **$10^8$ элементарных операций в секунду** в режиме `--release`. Это позволяет сразу понять, пройдёт ли выбранный алгоритм:
+
+| Размер входа $n$ | Допустимая асимптотика | Рабочие стратегии в `aoclang` |
+|---|---|---|
+| $n \le 10$ | $O(n!)$, $O(2^n)$ | `permutations`, `choices`, полный перебор с бэктрекингом |
+| $n \le 20$ | $O(2^n \cdot n)$ | ДП по битовой маске, `subsets` (при $n \le 18$ из-за лимита 64 МиБ) |
+| $n \le 1\,000$ | $O(n^2)$, $O(n^2 \log n)$ | `all_pairs`, квадратичное ДП, плотные обходы |
+| $n \le 100\,000$ | $O(n \log n)$ | `sorted`, `merge_intervals`, `dijkstra`, `toposort`, `bsearch` |
+| $n \le 10\,000\,000$ | $O(n)$ | один проход, векторные маски, `cumsum`, `diff`, `count_by` |
+| Шагов $\ge 10^9$ | $O(\log N)$ или $O(1)$ | `cycle` + прыжок, `mod_pow`, `crt`, `extrapolate`, гистограмма состояний |
+
+<Aside type="tip" title="Почему в графовых алгоритмах стоит логарифм?">
+В стандартной библиотеке `aoclang` словари и множества построены на упорядоченных `BTreeMap` / `BTreeSet` — поэтому ключами могут быть любые кортежи и строки с детерминированным порядком вывода. На практике это добавляет множитель $\log V$, но для типичных входов AoC ($V \le 10^5$) обход всё равно укладывается в миллисекунды.
+</Aside>

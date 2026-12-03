@@ -1,0 +1,332 @@
+---
+title: Симуляция, автоматы и циклы
+description: Клеточные автоматы до неподвижной точки (fixpoint), поиск цикла и прыжок к миллиардному шагу (cycle + repeat), а также переход от симуляции объектов к гистограмме состояний.
+sidebar:
+  order: 5
+---
+
+import TryInPlayground from '../../../components/TryInPlayground.astro';
+import FigureCard from '../../../components/FigureCard.astro';
+import algoMathSim from '../../../assets/images/algo-math-sim.png';
+import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+Симуляции и автоматы — вторая по распространённости тема Advent of Code (**17% основных задач** и **33 задачи** с учётом вторичных упоминаний). В первой части обычно просят прокрутить процесс 10–100 шагов, а во второй — либо дойти до стабилизации, либо выполнить **$1\,000\,000\,000$ итераций**, либо справиться с экспоненциальным ростом числа объектов.
+
+В `aoclang` три ключевых инструмента закрывают почти все сценарии симуляции: `fixpoint`, `cycle` и `repeat`, дополненные приёмом **сжатия в гистограмму состояний**.
+
+---
+
+## Сигналы задачи: когда применять
+
+- **«Повторяйте раунды, пока ни одна клетка не изменится»** (оседание песка, кресла в зале ожидания, редукция) → `fixpoint(start, step)`.
+- **«Каким будет состояние после $1\,000\,000\,000$ циклов?»** (детерминированный процесс на конечном пространстве состояний) → `cycle(start, step)` + прыжок по модулю + `repeat(start, step, eff)`.
+- **«Примените шаг $N$ раз»** (при небольшом $N$, например $N \le 10^5$) → `repeat(start, step, n)`.
+- **«Каждая рыба / пара букв порождает новые каждый день — сколько их будет через 256 дней / 40 раундов?»** → смена представления: храните **счётчики одинаковых состояний**, а не сами объекты.
+
+---
+
+## Визуализация и интуиция
+
+<FigureCard
+  src={algoMathSim}
+  alt="Математические механизмы периодических систем: орбита с петлёй цикла, модульные шестерни и аппроксимация"
+  caption="Любой детерминированный процесс с конечным числом состояний неизбежно заходит в периодическую петлю — её форма напоминает греческую букву ρ."
+  badge="Симуляция · Циклы · Автоматы"
+/>
+
+### Анатомия $\rho$-графа цикла и формула прыжка на $10^9$ шагов
+
+Если следующий шаг $s_{t+1} = \text{step}(s_t)$ зависит только от текущего состояния $s_t$, а число достижимых состояний конечно, траектория состоит из **апериодического хвоста** длины $\mu$ и **замкнутого цикла** длины $\lambda$. Вызов `mu, period = cycle(start, step)` возвращает именно пару $(\mu, \lambda)$:
+
+<figure style={{ margin: '1.5rem 0', border: '1px solid var(--sl-color-hairline, #cfd0c0)', borderRadius: '10px', overflow: 'hidden', background: '#fbf9f3' }}>
+  <svg viewBox="0 0 760 290" role="img" aria-label="Схема ро-графа цикла: префикс длины mu, период длины lambda и формула прыжка к N-му шагу" style={{ width: '100%', height: 'auto', display: 'block' }}>
+    <defs>
+      <marker id="rho-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f241c" />
+      </marker>
+      <marker id="rho-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#2f5a2e" />
+      </marker>
+      <marker id="rho-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#c96f08" />
+      </marker>
+    </defs>
+
+    <rect x="0" y="0" width="760" height="290" fill="#fbf9f3" />
+    <text x="28" y="32" fill="#1f241c" font-size="15" font-weight="700" font-family="IBM Plex Sans, system-ui, sans-serif">ρ-граф детерминированного процесса: mu, lambda = cycle(s0, step)</text>
+
+    {/* Prefix tail: s0 -> s1 -> s2 -> s_mu */}
+    <line x1="88" y1="145" x2="148" y2="145" stroke="#1f241c" stroke-width="2" marker-end="url(#rho-ink)" />
+    <line x1="196" y1="145" x2="256" y2="145" stroke="#1f241c" stroke-width="2" marker-end="url(#rho-ink)" />
+    <line x1="304" y1="145" x2="368" y2="145" stroke="#c96f08" stroke-width="2.2" marker-end="url(#rho-amber)" />
+
+    {/* Prefix brace */}
+    <path d="M 68 184 L 68 194 L 392 194 L 392 184" fill="none" stroke="#c96f08" stroke-width="1.6" />
+    <text x="230" y="216" text-anchor="middle" fill="#c96f08" font-size="13" font-weight="700" font-family="IBM Plex Sans, system-ui, sans-serif">Хвост (префикс): μ шагов</text>
+
+    {/* Tail nodes */}
+    <circle cx="68" cy="145" r="20" fill="#ffffff" stroke="#1f241c" stroke-width="2" />
+    <text x="68" y="150" text-anchor="middle" fill="#1f241c" font-size="13" font-weight="700" font-family="JetBrains Mono, monospace">s0</text>
+
+    <circle cx="176" cy="145" r="20" fill="#ffffff" stroke="#1f241c" stroke-width="2" />
+    <text x="176" y="150" text-anchor="middle" fill="#1f241c" font-size="13" font-weight="700" font-family="JetBrains Mono, monospace">s1</text>
+
+    <circle cx="284" cy="145" r="20" fill="#ffffff" stroke="#1f241c" stroke-width="2" />
+    <text x="284" y="150" text-anchor="middle" fill="#1f241c" font-size="13" font-weight="700" font-family="JetBrains Mono, monospace">s2</text>
+
+    {/* Cycle loop circle centered at (520, 145), radius 88 */}
+    {/* Entry node s_mu at left of circle: (392, 145) -> let's use circle center (490, 145), r=92 -> left point is (398, 145) */}
+    {/* Cycle arrows around (490, 145) with nodes at angles 180, 240, 300, 0, 60, 120 */}
+    {/* Nodes:
+        s_mu: (398, 145)
+        n1 (top-left): (444, 65)
+        n2 (top-right): (536, 65)
+        n3 (right): (582, 145)
+        n4 (bottom-right): (536, 225)
+        n5 (bottom-left): (444, 225)
+    */}
+    <path d="M 408 124 Q 422 92 436 80" fill="none" stroke="#2f5a2e" stroke-width="2.2" marker-end="url(#rho-emerald)" />
+    <path d="M 466 65 L 512 65" fill="none" stroke="#2f5a2e" stroke-width="2.2" marker-end="url(#rho-emerald)" />
+    <path d="M 552 80 Q 568 100 574 123" fill="none" stroke="#2f5a2e" stroke-width="2.2" marker-end="url(#rho-emerald)" />
+    <path d="M 574 167 Q 568 192 552 210" fill="none" stroke="#2f5a2e" stroke-width="2.2" marker-end="url(#rho-emerald)" />
+    <path d="M 514 225 L 468 225" fill="none" stroke="#2f5a2e" stroke-width="2.2" marker-end="url(#rho-emerald)" />
+    <path d="M 432 210 Q 416 192 406 168" fill="none" stroke="#2f5a2e" stroke-width="2.2" marker-end="url(#rho-emerald)" />
+
+    {/* Cycle nodes */}
+    <circle cx="394" cy="145" r="22" fill="#2f5a2e" stroke="#1f241c" stroke-width="2" />
+    <text x="394" y="150" text-anchor="middle" fill="#fbf9f3" font-size="13" font-weight="700" font-family="JetBrains Mono, monospace">sμ</text>
+
+    <circle cx="446" cy="65" r="18" fill="#dce9d4" stroke="#2f5a2e" stroke-width="2" />
+    <text x="446" y="70" text-anchor="middle" fill="#1f241c" font-size="12" font-weight="700" font-family="JetBrains Mono, monospace">+1</text>
+
+    <circle cx="534" cy="65" r="18" fill="#dce9d4" stroke="#2f5a2e" stroke-width="2" />
+    <text x="534" y="70" text-anchor="middle" fill="#1f241c" font-size="12" font-weight="700" font-family="JetBrains Mono, monospace">+2</text>
+
+    <circle cx="582" cy="145" r="18" fill="#fdf2df" stroke="#c96f08" stroke-width="2.4" />
+    <text x="582" y="150" text-anchor="middle" fill="#c96f08" font-size="12" font-weight="700" font-family="JetBrains Mono, monospace">+3</text>
+
+    <circle cx="534" cy="225" r="18" fill="#dce9d4" stroke="#2f5a2e" stroke-width="2" />
+    <text x="534" y="230" text-anchor="middle" fill="#1f241c" font-size="12" font-weight="700" font-family="JetBrains Mono, monospace">+4</text>
+
+    <circle cx="446" cy="225" r="18" fill="#dce9d4" stroke="#2f5a2e" stroke-width="2" />
+    <text x="446" y="230" text-anchor="middle" fill="#1f241c" font-size="12" font-weight="700" font-family="JetBrains Mono, monospace">+5</text>
+
+    {/* Center label inside cycle */}
+    <text x="490" y="140" text-anchor="middle" fill="#2f5a2e" font-size="14" font-weight="700" font-family="IBM Plex Sans, system-ui, sans-serif">Цикл</text>
+    <text x="490" y="160" text-anchor="middle" fill="#53584b" font-size="13" font-family="JetBrains Mono, monospace">период λ</text>
+
+    {/* Jump callout on right */}
+    <rect x="614" y="98" width="130" height="94" rx="8" fill="#f5f2e9" stroke="#c96f08" stroke-width="1.5" />
+    <text x="679" y="122" text-anchor="middle" fill="#c96f08" font-size="13" font-weight="700" font-family="IBM Plex Sans, system-ui, sans-serif">Шаг N = 10⁹</text>
+    <text x="679" y="146" text-anchor="middle" fill="#1f241c" font-size="12" font-family="JetBrains Mono, monospace">eff = μ +</text>
+    <text x="679" y="164" text-anchor="middle" fill="#1f241c" font-size="12" font-family="JetBrains Mono, monospace">(N - μ) % λ</text>
+    <text x="679" y="182" text-anchor="middle" fill="#53584b" font-size="12" font-family="IBM Plex Sans, system-ui, sans-serif">(при N ≥ μ)</text>
+
+    {/* Bottom summary */}
+    <text x="28" y="268" fill="#53584b" font-size="12" font-family="IBM Plex Sans, system-ui, sans-serif">Пример: при μ = 3, λ = 6 и N = 1 000 000 000 достаточно прокрутить eff = 3 + (10⁹ - 3) % 6 = 6 шагов!</text>
+  </svg>
+  <figcaption style={{ padding: '0.65rem 1rem', fontSize: '0.875rem', color: '#53584b', borderTop: '1px solid #e3e2d5', background: '#f5f2e9' }}>
+    Вместо миллиарда итераций находим точку входа в цикл $\mu$ и его длину $\lambda$, после чего вычисляем эквивалентный индекс внутри цикла.
+  </figcaption>
+</figure>
+
+Формула пересчёта любого шага $N$ в эквивалентный малый шаг:
+
+$$
+T_{\text{eff}}(N) = \begin{cases}
+N, & \text{если } N < \mu, \\
+\mu + (N - \mu) \bmod \lambda, & \text{если } N \ge \mu.
+\end{cases}
+$$
+
+---
+
+## Матрица выбора и сложность
+
+| Инструмент | Сигнатура и результат | Сложность | Когда применять |
+|---|---|---|---|
+| `fixpoint` | `fixpoint(start, step)` → `(state, steps)` | $O(k \cdot T_{\text{step}})$, память $O(|S|)$ | Процесс гарантированно сходится к неподвижной точке `step(s) == s` |
+| `cycle` | `cycle(start, step)` → `(mu, period)` | $O((\mu + \lambda)(T_{\text{step}} + \log(\mu + \lambda)))$, память $O((\mu + \lambda)\cdot |S|)$ | Состояние повторяется, нужно предсказать шаг $N = 10^9$ или $10^{12}$ |
+| `repeat` (шаги) | `repeat(start, step, n)` → `state` | $O(n \cdot T_{\text{step}})$ | Применить функцию `step` ровно `n` раз (при `n <= 0` возвращает `start`) |
+| Гистограмма состояний | `counts = repeat(0, K)` или `Dict<State, Int>` | $O(N \cdot K)$ вместо $O(2^N)$ | Объекты одного класса неразличимы, важны только их количества |
+
+<Aside type="note" title="Какие типы поддерживает cycle">
+В отличие от ключей `Dict`, функция `cycle` принимает **любой сравнимый тип `aoclang`**: числа, кортежи, списки, словари и даже целые сетки `Grid`! Можно написать `mu, period = cycle(g, grid => tilt_cycle(grid))` напрямую без ручной сериализации карты в строку.
+</Aside>
+
+---
+
+## Живые примеры на `aoclang`
+
+### Пример 1. Прыжок на $10^9$ итераций через `cycle` и `repeat`
+
+За один вызов `cycle` находим префикс $\mu$ и период $\lambda$, а затем через `repeat` мгновенно получаем точное состояние на шаге $N = 1\,000\,000\,000$:
+
+```aoclang
+common:
+    fn step(x):
+        // Детерминированное преобразование (например, один цикл наклонов платформы)
+        return (x * 37 + 11) % 997
+
+part1:
+    // Короткая симуляция для проверки
+    print(repeat(1, x => step(x), 10))
+
+part2:
+    n = 1000000000
+    mu, period = cycle(1, x => step(x))
+    eff = n if n < mu else mu + (n - mu) % period
+    print(repeat(1, x => step(x), eff))
+```
+
+<TryInPlayground preset="algo-cycles" label="Запустить поиск цикла на 10⁹ шагов в Playground" />
+
+### Пример 2. Клеточный автомат до стабилизации (`fixpoint`)
+
+Мотив *Seating System (AoC 2020/11)*: все клетки обновляются **одновременно** по состоянию на предыдущем шаге. В `aoclang` присваивание `out = g` создаёт независимую копию сетки — поэтому старую `g` можно спокойно читать, пока заполняется `out`.
+
+```aoclang
+common:
+    g = Grid(input())
+
+    fn step_seats(cur):
+        out = cur
+        for x, y in cur:
+            c = cur[x, y]
+            if c == ".":
+                continue
+            occ = count(cur[q] == "#" for q in cur.neighbors((x, y), diag=true))
+            if c == "L" and occ == 0:
+                out[x, y] = "#"
+            elif c == "#" and occ >= 4:
+                out[x, y] = "L"
+        return out
+
+part1:
+    stable, rounds = fixpoint(g, cur => step_seats(cur))
+    print(stable.count("#"), rounds)
+```
+
+<TryInPlayground
+  name="seating_fixpoint"
+  label="Запустить клеточный автомат fixpoint в Playground"
+  code={`common:
+    g = Grid(input())
+
+    fn step_seats(cur):
+        out = cur
+        for x, y in cur:
+            c = cur[x, y]
+            if c == ".":
+                continue
+            occ = count(cur[q] == "#" for q in cur.neighbors((x, y), diag=true))
+            if c == "L" and occ == 0:
+                out[x, y] = "#"
+            elif c == "#" and occ >= 4:
+                out[x, y] = "L"
+        return out
+
+part1:
+    stable, rounds = fixpoint(g, cur => step_seats(cur))
+    print(stable.count("#"), rounds)`}
+  input={`L.LL.LL.LL
+LLLLLLL.LL
+L.L.L..L..
+LLLL.LL.LL
+L.LL.LL.LL
+L.LLLLL.LL
+..L.L.....
+LLLLLLLLLL
+L.LLLLLL.L
+L.LLLLL.LL`}
+/>
+
+### Пример 3. Смена представления: счётчики состояний вместо экспоненциального списка
+
+Когда число объектов удваивается каждые несколько шагов, цикл `repeat` по списку объектов обречён. Выход — заменить список объектов на **таблицу частот**:
+
+<Tabs>
+  <TabItem label="Lanternfish (AoC 2021/06 — 9 счётчиков)">
+```aoclang
+common:
+    fish = input().nums()
+
+    fn evolve(timers, days):
+        // Вместо миллионов рыб храним 9 счётчиков возрастов 0..8
+        counts = repeat(0, 9)
+        for t in timers:
+            counts[t] += 1
+        for _ in range(days):
+            born = counts[0]
+            counts = counts[1:] ++ [born]
+            counts[6] += born
+        return sum(counts)
+
+part1:
+    print(evolve(fish, 80))
+
+part2:
+    print(evolve(fish, 256))
+```
+  </TabItem>
+  <TabItem label="Полимеризация пар (AoC 2021/14 — 40 шагов)">
+```aoclang
+common:
+    blocks = input().blocks()
+    template = blocks[0][0]
+    rules = {}
+    for line in blocks[1]:
+        m = line.parse("{char}{char} -> {char}")
+        if m != null:
+            a, b, c = m
+            rules[(a, b)] = c
+
+    fn polymer_step(pair_counts):
+        next_counts = {}
+        for pair, cnt in pair_counts:
+            a, b = pair
+            if pair in rules:
+                ins = rules[pair]
+                next_counts[(a, ins), default=0] += cnt
+                next_counts[(ins, b), default=0] += cnt
+            else:
+                next_counts[pair, default=0] += cnt
+        return next_counts
+
+part1:
+    init = count_by(pairs(template.chars()))
+    after = repeat(init, m => polymer_step(m), 40)
+    // Считаем левый символ каждой пары + последний символ исходной строки
+    letters = {template[-1]: 1}
+    for pair, cnt in after:
+        a, _ = pair
+        letters[a, default=0] += cnt
+    vals = letters.values()
+    print(max(vals) - min(vals))
+```
+  </TabItem>
+</Tabs>
+
+<TryInPlayground preset="ex-y2021d06" label="Запустить Lanternfish (2021/06) в Playground" />
+
+---
+
+## Подводные камни и антипаттерны
+
+<Aside type="caution" title="1. Неполный ключ состояния в cycle">
+Если шаг симуляции зависит не только от карты `g`, но и от номера инструкции `ip % len(cmds)` или направления `dir`, в `cycle` нужно передавать **полный кортеж состояния**, например `(pos, dir, step_idx % k)`. Если положить только `pos`, `cycle` остановится на первом совпадении позиции с другим направлением и даст неверный период.
+</Aside>
+
+1. **Случай $N < \mu$ при прыжке по циклу.** Если целевой шаг $N$ меньше длины префикса $\mu$, формула `mu + (n - mu) % period` вычислит положительный остаток (в `aoclang` остаток `%` всегда неотрицателен при `period > 0`!) и прыгнет *вперёд* в цикл. Всегда проверяйте `eff = n if n < mu else mu + (n - mu) % period`.
+2. **Обновление клеточного автомата «на месте».** Если менять клетки прямо в текущей сетке во время обхода `for x, y in g:`, нижние и правые клетки увидят уже обновлённых верхних соседей. Всегда копируйте сетку (`out = cur`) перед циклом шага.
+3. **Память `cycle` для больших состояний.** `cycle` хранит все посещённые состояния в `BTreeMap`, что занимает $O((\mu + \lambda) \cdot |S|)$ памяти. Для типичных задач AoC ($\mu + \lambda \le 10^4$) это мгновенно, но если состояний миллионы, используйте алгоритм Флойда («черепаха и заяц») или сожмите ключ состояния.
+4. **Две формы `repeat`.** `repeat(x, n)` с двумя аргументами создаёт **список** из `n` копий `x` (`repeat(0, 9)` → `[0, 0, ..., 0]`), а `repeat(x, step, n)` с тремя аргументами применяет `step` к `x` ровно `n` раз.
+5. **Бесконечный `fixpoint`.** Если процесс колеблется между двумя состояниями (`A → B → A`), `fixpoint` никогда не завершится — при сомнениях сначала проверьте поведение через `cycle` (если `period == 1`, это и есть неподвижная точка на шаге `mu`).
+
+---
+
+## Куда дальше
+
+- Если независимые циклы нужно синхронизировать друг с другом → [Теория чисел, СЛАУ и геометрия](../math-and-geometry/) (`lcm` и `crt`).
+- Если нужно понять, какие ещё приёмы спасают при взрывном росте масштаба во второй части → [Повороты Part 2 и оптимизация](../part2-patterns/).
+- Если симуляция ходит по 2D-карте с поворотами → [Сетки 2D и навигация](../grids-and-directions/).

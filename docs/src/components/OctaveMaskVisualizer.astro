@@ -1,0 +1,553 @@
+---
+const widgetId = `aoc-oct-viz-${Math.random().toString(36).slice(2, 8)}`;
+---
+
+<div id={widgetId} class="aoc-ov not-content" data-octave-visualizer>
+  <div class="aoc-ov-head">
+    <div class="aoc-ov-presets">
+      <button type="button" class="aoc-ov-pill is-active" data-dataset="classic">
+        xs = [3, 1, 4, 1, 5, 9, 2, 6]
+      </button>
+      <button type="button" class="aoc-ov-pill" data-dataset="sensors">
+        xs = [-2, 4, 0, 7, 3, 8, 1, 5]
+      </button>
+      <button type="button" class="aoc-ov-pill" data-dataset="steps">
+        xs = [2, 2, 5, 1, 6, 4, 9, 3]
+      </button>
+    </div>
+
+    <label class="aoc-ov-slider-wrap">
+      <span>Порог <code>k</code> = <strong data-role="k-val">3</strong></span>
+      <input type="range" min="0" max="8" value="3" data-role="k-slider" />
+    </label>
+  </div>
+
+  <div class="aoc-ov-body">
+    <div class="aoc-ov-rows">
+      <div class="aoc-ov-row">
+        <div class="aoc-ov-row-label"><code>xs</code><span>исходный вектор</span></div>
+        <div class="aoc-ov-cells" data-row="xs"></div>
+      </div>
+
+      <div class="aoc-ov-row">
+        <div class="aoc-ov-row-label"><code>xs * 2 + 1</code><span>поэлементно</span></div>
+        <div class="aoc-ov-cells" data-row="scaled"></div>
+      </div>
+
+      <div class="aoc-ov-row">
+        <div class="aoc-ov-row-label">
+          <code data-role="mask-expr">xs &gt; 3</code>
+          <span>булева маска</span>
+        </div>
+        <div class="aoc-ov-cells" data-row="mask"></div>
+      </div>
+    </div>
+
+    <div class="aoc-ov-results">
+      <div class="aoc-ov-res-card">
+        <div class="aoc-ov-res-title"><code data-role="filter-expr">xs[xs &gt; 3]</code></div>
+        <div class="aoc-ov-res-pills" data-role="filtered"></div>
+      </div>
+
+      <div class="aoc-ov-res-card">
+        <div class="aoc-ov-res-title"><code data-role="find-expr">find(xs &gt; 3)</code></div>
+        <div class="aoc-ov-res-pills" data-role="indices"></div>
+      </div>
+
+      <div class="aoc-ov-res-card aoc-ov-agg-card">
+        <div class="aoc-ov-res-title">Свёртка маски</div>
+        <div class="aoc-ov-aggs" data-role="aggs"></div>
+      </div>
+    </div>
+  </div>
+
+  {/* Set algebra section */}
+  <div class="aoc-ov-sets">
+    <div class="aoc-ov-sets-head">
+      <div class="aoc-ov-sets-title">
+        Алгебра наборов: <code>a = [3, 1, 4, 1, 5]</code> и <code>b = [1, 2, 3, 5, 8]</code>
+      </div>
+      <div class="aoc-ov-op-tabs">
+        <button type="button" class="aoc-ov-op is-active" data-setop="++">a ++ b</button>
+        <button type="button" class="aoc-ov-op" data-setop="--">a -- b</button>
+        <button type="button" class="aoc-ov-op" data-setop="&">a &amp; b</button>
+        <button type="button" class="aoc-ov-op" data-setop="|">a | b</button>
+        <button type="button" class="aoc-ov-op" data-setop="^">a ^ b</button>
+      </div>
+    </div>
+    <div class="aoc-ov-sets-out">
+      <span class="aoc-ov-set-desc" data-role="set-desc"></span>
+      <div class="aoc-ov-res-pills" data-role="set-result"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+  const DATASETS: Record<string, number[]> = {
+    classic: [3, 1, 4, 1, 5, 9, 2, 6],
+    sensors: [-2, 4, 0, 7, 3, 8, 1, 5],
+    steps: [2, 2, 5, 1, 6, 4, 9, 3],
+  };
+
+  const SET_A = [3, 1, 4, 1, 5];
+  const SET_B = [1, 2, 3, 5, 8];
+
+  type SetOp = '++' | '--' | '&' | '|' | '^';
+
+  function uniqueOrder(xs: number[]): number[] {
+    const seen = new Set<number>();
+    const out: number[] = [];
+    for (const x of xs) {
+      if (!seen.has(x)) {
+        seen.add(x);
+        out.push(x);
+      }
+    }
+    return out;
+  }
+
+  function evalSetOp(op: SetOp): { desc: string; values: number[] } {
+    const bSet = new Set(SET_B);
+    const aSet = new Set(SET_A);
+    switch (op) {
+      case '++':
+        return { desc: 'Сцепление списков (сохраняет все повторы):', values: [...SET_A, ...SET_B] };
+      case '--':
+        return {
+          desc: 'Значения только из a (порядок первого появления, без повторов):',
+          values: uniqueOrder(SET_A.filter((x) => !bSet.has(x))),
+        };
+      case '&':
+        return {
+          desc: 'Пересечение — общие элементы a и b:',
+          values: uniqueOrder(SET_A.filter((x) => bSet.has(x))),
+        };
+      case '|':
+        return {
+          desc: 'Объединение — элементы из a или b без повторов:',
+          values: uniqueOrder([...SET_A, ...SET_B]),
+        };
+      case '^':
+        return {
+          desc: 'Симметрическая разность — ровно в одном из списков:',
+          values: uniqueOrder([
+            ...SET_A.filter((x) => !bSet.has(x)),
+            ...SET_B.filter((x) => !aSet.has(x)),
+          ]),
+        };
+    }
+  }
+
+  function initOctaveViz(root: HTMLElement) {
+    if (root.dataset.initialized === '1') return;
+    root.dataset.initialized = '1';
+
+    const presetBtns = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-dataset]'));
+    const slider = root.querySelector<HTMLInputElement>('[data-role="k-slider"]')!;
+    const kValEl = root.querySelector<HTMLElement>('[data-role="k-val"]')!;
+    const maskExpr = root.querySelector<HTMLElement>('[data-role="mask-expr"]')!;
+    const filterExpr = root.querySelector<HTMLElement>('[data-role="filter-expr"]')!;
+    const findExpr = root.querySelector<HTMLElement>('[data-role="find-expr"]')!;
+
+    const rowXs = root.querySelector<HTMLElement>('[data-row="xs"]')!;
+    const rowScaled = root.querySelector<HTMLElement>('[data-row="scaled"]')!;
+    const rowMask = root.querySelector<HTMLElement>('[data-row="mask"]')!;
+    const filteredEl = root.querySelector<HTMLElement>('[data-role="filtered"]')!;
+    const indicesEl = root.querySelector<HTMLElement>('[data-role="indices"]')!;
+    const aggsEl = root.querySelector<HTMLElement>('[data-role="aggs"]')!;
+
+    const setOpBtns = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-setop]'));
+    const setDescEl = root.querySelector<HTMLElement>('[data-role="set-desc"]')!;
+    const setResEl = root.querySelector<HTMLElement>('[data-role="set-result"]')!;
+
+    let currentKey = 'classic';
+    let currentOp: SetOp = '++';
+
+    function renderVectors() {
+      const xs = DATASETS[currentKey];
+      const k = Number(slider.value);
+      kValEl.textContent = String(k);
+      maskExpr.textContent = `xs > ${k}`;
+      filterExpr.textContent = `xs[xs > ${k}]`;
+      findExpr.textContent = `find(xs > ${k})`;
+
+      const mask = xs.map((v) => v > k);
+      const scaled = xs.map((v) => v * 2 + 1);
+      const filtered = xs.filter((_, i) => mask[i]);
+      const indices = xs.map((_, i) => i).filter((i) => mask[i]);
+
+      rowXs.innerHTML = xs
+        .map(
+          (v, i) =>
+            `<div class="aoc-ov-cell ${mask[i] ? 'is-hi' : ''}"><span>${v}</span><em>[${i}]</em></div>`
+        )
+        .join('');
+
+      rowScaled.innerHTML = scaled
+        .map((v, i) => `<div class="aoc-ov-cell is-math ${mask[i] ? 'is-hi' : ''}"><span>${v}</span></div>`)
+        .join('');
+
+      rowMask.innerHTML = mask
+        .map(
+          (m) =>
+            `<div class="aoc-ov-cell ${m ? 'is-true' : 'is-false'}"><span>${m ? 'true' : 'false'}</span></div>`
+        )
+        .join('');
+
+      filteredEl.innerHTML =
+        filtered.length > 0
+          ? filtered.map((v) => `<span class="aoc-ov-chip is-emerald">${v}</span>`).join('')
+          : '<span class="aoc-ov-empty">[] (пусто)</span>';
+
+      indicesEl.innerHTML =
+        indices.length > 0
+          ? indices.map((i) => `<span class="aoc-ov-chip is-gold">${i}</span>`).join('')
+          : '<span class="aoc-ov-empty">[] (пусто)</span>';
+
+      const sumFiltered = filtered.reduce((a, b) => a + b, 0);
+      const allTrue = mask.every(Boolean);
+      const anyTrue = mask.some(Boolean);
+      aggsEl.innerHTML = `
+        <span><code>count(mask)</code> = <strong>${filtered.length}</strong></span>
+        <span><code>sum(xs[mask])</code> = <strong>${sumFiltered}</strong></span>
+        <span><code>any(mask)</code> = <strong>${anyTrue}</strong></span>
+        <span><code>all(mask)</code> = <strong>${allTrue}</strong></span>
+      `;
+    }
+
+    function renderSetOp() {
+      const { desc, values } = evalSetOp(currentOp);
+      setDescEl.textContent = desc;
+      setResEl.innerHTML =
+        values.length > 0
+          ? values.map((v) => `<span class="aoc-ov-chip is-emerald">${v}</span>`).join('')
+          : '<span class="aoc-ov-empty">[]</span>';
+    }
+
+    presetBtns.forEach((b) => {
+      b.addEventListener('click', () => {
+        currentKey = b.dataset.dataset || 'classic';
+        presetBtns.forEach((x) => x.classList.toggle('is-active', x === b));
+        renderVectors();
+      });
+    });
+
+    slider.addEventListener('input', renderVectors);
+
+    setOpBtns.forEach((b) => {
+      b.addEventListener('click', () => {
+        currentOp = (b.dataset.setop as SetOp) || '++';
+        setOpBtns.forEach((x) => x.classList.toggle('is-active', x === b));
+        renderSetOp();
+      });
+    });
+
+    renderVectors();
+    renderSetOp();
+  }
+
+  document.querySelectorAll<HTMLElement>('[data-octave-visualizer]').forEach(initOctaveViz);
+</script>
+
+<style>
+  .aoc-ov {
+    margin: 1.5rem 0;
+    background: var(--aoc-card);
+    border: 1px solid var(--aoc-border-strong);
+    border-radius: 6px;
+    box-shadow: var(--aoc-shadow-offset);
+    overflow: hidden;
+  }
+
+  .aoc-ov-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem 1rem;
+    padding: 0.75rem 1rem;
+    background: var(--aoc-card-alt);
+    border-bottom: 1px solid var(--aoc-border);
+  }
+
+  .aoc-ov-presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+  }
+
+  .aoc-ov-pill,
+  .aoc-ov-op {
+    font-family: var(--sl-font-mono);
+    font-size: 0.8125rem;
+    font-weight: 500;
+    padding: 0.35rem 0.65rem;
+    border-radius: 4px;
+    border: 1px solid var(--aoc-border-strong);
+    background: var(--aoc-card);
+    color: var(--aoc-ink);
+    cursor: pointer;
+  }
+
+  .aoc-ov-pill.is-active,
+  .aoc-ov-op.is-active {
+    background: var(--aoc-emerald);
+    color: #f6f9f0;
+    border-color: var(--aoc-emerald-deep);
+    font-weight: 600;
+  }
+
+  :root[data-theme='dark'] .aoc-ov-pill.is-active,
+  :root[data-theme='dark'] .aoc-ov-op.is-active {
+    background: var(--aoc-chartreuse);
+    color: #131813;
+  }
+
+  .aoc-ov-slider-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.65rem;
+    font-size: 0.875rem;
+    color: var(--aoc-ink);
+  }
+
+  .aoc-ov-slider-wrap input[type='range'] {
+    accent-color: var(--aoc-gold);
+    width: 8.5rem;
+    cursor: pointer;
+  }
+
+  .aoc-ov-body {
+    padding: 1rem;
+    display: grid;
+    gap: 1rem;
+  }
+
+  .aoc-ov-rows {
+    display: grid;
+    gap: 0.65rem;
+  }
+
+  .aoc-ov-row {
+    display: grid;
+    grid-template-columns: 9.5rem minmax(0, 1fr);
+    gap: 0.75rem;
+    align-items: center;
+  }
+
+  @media (max-width: 680px) {
+    .aoc-ov-row {
+      grid-template-columns: 1fr;
+      gap: 0.35rem;
+    }
+  }
+
+  .aoc-ov-row-label {
+    display: flex;
+    flex-direction: column;
+    gap: 0.1rem;
+  }
+
+  .aoc-ov-row-label code {
+    font-family: var(--sl-font-mono);
+    font-size: 0.875rem;
+    font-weight: 600;
+    color: var(--aoc-emerald);
+    background: transparent !important;
+    border: none !important;
+    padding: 0 !important;
+  }
+
+  .aoc-ov-row-label span {
+    font-size: 0.75rem;
+    color: var(--aoc-muted);
+  }
+
+  .aoc-ov-cells {
+    display: grid;
+    grid-template-columns: repeat(8, minmax(0, 1fr));
+    gap: 0.35rem;
+  }
+
+  @media (max-width: 560px) {
+    .aoc-ov-cells {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
+  }
+
+  .aoc-ov-cells :global(.aoc-ov-cell) {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 0.4rem 0.25rem;
+    border-radius: 4px;
+    border: 1px solid var(--aoc-border);
+    background: var(--aoc-card-alt);
+    font-family: var(--sl-font-mono);
+    font-size: 0.875rem;
+    font-weight: 600;
+    color: var(--aoc-ink);
+    transition: background-color 0.15s ease, border-color 0.15s ease;
+  }
+
+  .aoc-ov-cells :global(.aoc-ov-cell em) {
+    font-style: normal;
+    font-size: 0.75rem;
+    font-weight: 400;
+    color: var(--aoc-muted);
+  }
+
+  .aoc-ov-cells :global(.aoc-ov-cell.is-hi) {
+    background: var(--aoc-emerald-soft);
+    border-color: var(--aoc-emerald);
+  }
+
+  .aoc-ov-cells :global(.aoc-ov-cell.is-true) {
+    background: var(--aoc-emerald);
+    color: #f6f9f0;
+    border-color: var(--aoc-emerald-deep);
+    font-size: 0.75rem;
+  }
+
+  :root[data-theme='dark'] .aoc-ov-cells :global(.aoc-ov-cell.is-true) {
+    background: var(--aoc-chartreuse);
+    color: #131813;
+  }
+
+  .aoc-ov-cells :global(.aoc-ov-cell.is-false) {
+    background: var(--aoc-card);
+    color: var(--aoc-muted);
+    font-size: 0.75rem;
+    font-weight: 500;
+  }
+
+  .aoc-ov-results {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0.75rem;
+    padding-top: 0.85rem;
+    border-top: 1px dashed var(--aoc-border);
+  }
+
+  @media (max-width: 780px) {
+    .aoc-ov-results {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .aoc-ov-res-card {
+    background: var(--aoc-card-alt);
+    border: 1px solid var(--aoc-border);
+    border-radius: 4px;
+    padding: 0.7rem 0.85rem;
+  }
+
+  .aoc-ov-res-title {
+    font-size: 0.8125rem;
+    font-weight: 600;
+    color: var(--aoc-muted);
+    margin-bottom: 0.45rem;
+  }
+
+  .aoc-ov-res-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+    align-items: center;
+  }
+
+  .aoc-ov-res-pills :global(.aoc-ov-chip) {
+    font-family: var(--sl-font-mono);
+    font-size: 0.875rem;
+    font-weight: 600;
+    padding: 0.2rem 0.55rem;
+    border-radius: 3px;
+  }
+
+  .aoc-ov-res-pills :global(.aoc-ov-chip.is-emerald) {
+    background: var(--aoc-emerald);
+    color: #f6f9f0;
+  }
+
+  :root[data-theme='dark'] .aoc-ov-res-pills :global(.aoc-ov-chip.is-emerald) {
+    background: var(--aoc-chartreuse);
+    color: #131813;
+  }
+
+  .aoc-ov-res-pills :global(.aoc-ov-chip.is-gold) {
+    background: var(--aoc-gold-soft);
+    color: var(--aoc-gold);
+    border: 1px solid var(--aoc-gold);
+  }
+
+  .aoc-ov-res-pills :global(.aoc-ov-empty) {
+    font-family: var(--sl-font-mono);
+    font-size: 0.8125rem;
+    color: var(--aoc-muted);
+  }
+
+  .aoc-ov-aggs {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 0.35rem;
+    font-size: 0.8125rem;
+    color: var(--aoc-muted);
+  }
+
+  .aoc-ov-aggs :global(span) {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.5rem;
+    white-space: nowrap;
+  }
+
+  .aoc-ov-aggs :global(code) {
+    font-size: 0.8125rem;
+  }
+
+  .aoc-ov-aggs :global(strong) {
+    font-family: var(--sl-font-mono);
+    color: var(--aoc-ink);
+  }
+
+  /* Set algebra footer */
+  .aoc-ov-sets {
+    padding: 0.85rem 1rem 1rem;
+    background: var(--aoc-card-alt);
+    border-top: 1px solid var(--aoc-border);
+  }
+
+  .aoc-ov-sets-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.6rem;
+    margin-bottom: 0.65rem;
+  }
+
+  .aoc-ov-sets-title {
+    font-size: 0.875rem;
+    color: var(--aoc-ink);
+  }
+
+  .aoc-ov-op-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+  }
+
+  .aoc-ov-sets-out {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.65rem 1rem;
+  }
+
+  .aoc-ov-set-desc {
+    font-size: 0.875rem;
+    color: var(--aoc-muted);
+  }
+</style>

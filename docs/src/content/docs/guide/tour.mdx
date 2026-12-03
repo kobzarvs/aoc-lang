@@ -1,0 +1,172 @@
+---
+title: Тур по языку
+description: Четыре короткие программы, раскрывающие ключевые возможности aoclang — от скользящих окон и шаблонов разбора до масок Octave и поиска пути.
+sidebar:
+  order: 2
+---
+
+import { LinkCard, CardGrid } from '@astrojs/starlight/components';
+import TryInPlayground from '../../../components/TryInPlayground.astro';
+import { withBase } from '../../../data/paths';
+
+Лучший способ почувствовать `aoclang` — прочитать четыре небольшие, но настоящие задачи. В каждой из них нет ни одной аннотации типа, ни одного импорта стандартной библиотеки и ни одной строчки шаблонного кода.
+
+---
+
+## 1. Числа и скользящие окна
+
+В задаче **Advent of Code 2021, день 1** нужно посчитать, сколько раз глубина океана увеличилась по сравнению с предыдущим замером, а во второй части — то же самое для скользящих сумм троек.
+
+`input().nums()` сам вытаскивает все целые числа из текста, `pairs` и `triples` выдают соседние пары и тройки, а генераторный вызов `count(a < b for ...)` считает подходящие шаги без промежуточных переменных.
+
+```aoclang
+common:
+    depths = input().nums()
+
+part1:
+    print(count(a < b for a, b in pairs(depths)))
+
+part2:
+    sums = [a + b + c for a, b, c in triples(depths)]
+    print(count(a < b for a, b in pairs(sums)))
+```
+
+<TryInPlayground preset="tour-depths" label="Запустить «Глубины» в Playground" />
+
+---
+
+## 2. Разбор текста через `match` и `parse(...)`
+
+Большинство задач Advent of Code начинаются с разнородного текстового ввода: координат, команд и пустых строк. В `aoclang` шаблоны разбора встроены прямо в `match` и **проверяются на этапе компиляции**.
+
+Заполнители `{int}`, `{ident}`, `{word}` автоматически выводят типы переменных ветви, а охранник `if k > 0` позволяет отфильтровывать значения на лету.
+
+```aoclang
+common:
+    pts = set()
+    folds = []
+    for line in input().lines():
+        match line:
+            case parse("{int},{int}", (x, y)):
+                pts.add((x, y))
+            case parse("fold {word}={int}", (axis, k)) if k > 0:
+                folds.append((axis, k))
+            case "" => pass
+            _ => fail("неизвестная строка")
+
+    fn fold_once(points, axis, k):
+        res = set()
+        for x, y in points:
+            if axis == "x" and x > k:
+                res.add((2 * k - x, y))
+            elif axis == "y" and y > k:
+                res.add((x, 2 * k - y))
+            else:
+                res.add((x, y))
+        return res
+
+part1:
+    axis, k = folds[0]
+    print("Точек после первого сгиба:", len(fold_once(pts, axis, k)))
+
+part2:
+    cur = pts
+    for axis, k in folds:
+        cur = fold_once(cur, axis, k)
+    print("Точек после всех сгибов:", len(cur))
+```
+
+<TryInPlayground preset="tour-parse" label="Запустить «Разбор через match + parse» в Playground" />
+
+---
+
+## 3. Векторные операции и булевы маски (стиль Octave)
+
+Когда нужно отфильтровать измерения, сдвинуть ряд или найти общие элементы двух списков, цикл `for` только загромождает решение. Вдохновлённый GNU Octave, `aoclang` поддерживает поэлементную арифметику, булевы маски и операции над наборами данных.
+
+Выражение `xs > 2` создаёт маску `[true, false, true, false, true]`, индексация `xs[xs > 2]` выбирает только нужные элементы, а `find(xs == 1)` возвращает их индексы.
+
+```aoclang
+common:
+    xs = [3, 1, 4, 1, 5]
+    ys = [4, 5, 6, 7]
+
+part1:
+    scaled = xs * 2 + 1            // [7, 3, 9, 3, 11]
+    big = xs[xs > 2]               // [3, 4, 5]
+    ones = find(xs == 1)           // [1, 3]
+    print(scaled)
+    print(big, ones)
+
+part2:
+    both = xs & ys                 // [4, 5] — общие значения без повторов
+    only_x = xs -- ys              // [3, 1] — только из xs
+    either = xs ^ ys               // [3, 1, 6, 7] — ровно из одного
+    print(both, only_x, either)
+```
+
+<TryInPlayground preset="tour-octave" label="Запустить «Векторные маски» в Playground" />
+
+---
+
+## 4. Лабиринт на сетке `Grid` и безопасный `null`
+
+В задаче **Advent of Code 2022, день 12** нужно добраться от клетки `S` до вершины `E`, поднимаясь за один шаг не более чем на одну букву вверх (`b.code() - a.code() <= 1`).
+
+`g.find("S")` и `g.path(...)` могут вернуть `null`, и компилятор **не даст** использовать их результат без явной проверки `!= null`. Как только вы проверили переменную в `if`, внутри ветки она автоматически становится обычным значением — без обёрток `Option` и лишнего кода.
+
+```aoclang
+common:
+    g = Grid(input())
+    start = g.find("S")
+    goal = g.find("E")
+    if start != null and goal != null:
+        g[start] = "a"
+        g[goal] = "z"
+
+part1:
+    if start != null and goal != null:
+        route = g.path(start, goal, passable=(a, b) => b.code() - a.code() <= 1)
+        if route != null:
+            print(len(route) - 1)
+
+part2:
+    if goal == null:
+        return
+    best = g.w * g.h
+    for x, y in g:
+        if g[x, y] == "a":
+            route = g.path((x, y), goal, passable=(a, b) => b.code() - a.code() <= 1)
+            if route != null and len(route) - 1 < best:
+                best = len(route) - 1
+    print(best)
+```
+
+<TryInPlayground preset="tour-maze" label="Запустить «Лабиринт 2022/12» в Playground" />
+
+---
+
+## Куда двигаться дальше
+
+<CardGrid>
+  <LinkCard
+    title="Структура программы"
+    description="Секции const, common, part1, part2 и независимые копии данных между частями."
+    href={withBase('/guide/program-structure/')}
+  />
+  <LinkCard
+    title="Типы, значения и null"
+    description="Как работает вывод типов, передача контейнеров в функции и проверка null."
+    href={withBase('/guide/types-and-null/')}
+  />
+  <LinkCard
+    title="Справочник языка"
+    description="Полные таблицы приоритетов, шаблонов parse, масок Octave и всех методов коллекций."
+    href={withBase('/reference/syntax/')}
+  />
+  <LinkCard
+    title="Галерея 9 решений AoC"
+    description="Разбор всех реальных задач из репозитория с кнопками запуска в браузере."
+    href={withBase('/examples/')}
+  />
+</CardGrid>

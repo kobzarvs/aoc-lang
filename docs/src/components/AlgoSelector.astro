@@ -1,0 +1,436 @@
+---
+import { withBase } from '../data/paths';
+
+interface AlgoEntry {
+  title: string;
+  inputType: string;
+  twist: string;
+  signals: string;
+  calls: string[];
+  complexity: string;
+  href: string;
+}
+
+const entries: AlgoEntry[] = [
+  {
+    title: 'Кратчайший путь на 2D-карте (равные шаги)',
+    inputType: 'grid',
+    twist: 'any',
+    signals: '«минимум шагов из S в E», стены #, лабиринт высот, несколько стартов.',
+    calls: ['Grid(input())', 'g.path', 'g.bfs', 'g.bfs_multi'],
+    complexity: 'O(W · H)',
+    href: withBase('/algorithms/grids-and-directions/'),
+  },
+  {
+    title: 'Связные области и периметры на сетке',
+    inputType: 'grid',
+    twist: 'geometry',
+    signals: '«разбить карту на участки одинаковых символов», острова, заборы, заливка.',
+    calls: ['g.regions(diag=false)', 'g.neighbors', 'DIRS4'],
+    complexity: 'O(W · H)',
+    href: withBase('/algorithms/grids-and-directions/'),
+  },
+  {
+    title: 'Взвешенные пути и все оптимальные маршруты',
+    inputType: 'graph',
+    twist: 'weighted',
+    signals: '«стоимость поворота 1000», «теплопотери клеток», «сколько клеток на любом лучшем пути».',
+    calls: ['wdigraph', 'dijkstra_path', 'dijkstra_best', 'g.dijkstra'],
+    complexity: 'O((V + E) log V)',
+    href: withBase('/algorithms/graphs-and-pathfinding/'),
+  },
+  {
+    title: 'Ускоренный поиск пути с эвристикой A*',
+    inputType: 'grid',
+    twist: 'weighted',
+    signals: 'Большая карта с весами, известная цель, допустимая нижняя оценка расстояния (раскрывает меньше узлов).',
+    calls: ['astar', 'manhattan'],
+    complexity: 'O((V + E) log V)',
+    href: withBase('/algorithms/graphs-and-pathfinding/'),
+  },
+  {
+    title: 'Зависимости, порядок работ и подсчёт путей в DAG',
+    inputType: 'graph',
+    twist: 'counting',
+    signals: '«A выполняется до B», «сколько всего способов дойти от start до end».',
+    calls: ['digraph', 'toposort', 'count_paths', 'max_clique'],
+    complexity: 'O(V + E)',
+    href: withBase('/algorithms/graphs-and-pathfinding/'),
+  },
+  {
+    title: 'Диапазоны миллиардных координат',
+    inputType: 'intervals',
+    twist: 'scale',
+    signals: '«координаты до 10⁹», покрытие датчиков, перекрывающиеся отрезки, вырезание запретных зон.',
+    calls: ['merge_intervals', 'subtract_intervals', 'covered_len'],
+    complexity: 'O(N log N)',
+    href: withBase('/algorithms/intervals-and-search/'),
+  },
+  {
+    title: 'Монотонный бинарный поиск по ответу',
+    inputType: 'intervals',
+    twist: 'search',
+    signals: '«первый момент времени, когда путь перекрыт», «минимальная мощность, при которой успеваем».',
+    calls: ['bsearch(lo, hi, pred)'],
+    complexity: 'O(log(hi - lo) · T_pred)',
+    href: withBase('/algorithms/intervals-and-search/'),
+  },
+  {
+    title: 'Миллиард итераций автомата и стабилизация',
+    inputType: 'simulation',
+    twist: 'scale',
+    signals: '«состояние после 1 000 000 000 циклов», «пока ничего не перестанет меняться».',
+    calls: ['cycle', 'fixpoint', 'repeat(x, step, n)'],
+    complexity: 'O(μ + λ)',
+    href: withBase('/algorithms/simulation-and-cycles/'),
+  },
+  {
+    title: 'Синхронизация периодов и ряды (КТО и полиномы)',
+    inputType: 'numbers',
+    twist: 'scale',
+    signals: '«автобусы отправляются с периодами p_i и смещениями», «продолжите последовательность».',
+    calls: ['crt', 'lcm', 'mod_pow', 'mod_inv', 'extrapolate'],
+    complexity: 'O(k log M)',
+    href: withBase('/algorithms/math-and-geometry/'),
+  },
+  {
+    title: 'Точные площади многоугольников и СЛАУ',
+    inputType: 'numbers',
+    twist: 'geometry',
+    signals: '«выкопана замкнутая траншея 10¹² клеток», «две кнопки A и B — найти число нажатий».',
+    calls: ['shoelace2', 'shoelace', 'solve'],
+    complexity: 'O(N) / O(n³)',
+    href: withBase('/algorithms/math-and-geometry/'),
+  },
+  {
+    title: 'Разбор структурированных строк и команд',
+    inputType: 'strings',
+    twist: 'any',
+    signals: '«Sensor at x=2, y=18», инструкции перемещения, многоформатные строки без regex-боли.',
+    calls: ['match + parse', 's.scan', 's.matches', '.blocks()'],
+    complexity: 'O(|s|)',
+    href: withBase('/reference/io-and-parsing/'),
+  },
+  {
+    title: 'Комбинаторный перебор малых наборов',
+    inputType: 'numbers',
+    twist: 'counting',
+    signals: '«выберите 3 числа с суммой 2020», «расставьте операторы + и *», n ≤ 20.',
+    calls: ['all_pairs', 'combinations', 'permutations', 'choices', 'subsets', 'choose'],
+    complexity: 'O(C(n,k)) / O(n!)',
+    href: withBase('/algorithms/combinatorics/'),
+  },
+];
+
+const inputFilters = [
+  { id: 'all', label: 'Любой вход' },
+  { id: 'strings', label: 'Строки' },
+  { id: 'grid', label: '2D-сетка' },
+  { id: 'graph', label: 'Граф' },
+  { id: 'numbers', label: 'Числа и массивы' },
+  { id: 'intervals', label: 'Интервалы' },
+  { id: 'simulation', label: 'Симуляция' },
+];
+
+const twistFilters = [
+  { id: 'all', label: 'Любой поворот' },
+  { id: 'scale', label: 'Масштаб 10⁹' },
+  { id: 'weighted', label: 'Взвешенный путь' },
+  { id: 'counting', label: 'Подсчёт / перебор' },
+  { id: 'search', label: 'Поиск ответа' },
+  { id: 'geometry', label: 'Геометрия / области' },
+];
+---
+
+<div class="aoc-sel not-content" data-algo-selector>
+  <div class="aoc-sel-filters">
+    <div class="aoc-sel-group">
+      <span class="aoc-sel-label">Формат входа:</span>
+      <div class="aoc-sel-pills" data-filter-group="input">
+        {inputFilters.map((f, idx) => (
+          <button
+            type="button"
+            class={`aoc-sel-pill ${idx === 0 ? 'is-active' : ''}`}
+            data-filter-input={f.id}
+          >
+            {f.label}
+          </button>
+        ))}
+      </div>
+    </div>
+
+    <div class="aoc-sel-group">
+      <span class="aoc-sel-label">Поворот Part 2:</span>
+      <div class="aoc-sel-pills" data-filter-group="twist">
+        {twistFilters.map((f, idx) => (
+          <button
+            type="button"
+            class={`aoc-sel-pill ${idx === 0 ? 'is-active' : ''}`}
+            data-filter-twist={f.id}
+          >
+            {f.label}
+          </button>
+        ))}
+      </div>
+    </div>
+  </div>
+
+  <div class="aoc-sel-count" data-role="count-label">
+    Показано рецептов: <strong>{entries.length}</strong> из {entries.length}
+  </div>
+
+  <div class="aoc-sel-grid" data-role="cards">
+    {entries.map((item) => (
+      <article
+        class="aoc-sel-card"
+        data-card
+        data-input={item.inputType}
+        data-twist={item.twist}
+      >
+        <div class="aoc-sel-card-top">
+          <h3>{item.title}</h3>
+          <span class="aoc-sel-cx">{item.complexity}</span>
+        </div>
+        <p class="aoc-sel-signals">{item.signals}</p>
+        <div class="aoc-sel-calls">
+          {item.calls.map((fnName) => (
+            <code>{fnName}</code>
+          ))}
+        </div>
+        <a href={item.href} class="aoc-sel-link">Перейти к разбору →</a>
+      </article>
+    ))}
+  </div>
+
+  <div class="aoc-sel-empty" data-role="empty" hidden>
+    Для выбранного сочетания фильтров нет точного совпадения — попробуйте сбросить один из фильтров или загляните в{' '}
+    <a href={withBase('/algorithms/part2-patterns/')}>«Повороты Part 2»</a>.
+  </div>
+</div>
+
+<script>
+  document.querySelectorAll<HTMLElement>('[data-algo-selector]').forEach((root) => {
+    if (root.dataset.initialized === '1') return;
+    root.dataset.initialized = '1';
+
+    const inputBtns = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-filter-input]'));
+    const twistBtns = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-filter-twist]'));
+    const cards = Array.from(root.querySelectorAll<HTMLElement>('[data-card]'));
+    const countLabel = root.querySelector<HTMLElement>('[data-role="count-label"]')!;
+    const emptyEl = root.querySelector<HTMLElement>('[data-role="empty"]')!;
+
+    let activeInput = 'all';
+    let activeTwist = 'all';
+
+    function applyFilters() {
+      let visible = 0;
+      cards.forEach((card) => {
+        const matchInput = activeInput === 'all' || card.dataset.input === activeInput;
+        const matchTwist = activeTwist === 'all' || card.dataset.twist === activeTwist;
+        const show = matchInput && matchTwist;
+        card.hidden = !show;
+        if (show) visible += 1;
+      });
+      countLabel.innerHTML = `Показано рецептов: <strong>${visible}</strong> из ${cards.length}`;
+      emptyEl.hidden = visible > 0;
+    }
+
+    inputBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        activeInput = btn.dataset.filterInput || 'all';
+        inputBtns.forEach((b) => b.classList.toggle('is-active', b === btn));
+        applyFilters();
+      });
+    });
+
+    twistBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        activeTwist = btn.dataset.filterTwist || 'all';
+        twistBtns.forEach((b) => b.classList.toggle('is-active', b === btn));
+        applyFilters();
+      });
+    });
+  });
+</script>
+
+<style>
+  .aoc-sel [hidden] {
+    display: none !important;
+  }
+
+  .aoc-sel {
+    margin: 1.5rem 0;
+    background: var(--aoc-card);
+    border: 1px solid var(--aoc-border-strong);
+    border-radius: 6px;
+    padding: 1.1rem;
+    box-shadow: var(--aoc-shadow-offset);
+  }
+
+  .aoc-sel-filters {
+    display: grid;
+    gap: 0.75rem;
+    padding-bottom: 0.9rem;
+    border-bottom: 1px solid var(--aoc-border);
+  }
+
+  .aoc-sel-group {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 0.75rem;
+  }
+
+  .aoc-sel-label {
+    font-size: 0.875rem;
+    font-weight: 600;
+    color: var(--aoc-ink);
+    min-width: 8rem;
+  }
+
+  .aoc-sel-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+  }
+
+  .aoc-sel-pill {
+    font-family: var(--sl-font);
+    font-size: 0.8125rem;
+    font-weight: 500;
+    padding: 0.32rem 0.7rem;
+    border-radius: 4px;
+    border: 1px solid var(--aoc-border-strong);
+    background: var(--aoc-card-alt);
+    color: var(--aoc-ink);
+    cursor: pointer;
+    transition: background-color 0.14s ease, border-color 0.14s ease;
+  }
+
+  .aoc-sel-pill:hover {
+    border-color: var(--aoc-emerald);
+  }
+
+  .aoc-sel-pill.is-active {
+    background: var(--aoc-emerald);
+    color: #f6f9f0;
+    border-color: var(--aoc-emerald-deep);
+    font-weight: 600;
+  }
+
+  :root[data-theme='dark'] .aoc-sel-pill.is-active {
+    background: var(--aoc-chartreuse);
+    color: #131813;
+  }
+
+  .aoc-sel-count {
+    font-size: 0.875rem;
+    color: var(--aoc-muted);
+    margin: 0.85rem 0;
+  }
+
+  .aoc-sel-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.85rem;
+  }
+
+  @media (max-width: 720px) {
+    .aoc-sel-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .aoc-sel-card {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 0.55rem;
+    padding: 0.95rem 1rem;
+    background: var(--aoc-card-alt);
+    border: 1px solid var(--aoc-border);
+    border-radius: 5px;
+    transition: border-color 0.14s ease;
+  }
+
+  .aoc-sel-card:hover {
+    border-color: var(--aoc-emerald);
+  }
+
+  .aoc-sel-card-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 0.4rem 0.6rem;
+  }
+
+  .aoc-sel-card h3 {
+    font-family: var(--aoc-font-serif);
+    font-size: 1.05rem;
+    font-weight: 700;
+    margin: 0;
+    color: var(--aoc-ink);
+    line-height: 1.3;
+    min-width: 0;
+    flex: 1 1 11rem;
+  }
+
+  .aoc-sel-cx {
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: var(--aoc-gold);
+    background: var(--aoc-gold-soft);
+    padding: 0.14rem 0.45rem;
+    border-radius: 3px;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .aoc-sel-signals {
+    margin: 0;
+    font-size: 0.875rem;
+    line-height: 1.48;
+    color: var(--aoc-muted);
+  }
+
+  .aoc-sel-calls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+  }
+
+  .aoc-sel-calls code {
+    font-family: var(--sl-font-mono);
+    font-size: 0.8125rem;
+    color: var(--aoc-emerald);
+    background: var(--aoc-emerald-soft);
+    border: 1px solid var(--aoc-border);
+    border-radius: 3px;
+    padding: 0.12rem 0.45rem;
+  }
+
+  .aoc-sel-link {
+    font-size: 0.875rem;
+    font-weight: 600;
+    color: var(--aoc-emerald) !important;
+    text-decoration: none;
+    align-self: flex-start;
+  }
+
+  .aoc-sel-link:hover {
+    color: var(--aoc-gold) !important;
+    text-decoration: underline;
+  }
+
+  .aoc-sel-empty {
+    padding: 1rem;
+    text-align: center;
+    font-size: 0.9375rem;
+    color: var(--aoc-muted);
+    background: var(--aoc-card-alt);
+    border: 1px dashed var(--aoc-border-strong);
+    border-radius: 5px;
+  }
+</style>

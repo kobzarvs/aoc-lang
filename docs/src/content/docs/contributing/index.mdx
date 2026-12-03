@@ -1,0 +1,203 @@
+---
+title: Как расширять документацию
+description: Архитектура портала документации aoclang (Astro Starlight, MDX, Pagefind, Shiki, WASM) и пошаговые рецепты добавления страниц, алгоритмов и пресетов.
+sidebar:
+  order: 4
+---
+
+import { Steps, Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+Портал документации `aoclang` спроектирован так, чтобы новые статьи, алгоритмические разборы и интерактивные примеры добавлялись за минуты — без правок движка и без дублирования навигации.
+
+---
+
+## Архитектура портала
+
+| Слой | Где находится | Роль |
+|---|---|---|
+| **Astro + Starlight** | `docs/astro.config.mjs` | Статическая сборка, русская локализация, автогенерируемые разделы сайдбара, формулы LaTeX (`remark-math` + `rehype-katex`) |
+| **Контент MDX** | `docs/src/content/docs/**/*.mdx` | Страницы в Markdown с поддержкой Astro-компонентов и интерактивных виджетов |
+| **Подсветка синтаксиса** | `docs/src/grammars/aoclang.tmLanguage.json` | TextMate-грамматика Shiki / Expressive Code для блоков ```` ```aoclang ```` и ```` ```aoc ```` |
+| **Поиск Pagefind** | Генерируется при `npm run build` | Мгновенный клиентский полнотекстовый поиск с поддержкой русского языка |
+| **Интерактивные виджеты** | `docs/src/components/*.astro` | `Playground`, `TryInPlayground`, `IdeLauncher`, `FigureCard`, `GraphVisualizer`, `OctaveMaskVisualizer`, `IntervalVisualizer`, `AlgoSelector` |
+| **Пресеты Playground** | `docs/src/data/presets.ts` | Каталог проверенных runnable-примеров (`PLAYGROUND_PRESETS`) |
+| **WASM-движок** | `aoclang-wasm/` → `docs/public/wasm/` | Компилятор `aoclang-core` + безопасный вычислитель в WebAssembly |
+| **CI/CD деплой** | `.github/workflows/docs.yml` | Автоматическая сборка WASM и публикация на GitHub Pages |
+
+---
+
+## Рецепт 1: добавить страницу в «Тур» или «Справочник»
+
+Разделы `guide/`, `reference/` и `algorithms/` настроены в `docs/astro.config.mjs` через `autogenerate`. Чтобы добавить новую страницу, достаточно создать **один файл `.mdx`** с полем `sidebar.order` в YAML-шапке:
+
+````mdx
+---
+title: Название новой страницы
+description: Краткое описание для поиска и карточки предпросмотра.
+sidebar:
+  order: 6
+---
+
+import TryInPlayground from '../../../components/TryInPlayground.astro';
+
+Текст статьи с примером кода:
+
+```aoclang
+part1:
+    print(42)
+```
+
+<TryInPlayground preset="tour-depths" label="Попробовать в Playground" />
+````
+
+После сохранения файла страница автоматически появится в боковом меню на позиции `order: 6` и попадёт в индекс поиска Pagefind при сборке.
+
+---
+
+## Рецепт 2: добавить страницу в раздел «Алгоритмы»
+
+Чтобы справочник алгоритмов оставался единообразным и удобным во время олимпиад, используйте для новых файлов в `docs/src/content/docs/algorithms/<slug>.mdx` проверенный шаблон из пяти секций:
+
+````mdx
+---
+title: Название семейства алгоритмов
+description: Когда применять, оценка сложности, визуализация и рецепты на aoclang.
+sidebar:
+  order: 9
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import FigureCard from '../../../components/FigureCard.astro';
+import TryInPlayground from '../../../components/TryInPlayground.astro';
+import algoImg from '../../../assets/images/algo-graphs.png';
+
+## 1. Зачем и когда применять («Сигналы задачи»)
+
+Перечислите конкретные формулировки из условий Advent of Code, которые
+однозначно указывают на этот алгоритм.
+
+## 2. Визуализация и интуиция
+
+<FigureCard
+  src={algoImg}
+  alt="Описание иллюстрации"
+  caption="Подпись к схеме или иллюстрации."
+  badge="Алгоритмы"
+/>
+
+## 3. Матрица выбора и сложность
+
+| Функция `aoclang` | Когда выбирать | Время | Память |
+|---|---|---|---|
+| `fn_name(...)` | Условие применения | $O(V + E)$ | $O(V)$ |
+
+## 4. Готовый рецепт на `aoclang`
+
+```aoclang snippet
+common:
+    // ...
+part1:
+    // ...
+```
+
+<TryInPlayground
+  name="my_algo"
+  title="Мой алгоритм"
+  label="Запустить в Playground"
+  code={`part1:\n    print("ok")`}
+  input={`1 2 3`}
+/>
+
+## 5. Подводные камни
+
+<Aside type="caution" title="На что обратить внимание">
+  Опишите крайние случаи, переполнения `i64` и ситуации, когда функция возвращает `null`.
+</Aside>
+````
+
+---
+
+## Рецепт 3: добавить новый пресет в Playground
+
+Пресеты хранятся в массиве `PLAYGROUND_PRESETS` файла `docs/src/data/presets.ts`. Каждый элемент соответствует интерфейсу `PlaygroundPreset`:
+
+```ts
+export interface PlaygroundPreset {
+  id: string;                              // уникальный ключ, например 'algo-flow'
+  title: string;                           // заголовок в списке пресетов
+  category: 'Тур' | 'Алгоритмы' | 'Примеры AoC';
+  blockName: string;                       // имя блока aoc! (например 'day16')
+  description: string;                     // краткое описание сути примера
+  hint: string;                            // подсказка, что попробовать изменить
+  code: string;                            // валидный код aoclang (проверьте в Playground!)
+  input: string;                           // тестовый input.txt
+}
+```
+
+После добавления объекта в `PLAYGROUND_PRESETS` вы сможете ссылаться на него с любой страницы документации:
+
+```mdx
+<TryInPlayground preset="algo-flow" label="Открыть пример в Playground" />
+```
+
+Если пример нужен разово (только на одной странице, как в галерее задач), пресет заводить необязательно — передайте `code`, `input`, `name` и `title` прямо в `<TryInPlayground />`.
+
+---
+
+## Рецепт 4: локальный запуск и пересборка WASM
+
+<Tabs>
+  <TabItem label="Только документация (MDX / CSS)">
+    ```bash
+    cd docs
+    npm install
+    npm run dev      # локальный сервер на http://localhost:4321
+    ```
+
+    Перед отправкой изменений обязательно прогоните продакшен-сборку (она проверяет все импорты MDX, TypeScript и собирает индекс Pagefind):
+
+    ```bash
+    npm run build         # сборка с базовым путём /
+    npm run build:pages   # сборка для GitHub Pages (DOCS_BASE=/aoc-lang)
+    ```
+  </TabItem>
+
+  <TabItem label="После изменений в aoclang-core / aoclang-wasm">
+    Если вы добавили новую функцию в язык или обновили компилятор, пересоберите WebAssembly-модуль, чтобы браузерный Playground сразу получил изменения:
+
+    <Steps>
+      1. Убедитесь, что установлена цель `wasm32-unknown-unknown` и `wasm-pack`:
+
+         ```bash
+         rustup target add wasm32-unknown-unknown
+         ```
+
+      2. Запустите тесты нативного вычислителя и соберите WASM-бандл в `docs/public/wasm/`:
+
+         ```bash
+         cd aoclang-wasm
+         cargo test
+         wasm-pack build --target web --release --out-dir ../docs/public/wasm --out-name aoclang_wasm
+         ```
+
+      3. Проверьте сборку портала:
+
+         ```bash
+         cd ../docs
+         npm run build
+         ```
+    </Steps>
+  </TabItem>
+</Tabs>
+
+---
+
+## Чек-лист качества страницы
+
+<Aside type="tip" title="Правила, которые держит портал">
+  - **Синтаксис и сигнатуры:** сверяйте каждый вызов, оператор и крайний случай с `SPEC.md` в корне `aoc-lang/`.
+  - **Компилируемость блоков `aoclang`:** каждый полный блок ```` ```aoclang ```` автоматически проверяется тестами через `aoclang_core`. Для коротких фрагментов без секций используйте мета-флаг ```` ```aoclang snippet ````, а для демонстрации ошибок компиляции — ```` ```aoclang compile-error ````.
+  - **Порядок в меню:** задавайте `sidebar: { order: N }` во frontmatter каждой новой страницы.
+  - **Ссылки и `DOCS_BASE`:** в Markdown используйте относительные ссылки (`../tour/`, `../../reference/syntax/`), а в компонентах типа `<LinkCard>` — хелпер `withBase('/...')` из `docs/src/data/paths.ts`, чтобы сайт одинаково работал локально (`/`) и на GitHub Pages (`DOCS_BASE=/aoc-lang`).
+  - **Типографика и SVG:** минимальный размер любого шрифта на портале (включая подписи, бейджи и `<text>` внутри встроенных SVG) — **не меньше `12px` (`0.75rem`)**, базовый размер текста — **`16px` (`1rem`)**.
+</Aside>

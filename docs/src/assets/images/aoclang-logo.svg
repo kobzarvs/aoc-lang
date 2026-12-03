@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" role="img" aria-label="aoclang mark">
+  <defs>
+    <linearGradient id="bg-pine" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#222b20" />
+      <stop offset="100%" stop-color="#141a13" />
+    </linearGradient>
+    <linearGradient id="star-gold" x1="32" y1="19" x2="32" y2="45" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fcd34d" />
+      <stop offset="55%" stop-color="#f59e0b" />
+      <stop offset="100%" stop-color="#d97706" />
+    </linearGradient>
+  </defs>
+
+  <!-- Architectural badge frame (high-contrast on both light #f5f2e9 and dark #131813 headers) -->
+  <rect x="2.5" y="2.5" width="59" height="59" rx="14" fill="url(#bg-pine)" stroke="#557452" stroke-width="2" />
+
+  <!-- Exact 2x2 isometric diamond grid (center 32,32; R=20; all edges exact 45 deg) -->
+  <polygon points="32,12 42,22 32,32 22,22" fill="#2f5a2e" />
+  <polygon points="42,22 52,32 42,42 32,32" fill="#3a6e38" />
+  <polygon points="22,22 32,32 22,42 12,32" fill="#244723" />
+  <polygon points="32,32 42,42 32,52 22,42" fill="#1d3a1d" />
+
+  <!-- Crisp technical grid hairlines -->
+  <path d="M32 12 L52 32 L32 52 L12 32 Z M22 22 L42 42 M42 22 L22 42"
+        stroke="#709d6a" stroke-width="1.5" stroke-linejoin="round" />
+
+  <!-- Subtle lattice anchor pins on horizontal vertices -->
+  <circle cx="12" cy="32" r="2" fill="#8bb485" />
+  <circle cx="52" cy="32" r="2" fill="#8bb485" />
+
+  <!-- Exact 45-deg optimal shortest-path vector across the lattice -->
+  <polyline points="32,52 22,42 32,32 42,22 32,12"
+            stroke="#c7ec5c" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" />
+
+  <!-- Active path waypoint nodes -->
+  <circle cx="32" cy="52" r="2.7" fill="#b7dc3a" stroke="#161d15" stroke-width="1.2" />
+  <circle cx="22" cy="42" r="3.4" fill="#dafa7b" stroke="#161d15" stroke-width="1.4" />
+  <circle cx="42" cy="22" r="3.4" fill="#dafa7b" stroke="#161d15" stroke-width="1.4" />
+  <circle cx="32" cy="12" r="2.7" fill="#b7dc3a" stroke="#161d15" stroke-width="1.2" />
+
+  <!-- Crystalline 4-pointed Advent of Code star beacon at grid origin -->
+  <path d="M32 19.5 L35.2 28.8 L44.5 32 L35.2 35.2 L32 44.5 L28.8 35.2 L19.5 32 L28.8 28.8 Z"
+        fill="url(#star-gold)" stroke="#161d15" stroke-width="1.6" stroke-linejoin="round" />
+  <circle cx="32" cy="32" r="2.2" fill="#fef3c7" />
+</svg>

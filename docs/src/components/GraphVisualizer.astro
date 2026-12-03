@@ -1,0 +1,713 @@
+---
+const widgetId = `aoc-graph-viz-${Math.random().toString(36).slice(2, 8)}`;
+---
+
+<div id={widgetId} class="aoc-gv not-content" data-graph-visualizer>
+  <div class="aoc-gv-header">
+    <div class="aoc-gv-algo-tabs" role="tablist" aria-label="Выбор алгоритма поиска пути">
+      <button
+        id={`${widgetId}-tab-bfs`}
+        type="button"
+        role="tab"
+        aria-selected="true"
+        aria-controls={`${widgetId}-panel`}
+        tabindex="0"
+        class="aoc-gv-tab is-active"
+        data-algo="bfs"
+      >
+        BFS · g.path
+      </button>
+      <button
+        id={`${widgetId}-tab-dijkstra`}
+        type="button"
+        role="tab"
+        aria-selected="false"
+        aria-controls={`${widgetId}-panel`}
+        tabindex="-1"
+        class="aoc-gv-tab"
+        data-algo="dijkstra"
+      >
+        Дейкстра · dijkstra_path
+      </button>
+      <button
+        id={`${widgetId}-tab-astar`}
+        type="button"
+        role="tab"
+        aria-selected="false"
+        aria-controls={`${widgetId}-panel`}
+        tabindex="-1"
+        class="aoc-gv-tab"
+        data-algo="astar"
+      >
+        A* · astar + manhattan
+      </button>
+    </div>
+
+    <div class="aoc-gv-controls">
+      <button type="button" class="aoc-gv-btn aoc-gv-btn--primary" data-action="run">▶ Запустить</button>
+      <button type="button" class="aoc-gv-btn" data-action="step">Шаг</button>
+      <button type="button" class="aoc-gv-btn" data-action="reset">Сброс</button>
+    </div>
+  </div>
+
+  <div id={`${widgetId}-panel`} role="tabpanel" aria-labelledby={`${widgetId}-tab-bfs`} data-role="algo-panel">
+    <div class="aoc-gv-brush-bar">
+      <div class="aoc-gv-brushes">
+        <span class="aoc-gv-brush-label">Кисть (клик по клетке):</span>
+        <button type="button" class="aoc-gv-brush is-active" data-brush="#">Стена <code>#</code></button>
+        <button type="button" class="aoc-gv-brush" data-brush="~">Болото <code>~</code> (вес 4)</button>
+        <button type="button" class="aoc-gv-brush" data-brush=".">Проход <code>.</code> (вес 1)</button>
+      </div>
+
+      <div class="aoc-gv-stats">
+        <span class="aoc-gv-stat">Раскрыто: <strong data-stat="expanded">0</strong></span>
+        <span class="aoc-gv-stat">Шагов: <strong data-stat="steps">—</strong></span>
+        <span class="aoc-gv-stat">Стоимость: <strong data-stat="cost">—</strong></span>
+      </div>
+    </div>
+
+    <div class="aoc-gv-plate">
+      <div class="aoc-gv-grid" data-role="grid" role="grid" aria-label="Интерактивная карта 11 на 7"></div>
+      <div class="aoc-gv-legend">
+        <span class="aoc-gv-leg"><i class="sw sw-start"></i>Старт S</span>
+        <span class="aoc-gv-leg"><i class="sw sw-goal"></i>Цель E</span>
+        <span class="aoc-gv-leg"><i class="sw sw-wall"></i>Стена #</span>
+        <span class="aoc-gv-leg"><i class="sw sw-swamp"></i>Болото ~ (4)</span>
+        <span class="aoc-gv-leg"><i class="sw sw-visited"></i>Волна поиска</span>
+        <span class="aoc-gv-leg"><i class="sw sw-path"></i>Кратчайший путь</span>
+      </div>
+    </div>
+
+    <div class="aoc-gv-code-strip">
+      <div class="aoc-gv-code-label" data-role="code-caption">
+        Вызов в <code>aoclang</code> (BFS без весов — игнорирует вязкость <code>~</code>):
+      </div>
+      <pre class="aoc-gv-code"><code data-role="code-snippet"></code></pre>
+    </div>
+  </div>
+</div>
+
+<script>
+  type CellKind = '.' | '#' | '~';
+  type AlgoKind = 'bfs' | 'dijkstra' | 'astar';
+
+  interface StepSnapshot {
+    expandedOrder: number[];
+    dist: Map<number, number>;
+    path: number[];
+    cost: number | null;
+  }
+
+  const W = 11;
+  const H = 7;
+  const START = 1 * W + 1;
+  const GOAL = 5 * W + 9;
+
+  const DEFAULT_MAP = [
+    '...........',
+    '.S..#..~~..',
+    '...##.~..#.',
+    '..~~#.~.##.',
+    '..~.#.~~~..',
+    '....#....E.',
+    '...........',
+  ];
+
+  const SNIPPETS: Record<AlgoKind, { caption: string; code: string }> = {
+    bfs: {
+      caption: 'Вызов в aoclang — невесовой BFS (каждая проходимая клетка стоит 1):',
+      code: `route = g.path(start, goal, passable=(_, b) => b != "#")\nif route != null:\n    print(len(route) - 1)`,
+    },
+    dijkstra: {
+      caption: 'Вызов в aoclang — взвешенный Дейкстра (обходит болото ~ стоимостью 4):',
+      code: `res = dijkstra_path(start, goal,\n    p => [(q, 4 if g[q] == "~" else 1) for q in g.neighbors(p) if g[q] != "#"])\nif res != null:\n    cost, route = res`,
+    },
+    astar: {
+      caption: 'Вызов в aoclang — A* с манхэттенской эвристикой (раскрывает меньше вершин):',
+      code: `res = astar(start, goal,\n    p => [(q, 4 if g[q] == "~" else 1) for q in g.neighbors(p) if g[q] != "#"],\n    p => manhattan(p, goal))`,
+    },
+  };
+
+  function idxToXY(idx: number): [number, number] {
+    return [idx % W, Math.floor(idx / W)];
+  }
+
+  function manhattanIdx(a: number, b: number): number {
+    const [ax, ay] = idxToXY(a);
+    const [bx, by] = idxToXY(b);
+    return Math.abs(ax - bx) + Math.abs(ay - by);
+  }
+
+  function neighborsOf(idx: number, cells: CellKind[]): number[] {
+    const [x, y] = idxToXY(idx);
+    const out: number[] = [];
+    const dirs = [
+      [0, -1],
+      [1, 0],
+      [0, 1],
+      [-1, 0],
+    ];
+    for (const [dx, dy] of dirs) {
+      const nx = x + dx;
+      const ny = y + dy;
+      if (nx >= 0 && nx < W && ny >= 0 && ny < H) {
+        const nIdx = ny * W + nx;
+        if (cells[nIdx] !== '#') out.push(nIdx);
+      }
+    }
+    return out;
+  }
+
+  function solveGrid(cells: CellKind[], algo: AlgoKind): StepSnapshot {
+    const dist = new Map<number, number>();
+    const prev = new Map<number, number>();
+    const expandedOrder: number[] = [];
+    const visited = new Set<number>();
+
+    dist.set(START, 0);
+
+    if (algo === 'bfs') {
+      const queue: number[] = [START];
+      visited.add(START);
+      while (queue.length > 0) {
+        const cur = queue.shift()!;
+        expandedOrder.push(cur);
+        if (cur === GOAL) break;
+        const d = dist.get(cur)!;
+        for (const nxt of neighborsOf(cur, cells)) {
+          if (!visited.has(nxt)) {
+            visited.add(nxt);
+            dist.set(nxt, d + 1);
+            prev.set(nxt, cur);
+            queue.push(nxt);
+          }
+        }
+      }
+    } else {
+      const pq: Array<{ node: number; g: number; f: number }> = [
+        { node: START, g: 0, f: algo === 'astar' ? manhattanIdx(START, GOAL) : 0 },
+      ];
+      while (pq.length > 0) {
+        pq.sort((a, b) => a.f - b.f || a.g - b.g);
+        const curItem = pq.shift()!;
+        const cur = curItem.node;
+        if (visited.has(cur)) continue;
+        visited.add(cur);
+        expandedOrder.push(cur);
+        if (cur === GOAL) break;
+        for (const nxt of neighborsOf(cur, cells)) {
+          const stepCost = cells[nxt] === '~' ? 4 : 1;
+          const ng = curItem.g + stepCost;
+          const old = dist.get(nxt);
+          if (old === undefined || ng < old) {
+            dist.set(nxt, ng);
+            prev.set(nxt, cur);
+            const h = algo === 'astar' ? manhattanIdx(nxt, GOAL) : 0;
+            pq.push({ node: nxt, g: ng, f: ng + h });
+          }
+        }
+      }
+    }
+
+    const path: number[] = [];
+    if (dist.has(GOAL)) {
+      let cur: number | undefined = GOAL;
+      while (cur !== undefined) {
+        path.push(cur);
+        cur = prev.get(cur);
+      }
+      path.reverse();
+    }
+
+    let realCost: number | null = null;
+    if (path.length > 0) {
+      if (algo === 'bfs') {
+        realCost = path.slice(1).reduce((acc, idx) => acc + (cells[idx] === '~' ? 4 : 1), 0);
+      } else {
+        realCost = dist.get(GOAL) ?? null;
+      }
+    }
+
+    return { expandedOrder, dist, path, cost: realCost };
+  }
+
+  function initGraphVisualizer(root: HTMLElement) {
+    if (root.dataset.initialized === '1') return;
+    root.dataset.initialized = '1';
+
+    const gridEl = root.querySelector<HTMLElement>('[data-role="grid"]')!;
+    const algoPanel = root.querySelector<HTMLElement>('[data-role="algo-panel"]')!;
+    const algoBtns = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-algo]'));
+    const brushBtns = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-brush]'));
+    const runBtn = root.querySelector<HTMLButtonElement>('[data-action="run"]')!;
+    const stepBtn = root.querySelector<HTMLButtonElement>('[data-action="step"]')!;
+    const resetBtn = root.querySelector<HTMLButtonElement>('[data-action="reset"]')!;
+    const statExpanded = root.querySelector<HTMLElement>('[data-stat="expanded"]')!;
+    const statSteps = root.querySelector<HTMLElement>('[data-stat="steps"]')!;
+    const statCost = root.querySelector<HTMLElement>('[data-stat="cost"]')!;
+    const codeCaption = root.querySelector<HTMLElement>('[data-role="code-caption"]')!;
+    const codeSnippet = root.querySelector<HTMLElement>('[data-role="code-snippet"]')!;
+
+    let cells: CellKind[] = [];
+    let algo: AlgoKind = 'bfs';
+    let brush: CellKind = '#';
+    let snapshot: StepSnapshot | null = null;
+    let shownCount = 0;
+    let timer: number | null = null;
+
+    function loadDefaultCells() {
+      cells = [];
+      for (let y = 0; y < H; y++) {
+        for (let x = 0; x < W; x++) {
+          const ch = DEFAULT_MAP[y][x];
+          cells.push(ch === '#' || ch === '~' ? ch : '.');
+        }
+      }
+    }
+
+    function stopAnim() {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    }
+
+    function updateCode() {
+      const info = SNIPPETS[algo];
+      codeCaption.textContent = info.caption;
+      codeSnippet.textContent = info.code;
+    }
+
+    function renderGrid() {
+      const shownSet = new Set<number>();
+      const orderRank = new Map<number, number>();
+      if (snapshot) {
+        for (let i = 0; i < shownCount; i++) {
+          const node = snapshot.expandedOrder[i];
+          shownSet.add(node);
+          orderRank.set(node, i);
+        }
+      }
+      const isDone = snapshot !== null && shownCount >= snapshot.expandedOrder.length;
+      const pathSet = new Set<number>(isDone && snapshot ? snapshot.path : []);
+
+      gridEl.innerHTML = '';
+      for (let idx = 0; idx < W * H; idx++) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'aoc-gv-cell';
+        const kind = cells[idx];
+
+        if (idx === START) btn.classList.add('is-start');
+        else if (idx === GOAL) btn.classList.add('is-goal');
+        else if (kind === '#') btn.classList.add('is-wall');
+        else if (kind === '~') btn.classList.add('is-swamp');
+
+        if (shownSet.has(idx)) {
+          btn.classList.add('is-visited');
+          const total = Math.max(1, snapshot?.expandedOrder.length || 1);
+          const rank = orderRank.get(idx) || 0;
+          const intensity = 0.14 + 0.24 * (1 - rank / total);
+          if (idx !== START && idx !== GOAL && !pathSet.has(idx)) {
+            btn.style.setProperty('--wave-alpha', intensity.toFixed(2));
+          }
+        }
+        if (pathSet.has(idx)) btn.classList.add('is-path');
+
+        let label = '';
+        if (idx === START) label = 'S';
+        else if (idx === GOAL) label = 'E';
+        else if (kind === '#') label = '#';
+        else if (shownSet.has(idx) && snapshot?.dist.has(idx)) {
+          label = String(snapshot.dist.get(idx));
+        } else if (kind === '~') {
+          label = '~';
+        }
+        btn.textContent = label;
+
+        btn.addEventListener('click', () => {
+          if (idx === START || idx === GOAL) return;
+          stopAnim();
+          cells[idx] = cells[idx] === brush ? '.' : brush;
+          snapshot = solveGrid(cells, algo);
+          shownCount = snapshot.expandedOrder.length;
+          renderGrid();
+        });
+
+        gridEl.appendChild(btn);
+      }
+
+      statExpanded.textContent = String(shownCount);
+      if (isDone && snapshot && snapshot.path.length > 0) {
+        statSteps.textContent = String(snapshot.path.length - 1);
+        statCost.textContent = snapshot.cost !== null ? String(snapshot.cost) : '—';
+      } else if (isDone && snapshot && snapshot.path.length === 0) {
+        statSteps.textContent = 'нет пути';
+        statCost.textContent = '∞';
+      } else {
+        statSteps.textContent = '…';
+        statCost.textContent = '…';
+      }
+    }
+
+    function runAnimated() {
+      stopAnim();
+      snapshot = solveGrid(cells, algo);
+      shownCount = 0;
+      renderGrid();
+      timer = window.setInterval(() => {
+        if (!snapshot) return;
+        shownCount += 1;
+        renderGrid();
+        if (shownCount >= snapshot.expandedOrder.length) {
+          stopAnim();
+        }
+      }, 36);
+    }
+
+    function runOneStep() {
+      stopAnim();
+      if (!snapshot || shownCount >= snapshot.expandedOrder.length) {
+        snapshot = solveGrid(cells, algo);
+        shownCount = 0;
+      }
+      if (shownCount < snapshot.expandedOrder.length) {
+        shownCount += 1;
+      }
+      renderGrid();
+    }
+
+    function selectAlgo(btn: HTMLButtonElement, focusTab = false) {
+      algo = (btn.dataset.algo as AlgoKind) || 'bfs';
+      algoBtns.forEach((x) => {
+        const active = x === btn;
+        x.classList.toggle('is-active', active);
+        x.setAttribute('aria-selected', active ? 'true' : 'false');
+        x.tabIndex = active ? 0 : -1;
+      });
+      if (btn.id) {
+        algoPanel.setAttribute('aria-labelledby', btn.id);
+      }
+      if (focusTab) {
+        btn.focus();
+      }
+      updateCode();
+      runAnimated();
+    }
+
+    algoBtns.forEach((b, idx) => {
+      b.addEventListener('click', () => {
+        selectAlgo(b);
+      });
+      b.addEventListener('keydown', (e) => {
+        let nextIdx = -1;
+        if (e.key === 'ArrowRight') {
+          nextIdx = (idx + 1) % algoBtns.length;
+        } else if (e.key === 'ArrowLeft') {
+          nextIdx = (idx - 1 + algoBtns.length) % algoBtns.length;
+        } else if (e.key === 'Home') {
+          nextIdx = 0;
+        } else if (e.key === 'End') {
+          nextIdx = algoBtns.length - 1;
+        }
+        if (nextIdx >= 0 && algoBtns[nextIdx]) {
+          e.preventDefault();
+          selectAlgo(algoBtns[nextIdx], true);
+        }
+      });
+    });
+
+    brushBtns.forEach((b) => {
+      b.addEventListener('click', () => {
+        brush = (b.dataset.brush as CellKind) || '#';
+        brushBtns.forEach((x) => x.classList.toggle('is-active', x === b));
+      });
+    });
+
+    runBtn.addEventListener('click', runAnimated);
+    stepBtn.addEventListener('click', runOneStep);
+    resetBtn.addEventListener('click', () => {
+      stopAnim();
+      loadDefaultCells();
+      snapshot = solveGrid(cells, algo);
+      shownCount = snapshot.expandedOrder.length;
+      renderGrid();
+    });
+
+    loadDefaultCells();
+    updateCode();
+    snapshot = solveGrid(cells, algo);
+    shownCount = snapshot.expandedOrder.length;
+    renderGrid();
+  }
+
+  document.querySelectorAll<HTMLElement>('[data-graph-visualizer]').forEach(initGraphVisualizer);
+</script>
+
+<style>
+  .aoc-gv {
+    margin: 1.5rem 0;
+    background: var(--aoc-card);
+    border: 1px solid var(--aoc-border-strong);
+    border-radius: 6px;
+    box-shadow: var(--aoc-shadow-offset);
+    overflow: hidden;
+  }
+
+  .aoc-gv-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.65rem;
+    padding: 0.75rem 1rem;
+    background: var(--aoc-card-alt);
+    border-bottom: 1px solid var(--aoc-border);
+  }
+
+  .aoc-gv-algo-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+  }
+
+  .aoc-gv-tab {
+    font-family: var(--sl-font-mono);
+    font-size: 0.8125rem;
+    font-weight: 600;
+    padding: 0.4rem 0.75rem;
+    background: var(--aoc-card);
+    color: var(--aoc-ink);
+    border: 1px solid var(--aoc-border-strong);
+    border-radius: 4px;
+    cursor: pointer;
+  }
+
+  .aoc-gv-tab:focus-visible {
+    outline: 2px solid var(--aoc-emerald);
+    outline-offset: 2px;
+  }
+
+  .aoc-gv-tab.is-active {
+    background: var(--aoc-emerald);
+    color: #f6f9f0;
+    border-color: var(--aoc-emerald-deep);
+  }
+
+  :root[data-theme='dark'] .aoc-gv-tab.is-active {
+    background: var(--aoc-chartreuse);
+    color: #131813;
+  }
+
+  .aoc-gv-controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+  }
+
+  .aoc-gv-btn {
+    font-family: var(--sl-font);
+    font-size: 0.875rem;
+    font-weight: 600;
+    padding: 0.38rem 0.8rem;
+    border-radius: 4px;
+    border: 1px solid var(--aoc-border-strong);
+    background: var(--aoc-card);
+    color: var(--aoc-ink);
+    cursor: pointer;
+  }
+
+  .aoc-gv-btn--primary {
+    background: var(--aoc-terminal-bg);
+    color: var(--aoc-chartreuse);
+    border-color: var(--aoc-terminal-border);
+  }
+
+  .aoc-gv-brush-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.65rem 1rem;
+    padding: 0.65rem 1rem;
+    border-bottom: 1px solid var(--aoc-border);
+    font-size: 0.875rem;
+  }
+
+  .aoc-gv-brushes {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.4rem;
+  }
+
+  .aoc-gv-brush-label {
+    color: var(--aoc-muted);
+    font-size: 0.8125rem;
+  }
+
+  .aoc-gv-brush {
+    font-family: var(--sl-font);
+    font-size: 0.8125rem;
+    font-weight: 500;
+    padding: 0.28rem 0.6rem;
+    border-radius: 4px;
+    border: 1px solid var(--aoc-border);
+    background: var(--aoc-card);
+    color: var(--aoc-ink);
+    cursor: pointer;
+  }
+
+  .aoc-gv-brush.is-active {
+    border-color: var(--aoc-gold);
+    background: var(--aoc-gold-soft);
+    font-weight: 600;
+  }
+
+  .aoc-gv-stats {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.9rem;
+    font-size: 0.875rem;
+    color: var(--aoc-muted);
+  }
+
+  .aoc-gv-stats strong {
+    font-family: var(--sl-font-mono);
+    color: var(--aoc-ink);
+  }
+
+  .aoc-gv-plate {
+    padding: 1rem;
+    background: #f5f2e9;
+    color: #1f241c;
+  }
+
+  .aoc-gv-grid {
+    display: grid;
+    grid-template-columns: repeat(11, minmax(0, 1fr));
+    gap: 4px;
+    max-width: 38rem;
+    margin-inline: auto;
+  }
+
+  .aoc-gv-grid :global(.aoc-gv-cell) {
+    aspect-ratio: 1 / 1;
+    min-height: 36px;
+    border: 1px solid #c9ccb9;
+    border-radius: 4px;
+    background: #fbf9f3;
+    color: #1f241c;
+    font-family: var(--sl-font-mono);
+    font-size: 0.8125rem;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    padding: 0;
+    transition: transform 0.1s ease, background-color 0.15s ease;
+  }
+
+  .aoc-gv-grid :global(.aoc-gv-cell:hover) {
+    transform: scale(1.04);
+    border-color: #2f5a2e;
+  }
+
+  .aoc-gv-grid :global(.aoc-gv-cell.is-wall) {
+    background: #232b22;
+    color: #889684;
+    border-color: #181e17;
+  }
+
+  .aoc-gv-grid :global(.aoc-gv-cell.is-swamp) {
+    background: #f2dfba;
+    color: #8c510a;
+    border-color: #d6b67a;
+  }
+
+  .aoc-gv-grid :global(.aoc-gv-cell.is-visited) {
+    background: rgba(47, 90, 46, var(--wave-alpha, 0.22));
+    color: #1b341a;
+  }
+
+  .aoc-gv-grid :global(.aoc-gv-cell.is-swamp.is-visited) {
+    background: #e3d0a0;
+    color: #6b3b05;
+  }
+
+  .aoc-gv-grid :global(.aoc-gv-cell.is-path) {
+    background: #d97706 !important;
+    color: #fffdf7 !important;
+    border-color: #9a5204 !important;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.35);
+  }
+
+  .aoc-gv-grid :global(.aoc-gv-cell.is-start) {
+    background: #2f5a2e !important;
+    color: #dafa7b !important;
+    border-color: #1c3a1b !important;
+    cursor: default;
+  }
+
+  .aoc-gv-grid :global(.aoc-gv-cell.is-goal) {
+    background: #1f241c !important;
+    color: #f59e0b !important;
+    border-color: #111510 !important;
+    cursor: default;
+  }
+
+  .aoc-gv-legend {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 0.75rem 1.1rem;
+    margin-top: 0.85rem;
+    font-size: 0.8125rem;
+    color: #464c3f;
+  }
+
+  .aoc-gv-leg {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+  }
+
+  .sw {
+    width: 14px;
+    height: 14px;
+    border-radius: 3px;
+    display: inline-block;
+    border: 1px solid #aeb29c;
+  }
+  .sw-start { background: #2f5a2e; }
+  .sw-goal { background: #1f241c; }
+  .sw-wall { background: #232b22; }
+  .sw-swamp { background: #f2dfba; }
+  .sw-visited { background: rgba(47, 90, 46, 0.25); }
+  .sw-path { background: #d97706; }
+
+  .aoc-gv-code-strip {
+    padding: 0.85rem 1rem;
+    background: var(--aoc-terminal-bg);
+    color: var(--aoc-terminal-text);
+    border-top: 1px solid var(--aoc-terminal-border);
+  }
+
+  .aoc-gv-code-label {
+    font-size: 0.8125rem;
+    color: var(--aoc-terminal-muted);
+    margin-bottom: 0.45rem;
+  }
+
+  .aoc-gv-code {
+    margin: 0;
+    font-family: var(--sl-font-mono);
+    font-variant-ligatures: none;
+    font-feature-settings: "liga" 0, "calt" 0;
+    font-size: 0.875rem;
+    line-height: 1.55;
+    color: var(--aoc-chartreuse);
+    overflow-x: auto;
+  }
+</style>

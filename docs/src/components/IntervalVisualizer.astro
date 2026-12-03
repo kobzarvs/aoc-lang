@@ -1,0 +1,412 @@
+---
+const widgetId = `aoc-iv-viz-${Math.random().toString(36).slice(2, 8)}`;
+---
+
+<div id={widgetId} class="aoc-iv not-content" data-interval-visualizer>
+  <div class="aoc-iv-head">
+    <div class="aoc-iv-toggle-group">
+      <span class="aoc-iv-label">Входные интервалы <code>[lo, hi)</code>:</span>
+      <div class="aoc-iv-pills" data-role="iv-pills"></div>
+    </div>
+
+    <div class="aoc-iv-cut-controls">
+      <label class="aoc-iv-range">
+        <span>Вырез <code>cut</code>: [<strong data-role="cut-lo-val">10</strong>,</span>
+        <input type="range" min="0" max="28" value="10" data-role="cut-lo" />
+      </label>
+      <label class="aoc-iv-range">
+        <span><strong data-role="cut-hi-val">20</strong>)</span>
+        <input type="range" min="2" max="32" value="20" data-role="cut-hi" />
+      </label>
+    </div>
+  </div>
+
+  <div class="aoc-iv-plate">
+    <svg
+      class="aoc-iv-svg"
+      viewBox="0 0 760 276"
+      role="img"
+      aria-label="Интерактивная диаграмма слияния и вычитания полуоткрытых интервалов"
+      data-role="svg"
+    ></svg>
+  </div>
+
+  <div class="aoc-iv-readout">
+    <div class="aoc-iv-stat-box">
+      <span class="aoc-iv-stat-k">merge_intervals(ivs)</span>
+      <code class="aoc-iv-stat-v" data-role="merged-text"></code>
+      <span class="aoc-iv-stat-len">covered_len = <strong data-role="merged-len">0</strong></span>
+    </div>
+    <div class="aoc-iv-stat-box">
+      <span class="aoc-iv-stat-k">subtract_intervals(merged, cut)</span>
+      <code class="aoc-iv-stat-v" data-role="sub-text"></code>
+      <span class="aoc-iv-stat-len">covered_len = <strong data-role="sub-len">0</strong></span>
+    </div>
+  </div>
+</div>
+
+<script>
+  type Interval = [number, number];
+
+  const INITIAL_INTERVALS: Array<{ id: number; range: Interval; active: boolean }> = [
+    { id: 0, range: [2, 8], active: true },
+    { id: 1, range: [5, 14], active: true },
+    { id: 2, range: [12, 17], active: false },
+    { id: 3, range: [18, 25], active: true },
+    { id: 4, range: [24, 30], active: true },
+  ];
+
+  function mergeIntervals(ivs: Interval[]): Interval[] {
+    const clean = ivs.filter(([a, b]) => a < b).sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+    const out: Interval[] = [];
+    for (const [lo, hi] of clean) {
+      if (out.length === 0 || lo > out[out.length - 1][1]) {
+        out.push([lo, hi]);
+      } else {
+        out[out.length - 1][1] = Math.max(out[out.length - 1][1], hi);
+      }
+    }
+    return out;
+  }
+
+  function subtractIntervals(from: Interval[], what: Interval[]): Interval[] {
+    const cuts = mergeIntervals(what);
+    let cur = mergeIntervals(from);
+    for (const [clo, chi] of cuts) {
+      const next: Interval[] = [];
+      for (const [lo, hi] of cur) {
+        if (chi <= lo || clo >= hi) {
+          next.push([lo, hi]);
+        } else {
+          if (lo < clo) next.push([lo, clo]);
+          if (chi < hi) next.push([chi, hi]);
+        }
+      }
+      cur = next;
+    }
+    return cur;
+  }
+
+  function coveredLen(ivs: Interval[]): number {
+    return mergeIntervals(ivs).reduce((acc, [a, b]) => acc + (b - a), 0);
+  }
+
+  function fmtIvs(ivs: Interval[]): string {
+    return `[${ivs.map(([a, b]) => `(${a}, ${b})`).join(', ')}]`;
+  }
+
+  function initIntervalViz(root: HTMLElement) {
+    if (root.dataset.initialized === '1') return;
+    root.dataset.initialized = '1';
+
+    const pillsWrap = root.querySelector<HTMLElement>('[data-role="iv-pills"]')!;
+    const cutLoInput = root.querySelector<HTMLInputElement>('[data-role="cut-lo"]')!;
+    const cutHiInput = root.querySelector<HTMLInputElement>('[data-role="cut-hi"]')!;
+    const cutLoVal = root.querySelector<HTMLElement>('[data-role="cut-lo-val"]')!;
+    const cutHiVal = root.querySelector<HTMLElement>('[data-role="cut-hi-val"]')!;
+    const svgEl = root.querySelector<SVGSVGElement>('[data-role="svg"]')!;
+    const mergedText = root.querySelector<HTMLElement>('[data-role="merged-text"]')!;
+    const mergedLenEl = root.querySelector<HTMLElement>('[data-role="merged-len"]')!;
+    const subText = root.querySelector<HTMLElement>('[data-role="sub-text"]')!;
+    const subLenEl = root.querySelector<HTMLElement>('[data-role="sub-len"]')!;
+
+    const state = INITIAL_INTERVALS.map((x) => ({ ...x }));
+
+    const PAD_L = 138;
+    const PAD_R = 24;
+    const MAX_X = 32;
+    const TRACK_W = 760 - PAD_L - PAD_R;
+    const sx = (v: number) => PAD_L + (v / MAX_X) * TRACK_W;
+
+    function renderPills() {
+      pillsWrap.innerHTML = '';
+      state.forEach((item) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `aoc-iv-pill ${item.active ? 'is-active' : ''}`;
+        btn.textContent = `[${item.range[0]}, ${item.range[1]})`;
+        btn.addEventListener('click', () => {
+          item.active = !item.active;
+          renderPills();
+          renderSvg();
+        });
+        pillsWrap.appendChild(btn);
+      });
+    }
+
+    function renderSvg() {
+      let cLo = Number(cutLoInput.value);
+      let cHi = Number(cutHiInput.value);
+      if (cLo > cHi) {
+        const tmp = cLo;
+        cLo = cHi;
+        cHi = tmp;
+      }
+      cutLoVal.textContent = String(cLo);
+      cutHiVal.textContent = String(cHi);
+
+      const activeIvs = state.filter((s) => s.active).map((s) => s.range);
+      const merged = mergeIntervals(activeIvs);
+      const subtracted = subtractIntervals(merged, cLo < cHi ? [[cLo, cHi]] : []);
+
+      mergedText.textContent = fmtIvs(merged);
+      mergedLenEl.textContent = String(coveredLen(merged));
+      subText.textContent = fmtIvs(subtracted);
+      subLenEl.textContent = String(coveredLen(subtracted));
+
+      const parts: string[] = [];
+
+      // Warm paper background
+      parts.push(`<rect x="0" y="0" width="760" height="276" fill="#fbf9f3" rx="4" />`);
+
+      // Vertical grid ticks every 4 units
+      for (let v = 0; v <= MAX_X; v += 4) {
+        const x = sx(v);
+        parts.push(`<line x1="${x}" y1="22" x2="${x}" y2="244" stroke="#e2e3d4" stroke-width="1" />`);
+        parts.push(
+          `<text x="${x}" y="264" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="12" fill="#53584b">${v}</text>`
+        );
+      }
+
+      // Shaded cut band across tracks
+      if (cLo < cHi) {
+        const cx1 = sx(cLo);
+        const cx2 = sx(cHi);
+        parts.push(
+          `<rect x="${cx1}" y="22" width="${cx2 - cx1}" height="222" fill="rgba(180, 35, 24, 0.08)" stroke="#c96f08" stroke-dasharray="4 3" stroke-width="1.2" />`
+        );
+        parts.push(
+          `<text x="${(cx1 + cx2) / 2}" y="16" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="12" font-weight="600" fill="#b42318">cut [${cLo}, ${cHi})</text>`
+        );
+      }
+
+      // Track 1: Raw input intervals
+      parts.push(
+        `<text x="14" y="64" font-family="IBM Plex Sans, sans-serif" font-size="13" font-weight="600" fill="#1f241c">Исходные ivs</text>`
+      );
+      activeIvs.forEach(([lo, hi], idx) => {
+        const x1 = sx(lo);
+        const x2 = sx(hi);
+        const y = 32 + (idx % 3) * 24;
+        parts.push(
+          `<rect x="${x1}" y="${y}" width="${Math.max(4, x2 - x1)}" height="18" rx="3" fill="#dfe7d6" stroke="#2f5a2e" stroke-width="1.4" />`
+        );
+        parts.push(`<circle cx="${x1}" cy="${y + 9}" r="3.5" fill="#2f5a2e" />`);
+        parts.push(`<circle cx="${x2}" cy="${y + 9}" r="3.5" fill="#fbf9f3" stroke="#2f5a2e" stroke-width="1.6" />`);
+        if (x2 - x1 >= 44) {
+          parts.push(
+            `<text x="${(x1 + x2) / 2}" y="${y + 13}" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="12" fill="#1f241c">[${lo},${hi})</text>`
+          );
+        }
+      });
+
+      // Divider
+      parts.push(`<line x1="14" y1="116" x2="742" y2="116" stroke="#cfd0c0" stroke-width="1" />`);
+
+      // Track 2: merge_intervals
+      parts.push(
+        `<text x="14" y="152" font-family="JetBrains Mono, monospace" font-size="12" font-weight="600" fill="#2f5a2e">merge_intervals</text>`
+      );
+      merged.forEach(([lo, hi]) => {
+        const x1 = sx(lo);
+        const x2 = sx(hi);
+        const y = 134;
+        parts.push(
+          `<rect x="${x1}" y="${y}" width="${Math.max(4, x2 - x1)}" height="28" rx="4" fill="#2f5a2e" />`
+        );
+        parts.push(`<circle cx="${x1}" cy="${y + 14}" r="4" fill="#dafa7b" />`);
+        parts.push(`<circle cx="${x2}" cy="${y + 14}" r="4" fill="#fbf9f3" stroke="#2f5a2e" stroke-width="2" />`);
+        if (x2 - x1 >= 46) {
+          parts.push(
+            `<text x="${(x1 + x2) / 2}" y="${y + 18}" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="12" font-weight="600" fill="#f6f9f0">[${lo}, ${hi})</text>`
+          );
+        }
+      });
+
+      // Divider
+      parts.push(`<line x1="14" y1="178" x2="742" y2="178" stroke="#cfd0c0" stroke-width="1" />`);
+
+      // Track 3: subtract_intervals
+      parts.push(
+        `<text x="14" y="214" font-family="JetBrains Mono, monospace" font-size="12" font-weight="600" fill="#c96f08">subtract</text>`
+      );
+      subtracted.forEach(([lo, hi]) => {
+        const x1 = sx(lo);
+        const x2 = sx(hi);
+        const y = 196;
+        parts.push(
+          `<rect x="${x1}" y="${y}" width="${Math.max(4, x2 - x1)}" height="28" rx="4" fill="#c96f08" />`
+        );
+        parts.push(`<circle cx="${x1}" cy="${y + 14}" r="4" fill="#fff7e6" />`);
+        parts.push(`<circle cx="${x2}" cy="${y + 14}" r="4" fill="#fbf9f3" stroke="#c96f08" stroke-width="2" />`);
+        if (x2 - x1 >= 46) {
+          parts.push(
+            `<text x="${(x1 + x2) / 2}" y="${y + 18}" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="12" font-weight="600" fill="#fffdf7">[${lo}, ${hi})</text>`
+          );
+        }
+      });
+
+      // Bottom axis line
+      parts.push(`<line x1="${PAD_L}" y1="244" x2="${sx(MAX_X)}" y2="244" stroke="#1f241c" stroke-width="1.5" />`);
+
+      svgEl.innerHTML = parts.join('');
+    }
+
+    cutLoInput.addEventListener('input', renderSvg);
+    cutHiInput.addEventListener('input', renderSvg);
+
+    renderPills();
+    renderSvg();
+  }
+
+  document.querySelectorAll<HTMLElement>('[data-interval-visualizer]').forEach(initIntervalViz);
+</script>
+
+<style>
+  .aoc-iv {
+    margin: 1.5rem 0;
+    background: var(--aoc-card);
+    border: 1px solid var(--aoc-border-strong);
+    border-radius: 6px;
+    box-shadow: var(--aoc-shadow-offset);
+    overflow: hidden;
+  }
+
+  .aoc-iv-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem 1rem;
+    padding: 0.75rem 1rem;
+    background: var(--aoc-card-alt);
+    border-bottom: 1px solid var(--aoc-border);
+  }
+
+  .aoc-iv-toggle-group {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
+  .aoc-iv-label {
+    font-size: 0.875rem;
+    font-weight: 500;
+    color: var(--aoc-muted);
+  }
+
+  .aoc-iv-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+  }
+
+  .aoc-iv-pills :global(.aoc-iv-pill) {
+    font-family: var(--sl-font-mono);
+    font-size: 0.8125rem;
+    font-weight: 600;
+    padding: 0.3rem 0.6rem;
+    border-radius: 4px;
+    border: 1px solid var(--aoc-border-strong);
+    background: var(--aoc-card);
+    color: var(--aoc-muted);
+    cursor: pointer;
+  }
+
+  .aoc-iv-pills :global(.aoc-iv-pill.is-active) {
+    background: var(--aoc-emerald);
+    color: #f6f9f0;
+    border-color: var(--aoc-emerald-deep);
+  }
+
+  :root[data-theme='dark'] .aoc-iv-pills :global(.aoc-iv-pill.is-active) {
+    background: var(--aoc-chartreuse);
+    color: #131813;
+  }
+
+  .aoc-iv-cut-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.65rem;
+    font-size: 0.875rem;
+    color: var(--aoc-ink);
+  }
+
+  .aoc-iv-range {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+  }
+
+  .aoc-iv-range input[type='range'] {
+    width: 5.5rem;
+    accent-color: var(--aoc-gold);
+    cursor: pointer;
+  }
+
+  .aoc-iv-plate {
+    padding: 0.85rem;
+    background: #f5f2e9;
+  }
+
+  .aoc-iv-svg {
+    display: block;
+    width: 100%;
+    height: auto;
+    border: 1px solid #d5d7c6;
+    border-radius: 4px;
+  }
+
+  .aoc-iv-readout {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.75rem;
+    padding: 0.85rem 1rem;
+    background: var(--aoc-card-alt);
+    border-top: 1px solid var(--aoc-border);
+  }
+
+  @media (max-width: 680px) {
+    .aoc-iv-readout {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .aoc-iv-stat-box {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    padding: 0.65rem 0.85rem;
+    background: var(--aoc-card);
+    border: 1px solid var(--aoc-border);
+    border-radius: 4px;
+  }
+
+  .aoc-iv-stat-k {
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: var(--aoc-emerald);
+  }
+
+  .aoc-iv-stat-v {
+    font-family: var(--sl-font-mono);
+    font-size: 0.875rem;
+    color: var(--aoc-ink);
+    background: transparent !important;
+    border: none !important;
+    padding: 0 !important;
+  }
+
+  .aoc-iv-stat-len {
+    font-size: 0.8125rem;
+    color: var(--aoc-muted);
+  }
+
+  .aoc-iv-stat-len strong {
+    font-family: var(--sl-font-mono);
+    color: var(--aoc-gold);
+  }
+</style>

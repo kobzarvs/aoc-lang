@@ -1,0 +1,246 @@
+---
+title: Комбинаторика и перебор
+description: Полный гид по комбинаторным генераторам aoclang (permutations, combinations, comb_rep, choices, subsets, product, all_pairs, choose, factorial), границам перебора, лимиту 64 МиБ и переходу к бэктрекингу с отсечением.
+sidebar:
+  order: 7
+---
+
+import TryInPlayground from '../../../components/TryInPlayground.astro';
+import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+Полный перебор встречается в **23% задач Advent of Code** (третий по популярности приём во всём корпусе!). Секрет успешного перебора прост: если пространство вариантов укладывается в миллионы итераций, скомпилированный Rust прожуёт его за миллисекунды — и не придётся тратить время на сложный алгоритм. Но как только размер $n$ пересекает порог комбинаторного взрыва, необходимо вовремя переключиться на отсечение или динамическое программирование.
+
+---
+
+## Сигналы задачи: когда применять
+
+- **«Посетить все $n \le 10$ городов в оптимальном порядке» / «расставить провода / сегменты»** → `permutations(xs)` или `permutations(xs, k)`.
+- **«Выбрать $k$ чисел / элементов, сумма которых равна $T$»** → `combinations(xs, k)` или `all_pairs(xs)` для $k = 2$.
+- **«Расставить один из операторов `+`, `*`, `||` на $k$ позиций»** → `choices(ops, k)` (или рекурсия с отсечением при $k > 12$).
+- **«Набрать сумму из монет / предметов с повторениями, порядок не важен»** → `comb_rep(xs, k)`.
+- **«Проверить все подмножества контейнеров / переключателей ($n \le 18$)»** → `subsets(xs)`.
+- **«Обойти все пары/тройки из разных списков»** → `product(a, b)` / `product(a, b, c)`.
+- **«Посчитать число способов аналитически, без генерации самих комбинаций»** → `choose(n, k)` и `factorial(n)`.
+
+---
+
+## Визуализация и интуиция: таксономия генераторов
+
+Путаница между перестановками, сочетаниями и декартовой степенью — классический источник ошибок на единицу и лишних повторов. Выбирайте функцию по двум осям: **важен ли порядок** и **допустимы ли повторения одного элемента**.
+
+<figure style={{ margin: '1.5rem 0', border: '1px solid var(--sl-color-hairline, #cfd0c0)', borderRadius: '10px', overflow: 'hidden', background: '#fbf9f3' }}>
+  <svg viewBox="0 0 760 360" role="img" aria-label="Матрица выбора комбинаторных функций aoclang на примере списка A B C и k равного 2" style={{ width: '100%', height: 'auto', display: 'block' }}>
+    <rect x="0" y="0" width="760" height="360" fill="#fbf9f3" />
+    <text x="24" y="30" fill="#1f241c" font-size="15" font-weight="700" font-family="IBM Plex Sans, system-ui, sans-serif">Как выбрать генератор для xs = ["A", "B", "C"], k = 2</text>
+
+    {/* Column headers */}
+    <text x="292" y="60" text-anchor="middle" fill="#2f5a2e" font-size="14" font-weight="700" font-family="IBM Plex Sans, system-ui, sans-serif">Без повторений</text>
+    <text x="582" y="60" text-anchor="middle" fill="#c96f08" font-size="14" font-weight="700" font-family="IBM Plex Sans, system-ui, sans-serif">С повторениями</text>
+
+    {/* Row labels */}
+    <text x="24" y="114" fill="#1f241c" font-size="13" font-weight="700" font-family="IBM Plex Sans, system-ui, sans-serif">Порядок</text>
+    <text x="24" y="132" fill="#1f241c" font-size="13" font-weight="700" font-family="IBM Plex Sans, system-ui, sans-serif">ВАЖЕН</text>
+    <text x="24" y="150" fill="#53584b" font-size="12" font-family="JetBrains Mono, monospace">AB ≠ BA</text>
+
+    <text x="24" y="218" fill="#1f241c" font-size="13" font-weight="700" font-family="IBM Plex Sans, system-ui, sans-serif">Порядок</text>
+    <text x="24" y="236" fill="#1f241c" font-size="13" font-weight="700" font-family="IBM Plex Sans, system-ui, sans-serif">НЕ ВАЖЕН</text>
+    <text x="24" y="254" fill="#53584b" font-size="12" font-family="JetBrains Mono, monospace">AB = BA</text>
+
+    {/* Cell (0,0): permutations */}
+    <rect x="150" y="72" width="282" height="92" rx="8" fill="#ffffff" stroke="#2f5a2e" stroke-width="1.8" />
+    <text x="164" y="96" fill="#2f5a2e" font-size="13" font-weight="700" font-family="JetBrains Mono, monospace">permutations(xs, 2)</text>
+    <text x="418" y="96" text-anchor="end" fill="#53584b" font-size="12" font-weight="700" font-family="JetBrains Mono, monospace">6 шт.</text>
+    <text x="164" y="124" fill="#1f241c" font-size="13" font-family="JetBrains Mono, monospace">AB  AC  BA  BC  CA  CB</text>
+    <text x="164" y="150" fill="#53584b" font-size="12" font-family="IBM Plex Sans, system-ui, sans-serif">Маршруты, расстановки, шифры</text>
+
+    {/* Cell (0,1): choices */}
+    <rect x="448" y="72" width="288" height="92" rx="8" fill="#ffffff" stroke="#c96f08" stroke-width="1.8" />
+    <text x="462" y="96" fill="#c96f08" font-size="13" font-weight="700" font-family="JetBrains Mono, monospace">choices(xs, 2)</text>
+    <text x="722" y="96" text-anchor="end" fill="#53584b" font-size="12" font-weight="700" font-family="JetBrains Mono, monospace">9 шт.</text>
+    <text x="462" y="122" fill="#1f241c" font-size="12" font-family="JetBrains Mono, monospace">AA AB AC  BA BB BC  CA CB CC</text>
+    <text x="462" y="150" fill="#53584b" font-size="12" font-family="IBM Plex Sans, system-ui, sans-serif">Цепочки операторов (+, *), коды</text>
+
+    {/* Cell (1,0): combinations */}
+    <rect x="150" y="178" width="282" height="92" rx="8" fill="#ffffff" stroke="#2f5a2e" stroke-width="1.8" />
+    <text x="164" y="202" fill="#2f5a2e" font-size="13" font-weight="700" font-family="JetBrains Mono, monospace">combinations(xs, 2)</text>
+    <text x="418" y="202" text-anchor="end" fill="#53584b" font-size="12" font-weight="700" font-family="JetBrains Mono, monospace">3 шт.</text>
+    <text x="164" y="230" fill="#1f241c" font-size="13" font-family="JetBrains Mono, monospace">AB   AC   BC</text>
+    <text x="164" y="256" fill="#53584b" font-size="12" font-family="IBM Plex Sans, system-ui, sans-serif">Для k=2 быстрее кортежи all_pairs(xs)</text>
+
+    {/* Cell (1,1): comb_rep */}
+    <rect x="448" y="178" width="288" height="92" rx="8" fill="#ffffff" stroke="#c96f08" stroke-width="1.8" />
+    <text x="462" y="202" fill="#c96f08" font-size="13" font-weight="700" font-family="JetBrains Mono, monospace">comb_rep(xs, 2)</text>
+    <text x="722" y="202" text-anchor="end" fill="#53584b" font-size="12" font-weight="700" font-family="JetBrains Mono, monospace">6 шт.</text>
+    <text x="462" y="230" fill="#1f241c" font-size="13" font-family="JetBrains Mono, monospace">AA  AB  AC  BB  BC  CC</text>
+    <text x="462" y="256" fill="#53584b" font-size="12" font-family="IBM Plex Sans, system-ui, sans-serif">Мультимножества, выбор с возвратом</text>
+
+    {/* Bottom row: subsets and product */}
+    <rect x="24" y="286" width="352" height="58" rx="8" fill="#eef4e6" stroke="#2f5a2e" stroke-width="1.4" />
+    <text x="38" y="310" fill="#2f5a2e" font-size="13" font-weight="700" font-family="JetBrains Mono, monospace">subsets(xs)  →  2ⁿ = 8 шт.</text>
+    <text x="38" y="332" fill="#1f241c" font-size="12" font-family="JetBrains Mono, monospace">[], [A], [B], [C], [AB], [AC], [BC], [ABC]</text>
+
+    <rect x="392" y="286" width="344" height="58" rx="8" fill="#f5f2e9" stroke="#8c9180" stroke-width="1.4" />
+    <text x="406" y="310" fill="#1f241c" font-size="13" font-weight="700" font-family="JetBrains Mono, monospace">product(a, b[, c])  →  |a|·|b|</text>
+    <text x="406" y="332" fill="#53584b" font-size="12" font-family="IBM Plex Sans, system-ui, sans-serif">Декартово произведение разных списков (кортежи)</text>
+  </svg>
+  <figcaption style={{ padding: '0.65rem 1rem', fontSize: '0.875rem', color: '#53584b', borderTop: '1px solid #e3e2d5', background: '#f5f2e9' }}>
+    Все генераторы возвращают элементы в детерминированном лексикографическом порядке индексов (а <code>subsets</code> — по возрастанию размера подмножества).
+  </figcaption>
+</figure>
+
+---
+
+## Матрица выбора, формулы и таблица комбинаторного взрыва
+
+| Вызов | Формула числа элементов | Возвращаемый тип | Особые свойства |
+|---|---|---|---|
+| `permutations(xs)` | $n!$ | `List<List<T>>` | `permutations([])` → `[[]]` |
+| `permutations(xs, k)` | $P(n, k) = \dfrac{n!}{(n - k)!}$ | `List<List<T>>` | `k > n` → `[]`; `k == 0` → `[[]]` |
+| `combinations(xs, k)` | $\dbinom{n}{k} = \dfrac{n!}{k!(n - k)!}$ | `List<List<T>>` | Сохраняет исходный порядок элементов |
+| `comb_rep(xs, k)` | $\dbinom{n + k - 1}{k}$ | `List<List<T>>` | Неубывающие выборки индексов |
+| `choices(xs, k)` | $n^k$ | `List<List<T>>` | Декартова степень `xs^k` |
+| `subsets(xs)` | $2^n$ | `List<List<T>>` | По возрастанию размера; **лимит 64 МиБ** до аллокации |
+| `product(a, b[, c])` | $|a| \cdot |b|$ (или $|a| \cdot |b| \cdot |c|$) | `List<(A, B)>` / `List<(A, B, C)>` | Кортежи без вложенных списков |
+| `all_pairs(xs)` | $\dbinom{n}{2} = \dfrac{n(n - 1)}{2}$ | `List<(T, T)>` | Все пары `(xs[i], xs[j])` с `i < j` |
+| `choose(n, k)` | $\dbinom{n}{k}$ | `Int` | $O(\min(k, n-k))$ в `u128`; `0` при `k < 0` или `k > n` |
+| `factorial(n)` | $n!$ | `Int` | `0! = 1`; точно до `20!` ($2.43 \times 10^{18}$) |
+
+### Комбинаторный взрыв: когда перебор мгновенен, а когда нужно менять алгоритм
+
+В Rust-программе (`--release`) перебор $10^6$ вариантов занимает несколько миллисекунд, $10^7$ — десятые доли секунды, а свыше $10^8$ уже упирается в память или время:
+
+| $n$ | $n!$ (`permutations`) | $2^n$ (`subsets`) | $3^n$ (`choices` из 3) | $\binom{n}{3}$ (`combinations`) | Вердикт |
+|---|---|---|---|---|---|
+| $n = 8$ | $40\,320$ | $256$ | $6\,561$ | $56$ | Всё мгновенно (`< 1 ms`) |
+| $n = 10$ | $3\,628\,800$ | $1\,024$ | $59\,049$ | $120$ | Предел для материализации `permutations` |
+| $n = 12$ | $479\,001\,600$ | $4\,096$ | $531\,441$ | $220$ | `permutations` не влезет в память — нужен Held-Karp ДП $O(n^2 2^n)$ |
+| $n = 18$ | $6.4 \times 10^{15}$ | $262\,144$ | $3.87 \times 10^8$ | $816$ | `subsets` ≈ 24 МиБ (проходит), `choices(3)` — отсечение / meet-in-the-middle |
+| $n = 20$ | $2.43 \times 10^{18}$ | $1\,048\,576$ | $3.49 \times 10^9$ | $1\,140$ | `subsets` превышает лимит **64 МиБ** — используйте битовые маски `0..(1 << n)` или ДП |
+| $n = 25$ | переполнение `i64` | $33\,554\,432$ | $8.47 \times 10^{11}$ | $2\,300$ | Полный перебор подмножеств нецелесообразен — ДП или meet-in-the-middle |
+
+---
+
+## Живые примеры на `aoclang`
+
+### Пример 1. Маршрут коммивояжёра (AoC 2015/09 — All in a Single Night)
+
+Городов всего $n = 8$ ($8! = 40\,320$), поэтому `permutations` в паре с `pairs` решает **обе части** (кратчайший и длиннейший гамильтонов путь) за один проход:
+
+```aoclang
+common:
+    dist = {}
+    cities = set()
+    for line in input().lines():
+        m = line.parse("{word} to {word} = {int}")
+        if m != null:
+            a, b, d = m
+            dist[(a, b)] = d
+            dist[(b, a)] = d
+            cities.add(a)
+            cities.add(b)
+
+    city_list = [c for c in cities]
+    lengths = [
+        sum(dist[(u, v)] for u, v in pairs(order))
+        for order in permutations(city_list)
+    ]
+
+part1:
+    print(min(lengths))
+
+part2:
+    print(max(lengths))
+```
+
+<TryInPlayground preset="algo-comb" label="Открыть комбинаторику в Playground" />
+
+### Пример 2. Выбор операторов: `choices` vs бэктрекинг с отсечением (AoC 2024/07)
+
+В задаче *Bridge Repair* между $k$ числами нужно расставить операторы `+` и `*` (а во второй части ещё и склейку цифр `||`). Сравните прямой перебор через `choices` и рекурсивный бэктрекинг с ранним отсечением `acc > target`:
+
+<Tabs>
+  <TabItem label="Быстрый прототип: choices">
+```aoclang
+common:
+    eqs = [line.nums() for line in input().lines()]
+
+    fn can_make(target, nums):
+        k = len(nums) - 1
+        for ops in choices(["+", "*"], k):
+            acc = nums[0]
+            for i, op in ops:
+                if op == "+":
+                    acc += nums[i + 1]
+                else:
+                    acc *= nums[i + 1]
+            if acc == target:
+                return true
+        return false
+
+part1:
+    print(sum(row[0] for row in eqs if can_make(row[0], row[1:])))
+```
+  </TabItem>
+  <TabItem label="Быстрее в 20×: бэктрекинг с отсечением">
+```aoclang
+common:
+    eqs = [line.nums() for line in input().lines()]
+
+    fn search(target, nums, idx, acc):
+        // Все числа положительные: если acc уже превысил target — ветку обрезаем!
+        if acc > target:
+            return false
+        if idx == len(nums):
+            return acc == target
+        x = nums[idx]
+        return search(target, nums, idx + 1, acc + x) or search(target, nums, idx + 1, acc * x)
+
+part1:
+    print(sum(row[0] for row in eqs if search(row[0], row[1:], 1, row[1])))
+```
+  </TabItem>
+</Tabs>
+
+### Пример 3. Пары, тройки и аналитический подсчёт (`all_pairs`, `combinations`, `choose`)
+
+```aoclang
+common:
+    xs = [1721, 979, 366, 299, 675, 1456]
+
+part1:
+    // Все неупорядоченные пары (i < j) в виде кортежей
+    for a, b in all_pairs(xs):
+        if a + b == 2020:
+            print(a * b)
+            break
+
+part2:
+    // Сочетания по 3 элемента
+    for a, b, c in combinations(xs, 3):
+        if a + b + c == 2020:
+            print(a * b * c)
+            break
+    // Сколько всего троек проверили бы в худшем случае: C(6, 3) = 20
+    print(choose(len(xs), 3))
+```
+
+---
+
+## Подводные камни и антипаттерны
+
+<Aside type="danger" title="1. Лимит 64 МиБ в subsets(xs)">
+Функция `subsets(xs)` заранее проверяет суммарный размер заголовков векторов и ячеек результата до выделения памяти и останавливает программу при превышении **64 МиБ**. Для списка `Int` (`i64`, 8 байт) предел — **$n = 19$** (52.4 МиБ); уже при $n = 20$ потребуется 109 МиБ и вызов завершится с ошибкой. Кроме того, вложенные строки и списки занимают дополнительную память в куче. При $n \ge 19$ перебирайте битовые маски циклом `for mask in 0..(1 << n):` или переходите к ДП.
+</Aside>
+
+1. **Материализация всего результата в памяти.** Все генераторы (`permutations`, `combinations`, `comb_rep`, `choices`, `product`, `subsets`) возвращают готовый список `List<...>`. Для `permutations` на $n = 11$ ($39.9 \times 10^6$ списков) закончится ОЗУ — для больших $n$ пишите рекурсивный бэктрекинг с отсечением ветвей.
+2. **Границы `factorial` и `choose` в `i64`.** `factorial(20)` ещё помещается в 64-битное знаковое целое, а `factorial(21)` останавливает программу; для `choose(n, k)` максимум центрального биномиального коэффициента — `choose(66, 33)` ($7.22 \times 10^{18}$), а `choose(67, 33)` переполняет `i64`.
+3. **Отрицательное `k` и граничное `k == 0`.** Отрицательное `k` в `permutations`/`combinations`/`comb_rep`/`choices` останавливает программу; при `k == 0` все они возвращают `[[]]` (один пустой набор), а при `k > len(xs)` функции `permutations` и `combinations` возвращают пустой список `[]`.
+4. **Дубликаты во входном списке.** Генераторы работают по **индексам**, а не по значениям: `permutations([1, 1])` вернёт `[[1, 1], [1, 1]]`. Если нужны уникальные значения, очистите список через `unique(xs)`.
+
+---
+
+## Куда дальше
+
+- Если число комбинаций взрывается во второй части и нужно перейти к мемоизации или смене состояния → [Повороты Part 2 и оптимизация](../part2-patterns/).
+- Если комбинаторный подсчёт на самом деле — число путей в ациклическом графе → [Графы и поиск пути](../graphs-and-pathfinding/) (`count_paths`).
+- Если нужно найти наибольшую полную группу (клику) вместо перебора всех подмножеств → [Графы и поиск пути](../graphs-and-pathfinding/) (`max_clique`).

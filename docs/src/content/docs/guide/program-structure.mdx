@@ -1,0 +1,183 @@
+---
+title: Структура программы
+description: Секции const, common, part1 и part2, правила видимости, неизменяемость констант и изоляция состояния между частями задачи.
+sidebar:
+  order: 3
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Каждая программа на `aoclang` оформляется вызовом макроса `aoc! { <имя> { ... } }` и состоит из именованных **секций**, записанных с двоеточием и отступом. Такой каркас сразу задаёт жизненный цикл олимпиадной задачи: общий разбор ввода выполняется один раз, а обе части запускаются и замеряются независимо.
+
+```rust
+use aoclang::aoc;
+
+aoc! { day07 {
+    const:
+        DIRS = [(0, -1), (1, 0), (0, 1), (-1, 0)]
+
+    common:
+        g = Grid(input())
+
+        fn count_cells(grid, target):
+            return grid.count(target)
+
+    part1:
+        g[0, 0] = "#"          // меняет только копию part1!
+        print(count_cells(g, "#"))
+
+    part2:
+        // здесь g — исходная сетка из common, без правок part1
+        print(count_cells(g, "#"))
+}}
+```
+
+---
+
+## Порядок и обязательность секций
+
+| Секция | Обязательна? | Положение | Назначение |
+|---|---|---|---|
+| `const:` | Нет | Всегда первой | Неизменяемые константы, разделяемые без копирования |
+| `common:` | Нет | Сразу после `const:` (или первой, если `const:` нет) | Общий разбор ввода, подготовка данных и вспомогательные функции `fn` |
+| `part1:` | Нужна хотя бы одна из `part1:` / `part2:` | После `common:` | Решение первой части задачи |
+| `part2:` | Нужна хотя бы одна из `part1:` / `part2:` | После `part1:` | Решение второй части задачи |
+
+Если в файле описана только `part1:` или только `part2:`, программа полностью валидна — макрос сгенерирует запуск только для присутствующей части.
+
+---
+
+## `const` против `common`: разделение и изоляция
+
+Одно из самых коварных мест в Advent of Code — случайное изменение общих данных в первой части: например, вы пометили посещённые клетки в сетке или удалили элементы из списка в `part1`, а потом удивляетесь, почему `part2` выдаёт неверный ответ.
+
+`aoclang` решает эту проблему на уровне модели выполнения:
+
+<figure style="margin: 1.5rem 0;">
+  <svg viewBox="0 0 760 250" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Схема потока данных между секциями const, common, part1 и part2" style="width: 100%; height: auto; display: block; border-radius: 10px; border: 1px solid #cfd0c0; background: #fbf9f3;">
+    <defs>
+      <marker id="arrow-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f241c" />
+      </marker>
+      <marker id="arrow-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#2f5a2e" />
+      </marker>
+      <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#c96f08" />
+      </marker>
+    </defs>
+
+    {/* const box */}
+    <rect x="24" y="28" width="186" height="84" rx="8" fill="#eef2e6" stroke="#2f5a2e" stroke-width="2" />
+    <text x="117" y="54" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="15" font-weight="700" fill="#2f5a2e">const:</text>
+    <text x="117" y="76" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="13" fill="#1f241c">Только чтение</text>
+    <text x="117" y="96" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="12" fill="#53584b">без копирования</text>
+
+    {/* common box */}
+    <rect x="24" y="142" width="186" height="84" rx="8" fill="#fff7e8" stroke="#c96f08" stroke-width="2" />
+    <text x="117" y="168" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="15" font-weight="700" fill="#c96f08">common:</text>
+    <text x="117" y="190" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="13" fill="#1f241c">Вычисляется 1 раз</text>
+    <text x="117" y="210" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="12" fill="#53584b">данные + функции fn</text>
+
+    {/* Arrow const -> common */}
+    <line x1="117" y1="112" x2="117" y2="138" stroke="#2f5a2e" stroke-width="2" marker-end="url(#arrow-emerald)" />
+
+    {/* Splitter / Clone hub */}
+    <rect x="275" y="158" width="144" height="52" rx="8" fill="#f5f2e9" stroke="#8c9180" stroke-width="1.5" stroke-dasharray="5 4" />
+    <text x="347" y="180" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="13" font-weight="600" fill="#1f241c">Независимый</text>
+    <text x="347" y="199" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="13" font-weight="600" fill="#1f241c">clone() на часть</text>
+
+    {/* Arrow common -> hub */}
+    <line x1="210" y1="184" x2="270" y2="184" stroke="#c96f08" stroke-width="2" marker-end="url(#arrow-amber)" />
+
+    {/* part1 box */}
+    <rect x="492" y="28" width="244" height="84" rx="8" fill="#ffffff" stroke="#1f241c" stroke-width="2" />
+    <text x="614" y="54" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="15" font-weight="700" fill="#1f241c">part1:</text>
+    <text x="614" y="76" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="13" fill="#1f241c">Собственная копия common</text>
+    <text x="614" y="96" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="12" fill="#53584b">замер времени в stderr</text>
+
+    {/* part2 box */}
+    <rect x="492" y="142" width="244" height="84" rx="8" fill="#ffffff" stroke="#1f241c" stroke-width="2" />
+    <text x="614" y="168" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="15" font-weight="700" fill="#1f241c">part2:</text>
+    <text x="614" y="190" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="13" fill="#1f241c">Свежая копия common</text>
+    <text x="614" y="210" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="12" fill="#53584b">мутации part1 не видны</text>
+
+    {/* Shared ref arrows from const to part1 & part2 */}
+    <path d="M 210 58 L 486 58" fill="none" stroke="#2f5a2e" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arrow-emerald)" />
+    <text x="348" y="49" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="12" fill="#2f5a2e">общая ссылка (read-only)</text>
+
+    <path d="M 210 78 C 295 78, 385 118, 486 160" fill="none" stroke="#2f5a2e" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arrow-emerald)" />
+
+    {/* Clone arrows from hub to part1 & part2 */}
+    <path d="M 419 174 C 450 174, 456 84, 486 84" fill="none" stroke="#c96f08" stroke-width="2" marker-end="url(#arrow-amber)" />
+    <line x1="419" y1="188" x2="486" y2="188" stroke="#c96f08" stroke-width="2" marker-end="url(#arrow-amber)" />
+  </svg>
+  <figcaption style="margin-top: 0.5rem; font-size: 0.85rem; color: var(--sl-color-gray-3);">
+    Значения из <code>const</code> разделяются по ссылке без копирования, а переменные из <code>common</code> клонируются отдельно для каждой части.
+  </figcaption>
+</figure>
+
+### Правила для `const:`
+
+- Константы видны **везде**: в `common`, в `part1`, в `part2` и внутри пользовательских функций `fn`.
+- Константу **нельзя изменить** после инициализации:
+  - переприсваивание (`COLORS = []`) — ошибка компиляции;
+  - мутирующий метод (`COLORS.append("red")`) или запись по индексу (`COLORS[0] = "x"`) — ошибка компиляции;
+  - передача в параметр функции, который изменяет контейнер на месте, — ошибка компиляции.
+- Если нужна изменяемая локальная копия на основе константы, достаточно обычного присваивания:
+
+```aoclang
+const:
+    COLORS = ["red", "green", "blue"]
+
+part1:
+    ring = COLORS        // создаёт обычную изменяемую копию списка
+    ring.rotate!(1)
+    print(ring)
+```
+
+### Правила для `common:`
+
+- Секция выполняется **один раз** при старте программы (например, парсит входной файл).
+- Перед запуском `part1` и `part2` каждая часть получает **собственную копию** всех переменных `common`. Поэтому в `part1` можно смело изменять сетки, списки и словари из `common` — на `part2` это никак не повлияет.
+- Если вам нужна большая структура данных только для чтения (например, таблица переходов или справочник), положите её в `const:`, чтобы избежать лишнего клонирования.
+
+---
+
+## Область видимости и пользовательские функции `fn`
+
+Вспомогательные функции объявляются с помощью `fn имя(параметры):` в секции `common` (или внутри конкретной части, если они нужны только там).
+
+1. **Функции из `common` видны в обеих частях** (`part1` и `part2`) и могут вызывать друг друга, включая рекурсию.
+2. **Изоляция частей:** переменные, объявленные в `part1`, не видны ни в `part2`, ни внутри функций из `common`. Попытка обратиться к переменной части из функции `common` — ошибка компиляции.
+3. **Порядок инициализации в `common`:** вызов функции из `common` разрешён только **после** того, как присвоены все общие переменные, которые эта функция читает напрямую или через другие вызываемые ею функции.
+
+```aoclang
+common:
+    // Функция читает общую переменную `limit`
+    fn within(x):
+        return x <= limit
+
+    limit = 100
+    // Здесь вызов within(42) уже корректен, потому что `limit` задан выше
+    ok = within(42)
+
+part1:
+    print(ok)
+```
+
+<Aside type="caution" title="Ошибка порядка инициализации">
+  Если в примере выше написать `ok = within(42)` **до** строки `limit = 100`, компилятор остановит сборку: функция `within` обращается к общей переменной `limit`, которая ещё не получила значение.
+</Aside>
+
+### Досрочный выход из части
+
+Пустой оператор `return` внутри `part1:` или `part2:` немедленно завершает текущую часть (в том числе изнутри `match` или цикла). Это удобно, когда нужно отсечь крайний случай с `null`:
+
+```aoclang snippet
+part2:
+    if goal == null:
+        return
+    // Дальше компилятор знает, что goal != null
+    print(goal)
+```

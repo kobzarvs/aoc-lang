@@ -1,0 +1,194 @@
+---
+title: Быстрый старт
+description: Первая программа на aoclang, структура проекта Rust, поиск и автозагрузка файла ввода, переменные окружения.
+sidebar:
+  order: 1
+---
+
+import { Tabs, TabItem, Steps, Aside, LinkCard, CardGrid } from '@astrojs/starlight/components';
+import TryInPlayground from '../../../components/TryInPlayground.astro';
+import IdeLauncher from '../../../components/IdeLauncher.astro';
+import { withBase } from '../../../data/paths';
+
+`aoclang` — предметно-ориентированный язык для олимпиадных задач типа **Advent of Code**. Код читается как лаконичный псевдокод на отступах, типы выводит компилятор, а итоговая программа разворачивается процедурным макросом в нативный Rust и собирается обычным `cargo build`.
+
+## Выберите способ запуска
+
+<Tabs>
+  <TabItem label="В браузере (Playground)">
+    Ничего устанавливать не нужно: на портале работает настоящий компилятор `aoclang-core`, собранный в WebAssembly. Можно редактировать код, подставлять собственный вход `input.txt` и сразу смотреть сгенерированный Rust-код.
+
+    <TryInPlayground preset="tour-depths" label="Запустить задачу 2021/01 в Playground" />
+  </TabItem>
+
+  <TabItem label="В Dev Container / Codespaces">
+    В репозитории настроен готовый `.devcontainer/devcontainer.json` с Rust, целью `wasm32-unknown-unknown`, Node.js и расширением подсветки синтаксиса `aoclang`. Откройте проект в облачном GitHub Codespaces или в локальном Dev Container одним кликом:
+
+    <IdeLauncher compact={true} />
+  </TabItem>
+
+  <TabItem label="Локально в Rust + Antigravity / VS Code">
+    <Steps>
+      1. **Создайте проект и подключите крейт `aoclang`.**
+
+         ```text
+         my-solution/
+         ├── Cargo.toml
+         ├── day01.txt      # файл ввода (или переменная AOC_INPUT)
+         └── src/
+             └── main.rs
+         ```
+
+         В `Cargo.toml` укажите путь к крейту `aoclang`:
+
+         ```toml
+         [package]
+         name = "my-solution"
+         version = "0.1.0"
+         edition = "2024"
+
+         [dependencies]
+         aoclang = { path = "../aoc-lang/aoclang" }
+         ```
+
+         > В каталоге решений `src/2026` используется локальная зависимость `../../aoc-lang/aoclang`. При переносе решения поместите каталог языка в `aoc-lang/` в корне дерева проекта или обновите путь в `Cargo.toml`.
+
+      2. **Напишите первую программу в `src/main.rs`.**
+
+         ```rust
+         use aoclang::aoc;
+
+         aoc! { day01 {
+             common:
+                 depths = input().nums()
+
+             part1:
+                 print(count(a < b for a, b in pairs(depths)))
+
+             part2:
+                 sums = [a + b + c for a, b, c in triples(depths)]
+                 print(count(a < b for a, b in pairs(sums)))
+         }}
+         ```
+
+      3. **Запустите программу через Cargo.**
+
+         ```bash
+         cargo run
+         ```
+
+         Ответы печатаются в `stdout`, а время выполнения каждой части — в `stderr`:
+
+         ```text
+         7
+         part1: 0.4 ms
+         5
+         part2: 0.5 ms
+         ```
+
+      4. **Установите подсветку синтаксиса для редактора** (опционально).
+
+         ```bash
+         python3 editors/vscode/install.py
+         ```
+
+         Скрипт упакует TextMate-расширение и установит его в Antigravity IDE или VS Code. После установки перезагрузите окно редактора (`Developer: Reload Window`).
+    </Steps>
+  </TabItem>
+</Tabs>
+
+### Запуск готовых примеров из репозитория
+
+В `aoc-lang/examples/` собраны 9 готовых решений реальных задач Advent of Code (по отдельному бинарнику на задачу, тестовые входы лежат рядом). Из каталога `aoc-lang/` любой пример запускается одной командой:
+
+```bash
+cargo run --offline -p aoclang-examples --bin y2022d12
+```
+
+---
+
+## Поиск и загрузка файла ввода
+
+Функция `input()` избавляет от ручного открытия файлов и проверки путей. Входной файл обязан быть в кодировке **UTF-8**, читается **один раз** и кэшируется на время запуска. Ошибка чтения уже существующего файла немедленно останавливает программу.
+
+### Порядок поиска для `input()`
+
+Если имя блока — `day01`, компилятор ищет входной файл строго в следующем порядке:
+
+1. Путь, заданный в переменной окружения `AOC_INPUT`.
+2. `<имя блока>.txt` (`day01.txt`) в текущем рабочем каталоге, затем в каталоге проекта (`Cargo.toml`).
+3. `input.txt` в текущем рабочем каталоге, затем в каталоге проекта.
+4. Все те же варианты внутри подкаталога `src/`.
+5. Все те же варианты внутри подкаталога `data/`.
+
+### Автозагрузка с adventofcode.com: `input(year)`
+
+Вызов `input(2026)` ищет локальный файл `<имя блока>.txt` (например, `day01.txt`). Если его нет:
+
+1. Берёт cookie сессии из файла `session.txt` в корне проекта (или из переменной окружения `AOC_SESSION`).
+2. Скачивает ввод с `https://adventofcode.com/2026/day/1/input`.
+3. Сохраняет его в `<корень проекта>/<имя блока>.txt`.
+
+При всех последующих запусках читается сохранённый локальный файл — повторных запросов к серверу не происходит. Если файл успел появиться на диске во время загрузки, программа аккуратно прочитает локальную версию.
+
+### Тестовые входы без скачивания
+
+Чтобы прогнать решение на маленьком примере из условия задачи, передайте имя файла вторым аргументом или единственным аргументом:
+
+```aoclang snippet
+common:
+    // Читает day01.test.txt локально, не обращаясь к adventofcode.com
+    depths = input(2026, "day01.test.txt").nums()
+
+    // Короткая форма без года
+    // depths = input("day01.test.txt").nums()
+```
+
+<Aside type="tip" title="Смена входа без правки кода">
+  Не хотите менять вызов `input()` в файле? Передайте тестовый файл через переменную окружения:
+  `AOC_INPUT=day01.test.txt cargo run`
+</Aside>
+
+---
+
+## Переменные окружения
+
+| Переменная | Назначение | Пример |
+|---|---|---|
+| `AOC_INPUT` | Принудительный путь к файлу ввода (наивысший приоритет) | `AOC_INPUT=sample.txt cargo run` |
+| `AOC_SESSION` | Значение cookie `session` для автозагрузки `input(year)` вместо `session.txt` | `AOC_SESSION=... cargo run` |
+| `AOC_PART` | Запуск только одной части (`1` или `2`); пустое значение запускает обе | `AOC_PART=2 cargo run --release` |
+| `AOCLANG_DUMP` | Каталог, куда макрос сохраняет сгенерированный Rust-код (`<каталог>/<имя>.rs`) | `AOCLANG_DUMP=dump/ cargo build` |
+
+<Aside type="caution" title="Неверное значение AOC_PART">
+  Если указать `AOC_PART=3` или `AOC_PART=abc`, программа не станет молча завершаться с пустым выводом — она выведет ошибку в `stderr` и завершится с кодом `101`:
+
+  `aoc! day01: AOC_PART=3: части с таким номером нет; укажите 1 или 2`
+</Aside>
+
+---
+
+## Что дальше?
+
+<CardGrid>
+  <LinkCard
+    title="Тур по языку"
+    description="Четыре короткие программы, показывающие окна, разбор строк, маски Octave и лабиринт на сетке."
+    href={withBase('/guide/tour/')}
+  />
+  <LinkCard
+    title="Структура программы"
+    description="Как устроены секции const, common, part1 и part2 и почему части изолированы друг от друга."
+    href={withBase('/guide/program-structure/')}
+  />
+  <LinkCard
+    title="Среда разработки и IDE"
+    description="Настройка Antigravity, VS Code, Dev Container и просмотр сгенерированного Rust."
+    href={withBase('/ide/')}
+  />
+  <LinkCard
+    title="Справочник алгоритмов"
+    description="Готовые обходы графов и сеток, интервалы, циклы на миллиард шагов и теория чисел."
+    href={withBase('/algorithms/')}
+  />
+</CardGrid>

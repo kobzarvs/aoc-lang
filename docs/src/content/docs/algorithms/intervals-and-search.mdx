@@ -1,0 +1,337 @@
+---
+title: Интервалы, окна и бинарный поиск
+description: Работа с полуоткрытыми интервалами [lo, hi), бинарный поиск по монотонному предикату bsearch, скользящие окна, префиксные суммы, разности и RLE в aoclang.
+sidebar:
+  order: 4
+---
+
+import TryInPlayground from '../../../components/TryInPlayground.astro';
+import FigureCard from '../../../components/FigureCard.astro';
+import IntervalVisualizer from '../../../components/IntervalVisualizer.astro';
+import algoDataOctave from '../../../assets/images/algo-data-octave.png';
+import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+Когда координаты измеряются миллиардами ($10^9$–$10^{12}$), перебирать точки по одной невозможно — нужно оперировать **целыми отрезками** сразу. А когда задача просит найти «минимальное время / минимальную мощность / первый момент, когда путь перекрыт», монотонное свойство превращает линейный перебор в мгновенный **бинарный поиск по ответу**.
+
+---
+
+## Сигналы задачи: когда применять
+
+- **«Датчики и маяки покрывают зоны на строке $y = 2\,000\,000$»** или **«диапазоны семян `[start, start + len)` проходят через карты сдвигов»** → полуоткрытые интервалы (`merge_intervals`, `subtract_intervals`, `covered_len`).
+- **«Сколько чисел из диапазонов $a\text{–}b$ свежие / покрыты хотя бы одним интервалом?»** → слияние интервалов за $O(n \log n)$ вместо перебора точек.
+- **«Найдите минимальное $t$, при котором условие впервые становится истинным (и остаётся истинным дальше)»** → `bsearch(lo, hi, pred)`.
+- **«Сравните суммы соседних окон длины $k$» / «разности соседних измерений» / «сжатие серий одинаковых символов (Look-and-Say)»** → `windows`, `chunks`, `pairs`, `triples`, `cumsum`, `diff`, `rle`.
+
+---
+
+## Визуализация и интуиция
+
+<FigureCard
+  src={algoDataOctave}
+  alt="Векторные преобразования данных, слияние перекрывающихся интервалов на числовой оси и скользящее окно"
+  caption="Операции над интервалами и окнами в aoclang переводят работу с миллионами точек и последовательностей в лаконичные декларативные вызовы."
+  badge="Интервалы · Поиск · Окна"
+/>
+
+### Интерактивная числовая прямая: слияние и вычитание `[lo, hi)`
+
+Поэкспериментируйте с набором интервалов ниже: включайте и отключайте отрезки, чтобы увидеть результат `merge_intervals`, `subtract_intervals` и точную длину покрытия `covered_len`:
+
+<IntervalVisualizer />
+
+### Почему в `aoclang` интервалы полуоткрытые `[lo, hi)`
+
+Все три интервальные функции (`merge_intervals`, `subtract_intervals`, `covered_len`) работают с **полуоткрытыми интервалами** `(lo, hi)`, обозначающими множество целых $\{x \in \mathbb{Z} : \text{lo} \le x < \text{hi}\}$:
+
+1. **Длина без `+1` и `-1`**: число целых точек в `[lo, hi)` равно ровно `hi - lo`.
+2. **Пустой интервал очевиден**: если `lo >= hi`, интервал пуст и автоматически отбрасывается.
+3. **Склейка стык-в-стык без щелей**: `[1, 4)` и `[4, 7)` примыкают друг к другу (`4 <= 4`) и сливаются в один интервал `[1, 7)` длины `6`.
+4. **Разрезание чистое**: вычитание `[3, 5)` из `[1, 8)` даёт ровно `[1, 3)` и `[5, 8)` — никаких пересечений на границах.
+
+<Aside type="tip" title="Перевод закрытого отрезка из условия">
+Если в условии задачи Advent of Code отрезок задан **включительно** как `a-b` (например, `10-20` содержит и `10`, и `20`), просто передавайте пару `(a, b + 1)` — и дальше вся арифметика слияния, вычитания и длин будет свободна от ошибок на единицу.
+</Aside>
+
+### Схема монотонного бинарного поиска `bsearch(lo, hi, pred)`
+
+`bsearch(lo, hi, pred)` ищет **первый индекс** $x \in [\text{lo}, \text{hi})$, для которого монотонный предикат `pred(x)` истинен. На отрезке поиска значения предиката обязаны выглядеть как ноль или более `false`, за которыми идут только `true`:
+
+<figure style={{ margin: '1.5rem 0', border: '1px solid var(--sl-color-hairline, #cfd0c0)', borderRadius: '10px', overflow: 'hidden', background: '#fbf9f3' }}>
+  <svg viewBox="0 0 760 250" role="img" aria-label="Схема работы bsearch(lo, hi, pred): переход от false к true на полуинтервале [lo, hi)" style={{ width: '100%', height: 'auto', display: 'block' }}>
+    <defs>
+      <marker id="bs-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#2f5a2e" />
+      </marker>
+    </defs>
+
+    <rect x="0" y="0" width="760" height="250" fill="#fbf9f3" />
+    <text x="28" y="32" fill="#1f241c" font-size="15" font-weight="700" font-family="IBM Plex Sans, system-ui, sans-serif">Монотонный предикат pred(x) на полуинтервале [lo, hi)</text>
+
+    {/* Cells: 10 boxes x = 44 + i*66, width 60, height 44, y = 68 */}
+    {/* False zone: i = 0..4 */}
+    <g font-family="JetBrains Mono, monospace" font-size="14" font-weight="700" text-anchor="middle">
+      <rect x="44" y="68" width="60" height="44" rx="6" fill="#ecebe2" stroke="#cfd0c0" stroke-width="1.5" />
+      <text x="74" y="95" fill="#53584b">false</text>
+
+      <rect x="110" y="68" width="60" height="44" rx="6" fill="#ecebe2" stroke="#cfd0c0" stroke-width="1.5" />
+      <text x="140" y="95" fill="#53584b">false</text>
+
+      <rect x="176" y="68" width="60" height="44" rx="6" fill="#ecebe2" stroke="#cfd0c0" stroke-width="1.5" />
+      <text x="206" y="95" fill="#53584b">false</text>
+
+      <rect x="242" y="68" width="60" height="44" rx="6" fill="#ecebe2" stroke="#cfd0c0" stroke-width="1.5" />
+      <text x="272" y="95" fill="#53584b">false</text>
+
+      <rect x="308" y="68" width="60" height="44" rx="6" fill="#ecebe2" stroke="#cfd0c0" stroke-width="1.5" />
+      <text x="338" y="95" fill="#53584b">false</text>
+
+      {/* Boundary divider */}
+      <line x1="371" y1="52" x2="371" y2="140" stroke="#c96f08" stroke-width="2.5" stroke-dasharray="5 4" />
+
+      {/* True zone: i = 5..9 */}
+      <rect x="374" y="68" width="60" height="44" rx="6" fill="#2f5a2e" stroke="#1f241c" stroke-width="2" />
+      <text x="404" y="95" fill="#fbf9f3">true</text>
+
+      <rect x="440" y="68" width="60" height="44" rx="6" fill="#dce9d4" stroke="#2f5a2e" stroke-width="1.5" />
+      <text x="470" y="95" fill="#2f5a2e">true</text>
+
+      <rect x="506" y="68" width="60" height="44" rx="6" fill="#dce9d4" stroke="#2f5a2e" stroke-width="1.5" />
+      <text x="536" y="95" fill="#2f5a2e">true</text>
+
+      <rect x="572" y="68" width="60" height="44" rx="6" fill="#dce9d4" stroke="#2f5a2e" stroke-width="1.5" />
+      <text x="602" y="95" fill="#2f5a2e">true</text>
+
+      {/* Exclusive hi marker */}
+      <rect x="646" y="68" width="64" height="44" rx="6" fill="none" stroke="#8c9180" stroke-width="1.5" stroke-dasharray="4 3" />
+      <text x="678" y="95" fill="#8c9180">hi</text>
+    </g>
+
+    {/* Index ticks */}
+    <g font-family="JetBrains Mono, monospace" font-size="12" fill="#53584b" text-anchor="middle">
+      <text x="74" y="130">lo</text>
+      <text x="338" y="130">ans - 1</text>
+      <text x="404" y="130" fill="#2f5a2e" font-weight="700">ans</text>
+      <text x="678" y="130">не включён</text>
+    </g>
+
+    {/* Result callout */}
+    <line x1="404" y1="168" x2="404" y2="142" stroke="#2f5a2e" stroke-width="2" marker-end="url(#bs-arrow)" />
+    <text x="404" y="186" text-anchor="middle" fill="#2f5a2e" font-size="13" font-weight="700" font-family="IBM Plex Sans, system-ui, sans-serif">Ответ bsearch: первый true</text>
+
+    {/* Branch rules */}
+    <rect x="44" y="200" width="320" height="34" rx="6" fill="#f5f2e9" stroke="#cfd0c0" stroke-width="1" />
+    <text x="204" y="222" text-anchor="middle" fill="#1f241c" font-size="12" font-family="JetBrains Mono, monospace">pred(mid) == false  →  lo = mid + 1</text>
+
+    <rect x="394" y="200" width="316" height="34" rx="6" fill="#f5f2e9" stroke="#cfd0c0" stroke-width="1" />
+    <text x="552" y="222" text-anchor="middle" fill="#1f241c" font-size="12" font-family="JetBrains Mono, monospace">pred(mid) == true   →  hi = mid</text>
+  </svg>
+  <figcaption style={{ padding: '0.65rem 1rem', fontSize: '0.875rem', color: '#53584b', borderTop: '1px solid #e3e2d5', background: '#f5f2e9' }}>
+    На каждом шаге длина интервала сокращается вдвое, используя безопасную 128-битную середину <code>mid = lo + (hi - lo) / 2</code>. Для диапазона шириной $10^{18}$ требуется не более 60 вызовов <code>pred</code>.
+  </figcaption>
+</figure>
+
+---
+
+## Матрица выбора и сложность
+
+| Функция | Сигнатура и результат | Сложность | Назначение |
+|---|---|---|---|
+| `merge_intervals` | `merge_intervals(ivs)` → `List<(Int, Int)>` | $O(n \log n)$ | Объединяет пересекающиеся и примыкающие `[lo, hi)`, отбрасывает пустые |
+| `subtract_intervals` | `subtract_intervals(from, what)` → `List<(Int, Int)>` | $O((n + m)\log(n + m))$ | Вычитает набор интервалов `what` из `from`; результат отсортирован и не пересекается |
+| `covered_len` | `covered_len(ivs)` → `Int` | $O(n \log n)$ | Суммарная длина объединения интервалов |
+| `bsearch` | `bsearch(lo, hi, pred)` → `Int` | $O(\log(\text{hi}-\text{lo}) \cdot T_{\text{pred}})$ | Первый индекс в `[lo, hi)` с `pred(x) == true`, либо `hi` (при `lo >= hi` — `lo`) |
+| `windows` | `windows(xs, k)` / `xs.windows(k)` → `List<List<T>>` | $O(n \cdot k)$ | Все смежные перекрывающиеся окна длины `k` |
+| `chunks` | `chunks(xs, k)` / `xs.chunks(k)` → `List<List<T>>` | $O(n)$ | Непересекающиеся блоки длины `k` (последний может быть короче) |
+| `pairs`, `triples` | `pairs(xs)`, `triples(xs)` → `List<(T, T)>` / `List<(T, T, T)>` | $O(n)$ | Соседние пары `(xs[i], xs[i+1])` и тройки |
+| `cumsum` | `cumsum(xs)` → `List<Int>` | $O(n)$ | Префиксные суммы $[x_0, x_0 + x_1, \dots]$ |
+| `diff` | `diff(xs)` → `List<Int>` | $O(n)$ | Первые разности $[x_1 - x_0, x_2 - x_1, \dots]$ |
+| `rle` | `rle(xs)` / `xs.rle()` → `List<(T, Int)>` | $O(n)$ | Сжатие подряд идущих равных элементов в пары `(элемент, длина_серии)` |
+
+---
+
+## Живые примеры на `aoclang`
+
+### Пример 1. Покрытие датчиков и поиск единственной непокрытой точки
+
+Классический паттерн *Beacon Exclusion Zone (AoC 2022/15)* и *Cafeteria (AoC 2025/05)*: миллионы или миллиарды координат обрабатываются через слияние и вычитание интервалов за доли миллисекунды.
+
+```aoclang
+common:
+    // Каждая строка: "Sensor at x=..., y=...: closest beacon is at x=..., y=..."
+    sensors = []
+    for line in input().lines():
+        sx, sy, bx, by = line.nums()
+        r = manhattan((sx, sy), (bx, by))
+        sensors.append((sx, sy, r))
+
+    fn row_coverage(y):
+        ivs = []
+        for sx, sy, r in sensors:
+            rem = r - abs(sy - y)
+            if rem >= 0:
+                // Закрытый отрезок [sx - rem, sx + rem] → полуоткрытый [lo, hi)
+                ivs.append((sx - rem, sx + rem + 1))
+        return merge_intervals(ivs)
+
+part1:
+    print(covered_len(row_coverage(10)))
+
+part2:
+    // Ищем точку внутри [0, 21), не покрытую ни одним датчиком
+    for y in 0..=20:
+        gaps = subtract_intervals([(0, 21)], row_coverage(y))
+        if len(gaps) > 0:
+            x, _ = gaps[0]
+            print(x * 4000000 + y)
+            break
+```
+
+<TryInPlayground preset="algo-intervals" label="Открыть интервалы в Playground" />
+
+### Пример 2. Бинарный поиск по ответу (`bsearch`)
+
+Мотив *RAM Run (AoC 2024/18)*: на сетку падают байты-препятствия один за другим. Если путь из `(0, 0)` в `(w - 1, h - 1)` заблокирован после $k$ байтов, то он остаётся заблокированным и после любого $k' > k$ — условие **монотонно**!
+
+```aoclang
+common:
+    drops = []
+    for line in input().lines():
+        x, y = line.nums()
+        drops.append((x, y))
+    w = 7
+    h = 7
+
+    fn step(p, walls):
+        x, y = p
+        out = []
+        for dx, dy in DIRS4:
+            nx = x + dx
+            ny = y + dy
+            if 0 <= nx < w and 0 <= ny < h and (nx, ny) not in walls:
+                out.append((nx, ny))
+        return out
+
+    fn blocked(k):
+        walls = set(drops[:k])
+        return path((0, 0), (w - 1, h - 1), p => step(p, walls)) == null
+
+part1:
+    // Первый момент k in 0..=len(drops), когда проход исчез
+    first_k = bsearch(0, len(drops) + 1, k => blocked(k))
+    print(first_k, drops[first_k - 1])
+```
+
+<TryInPlayground
+  name="bsearch_ram_run"
+  label="Запустить бинарный поиск по лабиринту в Playground"
+  code={`common:
+    drops = []
+    for line in input().lines():
+        x, y = line.nums()
+        drops.append((x, y))
+    w = 7
+    h = 7
+
+    fn step(p, walls):
+        x, y = p
+        out = []
+        for dx, dy in DIRS4:
+            nx = x + dx
+            ny = y + dy
+            if 0 <= nx < w and 0 <= ny < h and (nx, ny) not in walls:
+                out.append((nx, ny))
+        return out
+
+    fn blocked(k):
+        walls = set(drops[:k])
+        return path((0, 0), (w - 1, h - 1), p => step(p, walls)) == null
+
+part1:
+    first_k = bsearch(0, len(drops) + 1, k => blocked(k))
+    print(first_k, drops[first_k - 1])`}
+  input={`5,4
+4,2
+4,5
+3,0
+2,1
+6,3
+2,4
+1,5
+0,6
+3,3
+2,6
+5,1
+1,2
+5,5
+2,5
+6,5
+1,4
+0,4
+6,4
+1,1
+6,1
+1,0
+0,5
+1,6
+2,0`}
+/>
+
+### Пример 3. Окна, разности и серии (`windows`, `diff`, `rle`, `cumsum`)
+
+<Tabs>
+  <TabItem label="Look-and-Say через rle (AoC 2015/10)">
+```aoclang
+common:
+    fn look_and_say(xs):
+        out = []
+        for digit, cnt in rle(xs):
+            out.append(cnt)
+            out.append(digit)
+        return out
+
+part1:
+    start = [1, 1, 1, 3, 2, 2, 2, 1, 1, 3]
+    res = repeat(start, xs => look_and_say(xs), 40)
+    print(len(res))
+```
+  </TabItem>
+  <TabItem label="Анализ отчётов через diff и windows">
+```aoclang
+common:
+    rows = [line.nums() for line in input().lines()]
+
+    fn is_safe(row):
+        ds = diff(row)
+        return all(ds >= 1) and all(ds <= 3) or all(ds >= -3) and all(ds <= -1)
+
+part1:
+    print(count(is_safe(r) for r in rows))
+
+part2:
+    // Скользящее окно длины 3 и проверка первого роста сумм
+    sums = [sum(w) for w in windows(rows[0], 3)]
+    print(count(d > 0 for d in diff(sums)))
+```
+  </TabItem>
+</Tabs>
+
+---
+
+## Подводные камни и антипаттерны
+
+<Aside type="caution" title="1. Забытая +1 при переводе закрытого отрезка в полуоткрытый">
+Если строка ввода содержит `5-10`, включая оба конца, то длина отрезка равна `6` (`5, 6, 7, 8, 9, 10`). Передача `(5, 10)` в `covered_len` вернёт `5` и не склеит `5-10` с `11-15`. Всегда преобразуйте закрытый отрезок `[a, b]` в `(a, b + 1)` на границе парсинга.
+</Aside>
+
+1. **Поиск *максимального* `x`, где условие ещё истинно.** `bsearch` ищет первый `true` (`F F | T T`). Если у вас профиль `T T | F F` и нужно найти **последний `true`**, инвертируйте предикат: `ans = bsearch(lo, hi, x => not ok(x)) - 1`.
+2. **Все значения `false` в `bsearch`.** Если `pred(x)` ложен на всём `[lo, hi)`, `bsearch` вернёт `hi` (верхнюю границу, не входящую в диапазон). Всегда проверяйте `ans < hi`, если существование решения не гарантировано.
+3. **Немонотонность предиката.** Бинарный поиск выдаст бессмысленный индекс, если `pred(x)` может переходить `true → false → true`. Например, при поиске пика унимодальной функции сравнивайте производную `f(x) > f(x + 1)` (это уже монотонный предикат!).
+4. **Переполнение в `covered_len`.** Суммирование длин `hi - lo` выполняется в 64-битных целых `i64`: не передавайте фиктивные «бесконечные» границы вроде `(-10^18, 10^18)` в `covered_len` — ограничивайте область интереса через `subtract_intervals`.
+
+---
+
+## Куда дальше
+
+- Если в задаче на последовательности важна поэлементная векторная арифметика и булевы маски → [Операции над данными (Octave)](../../reference/datasets-octave/).
+- Если число шагов симуляции огромно, а состояние зацикливается → [Симуляция, автоматы и циклы](../simulation-and-cycles/).
+- Если во второй части вырос масштаб и наивное решение перестало укладываться во время → [Повороты Part 2 и оптимизация](../part2-patterns/).

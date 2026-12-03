@@ -1,0 +1,2012 @@
+---
+import { PLAYGROUND_PRESETS, getPreset } from '../data/presets';
+import { withBase } from '../data/paths';
+
+interface Props {
+  mode?: 'hero' | 'full';
+  initialPreset?: string;
+}
+
+const { mode = 'full', initialPreset = 'tour-parse' } = Astro.props;
+const defaultPreset = getPreset(initialPreset) || PLAYGROUND_PRESETS[0];
+const wasmUrl = withBase('/wasm/aoclang_wasm.js');
+const wasmBgUrl = withBase('/wasm/aoclang_wasm_bg.wasm');
+const wasmWorkerUrl = withBase('/wasm-worker.js');
+const playgroundBaseUrl = withBase('/playground/');
+const categories = ['Тур', 'Алгоритмы', 'Примеры AoC'] as const;
+const instanceId = `aoc-pg-${mode}-${Math.random().toString(36).slice(2, 8)}`;
+
+const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
+  .replace(/</g, '\\u003c')
+  .replace(/>/g, '\\u003e')
+  .replace(/&/g, '\\u0026')
+  .replace(/\u2028/g, '\\u2028')
+  .replace(/\u2029/g, '\\u2029');
+
+const initialHeroStatus =
+  mode === 'hero'
+    ? 'Пример готов — нажмите «Запустить» для пересчёта в WASM'
+    : 'Инициализация WASM-движка…';
+const initialPart1Text =
+  mode === 'hero' && defaultPreset.initialPart1
+    ? defaultPreset.initialPart1.trimEnd()
+    : '—';
+const initialPart2Text =
+  mode === 'hero' && defaultPreset.initialPart2
+    ? defaultPreset.initialPart2.trimEnd()
+    : '—';
+---
+
+<div
+  id={instanceId}
+  class={`aoc-pg not-content aoc-pg--${mode}`}
+  data-aoc-playground
+  data-mode={mode}
+  data-initial-preset={defaultPreset.id}
+  data-wasm-url={wasmUrl}
+  data-wasm-bg-url={wasmBgUrl}
+  data-wasm-worker-url={wasmWorkerUrl}
+  data-playground-url={playgroundBaseUrl}
+>
+  {/* Top Window Chrome */}
+  <div class="aoc-pg-toolbar">
+    <div class="aoc-pg-toolbar-left">
+      <span
+        class="aoc-pg-status-dot"
+        data-role="status-dot"
+        data-state={mode === 'hero' ? 'ready' : undefined}
+        title="Статус WASM-движка"
+      ></span>
+      <label class="sr-only" for={`${instanceId}-preset`}>Выбрать пример</label>
+      <select
+        id={`${instanceId}-preset`}
+        class="aoc-pg-select"
+        data-role="preset-select"
+        aria-label="Выбрать готовый пример aoclang"
+      >
+        <option value="__custom__" hidden>Код по ссылке</option>
+        {categories.map((cat) => (
+          <optgroup label={cat}>
+            {PLAYGROUND_PRESETS.filter((p) => p.category === cat).map((p) => (
+              <option value={p.id} selected={p.id === defaultPreset.id}>
+                {p.title}
+              </option>
+            ))}
+          </optgroup>
+        ))}
+      </select>
+    </div>
+
+    <div class="aoc-pg-toolbar-right">
+      <label class="sr-only" for={`${instanceId}-steps`}>Лимит шагов выполнения</label>
+      <select
+        id={`${instanceId}-steps`}
+        class="aoc-pg-steps-select"
+        data-role="max-steps-select"
+        aria-label="Лимит шагов выполнения"
+        title="Максимальное число шагов интерпретатора на часть"
+      >
+        <option value="2000000">2 000 000 шагов</option>
+        <option value="5000000" selected>5 000 000 шагов</option>
+        <option value="25000000">25 000 000 шагов</option>
+      </select>
+
+      <button
+        type="button"
+        class="aoc-pg-btn aoc-pg-btn--run"
+        data-role="run-btn"
+        title="Запустить программу (Ctrl/Cmd + Enter)"
+      >
+        <span aria-hidden="true">▸</span>
+        <span>Запустить</span>
+      </button>
+      <button
+        type="button"
+        class="aoc-pg-btn aoc-pg-btn--stop"
+        data-role="stop-btn"
+        title="Немедленно остановить выполнение Web Worker"
+        hidden
+      >
+        <span aria-hidden="true">■</span>
+        <span>Стоп</span>
+      </button>
+      <button
+        type="button"
+        class="aoc-pg-btn aoc-pg-btn--ghost"
+        data-role="share-btn"
+        title="Скопировать ссылку на текущий код и ввод"
+      >
+        Поделиться
+      </button>
+      {mode === 'hero' && (
+        <a
+          href={`${playgroundBaseUrl}?preset=${encodeURIComponent(defaultPreset.id)}`}
+          class="aoc-pg-btn aoc-pg-btn--ghost"
+          data-role="expand-link"
+          title="Открыть полноэкранный Playground"
+        >
+          Весь экран ↗
+        </a>
+      )}
+    </div>
+  </div>
+
+  {/* File Tabs Bar */}
+  <div class="aoc-pg-tabs">
+    <div class="aoc-pg-tab-group" role="tablist" aria-label="Файлы программы">
+      <button
+        id={`${instanceId}-tab-code`}
+        type="button"
+        role="tab"
+        aria-selected="true"
+        aria-controls={`${instanceId}-panel-code`}
+        tabindex="0"
+        class="aoc-pg-tab is-active"
+        data-role="tab-btn"
+        data-tab="code"
+      >
+        solution.aoc
+      </button>
+      <button
+        id={`${instanceId}-tab-input`}
+        type="button"
+        role="tab"
+        aria-selected="false"
+        aria-controls={`${instanceId}-panel-input`}
+        tabindex="-1"
+        class="aoc-pg-tab"
+        data-role="tab-btn"
+        data-tab="input"
+      >
+        input.txt
+        <span class="aoc-pg-tab-badge" data-role="input-lines-badge"></span>
+      </button>
+      <button
+        id={`${instanceId}-tab-rust`}
+        type="button"
+        role="tab"
+        aria-selected="false"
+        aria-controls={`${instanceId}-panel-rust`}
+        tabindex="-1"
+        class="aoc-pg-tab"
+        data-role="tab-btn"
+        data-tab="rust"
+      >
+        generated.rs
+      </button>
+    </div>
+
+    <div class="aoc-pg-tab-meta">
+      <span class="aoc-pg-block-name" data-role="block-name-label">
+        aoc! &#123; {defaultPreset.blockName} &#125;
+      </span>
+      <span class="aoc-pg-shortcut-hint">Ctrl/⌘ + Enter</span>
+    </div>
+  </div>
+
+  {/* Main Workspace Area */}
+  <div class="aoc-pg-body">
+    {/* Tab 1: solution.aoc dual-layer editor */}
+    <div
+      id={`${instanceId}-panel-code`}
+      role="tabpanel"
+      aria-labelledby={`${instanceId}-tab-code`}
+      class="aoc-pg-pane is-active"
+      data-role="pane"
+      data-pane="code"
+    >
+      <div class="aoc-pg-editor-wrap">
+        <div class="aoc-pg-gutter" data-role="gutter" aria-hidden="true"></div>
+        <div class="aoc-pg-code-stage">
+          <pre class="aoc-pg-highlight" data-role="highlight" aria-hidden="true"></pre>
+          <textarea
+            class="aoc-pg-textarea"
+            data-role="code-input"
+            spellcheck="false"
+            autocomplete="off"
+            autocapitalize="off"
+            aria-label="Исходный код aoclang"
+          >{defaultPreset.code}</textarea>
+        </div>
+      </div>
+    </div>
+
+    {/* Tab 2: input.txt */}
+    <div
+      id={`${instanceId}-panel-input`}
+      role="tabpanel"
+      aria-labelledby={`${instanceId}-tab-input`}
+      class="aoc-pg-pane"
+      data-role="pane"
+      data-pane="input"
+      hidden
+    >
+      <div class="aoc-pg-input-bar">
+        <span class="aoc-pg-input-caption">
+          Данные передаются в <code>input()</code> при выполнении в браузере
+        </span>
+        <div class="aoc-pg-input-actions">
+          <label class="aoc-pg-upload-btn">
+            Загрузить файл…
+            <input type="file" accept=".txt,.in,.dat,text/plain" data-role="file-upload" hidden />
+          </label>
+          <button type="button" class="aoc-pg-mini-btn" data-role="reset-preset-btn">
+            Сбросить пример
+          </button>
+        </div>
+      </div>
+      <textarea
+        class="aoc-pg-plain-textarea"
+        data-role="puzzle-input"
+        spellcheck="false"
+        aria-label="Входные данные задачи input.txt"
+      >{defaultPreset.input}</textarea>
+    </div>
+
+    {/* Tab 3: generated.rs */}
+    <div
+      id={`${instanceId}-panel-rust`}
+      role="tabpanel"
+      aria-labelledby={`${instanceId}-tab-rust`}
+      class="aoc-pg-pane"
+      data-role="pane"
+      data-pane="rust"
+      hidden
+    >
+      <div class="aoc-pg-input-bar">
+        <span class="aoc-pg-input-caption">
+          Нативный Rust-код, сгенерированный настоящим <code>aoclang-core::codegen</code>
+        </span>
+        <button type="button" class="aoc-pg-mini-btn" data-role="copy-rust-btn" disabled>
+          Копировать Rust
+        </button>
+      </div>
+      <pre class="aoc-pg-rust-view" data-role="rust-output">// Нажмите «Запустить» для генерации Rust…</pre>
+    </div>
+  </div>
+
+  {/* Output & Diagnostics Drawer */}
+  <div class="aoc-pg-output" data-role="output-panel">
+    <div class="aoc-pg-output-head">
+      <div class="aoc-pg-output-title">
+        <span class="aoc-pg-status-text" data-role="status-text">{initialHeroStatus}</span>
+      </div>
+      <div class="aoc-pg-timing" data-role="timing-badge"></div>
+    </div>
+
+    <div class="aoc-pg-diag-list" data-role="diagnostics" hidden></div>
+    <div class="aoc-pg-runtime-err" data-role="runtime-error" hidden></div>
+
+    <div class="aoc-pg-parts" data-role="parts-grid">
+      <div class="aoc-pg-part-box aoc-pg-part-box--wide is-interrupted" data-role="common-box" hidden>
+        <div class="aoc-pg-part-head">
+          <span class="aoc-pg-part-label" data-role="common-label">const / common · до ошибки</span>
+        </div>
+        <pre class="aoc-pg-part-out" data-role="common-out"></pre>
+      </div>
+      <div class="aoc-pg-part-box" data-role="part1-box">
+        <div class="aoc-pg-part-head">
+          <span class="aoc-pg-part-label" data-role="part1-label">part1</span>
+          <span class="aoc-pg-part-ms" data-role="part1-ms"></span>
+        </div>
+        <pre class="aoc-pg-part-out" data-role="part1-out">{initialPart1Text}</pre>
+      </div>
+      <div class="aoc-pg-part-box" data-role="part2-box">
+        <div class="aoc-pg-part-head">
+          <span class="aoc-pg-part-label" data-role="part2-label">part2</span>
+          <span class="aoc-pg-part-ms" data-role="part2-ms"></span>
+        </div>
+        <pre class="aoc-pg-part-out" data-role="part2-out">{initialPart2Text}</pre>
+      </div>
+    </div>
+
+    <div class="aoc-pg-hint" data-role="hint-box">
+      <span class="aoc-pg-hint-star" aria-hidden="true">★</span>
+      <span data-role="hint-text">{defaultPreset.hint}</span>
+    </div>
+  </div>
+
+  {/* Serialized presets payload for client script */}
+  <script
+    type="application/json"
+    data-role="presets-json"
+    set:html={serializedPresetsJson}
+  />
+</div>
+
+<script>
+  interface PresetItem {
+    id: string;
+    title: string;
+    category: string;
+    blockName: string;
+    description: string;
+    hint: string;
+    code: string;
+    input: string;
+    initialPart1?: string;
+    initialPart2?: string;
+  }
+
+  interface DiagnosticItem {
+    line: number;
+    message: string;
+  }
+
+  interface PartResult {
+    output: string;
+    ms: number;
+    interrupted?: boolean;
+  }
+
+  interface RunResult {
+    ok: boolean;
+    diagnostics: DiagnosticItem[];
+    generated_rust: string;
+    setup_output?: string | null;
+    part1: PartResult | null;
+    part2: PartResult | null;
+    runtime_error: string | null;
+    runtime_error_line?: number | null;
+  }
+
+  interface CheckResult {
+    ok: boolean;
+    diagnostics: DiagnosticItem[];
+    generated_rust: string;
+  }
+
+  interface WorkerFailure {
+    stage: 'init' | 'trap' | 'cancelled';
+    errorName: string;
+    errorMessage: string;
+  }
+
+  interface WorkerResponseMessage {
+    id: number;
+    ok: boolean;
+    json?: string;
+    stage?: 'init' | 'trap';
+    errorName?: string;
+    errorMessage?: string;
+  }
+
+  const VALID_BLOCK_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+  const PLACEHOLDER_RUST_INITIAL = '// Нажмите «Запустить» для генерации Rust…';
+  const PLACEHOLDER_RUST_ERROR = '// Код Rust появится после успешной компиляции без ошибок.';
+
+  // Compiled WebAssembly.Module is cached once per page and cloned into fresh Workers on crash/stop.
+  let cachedWasmModulePromise: Promise<WebAssembly.Module> | null = null;
+
+  function getCompiledWasmModule(wasmBgHref: string): Promise<WebAssembly.Module> {
+    if (!cachedWasmModulePromise) {
+      cachedWasmModulePromise = (async () => {
+        const resp = await fetch(wasmBgHref);
+        if (!resp.ok) {
+          throw new Error(`HTTP ${resp.status} ${resp.statusText}`);
+        }
+        if (typeof WebAssembly.compileStreaming === 'function') {
+          try {
+            return await WebAssembly.compileStreaming(resp.clone());
+          } catch {
+            // Fallback to arrayBuffer compilation when MIME type is not application/wasm
+          }
+        }
+        const bytes = await resp.arrayBuffer();
+        return await WebAssembly.compile(bytes);
+      })();
+      cachedWasmModulePromise.catch(() => {
+        cachedWasmModulePromise = null;
+      });
+    }
+    return cachedWasmModulePromise;
+  }
+
+  function isWorkerFailure(err: unknown): err is WorkerFailure {
+    return Boolean(err && typeof err === 'object' && 'stage' in err && 'errorMessage' in err);
+  }
+
+  function escapeHtml(str: string): string {
+    return str
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+  }
+
+  const KW_FLOW = new Set([
+    'if', 'elif', 'else', 'match', 'case', 'while', 'for', 'return',
+    'break', 'continue', 'pass', 'assert', 'fn', 'in', 'and', 'or', 'not',
+  ]);
+  const KW_SECTIONS = new Set(['const', 'common', 'part1', 'part2']);
+  const KW_CONST = new Set([
+    'true', 'false', 'null', 'None',
+    'NORTH', 'EAST', 'SOUTH', 'WEST', 'DIRS4', 'DIRS8',
+    'LEFT', 'RIGHT', 'FORWARD', 'BACK',
+  ]);
+
+  function highlightAocLine(line: string): string {
+    let out = '';
+    let i = 0;
+    const n = line.length;
+
+    while (i < n) {
+      // Comment //
+      if (line[i] === '/' && line[i + 1] === '/') {
+        out += `<span class="tok-cm">${escapeHtml(line.slice(i))}</span>`;
+        break;
+      }
+
+      // String "..."
+      if (line[i] === '"') {
+        let j = i + 1;
+        while (j < n && line[j] !== '"') {
+          if (line[j] === '\\' && j + 1 < n) j += 2;
+          else j += 1;
+        }
+        if (j < n) j += 1;
+        const rawStr = escapeHtml(line.slice(i, j)).replace(
+          /\{(int|uint|float|ident|word|char|rest|ws|_)\}/g,
+          '<span class="tok-ph">{$1}</span>'
+        );
+        out += `<span class="tok-str">${rawStr}</span>`;
+        i = j;
+        continue;
+      }
+
+      // Numbers
+      if (/[0-9]/.test(line[i])) {
+        let j = i;
+        while (j < n && /[0-9.]/.test(line[j])) {
+          if (line[j] === '.' && line[j + 1] === '.') break;
+          j += 1;
+        }
+        out += `<span class="tok-num">${escapeHtml(line.slice(i, j))}</span>`;
+        i = j;
+        continue;
+      }
+
+      // Identifiers & keywords
+      if (/[A-Za-z_]/.test(line[i])) {
+        let j = i;
+        while (j < n && /[A-Za-z0-9_]/.test(line[j])) j += 1;
+        if (j < n && line[j] === '!' && (line.slice(i, j) === 'aoc' || line[j + 1] === '(')) {
+          j += 1;
+        }
+        const word = line.slice(i, j);
+        const restAfter = line.slice(j);
+        const beforeTrim = line.slice(0, i).trim();
+
+        if (word === 'aoc!') {
+          out += `<span class="tok-sec">${escapeHtml(word)}</span>`;
+        } else if (KW_SECTIONS.has(word) && beforeTrim === '' && /^\s*:/.test(restAfter)) {
+          out += `<span class="tok-sec">${escapeHtml(word)}</span>`;
+        } else if (KW_FLOW.has(word)) {
+          out += `<span class="tok-kw">${escapeHtml(word)}</span>`;
+        } else if (KW_CONST.has(word)) {
+          out += `<span class="tok-const">${escapeHtml(word)}</span>`;
+        } else if (/^\s*\(/.test(restAfter)) {
+          out += `<span class="tok-fn">${escapeHtml(word)}</span>`;
+        } else if (/^[A-Z]/.test(word)) {
+          out += `<span class="tok-type">${escapeHtml(word)}</span>`;
+        } else {
+          out += escapeHtml(word);
+        }
+        i = j;
+        continue;
+      }
+
+      // Multi-char operators
+      const two = line.slice(i, i + 2);
+      const three = line.slice(i, i + 3);
+      if (three === '..=') {
+        out += `<span class="tok-op">..=</span>`;
+        i += 3;
+        continue;
+      }
+      if (
+        two === '=>' || two === '..' || two === '??' || two === '++' ||
+        two === '--' || two === '**' || two === '==' || two === '!=' ||
+        two === '<=' || two === '>=' || two === '+=' || two === '-=' ||
+        two === '*=' || two === '/=' || two === '%=' || two === '<<' || two === '>>'
+      ) {
+        out += `<span class="tok-op">${escapeHtml(two)}</span>`;
+        i += 2;
+        continue;
+      }
+
+      if (/[+\-*/%<>=&|^!:]/.test(line[i])) {
+        out += `<span class="tok-op">${escapeHtml(line[i])}</span>`;
+        i += 1;
+        continue;
+      }
+
+      out += escapeHtml(line[i]);
+      i += 1;
+    }
+
+    return out || '&nbsp;';
+  }
+
+  function encodeBase64Url(text: string): string {
+    const bytes = new TextEncoder().encode(text);
+    let binary = '';
+    for (let i = 0; i < bytes.length; i++) {
+      binary += String.fromCharCode(bytes[i]);
+    }
+    return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  function decodeBase64Url(b64: string): string | null {
+    try {
+      const normalized = b64.replace(/-/g, '+').replace(/_/g, '/');
+      const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
+      const binary = atob(padded);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      return new TextDecoder().decode(bytes);
+    } catch {
+      return null;
+    }
+  }
+
+  function formatMs(ms: number): string {
+    if (ms < 0.01) return '< 0.01 ms';
+    if (ms < 10) return `${ms.toFixed(2)} ms`;
+    return `${ms.toFixed(1)} ms`;
+  }
+
+  function initPlayground(root: HTMLElement) {
+    if (root.dataset.initialized === '1') return;
+    root.dataset.initialized = '1';
+
+    const mode = root.dataset.mode || 'full';
+    const wasmUrl = root.dataset.wasmUrl || '/wasm/aoclang_wasm.js';
+    const wasmBgUrl = root.dataset.wasmBgUrl || '/wasm/aoclang_wasm_bg.wasm';
+    const wasmWorkerUrl = root.dataset.wasmWorkerUrl || '/wasm-worker.js';
+    const playgroundUrl = root.dataset.playgroundUrl || '/playground/';
+
+    const wasmJsHref = new URL(wasmUrl, window.location.origin).href;
+    const wasmBgHref = new URL(wasmBgUrl, window.location.origin).href;
+    const wasmWorkerHref = new URL(wasmWorkerUrl, window.location.origin).href;
+
+    const presetsEl = root.querySelector<HTMLScriptElement>('[data-role="presets-json"]');
+    const presets: PresetItem[] = presetsEl ? JSON.parse(presetsEl.textContent || '[]') : [];
+
+    const presetSelect = root.querySelector<HTMLSelectElement>('[data-role="preset-select"]')!;
+    const maxStepsSelect = root.querySelector<HTMLSelectElement>('[data-role="max-steps-select"]')!;
+    const runBtn = root.querySelector<HTMLButtonElement>('[data-role="run-btn"]')!;
+    const stopBtn = root.querySelector<HTMLButtonElement>('[data-role="stop-btn"]')!;
+    const shareBtn = root.querySelector<HTMLButtonElement>('[data-role="share-btn"]')!;
+    const expandLink = root.querySelector<HTMLAnchorElement>('[data-role="expand-link"]');
+    const statusDot = root.querySelector<HTMLElement>('[data-role="status-dot"]')!;
+    const statusText = root.querySelector<HTMLElement>('[data-role="status-text"]')!;
+    const timingBadge = root.querySelector<HTMLElement>('[data-role="timing-badge"]')!;
+    const blockNameLabel = root.querySelector<HTMLElement>('[data-role="block-name-label"]')!;
+    const inputLinesBadge = root.querySelector<HTMLElement>('[data-role="input-lines-badge"]')!;
+
+    const tabBtns = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-role="tab-btn"]'));
+    const panes = Array.from(root.querySelectorAll<HTMLElement>('[data-role="pane"]'));
+
+    const gutter = root.querySelector<HTMLElement>('[data-role="gutter"]')!;
+    const highlight = root.querySelector<HTMLElement>('[data-role="highlight"]')!;
+    const codeInput = root.querySelector<HTMLTextAreaElement>('[data-role="code-input"]')!;
+    const puzzleInput = root.querySelector<HTMLTextAreaElement>('[data-role="puzzle-input"]')!;
+    const fileUpload = root.querySelector<HTMLInputElement>('[data-role="file-upload"]')!;
+    const resetPresetBtn = root.querySelector<HTMLButtonElement>('[data-role="reset-preset-btn"]')!;
+    const rustOutput = root.querySelector<HTMLElement>('[data-role="rust-output"]')!;
+    const copyRustBtn = root.querySelector<HTMLButtonElement>('[data-role="copy-rust-btn"]')!;
+
+    const diagEl = root.querySelector<HTMLElement>('[data-role="diagnostics"]')!;
+    const runtimeErrEl = root.querySelector<HTMLElement>('[data-role="runtime-error"]')!;
+    const partsGrid = root.querySelector<HTMLElement>('[data-role="parts-grid"]')!;
+    const commonBox = root.querySelector<HTMLElement>('[data-role="common-box"]')!;
+    const commonOut = root.querySelector<HTMLElement>('[data-role="common-out"]')!;
+    const part1Box = root.querySelector<HTMLElement>('[data-role="part1-box"]')!;
+    const part2Box = root.querySelector<HTMLElement>('[data-role="part2-box"]')!;
+    const part1Label = root.querySelector<HTMLElement>('[data-role="part1-label"]')!;
+    const part2Label = root.querySelector<HTMLElement>('[data-role="part2-label"]')!;
+    const part1Out = root.querySelector<HTMLElement>('[data-role="part1-out"]')!;
+    const part2Out = root.querySelector<HTMLElement>('[data-role="part2-out"]')!;
+    const part1Ms = root.querySelector<HTMLElement>('[data-role="part1-ms"]')!;
+    const part2Ms = root.querySelector<HTMLElement>('[data-role="part2-ms"]')!;
+    const hintText = root.querySelector<HTMLElement>('[data-role="hint-text"]')!;
+
+    let currentBlockName = presets.find((p) => p.id === presetSelect.value)?.blockName || 'day01';
+    let errorLines = new Set<number>();
+    let checkTimer: number | null = null;
+    let isRunning = false;
+    let codeEditedDuringRun = false;
+    let pendingCheckAfterRun = false;
+    let hasExecutedOnce = false;
+    let checkSeq = 0;
+    let runSeq = 0;
+
+    // Dedicated Web Worker manager with automatic re-instantiation after trap / stop.
+    let activeWorker: Worker | null = null;
+    let nextWorkerReqId = 1;
+    const pendingWorkerReqs = new Map<
+      number,
+      { resolve: (json: string) => void; reject: (reason: WorkerFailure) => void }
+    >();
+
+    function terminateActiveWorker(failure?: WorkerFailure) {
+      if (activeWorker) {
+        activeWorker.terminate();
+        activeWorker = null;
+      }
+      if (failure && pendingWorkerReqs.size > 0) {
+        const entries = Array.from(pendingWorkerReqs.values());
+        pendingWorkerReqs.clear();
+        entries.forEach((entry) => entry.reject(failure));
+      }
+    }
+
+    async function ensureWorker(): Promise<Worker> {
+      let wasmModule: WebAssembly.Module;
+      try {
+        wasmModule = await getCompiledWasmModule(wasmBgHref);
+      } catch (err) {
+        throw {
+          stage: 'init',
+          errorName: err instanceof Error ? err.name : 'Error',
+          errorMessage: err instanceof Error ? err.message : String(err),
+        } satisfies WorkerFailure;
+      }
+
+      if (!activeWorker) {
+        let worker: Worker;
+        try {
+          worker = new Worker(wasmWorkerHref, { type: 'module' });
+        } catch (err) {
+          throw {
+            stage: 'init',
+            errorName: err instanceof Error ? err.name : 'Error',
+            errorMessage: err instanceof Error ? err.message : String(err),
+          } satisfies WorkerFailure;
+        }
+
+        worker.addEventListener('message', (ev: MessageEvent<WorkerResponseMessage>) => {
+          const msg = ev.data;
+          if (!msg || typeof msg.id !== 'number') return;
+          const pending = pendingWorkerReqs.get(msg.id);
+          if (!pending) return;
+          pendingWorkerReqs.delete(msg.id);
+
+          if (msg.ok && typeof msg.json === 'string') {
+            pending.resolve(msg.json);
+          } else {
+            const stage = msg.stage === 'init' ? 'init' : 'trap';
+            const failure: WorkerFailure = {
+              stage,
+              errorName: msg.errorName || 'RuntimeError',
+              errorMessage: msg.errorMessage || 'неизвестная ошибка WebAssembly',
+            };
+            // Poisoned WASM instance or failed init — destroy Worker so next run gets a fresh instance.
+            terminateActiveWorker(failure);
+            pending.reject(failure);
+          }
+        });
+
+        worker.addEventListener('error', (ev: ErrorEvent) => {
+          ev.preventDefault();
+          terminateActiveWorker({
+            stage: 'trap',
+            errorName: 'WorkerError',
+            errorMessage: ev.message || 'необработанное исключение в Web Worker',
+          });
+        });
+
+        try {
+          worker.postMessage({
+            type: 'init',
+            wasmJsUrl: wasmJsHref,
+            wasmBgUrl: wasmBgHref,
+            wasmModule,
+          });
+        } catch {
+          // Fallback if browser disallows structured-cloning WebAssembly.Module
+          worker.postMessage({
+            type: 'init',
+            wasmJsUrl: wasmJsHref,
+            wasmBgUrl: wasmBgHref,
+            wasmModule: null,
+          });
+        }
+
+        activeWorker = worker;
+      }
+
+      return activeWorker;
+    }
+
+    async function callWorker(
+      payload:
+        | { kind: 'check'; name: string; source: string }
+        | { kind: 'run'; name: string; source: string; input: string; maxSteps: number }
+    ): Promise<string> {
+      const worker = await ensureWorker();
+      const id = nextWorkerReqId++;
+      return new Promise<string>((resolve, reject) => {
+        pendingWorkerReqs.set(id, { resolve, reject });
+        worker.postMessage({
+          type: 'request',
+          id,
+          wasmJsUrl: wasmJsHref,
+          wasmBgUrl: wasmBgHref,
+          ...payload,
+        });
+      });
+    }
+
+    async function prewarmWorker() {
+      try {
+        await ensureWorker();
+        if (!hasExecutedOnce && !isRunning && mode === 'hero') {
+          setStatus('ready', 'WASM-движок готов — нажмите «Запустить»');
+        }
+      } catch {
+        // Ignore background prewarm error until user explicitly runs code
+      }
+    }
+
+    function updateGeneratedRust(rustCode: string, placeholder = PLACEHOLDER_RUST_ERROR) {
+      const hasRust = rustCode.length > 0;
+      rustOutput.textContent = hasRust ? rustCode : placeholder;
+      copyRustBtn.disabled = !hasRust;
+    }
+
+    function updateInputBadge() {
+      const text = puzzleInput.value;
+      const count = text.length === 0 ? 0 : text.split('\n').length;
+      inputLinesBadge.textContent = `${count}`;
+    }
+
+    function renderEditor() {
+      const lines = codeInput.value.split('\n');
+      gutter.innerHTML = lines
+        .map((_, idx) => {
+          const ln = idx + 1;
+          const errClass = errorLines.has(ln) ? ' is-error' : '';
+          return `<div class="aoc-pg-ln${errClass}">${ln}</div>`;
+        })
+        .join('');
+
+      highlight.innerHTML = lines
+        .map((line, idx) => {
+          const ln = idx + 1;
+          const errClass = errorLines.has(ln) ? ' is-error-line' : '';
+          return `<div class="aoc-pg-code-line${errClass}">${highlightAocLine(line)}</div>`;
+        })
+        .join('');
+    }
+
+    function syncScroll() {
+      highlight.scrollTop = codeInput.scrollTop;
+      highlight.scrollLeft = codeInput.scrollLeft;
+      gutter.scrollTop = codeInput.scrollTop;
+    }
+
+    function switchTab(target: string, focusTab = false) {
+      tabBtns.forEach((b) => {
+        const active = b.dataset.tab === target;
+        b.classList.toggle('is-active', active);
+        b.setAttribute('aria-selected', active ? 'true' : 'false');
+        b.tabIndex = active ? 0 : -1;
+        if (active && focusTab) {
+          b.focus();
+        }
+      });
+      panes.forEach((p) => {
+        const active = p.dataset.pane === target;
+        p.classList.toggle('is-active', active);
+        p.hidden = !active;
+      });
+      if (target === 'rust') {
+        void runCheckOnly();
+      }
+    }
+
+    function jumpToLine(lineNumber: number) {
+      switchTab('code');
+      const lines = codeInput.value.split('\n');
+      const clamped = Math.max(1, Math.min(lineNumber, lines.length));
+      let offset = 0;
+      for (let i = 0; i < clamped - 1; i++) {
+        offset += lines[i].length + 1;
+      }
+      codeInput.focus();
+      codeInput.setSelectionRange(offset, offset + lines[clamped - 1].length);
+      const lineHeight = parseFloat(window.getComputedStyle(codeInput).lineHeight) || 22.4;
+      codeInput.scrollTop = Math.max(0, (clamped - 3) * lineHeight);
+      syncScroll();
+    }
+
+    function setStatus(state: 'loading' | 'ready' | 'ok' | 'error', text: string) {
+      statusDot.dataset.state = state;
+      statusText.textContent = text;
+    }
+
+    function clearRuntimeBanner() {
+      runtimeErrEl.hidden = true;
+      runtimeErrEl.innerHTML = '';
+    }
+
+    function renderRuntimeBanner(
+      prefix: string,
+      message: string,
+      explicitLine?: number | null
+    ) {
+      let lineNum = typeof explicitLine === 'number' && explicitLine > 0 ? explicitLine : 0;
+      if (lineNum === 0) {
+        const match = message.match(/строка\s+(\d+)/i);
+        if (match) lineNum = Number(match[1]) || 0;
+      }
+
+      if (lineNum > 0) {
+        errorLines.add(lineNum);
+        renderEditor();
+      }
+
+      runtimeErrEl.hidden = false;
+      runtimeErrEl.innerHTML = '';
+
+      if (lineNum > 0) {
+        const lineBtn = document.createElement('button');
+        lineBtn.type = 'button';
+        lineBtn.className = 'aoc-pg-runtime-line-btn';
+        lineBtn.textContent = `Строка ${lineNum}`;
+        lineBtn.addEventListener('click', () => jumpToLine(lineNum));
+        runtimeErrEl.appendChild(lineBtn);
+      }
+
+      const span = document.createElement('span');
+      span.className = 'aoc-pg-runtime-msg';
+      span.textContent = prefix ? `${prefix}${message}` : message;
+      runtimeErrEl.appendChild(span);
+    }
+
+    function renderDiagnostics(diags: DiagnosticItem[]) {
+      errorLines = new Set(diags.map((d) => d.line).filter((n) => n > 0));
+      renderEditor();
+
+      if (diags.length === 0) {
+        diagEl.hidden = true;
+        diagEl.innerHTML = '';
+        return;
+      }
+
+      diagEl.hidden = false;
+      diagEl.innerHTML = '';
+      diags.forEach((d) => {
+        const row = document.createElement('div');
+        row.className = 'aoc-pg-diag-item';
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'aoc-pg-diag-line-btn';
+        btn.textContent = d.line > 0 ? `Строка ${d.line}` : 'Ошибка';
+        btn.addEventListener('click', () => {
+          if (d.line > 0) jumpToLine(d.line);
+        });
+        const msg = document.createElement('span');
+        msg.className = 'aoc-pg-diag-msg';
+        msg.textContent = d.message;
+        row.appendChild(btn);
+        row.appendChild(msg);
+        diagEl.appendChild(row);
+      });
+    }
+
+    function renderStaticPresetPreview(preset: PresetItem) {
+      clearRuntimeBanner();
+      renderDiagnostics([]);
+      commonBox.hidden = true;
+      commonOut.textContent = '';
+      timingBadge.textContent = '';
+
+      part1Box.classList.remove('is-interrupted');
+      part2Box.classList.remove('is-interrupted');
+      part1Label.textContent = 'part1';
+      part2Label.textContent = 'part2';
+      part1Ms.textContent = '';
+      part2Ms.textContent = '';
+
+      part1Box.hidden = false;
+      part2Box.hidden = false;
+      part1Out.textContent = preset.initialPart1 ? preset.initialPart1.trimEnd() : '—';
+      part2Out.textContent = preset.initialPart2 ? preset.initialPart2.trimEnd() : '—';
+      partsGrid.hidden = false;
+      setStatus('ready', 'Пример готов — нажмите «Запустить» для пересчёта в WASM');
+    }
+
+    function applyPreset(preset: PresetItem) {
+      currentBlockName = preset.blockName;
+      blockNameLabel.textContent = `aoc! { ${preset.blockName} }`;
+      codeInput.value = preset.code;
+      puzzleInput.value = preset.input;
+      hintText.textContent = preset.hint;
+      presetSelect.value = preset.id;
+      if (expandLink) {
+        expandLink.href = `${playgroundUrl}?preset=${encodeURIComponent(preset.id)}`;
+      }
+      errorLines.clear();
+      updateGeneratedRust('', PLACEHOLDER_RUST_INITIAL);
+      renderEditor();
+      updateInputBadge();
+    }
+
+    function buildShareUrl(): string {
+      const url = new URL(playgroundUrl, window.location.origin);
+      const params = new URLSearchParams();
+      params.set('code', encodeBase64Url(codeInput.value));
+      params.set('input', encodeBase64Url(puzzleInput.value));
+      params.set('name', currentBlockName);
+      url.hash = params.toString();
+      return url.toString();
+    }
+
+    function reportWorkerFailure(err: unknown) {
+      if (isWorkerFailure(err)) {
+        if (err.stage === 'cancelled') {
+          setStatus('ready', 'Выполнение остановлено пользователем');
+          renderRuntimeBanner('', 'Выполнение остановлено пользователем. Нажмите «Запустить», чтобы запустить программу заново.');
+          return;
+        }
+        if (err.stage === 'trap') {
+          const detail = `${err.errorName}: ${err.errorMessage}`;
+          const isStack =
+            err.errorName === 'RangeError' ||
+            /call stack|out of bounds/i.test(err.errorMessage);
+          const hint = isStack
+            ? 'вероятно, превышена глубина рекурсии или стек WebAssembly'
+            : 'нехватка памяти или внутренняя ловушка WebAssembly';
+          setStatus('error', 'Аварийная остановка WASM (среда перезапущена)');
+          renderRuntimeBanner(
+            '',
+            `Выполнение прервано ловушкой WebAssembly (${detail} — ${hint}). Изолированный воркер автоматически перезапущен.`
+          );
+          return;
+        }
+        setStatus('error', 'WASM-модуль ещё не собран или недоступен');
+        renderRuntimeBanner('', `Не удалось загрузить WASM (${wasmBgUrl}): ${err.errorMessage}`);
+        return;
+      }
+
+      const msg = err instanceof Error ? err.message : String(err);
+      setStatus('error', 'WASM-модуль ещё не собран или недоступен');
+      renderRuntimeBanner('', `Не удалось инициализировать WASM: ${msg}`);
+    }
+
+    async function runCheckOnly() {
+      if (isRunning) {
+        pendingCheckAfterRun = true;
+        return;
+      }
+      const mySeq = ++checkSeq;
+      try {
+        const raw = await callWorker({
+          kind: 'check',
+          name: currentBlockName,
+          source: codeInput.value,
+        });
+        if (mySeq !== checkSeq || isRunning) return;
+        const res = JSON.parse(raw) as CheckResult;
+        updateGeneratedRust(res.generated_rust || '');
+        renderDiagnostics(res.diagnostics || []);
+        if (res.ok) {
+          setStatus('ready', 'Проверка компилятора: без ошибок');
+        } else {
+          setStatus('error', `Найдено ошибок компиляции: ${res.diagnostics.length}`);
+        }
+      } catch (err) {
+        if (mySeq !== checkSeq || isRunning) return;
+        if (isWorkerFailure(err) && err.stage === 'trap') {
+          updateGeneratedRust('');
+          reportWorkerFailure(err);
+        }
+      }
+    }
+
+    async function runCode() {
+      if (checkTimer !== null) {
+        window.clearTimeout(checkTimer);
+        checkTimer = null;
+      }
+      // If a previous run is somehow active, cancel it cleanly before starting a fresh run.
+      if (isRunning) {
+        terminateActiveWorker({
+          stage: 'cancelled',
+          errorName: 'AbortError',
+          errorMessage: 'Предыдущий запуск прерван',
+        });
+      }
+
+      hasExecutedOnce = true;
+      isRunning = true;
+      codeEditedDuringRun = false;
+      pendingCheckAfterRun = false;
+      const myRunSeq = ++runSeq;
+      checkSeq++;
+
+      runBtn.disabled = true;
+      stopBtn.hidden = false;
+      setStatus('loading', 'Компиляция aoclang-core и выполнение…');
+      clearRuntimeBanner();
+
+      const maxSteps = Number(maxStepsSelect.value) || 5000000;
+
+      try {
+        const raw = await callWorker({
+          kind: 'run',
+          name: currentBlockName,
+          source: codeInput.value,
+          input: puzzleInput.value,
+          maxSteps,
+        });
+        if (myRunSeq !== runSeq) return;
+
+        const res = JSON.parse(raw) as RunResult;
+
+        updateGeneratedRust(res.generated_rust || '');
+        renderDiagnostics(res.diagnostics || []);
+
+        if (!res.ok && res.diagnostics && res.diagnostics.length > 0) {
+          commonBox.hidden = true;
+          partsGrid.hidden = true;
+          timingBadge.textContent = '';
+          setStatus('error', `Ошибка компиляции (${res.diagnostics.length})`);
+          return;
+        }
+
+        const timings: string[] = [];
+
+        // Setup (const / common) partial stdout before runtime error
+        if (res.setup_output && res.setup_output.length > 0) {
+          commonBox.hidden = false;
+          commonOut.textContent = res.setup_output.trimEnd() || res.setup_output;
+        } else {
+          commonBox.hidden = true;
+          commonOut.textContent = '';
+        }
+
+        // Part 1 box
+        if (res.part1 && (!res.part1.interrupted || res.part1.output.length > 0)) {
+          part1Box.hidden = false;
+          const interrupted = Boolean(res.part1.interrupted);
+          part1Box.classList.toggle('is-interrupted', interrupted);
+          part1Label.textContent = interrupted ? 'part1 · прервано' : 'part1';
+          part1Out.textContent = interrupted
+            ? res.part1.output.trimEnd() || res.part1.output
+            : res.part1.output.trimEnd() || '(нет вывода)';
+          part1Ms.textContent = formatMs(res.part1.ms);
+          timings.push(`part1: ${formatMs(res.part1.ms)}`);
+        } else {
+          part1Box.hidden = true;
+          part1Box.classList.remove('is-interrupted');
+          part1Label.textContent = 'part1';
+        }
+
+        // Part 2 box
+        if (res.part2 && (!res.part2.interrupted || res.part2.output.length > 0)) {
+          part2Box.hidden = false;
+          const interrupted = Boolean(res.part2.interrupted);
+          part2Box.classList.toggle('is-interrupted', interrupted);
+          part2Label.textContent = interrupted ? 'part2 · прервано' : 'part2';
+          part2Out.textContent = interrupted
+            ? res.part2.output.trimEnd() || res.part2.output
+            : res.part2.output.trimEnd() || '(нет вывода)';
+          part2Ms.textContent = formatMs(res.part2.ms);
+          timings.push(`part2: ${formatMs(res.part2.ms)}`);
+        } else {
+          part2Box.hidden = true;
+          part2Box.classList.remove('is-interrupted');
+          part2Label.textContent = 'part2';
+        }
+
+        partsGrid.hidden = commonBox.hidden && part1Box.hidden && part2Box.hidden;
+        timingBadge.textContent = timings.join('  ·  ');
+
+        if (res.runtime_error) {
+          renderRuntimeBanner('Ошибка выполнения: ', res.runtime_error, res.runtime_error_line);
+          setStatus('error', 'Остановлено во время выполнения');
+        } else {
+          setStatus('ok', 'Выполнено успешно (WASM)');
+        }
+      } catch (err) {
+        if (myRunSeq !== runSeq) return;
+        reportWorkerFailure(err);
+      } finally {
+        if (myRunSeq === runSeq) {
+          isRunning = false;
+          runBtn.disabled = false;
+          stopBtn.hidden = true;
+          if (pendingCheckAfterRun || codeEditedDuringRun) {
+            pendingCheckAfterRun = false;
+            codeEditedDuringRun = false;
+            void runCheckOnly();
+          }
+        }
+      }
+    }
+
+    // Read URL preset or shared hash in full mode
+    function hydrateFromUrl() {
+      if (mode !== 'full') return;
+      const hash = window.location.hash.replace(/^#/, '');
+      if (hash) {
+        const hp = new URLSearchParams(hash);
+        const encCode = hp.get('code');
+        if (encCode) {
+          const decodedCode = decodeBase64Url(encCode);
+          if (decodedCode !== null) {
+            codeInput.value = decodedCode;
+            const encInput = hp.get('input');
+            if (encInput !== null) {
+              const decodedInput = decodeBase64Url(encInput);
+              if (decodedInput !== null) puzzleInput.value = decodedInput;
+            }
+            const rawName = (hp.get('name') || '').trim();
+            currentBlockName = VALID_BLOCK_NAME_RE.test(rawName) ? rawName : 'solution';
+            blockNameLabel.textContent = `aoc! { ${currentBlockName} }`;
+            presetSelect.value = '__custom__';
+
+            const rawTitle = (hp.get('title') || '')
+              .replace(/[\u0000-\u001f\u007f]/g, '')
+              .trim()
+              .slice(0, 120);
+            hintText.textContent = rawTitle
+              ? `Загружен пример «${rawTitle}». Редактируйте код или input.txt и нажмите Ctrl/⌘+Enter.`
+              : 'Загружен код по ссылке. Вы можете редактировать решение и входные данные прямо здесь.';
+
+            errorLines.clear();
+            updateGeneratedRust('', PLACEHOLDER_RUST_INITIAL);
+            renderEditor();
+            updateInputBadge();
+            return;
+          }
+        }
+      }
+
+      const qp = new URLSearchParams(window.location.search);
+      const presetId = qp.get('preset') || qp.get('example');
+      if (presetId) {
+        const found = presets.find((p) => p.id === presetId);
+        if (found) applyPreset(found);
+      }
+    }
+
+    // Event bindings: Tabs + WAI-ARIA ArrowLeft/ArrowRight/Home/End navigation
+    tabBtns.forEach((btn, idx) => {
+      btn.addEventListener('click', () => {
+        if (btn.dataset.tab) switchTab(btn.dataset.tab);
+      });
+      btn.addEventListener('keydown', (e) => {
+        let nextIdx = -1;
+        if (e.key === 'ArrowRight') {
+          nextIdx = (idx + 1) % tabBtns.length;
+        } else if (e.key === 'ArrowLeft') {
+          nextIdx = (idx - 1 + tabBtns.length) % tabBtns.length;
+        } else if (e.key === 'Home') {
+          nextIdx = 0;
+        } else if (e.key === 'End') {
+          nextIdx = tabBtns.length - 1;
+        }
+        if (nextIdx >= 0) {
+          e.preventDefault();
+          const targetTab = tabBtns[nextIdx]?.dataset.tab;
+          if (targetTab) switchTab(targetTab, true);
+        }
+      });
+    });
+
+    presetSelect.addEventListener('change', () => {
+      const found = presets.find((p) => p.id === presetSelect.value);
+      if (found) {
+        applyPreset(found);
+        void runCode();
+      }
+    });
+
+    resetPresetBtn.addEventListener('click', () => {
+      const found = presets.find((p) => p.id === presetSelect.value) || presets[0];
+      if (found) {
+        applyPreset(found);
+        void runCode();
+      }
+    });
+
+    runBtn.addEventListener('click', () => {
+      void runCode();
+    });
+
+    stopBtn.addEventListener('click', () => {
+      if (!isRunning) return;
+      terminateActiveWorker({
+        stage: 'cancelled',
+        errorName: 'AbortError',
+        errorMessage: 'Выполнение остановлено пользователем',
+      });
+    });
+
+    shareBtn.addEventListener('click', async () => {
+      const shareUrl = buildShareUrl();
+      if (mode === 'full') {
+        try {
+          window.history.replaceState(null, '', shareUrl);
+        } catch {
+          // ignore history restrictions
+        }
+      }
+      try {
+        await navigator.clipboard.writeText(shareUrl);
+        const prev = shareBtn.textContent;
+        shareBtn.textContent = 'Ссылка скопирована ✓';
+        setTimeout(() => {
+          shareBtn.textContent = prev || 'Поделиться';
+        }, 1800);
+      } catch {
+        window.prompt('Скопируйте ссылку:', shareUrl);
+      }
+    });
+
+    copyRustBtn.addEventListener('click', async () => {
+      if (copyRustBtn.disabled) return;
+      try {
+        await navigator.clipboard.writeText(rustOutput.textContent || '');
+        const prev = copyRustBtn.textContent;
+        copyRustBtn.textContent = 'Скопировано ✓';
+        setTimeout(() => {
+          copyRustBtn.textContent = prev || 'Копировать Rust';
+        }, 1600);
+      } catch {
+        // ignore
+      }
+    });
+
+    fileUpload.addEventListener('change', async () => {
+      const file = fileUpload.files?.[0];
+      if (!file) return;
+      puzzleInput.value = await file.text();
+      updateInputBadge();
+      void runCode();
+    });
+
+    puzzleInput.addEventListener('input', () => {
+      updateInputBadge();
+    });
+
+    codeInput.addEventListener('scroll', syncScroll);
+
+    codeInput.addEventListener('input', () => {
+      renderEditor();
+      if (isRunning) {
+        codeEditedDuringRun = true;
+        pendingCheckAfterRun = true;
+        return;
+      }
+      if (checkTimer !== null) window.clearTimeout(checkTimer);
+      checkTimer = window.setTimeout(() => {
+        checkTimer = null;
+        void runCheckOnly();
+      }, 550);
+    });
+
+    codeInput.addEventListener('keydown', (e) => {
+      // Ctrl/Cmd + Enter => Run
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        void runCode();
+        return;
+      }
+
+      // Tab / Shift+Tab indentation (4 spaces)
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        const start = codeInput.selectionStart;
+        const end = codeInput.selectionEnd;
+        const val = codeInput.value;
+        if (!e.shiftKey) {
+          codeInput.value = val.slice(0, start) + '    ' + val.slice(end);
+          codeInput.selectionStart = codeInput.selectionEnd = start + 4;
+        } else {
+          const lineStart = val.lastIndexOf('\n', start - 1) + 1;
+          const linePrefix = val.slice(lineStart, lineStart + 4);
+          const spaces = linePrefix.match(/^ {1,4}/)?.[0].length || 0;
+          if (spaces > 0) {
+            codeInput.value = val.slice(0, lineStart) + val.slice(lineStart + spaces);
+            codeInput.selectionStart = Math.max(lineStart, start - spaces);
+            codeInput.selectionEnd = Math.max(lineStart, end - spaces);
+          }
+        }
+        renderEditor();
+        return;
+      }
+
+      // Auto-indent on Enter
+      if (e.key === 'Enter' && !e.shiftKey && !e.altKey) {
+        const start = codeInput.selectionStart;
+        const end = codeInput.selectionEnd;
+        const val = codeInput.value;
+        const lineStart = val.lastIndexOf('\n', start - 1) + 1;
+        const currentLine = val.slice(lineStart, start);
+        const baseIndent = currentLine.match(/^ */)?.[0] || '';
+        const extra = currentLine.trimEnd().endsWith(':') ? '    ' : '';
+        if (baseIndent.length > 0 || extra.length > 0) {
+          e.preventDefault();
+          const insert = '\n' + baseIndent + extra;
+          codeInput.value = val.slice(0, start) + insert + val.slice(end);
+          codeInput.selectionStart = codeInput.selectionEnd = start + insert.length;
+          renderEditor();
+        }
+      }
+    });
+
+    puzzleInput.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        void runCode();
+      }
+    });
+
+    // Initial render + hydrate
+    hydrateFromUrl();
+    renderEditor();
+    updateInputBadge();
+
+    if (mode === 'full') {
+      void runCode();
+    } else {
+      // Hero mode on homepage: show instant static preset output with 0 WASM bytes loaded on page load,
+      // and prewarm the WASM Worker lazily on first pointerenter / focusin.
+      const initialPresetObj =
+        presets.find((p) => p.id === presetSelect.value) || presets[0];
+      if (initialPresetObj) {
+        renderStaticPresetPreview(initialPresetObj);
+      }
+      let prewarmed = false;
+      const triggerPrewarm = () => {
+        if (prewarmed) return;
+        prewarmed = true;
+        void prewarmWorker();
+      };
+      root.addEventListener('pointerenter', triggerPrewarm, { once: true });
+      root.addEventListener('focusin', triggerPrewarm, { once: true });
+    }
+  }
+
+  document.querySelectorAll<HTMLElement>('[data-aoc-playground]').forEach(initPlayground);
+</script>
+
+<style>
+  .aoc-pg [hidden] {
+    display: none !important;
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+  }
+
+  .aoc-pg {
+    color-scheme: dark;
+    background: var(--aoc-terminal-bg);
+    color: var(--aoc-terminal-text);
+    border: 1px solid var(--aoc-terminal-border);
+    border-radius: 6px;
+    box-shadow: var(--aoc-shadow-offset);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    font-family: var(--sl-font);
+  }
+
+  /* Toolbar */
+  .aoc-pg-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.6rem;
+    padding: 0.65rem 0.85rem;
+    background: var(--aoc-terminal-bar);
+    border-bottom: 1px solid var(--aoc-terminal-border);
+  }
+
+  .aoc-pg-toolbar-left {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    min-width: 0;
+    flex: 1 1 14rem;
+  }
+
+  .aoc-pg-status-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: #8a9984;
+    flex-shrink: 0;
+  }
+
+  .aoc-pg-status-dot[data-state='ok'],
+  .aoc-pg-status-dot[data-state='ready'] {
+    background: var(--aoc-chartreuse);
+    box-shadow: 0 0 8px rgba(218, 250, 123, 0.5);
+  }
+
+  .aoc-pg-status-dot[data-state='loading'] {
+    background: #f59e0b;
+  }
+
+  .aoc-pg-status-dot[data-state='error'] {
+    background: #f87171;
+  }
+
+  .aoc-pg-select {
+    flex: 1 1 auto;
+    min-width: 0;
+    max-width: 24rem;
+    background: #232c23;
+    color: #eef1e6;
+    border: 1px solid #394839;
+    border-radius: 4px;
+    padding: 0.36rem 0.6rem;
+    font-family: var(--sl-font);
+    font-size: 0.875rem;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .aoc-pg-steps-select {
+    background: #1d251d;
+    color: #cfd9c7;
+    border: 1px solid #344334;
+    border-radius: 4px;
+    padding: 0.36rem 0.5rem;
+    font-family: var(--sl-font-mono);
+    font-size: 0.8125rem;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .aoc-pg-toolbar-right {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.45rem;
+  }
+
+  .aoc-pg-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    font-family: var(--sl-font);
+    font-size: 0.875rem;
+    font-weight: 600;
+    padding: 0.38rem 0.85rem;
+    border-radius: 4px;
+    border: 1px solid transparent;
+    cursor: pointer;
+    text-decoration: none !important;
+    transition: transform 0.12s ease, filter 0.12s ease, background-color 0.12s ease;
+  }
+
+  .aoc-pg-btn--run {
+    background: var(--aoc-chartreuse);
+    color: #141b13 !important;
+    border-color: #a6cb47;
+  }
+
+  .aoc-pg-btn--run:hover:not(:disabled) {
+    filter: brightness(1.06);
+    transform: translateY(-1px);
+  }
+
+  .aoc-pg-btn--run:disabled {
+    opacity: 0.65;
+    cursor: wait;
+  }
+
+  .aoc-pg-btn--stop {
+    background: rgba(248, 113, 113, 0.2);
+    color: #fecaca !important;
+    border-color: rgba(248, 113, 113, 0.65);
+  }
+
+  .aoc-pg-btn--stop:hover {
+    background: rgba(248, 113, 113, 0.32);
+    border-color: #f87171;
+  }
+
+  .aoc-pg-btn--ghost {
+    background: #232c23;
+    color: #dfe6d7 !important;
+    border-color: #394839;
+  }
+
+  .aoc-pg-btn--ghost:hover {
+    background: #2d392d;
+    border-color: #556b55;
+  }
+
+  /* Tabs */
+  .aoc-pg-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0 0.75rem;
+    background: #181f18;
+    border-bottom: 1px solid var(--aoc-terminal-border);
+  }
+
+  .aoc-pg-tab-group {
+    display: flex;
+    align-items: center;
+    gap: 0.15rem;
+  }
+
+  .aoc-pg-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.55rem 0.85rem;
+    background: transparent;
+    border: none;
+    border-bottom: 2px solid transparent;
+    color: var(--aoc-terminal-muted);
+    font-family: var(--sl-font-mono);
+    font-size: 0.8125rem;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .aoc-pg-tab:hover {
+    color: #eef1e6;
+  }
+
+  .aoc-pg-tab:focus-visible {
+    outline: 2px solid var(--aoc-chartreuse);
+    outline-offset: -2px;
+  }
+
+  .aoc-pg-tab.is-active {
+    color: var(--aoc-chartreuse);
+    border-bottom-color: var(--aoc-chartreuse);
+    background: rgba(218, 250, 123, 0.06);
+  }
+
+  .aoc-pg-tab-badge {
+    font-size: 0.75rem;
+    padding: 0.05rem 0.35rem;
+    border-radius: 3px;
+    background: #273227;
+    color: #b7c6b0;
+  }
+
+  .aoc-pg-tab-meta {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    color: var(--aoc-terminal-muted);
+    padding-block: 0.35rem;
+  }
+
+  .aoc-pg-shortcut-hint {
+    padding: 0.12rem 0.45rem;
+    border: 1px solid #324032;
+    border-radius: 3px;
+    color: #b7c6b0;
+  }
+
+  @media (max-width: 640px) {
+    .aoc-pg-shortcut-hint {
+      display: none;
+    }
+  }
+
+  /* Editor panes */
+  .aoc-pg-body {
+    position: relative;
+  }
+
+  .aoc-pg-pane {
+    display: none;
+  }
+
+  .aoc-pg-pane.is-active {
+    display: block;
+  }
+
+  .aoc-pg-editor-wrap {
+    display: grid;
+    grid-template-columns: 3rem minmax(0, 1fr);
+    height: 390px;
+    background: var(--aoc-terminal-bg);
+  }
+
+  .aoc-pg--hero .aoc-pg-editor-wrap {
+    height: 315px;
+  }
+
+  .aoc-pg--full .aoc-pg-editor-wrap {
+    height: 440px;
+  }
+
+  .aoc-pg-gutter {
+    padding: 0.85rem 0.5rem 0.85rem 0.25rem;
+    background: #161c16;
+    border-right: 1px solid #263126;
+    text-align: right;
+    overflow: hidden;
+    user-select: none;
+    font-family: var(--sl-font-mono);
+    font-size: 0.875rem;
+    line-height: 1.6;
+    color: #6e7d6a;
+  }
+
+  .aoc-pg-gutter :global(.aoc-pg-ln) {
+    height: 1.6em;
+    padding-right: 0.25rem;
+  }
+
+  .aoc-pg-gutter :global(.aoc-pg-ln.is-error) {
+    color: #fca5a5;
+    background: rgba(248, 113, 113, 0.22);
+    border-radius: 2px;
+    font-weight: 600;
+  }
+
+  .aoc-pg-code-stage {
+    position: relative;
+    overflow: hidden;
+    height: 100%;
+  }
+
+  .aoc-pg-highlight,
+  .aoc-pg-textarea {
+    position: absolute;
+    inset: 0;
+    margin: 0;
+    padding: 0.85rem 1rem;
+    font-family: var(--sl-font-mono);
+    font-size: 0.875rem;
+    line-height: 1.6;
+    tab-size: 4;
+    white-space: pre;
+    overflow: auto;
+    border: none;
+    box-sizing: border-box;
+    width: 100%;
+    height: 100%;
+  }
+
+  .aoc-pg-highlight {
+    pointer-events: none;
+    color: #eef1e6;
+    background: transparent;
+  }
+
+  .aoc-pg-highlight :global(.aoc-pg-code-line) {
+    min-height: 1.6em;
+  }
+
+  .aoc-pg-highlight :global(.aoc-pg-code-line.is-error-line) {
+    background: rgba(248, 113, 113, 0.16);
+    box-shadow: inset 3px 0 0 #f87171;
+  }
+
+  .aoc-pg-textarea {
+    background: transparent;
+    color: transparent;
+    caret-color: var(--aoc-chartreuse);
+    resize: none;
+    outline: none;
+  }
+
+  .aoc-pg-textarea::selection {
+    background: rgba(218, 250, 123, 0.24);
+  }
+
+  /* Syntax tokens (botanical high-contrast dark terminal) */
+  .aoc-pg-highlight :global(.tok-cm) {
+    color: #82947d;
+    font-style: italic;
+  }
+  .aoc-pg-highlight :global(.tok-sec) {
+    color: #dafa7b;
+    font-weight: 600;
+  }
+  .aoc-pg-highlight :global(.tok-kw) {
+    color: #8fd182;
+    font-weight: 600;
+  }
+  .aoc-pg-highlight :global(.tok-const) {
+    color: #f6b756;
+    font-weight: 500;
+  }
+  .aoc-pg-highlight :global(.tok-fn) {
+    color: #8cd8d0;
+  }
+  .aoc-pg-highlight :global(.tok-type) {
+    color: #e6c677;
+    font-weight: 600;
+  }
+  .aoc-pg-highlight :global(.tok-str) {
+    color: #f0d696;
+  }
+  .aoc-pg-highlight :global(.tok-ph) {
+    color: #dafa7b;
+    font-weight: 600;
+  }
+  .aoc-pg-highlight :global(.tok-num) {
+    color: #f4a261;
+  }
+  .aoc-pg-highlight :global(.tok-op) {
+    color: #b7d89c;
+  }
+
+  /* input.txt & generated.rs panes */
+  .aoc-pg-input-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0.5rem 0.9rem;
+    background: #171e17;
+    border-bottom: 1px solid #263226;
+    font-size: 0.8125rem;
+    color: #c5d3be;
+  }
+
+  .aoc-pg-input-bar code {
+    font-size: 0.8125rem;
+    color: var(--aoc-chartreuse);
+    background: transparent !important;
+    border: none !important;
+    padding: 0 !important;
+  }
+
+  .aoc-pg-input-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
+  .aoc-pg-upload-btn,
+  .aoc-pg-mini-btn {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.25rem 0.65rem;
+    font-family: var(--sl-font);
+    font-size: 0.8125rem;
+    font-weight: 500;
+    color: #e4ebd9;
+    background: #243024;
+    border: 1px solid #3a4b3a;
+    border-radius: 3px;
+    cursor: pointer;
+  }
+
+  .aoc-pg-upload-btn:hover,
+  .aoc-pg-mini-btn:hover:not(:disabled) {
+    background: #2f3f2f;
+  }
+
+  .aoc-pg-mini-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .aoc-pg-plain-textarea,
+  .aoc-pg-rust-view {
+    display: block;
+    width: 100%;
+    height: 345px;
+    margin: 0;
+    padding: 0.85rem 1rem;
+    background: var(--aoc-terminal-bg);
+    color: #e9eee1;
+    border: none;
+    outline: none;
+    resize: none;
+    overflow: auto;
+    font-family: var(--sl-font-mono);
+    font-size: 0.875rem;
+    line-height: 1.55;
+    box-sizing: border-box;
+  }
+
+  .aoc-pg--hero .aoc-pg-plain-textarea,
+  .aoc-pg--hero .aoc-pg-rust-view {
+    height: 270px;
+  }
+
+  .aoc-pg--full .aoc-pg-plain-textarea,
+  .aoc-pg--full .aoc-pg-rust-view {
+    height: 395px;
+  }
+
+  .aoc-pg-rust-view {
+    color: #cde3c3;
+    white-space: pre;
+  }
+
+  /* Output panel */
+  .aoc-pg-output {
+    background: #141a14;
+    border-top: 1px solid var(--aoc-terminal-border);
+    padding: 0.75rem 0.9rem 0.85rem;
+  }
+
+  .aoc-pg-output-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    margin-bottom: 0.6rem;
+  }
+
+  .aoc-pg-status-text {
+    font-size: 0.8125rem;
+    font-weight: 600;
+    color: #d6e0ce;
+  }
+
+  .aoc-pg-timing {
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    color: var(--aoc-chartreuse);
+  }
+
+  .aoc-pg-diag-list {
+    display: grid;
+    gap: 0.4rem;
+    margin-bottom: 0.65rem;
+  }
+
+  .aoc-pg-diag-list :global(.aoc-pg-diag-item) {
+    display: flex;
+    align-items: baseline;
+    gap: 0.6rem;
+    padding: 0.5rem 0.7rem;
+    background: rgba(248, 113, 113, 0.14);
+    border: 1px solid rgba(248, 113, 113, 0.4);
+    border-radius: 4px;
+    font-size: 0.875rem;
+    color: #fecaca;
+  }
+
+  .aoc-pg-diag-list :global(.aoc-pg-diag-line-btn) {
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    font-weight: 600;
+    padding: 0.15rem 0.45rem;
+    background: rgba(248, 113, 113, 0.25);
+    color: #fff;
+    border: 1px solid rgba(248, 113, 113, 0.5);
+    border-radius: 3px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .aoc-pg-runtime-err {
+    display: flex;
+    align-items: baseline;
+    gap: 0.6rem;
+    padding: 0.55rem 0.75rem;
+    margin-bottom: 0.65rem;
+    background: rgba(245, 158, 11, 0.15);
+    border: 1px solid rgba(245, 158, 11, 0.45);
+    border-radius: 4px;
+    font-family: var(--sl-font-mono);
+    font-size: 0.8125rem;
+    color: #fde68a;
+    white-space: pre-wrap;
+  }
+
+  .aoc-pg-runtime-err :global(.aoc-pg-runtime-line-btn) {
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    font-weight: 600;
+    padding: 0.15rem 0.45rem;
+    background: rgba(245, 158, 11, 0.28);
+    color: #fef3c7;
+    border: 1px solid rgba(245, 158, 11, 0.6);
+    border-radius: 3px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .aoc-pg-parts {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.65rem;
+  }
+
+  @media (max-width: 640px) {
+    .aoc-pg-parts {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .aoc-pg-part-box {
+    background: #1b231b;
+    border: 1px solid #2c382c;
+    border-radius: 4px;
+    padding: 0.55rem 0.75rem;
+  }
+
+  .aoc-pg-part-box--wide {
+    grid-column: 1 / -1;
+  }
+
+  .aoc-pg-part-box.is-interrupted {
+    border-color: rgba(245, 158, 11, 0.5);
+    background: #211f17;
+  }
+
+  .aoc-pg-part-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 0.3rem;
+  }
+
+  .aoc-pg-part-label {
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: #f6b756;
+  }
+
+  .aoc-pg-part-box.is-interrupted .aoc-pg-part-label {
+    color: #fcd34d;
+  }
+
+  .aoc-pg-part-ms {
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    color: var(--aoc-terminal-muted);
+  }
+
+  .aoc-pg-part-out {
+    margin: 0;
+    font-family: var(--sl-font-mono);
+    font-size: 0.875rem;
+    line-height: 1.5;
+    color: #f1f6e8;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 140px;
+    overflow: auto;
+  }
+
+  .aoc-pg-hint {
+    margin-top: 0.7rem;
+    padding-top: 0.6rem;
+    border-top: 1px dashed #2c392c;
+    display: flex;
+    align-items: baseline;
+    gap: 0.5rem;
+    font-size: 0.8125rem;
+    line-height: 1.45;
+    color: #b3c2ad;
+  }
+
+  .aoc-pg-hint-star {
+    color: #f59e0b;
+    flex-shrink: 0;
+  }
+</style>

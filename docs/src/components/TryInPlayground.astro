@@ -1,0 +1,110 @@
+---
+import { getPreset } from '../data/presets';
+import { withBase } from '../data/paths';
+
+interface Props {
+  preset?: string;
+  title?: string;
+  code?: string;
+  input?: string;
+  name?: string;
+  label?: string;
+}
+
+const { preset, title, code, input, name, label = 'Открыть в Playground' } = Astro.props;
+
+function toBase64Url(value: string): string {
+  return Buffer.from(value, 'utf-8').toString('base64url');
+}
+
+const presetObj = preset ? getPreset(preset) : undefined;
+const displayTitle = title || presetObj?.title || (name ? `Пример: ${name}` : 'Интерактивный запуск в браузере');
+
+let href = withBase('/playground/');
+if (code) {
+  const params = new URLSearchParams();
+  params.set('code', toBase64Url(code));
+  if (input !== undefined) params.set('input', toBase64Url(input));
+  if (name) params.set('name', name);
+  if (title) params.set('title', title);
+  href = `${href}#${params.toString()}`;
+} else if (preset) {
+  href = `${href}?preset=${encodeURIComponent(preset)}`;
+}
+---
+
+<div class="aoc-try-bar not-content">
+  <div class="aoc-try-meta">
+    <span class="aoc-try-pill">WASM</span>
+    <span class="aoc-try-title">{displayTitle}</span>
+  </div>
+  <a class="aoc-try-btn" href={href}>
+    <span aria-hidden="true">▸</span>
+    <span>{label}</span>
+  </a>
+</div>
+
+<style>
+  .aoc-try-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem 1rem;
+    margin: 1.15rem 0 1.5rem;
+    padding: 0.7rem 1rem;
+    background: var(--aoc-card);
+    border: 1px solid var(--aoc-border-strong);
+    border-left: 4px solid var(--aoc-emerald);
+    border-radius: 4px;
+    box-shadow: var(--aoc-shadow-card);
+  }
+
+  .aoc-try-meta {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    min-width: 0;
+  }
+
+  .aoc-try-pill {
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: var(--aoc-gold);
+    background: var(--aoc-gold-soft);
+    border: 1px solid var(--aoc-border);
+    padding: 0.15rem 0.5rem;
+    border-radius: 3px;
+    flex-shrink: 0;
+  }
+
+  .aoc-try-title {
+    font-size: 0.9375rem;
+    font-weight: 500;
+    color: var(--aoc-ink);
+    line-height: 1.35;
+  }
+
+  .aoc-try-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    padding: 0.48rem 0.95rem;
+    background: var(--aoc-terminal-bg);
+    color: var(--aoc-chartreuse) !important;
+    border: 1px solid var(--aoc-terminal-border);
+    border-radius: 4px;
+    font-family: var(--sl-font);
+    font-size: 0.875rem;
+    font-weight: 600;
+    text-decoration: none !important;
+    white-space: nowrap;
+    transition: transform 0.14s ease, filter 0.14s ease;
+  }
+
+  .aoc-try-btn:hover {
+    transform: translate(-1px, -1px);
+    filter: brightness(1.08);
+  }
+</style>

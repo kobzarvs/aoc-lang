@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <defs>
+    <linearGradient id="bg-pine" x1="4" y1="4" x2="60" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#222b20" />
+      <stop offset="100%" stop-color="#141a13" />
+    </linearGradient>
+    <linearGradient id="star-gold" x1="32" y1="16" x2="32" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fcd34d" />
+      <stop offset="55%" stop-color="#f59e0b" />
+      <stop offset="100%" stop-color="#d97706" />
+    </linearGradient>
+  </defs>
+
+  <!-- Full-bleed rounded badge tuned for crisp 16px/32px browser tab legibility -->
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#bg-pine)" stroke="#587754" stroke-width="2.4" />
+
+  <!-- Exact 2x2 isometric diamond facets (center 32,32; R=21; all edges exact 45 deg) -->
+  <polygon points="32,11 42.5,21.5 32,32 21.5,21.5" fill="#2f5a2e" />
+  <polygon points="42.5,21.5 53,32 42.5,42.5 32,32" fill="#3c733a" />
+  <polygon points="21.5,21.5 32,32 21.5,42.5 11,32" fill="#244723" />
+  <polygon points="32,32 42.5,42.5 32,53 21.5,42.5" fill="#1d3a1d" />
+
+  <!-- Crisp lattice gridlines -->
+  <path d="M32 11 L53 32 L32 53 L11 32 Z M21.5 21.5 L42.5 42.5 M42.5 21.5 L21.5 42.5"
+        stroke="#72a16c" stroke-width="1.8" stroke-linejoin="round" />
+
+  <!-- Exact 45-deg bold chartreuse path trace -->
+  <polyline points="32,53 21.5,42.5 32,32 42.5,21.5 32,11"
+            stroke="#c7ec5c" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round" />
+  <circle cx="21.5" cy="42.5" r="3.8" fill="#dafa7b" stroke="#161d15" stroke-width="1.5" />
+  <circle cx="42.5" cy="21.5" r="3.8" fill="#dafa7b" stroke="#161d15" stroke-width="1.5" />
+
+  <!-- Bold central 4-pointed star beacon -->
+  <path d="M32 17 L35.8 28.2 L47 32 L35.8 35.8 L32 47 L28.2 35.8 L17 32 L28.2 28.2 Z"
+        fill="url(#star-gold)" stroke="#161d15" stroke-width="1.8" stroke-linejoin="round" />
+  <circle cx="32" cy="32" r="2.6" fill="#fef3c7" />
+</svg>

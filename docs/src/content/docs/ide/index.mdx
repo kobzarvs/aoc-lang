@@ -1,0 +1,134 @@
+---
+title: IDE, Dev Container и запуск
+description: Открытие проекта в Antigravity, VS Code, Dev Container и GitHub Codespaces, установка подсветки синтаксиса aoclang и отладка сгенерированного Rust.
+sidebar:
+  order: 3
+---
+
+import { Tabs, TabItem, Steps, Aside } from '@astrojs/starlight/components';
+import IdeLauncher from '../../../components/IdeLauncher.astro';
+
+Работать с `aoclang` можно в локальном редакторе, в готовом Docker-контейнере, в облачном GitHub Codespaces или вообще без установки — прямо в браузере.
+
+<IdeLauncher />
+
+---
+
+## Настройка рабочей среды
+
+<Tabs>
+  <TabItem label="Antigravity / Antigravity IDE">
+    <Steps>
+      1. **Откройте репозиторий по URI** — нажмите карточку **Antigravity** (`antigravity://`) или **Antigravity IDE** (`antigravity-ide://`) выше, либо клонируйте репозиторий вручную:
+
+         ```bash
+         git clone https://github.com/kobzarvs/aoc-lang.git
+         cd aoc-lang
+         ```
+
+      2. **Установите расширение подсветки синтаксиса `aoclang`.**
+
+         Из каталога `aoc-lang/` выполните:
+
+         ```bash
+         python3 editors/vscode/install.py
+         ```
+
+         Скрипт проверяет JSON-грамматику, упаковывает расширение во временный `.vsix` и автоматически устанавливает его через CLI `antigravity-ide --install-extension`. Если CLI находится в нестандартном пути, передайте его первым аргументом:
+
+         ```bash
+         python3 editors/vscode/install.py /path/to/antigravity-ide
+         ```
+
+      3. **Перезагрузите окно редактора:** откройте палитру команд (`Cmd+Shift+P` / `Ctrl+Shift+P`) и выполните `Developer: Reload Window`.
+
+      4. **Проверьте работу `rust-analyzer` с макросом `aoc!`.**
+
+         Убедитесь, что в настройках включено раскрытие процедурных макросов:
+
+         ```json
+         {
+           "rust-analyzer.procMacro.enable": true,
+           "rust-analyzer.cargo.buildScripts.enable": true
+         }
+         ```
+    </Steps>
+
+    ### Что даёт TextMate-инъекция подсветки
+
+    Расширение из `editors/vscode/` подсвечивает блоки `aoc! { ... }` прямо внутри обычных `.rs`-файлов:
+    - ключевые слова управления потоком: `if`, `elif`, `else`, `match`, `case`, `while`, `for`, `return`, `break`, `continue`, `pass`, `assert`;
+    - заголовки секций: `const:`, `common:`, `part1:`, `part2:`;
+    - словесные операторы и константы: `in`, `and`, `or`, `not`, `null`, `true`, `false`;
+    - объявления и вызовы функций (`fn name(...):`), не позволяя Rust-грамматике «съедать» тело функции на отступах.
+  </TabItem>
+
+  <TabItem label="VS Code">
+    <Steps>
+      1. **Откройте проект в VS Code** по кнопке **VS Code** (`vscode://`) выше или через `code .`.
+
+      2. **Установите рекомендуемые расширения:**
+         - `rust-lang.rust-analyzer` — анализ кода и подсказки Rust;
+         - `tamasfe.even-better-toml` — подсветка и валидация `Cargo.toml`;
+         - `vadimcn.vscode-lldb` — пошаговая отладка бинарников;
+         - `astro-build.astro-vscode` — если планируете редактировать портал документации.
+
+      3. **Установите подсветку синтаксиса `aoclang`:**
+
+         ```bash
+         python3 editors/vscode/install.py code
+         ```
+
+         Если на машине установлен только VS Code (без Antigravity IDE), сработает и короткая команда `python3 editors/vscode/install.py` — скрипт автоматически найдёт `code` в `PATH`.
+
+      4. **Перезагрузите окно VS Code** (`Developer: Reload Window`) и проверьте сборку на любом примере:
+
+         ```bash
+         cargo run --offline -p aoclang-examples --bin y2022d12
+         ```
+    </Steps>
+  </TabItem>
+
+  <TabItem label="Dev Container и Codespaces">
+    В репозитории лежит готовый файл `.devcontainer/devcontainer.json` — он работает одинаково в локальном Docker (**Dev Containers**) и в облачном браузере (**GitHub Codespaces**).
+
+    ### Что уже предустановлено в контейнере
+
+    | Компонент | Конфигурация в `.devcontainer/devcontainer.json` |
+    |---|---|
+    | Базовый образ | `mcr.microsoft.com/devcontainers/rust:1-1-bookworm` (Rust + Cargo) |
+    | Дополнительные фичи | Node.js 22 (`ghcr.io/devcontainers/features/node:1`), GitHub CLI |
+    | Автонастройка `postCreateCommand` | Цель `wasm32-unknown-unknown`, `wasm-pack`, расширение `editors/vscode/install.py`, прогрев `cargo check` (основной workspace + `aoclang-wasm`), `npm --prefix docs ci` |
+    | Автозапуск `postStartCommand` | Фоновый запуск локального сервера документации `astro dev` на порту `4321` |
+    | Расширения редактора | `rust-analyzer` (`procMacro`, `buildScripts` и оба проекта в `linkedProjects`), `even-better-toml`, `vscode-lldb`, `astro-vscode` |
+    | Проброшенные порты | `4321` — автопредпросмотр локального сервера документации Astro Starlight |
+
+    <Aside type="tip" title="Мгновенный запуск в браузере">
+      В GitHub Codespaces не нужно устанавливать ни Docker, ни Rust: нажмите карточку **GitHub Codespaces** в начале страницы, и через минуту откроется полностью настроенный редактор с терминалом, `cargo` и сервером документации.
+    </Aside>
+  </TabItem>
+
+  <TabItem label="Отладка сгенерированного Rust">
+    Поскольку `aoclang` компилируется процедурным макросом в обычный Rust, в любой момент можно посмотреть точный код, который уходит в `rustc`.
+
+    ### Выгрузка через `AOCLANG_DUMP`
+
+    Передайте путь к каталогу в переменной окружения `AOCLANG_DUMP` во время сборки:
+
+    ```bash
+    AOCLANG_DUMP=dump/ cargo build
+    ```
+
+    Для каждого блока `aoc! { <имя> { ... } }` макрос сохранит сгенерированный файл `dump/<имя>.rs` (например, `dump/day01.rs`).
+
+    ### Когда это полезно
+
+    - **Анализ производительности:** увидеть, где клонируется структура из `common`, как раскрылся цикл или включение, и какие типы вывел компилятор.
+    - **Пошаговая отладка:** поставить точку останова в `CodeLLDB` прямо на сгенерированной функции части.
+    - **Изучение компилятора:** сравнить, во что превращаются `match` с `parse(...)`, маски Octave или `g.path`.
+
+    <Aside type="note" title="Просмотр generated.rs без терминала">
+      В браузерном [Playground](../playground/) переключитесь на вкладку `generated.rs` — там в реальном времени отображается точно такой же вывод `aoclang-core::codegen`.
+    </Aside>
+  </TabItem>
+</Tabs>

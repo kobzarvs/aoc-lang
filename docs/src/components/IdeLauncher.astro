@@ -1,0 +1,361 @@
+---
+import { withBase } from '../data/paths';
+import {
+  ANTIGRAVITY_CLONE_URL,
+  ANTIGRAVITY_IDE_CLONE_URL,
+  VSCODE_CLONE_URL,
+  DEVCONTAINER_CLONE_URL,
+  CODESPACES_URL,
+} from '../data/site';
+
+interface Props {
+  compact?: boolean;
+}
+
+const { compact = false } = Astro.props;
+
+const targets = [
+  {
+    id: 'antigravity',
+    title: 'Antigravity',
+    badge: 'URI',
+    desc: 'Клонировать и открыть проект сразу в Antigravity.',
+    href: ANTIGRAVITY_CLONE_URL,
+    external: false,
+    accent: 'emerald',
+  },
+  {
+    id: 'antigravity-ide',
+    title: 'Antigravity IDE',
+    badge: 'URI',
+    desc: 'Открыть workspace напрямую в приложении Antigravity IDE.',
+    href: ANTIGRAVITY_IDE_CLONE_URL,
+    external: false,
+    accent: 'emerald',
+  },
+  {
+    id: 'vscode',
+    title: 'VS Code',
+    badge: 'Локально',
+    desc: 'Клонировать репозиторий в локальный Visual Studio Code.',
+    href: VSCODE_CLONE_URL,
+    external: false,
+    accent: 'default',
+  },
+  {
+    id: 'devcontainer',
+    title: 'Dev Container',
+    badge: 'Docker',
+    desc: 'Готовый контейнер с Rust, wasm32, Node 22 и подсветкой aoclang.',
+    href: DEVCONTAINER_CLONE_URL,
+    external: true,
+    accent: 'gold',
+  },
+  {
+    id: 'codespaces',
+    title: 'GitHub Codespaces',
+    badge: 'Облако',
+    desc: 'Запустить Dev Container в браузере без локальной установки.',
+    href: CODESPACES_URL,
+    external: true,
+    accent: 'gold',
+  },
+  {
+    id: 'playground',
+    title: 'Playground в браузере',
+    badge: 'WASM',
+    desc: 'Компиляция aoclang-core и запуск решений прямо на этой странице.',
+    href: withBase('/playground/'),
+    external: false,
+    accent: 'terminal',
+  },
+];
+
+const installCmd = 'python3 editors/vscode/install.py';
+---
+
+<section class={`aoc-ide-launcher not-content ${compact ? 'is-compact' : ''}`} aria-label="Открыть проект в IDE или облаке">
+  {compact && (
+    <div class="aoc-ide-compact-wrap">
+      <div class="aoc-ide-compact-pills">
+        {targets.map((t) => (
+          <a
+            href={t.href}
+            class={`aoc-ide-pill accent-${t.accent}`}
+            target={t.external ? '_blank' : undefined}
+            rel={t.external ? 'noopener noreferrer' : undefined}
+          >
+            <span class="aoc-ide-pill-name">{t.title}</span>
+            <span class="aoc-ide-pill-tag">{t.badge}</span>
+          </a>
+        ))}
+      </div>
+    </div>
+  )}
+
+  {!compact && (
+    <div class="aoc-ide-grid">
+      {targets.map((t) => (
+        <a
+          href={t.href}
+          class={`aoc-ide-card accent-${t.accent}`}
+          target={t.external ? '_blank' : undefined}
+          rel={t.external ? 'noopener noreferrer' : undefined}
+        >
+          <div class="aoc-ide-card-top">
+            <span class="aoc-ide-card-title">{t.title}</span>
+            <span class="aoc-ide-card-badge">{t.badge}</span>
+          </div>
+          <p class="aoc-ide-card-desc">{t.desc}</p>
+          <span class="aoc-ide-card-cta">Открыть →</span>
+        </a>
+      ))}
+    </div>
+  )}
+
+  <div class="aoc-ide-cli-bar">
+    <div class="aoc-ide-cli-label">Подсветка синтаксиса <code>aoc! &#123; ... &#125;</code> для Antigravity IDE / VS Code:</div>
+    <div class="aoc-ide-cli-box">
+      <code class="aoc-ide-cli-code">{installCmd}</code>
+      <button type="button" class="aoc-ide-copy-btn" data-copy-cmd={installCmd}>
+        Скопировать
+      </button>
+    </div>
+  </div>
+</section>
+
+<script>
+  document.querySelectorAll<HTMLButtonElement>('.aoc-ide-copy-btn').forEach((btn) => {
+    if (btn.dataset.bound === '1') return;
+    btn.dataset.bound = '1';
+    btn.addEventListener('click', async () => {
+      const cmd = btn.dataset.copyCmd || '';
+      try {
+        await navigator.clipboard.writeText(cmd);
+        const prev = btn.textContent;
+        btn.textContent = 'Скопировано ✓';
+        btn.classList.add('is-copied');
+        setTimeout(() => {
+          btn.textContent = prev || 'Скопировать';
+          btn.classList.remove('is-copied');
+        }, 1800);
+      } catch {
+        btn.textContent = 'Выделите вручную';
+      }
+    });
+  });
+</script>
+
+<style>
+  .aoc-ide-launcher {
+    margin: 1.5rem 0;
+  }
+
+  .aoc-ide-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 1rem;
+  }
+
+  @media (max-width: 900px) {
+    .aoc-ide-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  @media (max-width: 580px) {
+    .aoc-ide-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .aoc-ide-card {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 0.55rem;
+    padding: 1.05rem 1.15rem;
+    background: var(--aoc-card);
+    border: 1px solid var(--aoc-border-strong);
+    border-radius: 5px;
+    text-decoration: none !important;
+    color: var(--aoc-ink) !important;
+    box-shadow: var(--aoc-shadow-card);
+    transition: transform 0.14s ease, border-color 0.14s ease;
+  }
+
+  .aoc-ide-card:hover {
+    transform: translate(-1px, -2px);
+    border-color: var(--aoc-emerald);
+  }
+
+  .aoc-ide-card.accent-emerald {
+    border-top: 3px solid var(--aoc-emerald);
+  }
+
+  .aoc-ide-card.accent-gold {
+    border-top: 3px solid var(--aoc-gold);
+  }
+
+  .aoc-ide-card.accent-terminal {
+    background: var(--aoc-terminal-bg);
+    color: var(--aoc-terminal-text) !important;
+    border-color: var(--aoc-terminal-border);
+    border-top: 3px solid var(--aoc-chartreuse);
+  }
+
+  .aoc-ide-card-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+  }
+
+  .aoc-ide-card-title {
+    font-family: var(--aoc-font-serif);
+    font-size: 1.05rem;
+    font-weight: 700;
+  }
+
+  .aoc-ide-card-badge {
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    font-weight: 600;
+    padding: 0.12rem 0.45rem;
+    border-radius: 3px;
+    background: var(--aoc-card-alt);
+    border: 1px solid var(--aoc-border);
+    color: var(--aoc-muted);
+  }
+
+  .accent-terminal .aoc-ide-card-badge {
+    background: #243124;
+    border-color: #3a4f3a;
+    color: var(--aoc-chartreuse);
+  }
+
+  .aoc-ide-card-desc {
+    margin: 0;
+    font-size: 0.875rem;
+    line-height: 1.48;
+    color: var(--aoc-muted);
+  }
+
+  .accent-terminal .aoc-ide-card-desc {
+    color: var(--aoc-terminal-muted);
+  }
+
+  .aoc-ide-card-cta {
+    font-size: 0.875rem;
+    font-weight: 600;
+    color: var(--aoc-emerald);
+    margin-top: 0.2rem;
+  }
+
+  .accent-terminal .aoc-ide-card-cta {
+    color: var(--aoc-chartreuse);
+  }
+
+  .aoc-ide-compact-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.55rem;
+  }
+
+  .aoc-ide-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    padding: 0.45rem 0.8rem;
+    background: var(--aoc-card);
+    border: 1px solid var(--aoc-border-strong);
+    border-radius: 4px;
+    color: var(--aoc-ink) !important;
+    text-decoration: none !important;
+    font-size: 0.875rem;
+    font-weight: 600;
+    transition: border-color 0.14s ease, transform 0.14s ease;
+  }
+
+  .aoc-ide-pill:hover {
+    border-color: var(--aoc-emerald);
+    transform: translateY(-1px);
+  }
+
+  .aoc-ide-pill.accent-terminal {
+    background: var(--aoc-terminal-bg);
+    color: var(--aoc-chartreuse) !important;
+    border-color: var(--aoc-terminal-border);
+  }
+
+  .aoc-ide-pill-tag {
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    font-weight: 500;
+    color: var(--aoc-muted);
+  }
+
+  .accent-terminal .aoc-ide-pill-tag {
+    color: var(--aoc-terminal-muted);
+  }
+
+  .aoc-ide-cli-bar {
+    margin-top: 1rem;
+    padding: 0.8rem 1rem;
+    background: var(--aoc-card-alt);
+    border: 1px solid var(--aoc-border);
+    border-radius: 5px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.65rem 1rem;
+  }
+
+  .aoc-ide-cli-label {
+    font-size: 0.875rem;
+    color: var(--aoc-muted);
+  }
+
+  .aoc-ide-cli-box {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    background: var(--aoc-terminal-bg);
+    border: 1px solid var(--aoc-terminal-border);
+    border-radius: 4px;
+    padding: 0.35rem 0.45rem 0.35rem 0.75rem;
+  }
+
+  .aoc-ide-cli-code {
+    font-family: var(--sl-font-mono);
+    font-size: 0.875rem;
+    color: var(--aoc-chartreuse);
+    background: transparent !important;
+    border: none !important;
+    padding: 0 !important;
+  }
+
+  .aoc-ide-copy-btn {
+    font-family: var(--sl-font);
+    font-size: 0.8125rem;
+    font-weight: 600;
+    padding: 0.3rem 0.7rem;
+    border-radius: 3px;
+    border: 1px solid #3a4a3a;
+    background: #243124;
+    color: #ecefe4;
+    cursor: pointer;
+    transition: background-color 0.14s ease;
+  }
+
+  .aoc-ide-copy-btn:hover {
+    background: #2f432f;
+  }
+
+  .aoc-ide-copy-btn.is-copied {
+    background: #2f5a2e;
+    color: #dafa7b;
+    border-color: #6b9e4f;
+  }
+</style>

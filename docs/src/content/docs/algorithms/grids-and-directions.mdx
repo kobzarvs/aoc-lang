@@ -1,0 +1,313 @@
+---
+title: Сетки 2D и навигация
+description: Работа с двумерными картами Grid в aoclang — система координат, направления, повороты на 90°, обходы BFS/Dijkstra, поиск пути и выделение связных областей.
+sidebar:
+  order: 2
+---
+
+import TryInPlayground from '../../../components/TryInPlayground.astro';
+import FigureCard from '../../../components/FigureCard.astro';
+import algoGrids from '../../../assets/images/algo-grids.png';
+import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+Двумерные карты символов — один из самых частых форматов задач в Advent of Code (**18% задач** используют 2D-матрицу, а векторы направлений встречаются в **17% решений**). Вместо ручного создания структур `Point`/`Grid` и бесконечных проверок `x >= 0 && x < w` язык `aoclang` предоставляет первоклассный тип `Grid` с координатной арифметикой и встроенными обходами.
+
+---
+
+## Сигналы задачи: когда применять
+
+Выбирайте этот раздел, если в условии встречаются формулировки:
+
+- **«Карта лабиринта / пещеры / леса»** — прямоугольный блок символов `.`, `#`, `S`, `E` или цифр высот `0..9`.
+- **«Робот / охранник / луч движется по карте и поворачивает на 90°»** — нужно отслеживать пару `(pos, dir)` и выполнять повороты `turn_left` / `turn_right`.
+- **«Найти кратчайший путь от `S` до `E`»** — классический `g.path` или `g.bfs` с правилом проходимости `passable`.
+- **«Ближайший старт среди всех клеток `a`»** — мульти-старт `g.bfs_multi`.
+- **«Посчитать острова / грядки / бассейны и их периметр»** — `g.regions(diag=false)`.
+- **«Повернуть или отразить плитку / найти ось симметрии»** — `g.rotate()`, `g.flip()`, `g.transpose()`.
+
+---
+
+## Визуализация и интуиция
+
+<FigureCard
+  src={algoGrids}
+  alt="Топографическая 2D-сетка с компасом направлений, областями заливки и оптимальным маршрутом"
+  caption="Тип Grid объединяет три классических слоя работы с картой: векторы направлений, компоненты связности и поиск кратчайшего пути."
+  badge="2D-сетки · Grid"
+/>
+
+### Система координат и повороты на 90°
+
+В `aoclang` используется **экранная система координат**: `x` — это **столбец** (слева направо), а `y` — **строка** (сверху вниз). Позиция — обычный кортеж `(x, y)`, поддерживающий векторное сложение `p + d`, вычитание `p - q` и умножение на скаляр `d * k`.
+
+<figure style={{ margin: '1.5rem 0', border: '1px solid var(--sl-color-hairline, #cfd0c0)', borderRadius: '10px', overflow: 'hidden', background: '#fbf9f3' }}>
+  <svg viewBox="0 0 760 300" role="img" aria-label="Схема координатной системы Grid в aoclang: ось x вправо, ось y вниз, векторы NORTH EAST SOUTH WEST и повороты turn_left turn_right" style={{ width: '100%', height: 'auto', display: 'block' }}>
+    <defs>
+      <marker id="arrow-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f241c" />
+      </marker>
+      <marker id="arrow-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#2f5a2e" />
+      </marker>
+      <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#c96f08" />
+      </marker>
+    </defs>
+
+    <rect x="0" y="0" width="760" height="300" fill="#fbf9f3" />
+
+    {/* Left panel: Grid coordinates */}
+    <text x="28" y="30" fill="#1f241c" font-size="15" font-weight="700" font-family="IBM Plex Sans, system-ui, sans-serif">1. Индексация g[x, y]</text>
+
+    {/* Grid cells 4x3 starting at (60, 62), cell 48x48 */}
+    <g stroke="#cfd0c0" stroke-width="1.2">
+      <rect x="64" y="68" width="48" height="48" fill="#ffffff" />
+      <rect x="112" y="68" width="48" height="48" fill="#ffffff" />
+      <rect x="160" y="68" width="48" height="48" fill="#eef4e6" />
+      <rect x="208" y="68" width="48" height="48" fill="#ffffff" />
+
+      <rect x="64" y="116" width="48" height="48" fill="#ffffff" />
+      <rect x="112" y="116" width="48" height="48" fill="#eef4e6" />
+      <rect x="160" y="116" width="48" height="48" fill="#fdf2df" stroke="#c96f08" stroke-width="2" />
+      <rect x="208" y="116" width="48" height="48" fill="#eef4e6" />
+
+      <rect x="64" y="164" width="48" height="48" fill="#ffffff" />
+      <rect x="112" y="164" width="48" height="48" fill="#ffffff" />
+      <rect x="160" y="164" width="48" height="48" fill="#eef4e6" />
+      <rect x="208" y="164" width="48" height="48" fill="#ffffff" />
+    </g>
+
+    {/* Axes */}
+    <line x1="64" y1="54" x2="274" y2="54" stroke="#1f241c" stroke-width="2" marker-end="url(#arrow-ink)" />
+    <text x="282" y="59" fill="#1f241c" font-size="14" font-weight="700" font-family="JetBrains Mono, monospace">x (w)</text>
+    <line x1="50" y1="68" x2="50" y2="232" stroke="#1f241c" stroke-width="2" marker-end="url(#arrow-ink)" />
+    <text x="34" y="252" fill="#1f241c" font-size="14" font-weight="700" font-family="JetBrains Mono, monospace">y (h)</text>
+
+    {/* Coordinate ticks */}
+    <text x="84" y="48" fill="#53584b" font-size="12" font-family="JetBrains Mono, monospace">0</text>
+    <text x="132" y="48" fill="#53584b" font-size="12" font-family="JetBrains Mono, monospace">1</text>
+    <text x="180" y="48" fill="#53584b" font-size="12" font-family="JetBrains Mono, monospace">2</text>
+    <text x="228" y="48" fill="#53584b" font-size="12" font-family="JetBrains Mono, monospace">3</text>
+
+    <text x="32" y="96" fill="#53584b" font-size="12" font-family="JetBrains Mono, monospace">0</text>
+    <text x="32" y="144" fill="#53584b" font-size="12" font-family="JetBrains Mono, monospace">1</text>
+    <text x="32" y="192" fill="#53584b" font-size="12" font-family="JetBrains Mono, monospace">2</text>
+
+    {/* Cell labels */}
+    <text x="88" y="96" text-anchor="middle" fill="#53584b" font-size="12" font-family="JetBrains Mono, monospace">0,0</text>
+    <text x="184" y="144" text-anchor="middle" fill="#c96f08" font-size="13" font-weight="700" font-family="JetBrains Mono, monospace">2,1</text>
+    <text x="184" y="96" text-anchor="middle" fill="#2f5a2e" font-size="12" font-family="JetBrains Mono, monospace">N</text>
+    <text x="232" y="144" text-anchor="middle" fill="#2f5a2e" font-size="12" font-family="JetBrains Mono, monospace">E</text>
+    <text x="184" y="192" text-anchor="middle" fill="#2f5a2e" font-size="12" font-family="JetBrains Mono, monospace">S</text>
+    <text x="136" y="144" text-anchor="middle" fill="#2f5a2e" font-size="12" font-family="JetBrains Mono, monospace">W</text>
+
+    <text x="64" y="278" fill="#53584b" font-size="12" font-family="IBM Plex Sans, system-ui, sans-serif">Зелёным отмечены 4 соседа: g.neighbors((2, 1))</text>
+
+    {/* Divider */}
+    <line x1="376" y1="22" x2="376" y2="282" stroke="#cfd0c0" stroke-width="1" stroke-dasharray="4 4" />
+
+    {/* Right panel: Compass & Turns */}
+    <text x="404" y="30" fill="#1f241c" font-size="15" font-weight="700" font-family="IBM Plex Sans, system-ui, sans-serif">2. Векторы DIRS4 и повороты на 90°</text>
+
+    {/* Center (568, 152) */}
+    <circle cx="568" cy="152" r="5" fill="#1f241c" />
+
+    {/* Cardinal arrows */}
+    <line x1="568" y1="146" x2="568" y2="82" stroke="#2f5a2e" stroke-width="2.5" marker-end="url(#arrow-emerald)" />
+    <line x1="574" y1="152" x2="640" y2="152" stroke="#2f5a2e" stroke-width="2.5" marker-end="url(#arrow-emerald)" />
+    <line x1="568" y1="158" x2="568" y2="222" stroke="#2f5a2e" stroke-width="2.5" marker-end="url(#arrow-emerald)" />
+    <line x1="562" y1="152" x2="496" y2="152" stroke="#2f5a2e" stroke-width="2.5" marker-end="url(#arrow-emerald)" />
+
+    {/* Cardinal labels */}
+    <text x="568" y="64" text-anchor="middle" fill="#1f241c" font-size="13" font-weight="700" font-family="JetBrains Mono, monospace">NORTH (0, -1)</text>
+    <text x="650" y="148" fill="#1f241c" font-size="13" font-weight="700" font-family="JetBrains Mono, monospace">EAST</text>
+    <text x="650" y="166" fill="#53584b" font-size="12" font-family="JetBrains Mono, monospace">(1, 0)</text>
+    <text x="568" y="246" text-anchor="middle" fill="#1f241c" font-size="13" font-weight="700" font-family="JetBrains Mono, monospace">SOUTH (0, 1)</text>
+    <text x="486" y="148" text-anchor="end" fill="#1f241c" font-size="13" font-weight="700" font-family="JetBrains Mono, monospace">WEST</text>
+    <text x="486" y="166" text-anchor="end" fill="#53584b" font-size="12" font-family="JetBrains Mono, monospace">(-1, 0)</text>
+
+    {/* Curved turn_right (CW) arc: N -> E */}
+    <path d="M 588 104 A 52 52 0 0 1 616 132" fill="none" stroke="#c96f08" stroke-width="2" marker-end="url(#arrow-amber)" />
+    <text x="618" y="102" fill="#c96f08" font-size="12" font-weight="700" font-family="JetBrains Mono, monospace">turn_right</text>
+    <text x="618" y="118" fill="#53584b" font-size="12" font-family="JetBrains Mono, monospace">(-dy, dx)</text>
+
+    {/* Curved turn_left (CCW) arc: N -> W */}
+    <path d="M 548 104 A 52 52 0 0 0 520 132" fill="none" stroke="#c96f08" stroke-width="2" marker-end="url(#arrow-amber)" />
+    <text x="518" y="102" text-anchor="end" fill="#c96f08" font-size="12" font-weight="700" font-family="JetBrains Mono, monospace">turn_left</text>
+    <text x="518" y="118" text-anchor="end" fill="#53584b" font-size="12" font-family="JetBrains Mono, monospace">(dy, -dx)</text>
+
+    {/* Footer note */}
+    <text x="404" y="278" fill="#53584b" font-size="12" font-family="IBM Plex Sans, system-ui, sans-serif">Поскольку ось y идёт вниз, turn_right(NORTH) == EAST, turn_back(d) == -d</text>
+  </svg>
+  <figcaption style={{ padding: '0.65rem 1rem', fontSize: '0.875rem', color: '#53584b', borderTop: '1px solid #e3e2d5', background: '#f5f2e9' }}>
+    Индексация сетки и повороты на 90°. Порядок направлений в <code>DIRS4</code> — по часовой стрелке: <code>[NORTH, EAST, SOUTH, WEST]</code>.
+  </figcaption>
+</figure>
+
+---
+
+## Матрица выбора и сложность
+
+Пусть сетка имеет ширину $W$, высоту $H$ и число клеток $N = W \cdot H$.
+
+| Операция | Сигнатура и возвращаемый тип | Сложность | Когда использовать |
+|---|---|---|---|
+| Создание и размеры | `Grid(text)` / `Grid(lines)`, `g.w`, `g.h`, `g.rows`, `g.cols` | $O(N)$ / $O(1)$ | Чтение карты целиком; `g.rows` и `g.cols` возвращают `List<Str>` |
+| Доступ и границы | `g[x, y]`, `g[p]`, `p in g`, `g.get(p, def)`, `g.get(x, y, def)` | $O(1)$ | `g[p]` останавливает при выходе за границы; `g.get` безопасен |
+| Поиск символов | `g.find(c)` → `Opt<Pt>`, `g.only(c)` → `Pt`, `g.find_all(c)`, `g.count(c)` | $O(N)$ | `g.only("S")` гарантирует уникальность маркера старта |
+| Соседи | `g.neighbors(p, diag=false)` → `List<Pt>` | $O(1)$ | Только клетки внутри границ сетки (4 или 8 направлений) |
+| Повороты и зеркала | `g.rotate()`, `g.flip()`, `g.transpose()` → `Grid` | $O(N)$ | 90° по часовой; строки наоборот; обмен осей `x` и `y` |
+| BFS от старта | `g.bfs(start, passable=, diag=false)` → `Dict<Pt, Int>` | $O(N \log N)$ | Расстояния до всех достижимых клеток при цене шага `1` |
+| Мульти-старт BFS | `g.bfs_multi(starts, passable=, diag=false)` → `Dict<Pt, Int>` | $O(N \log N)$ | Расстояние от ближайшего из множества стартов за один проход |
+| Кратчайший путь | `g.path(start, goal, passable=, diag=false)` → `Opt<List<Pt>>` | $O(N \log N)$ | Нужен сам маршрут (список позиций, включая `start` и `goal`) |
+| Взвешенный поиск | `g.dijkstra(start, cost, diag=false)` → `Dict<Pt, Int>` | $O(N \log N)$ | Разная стоимость клеток; `cost(a, b)` возвращает `Int` или `Opt<Int>` (`null` — стена) |
+| Связные области | `g.regions(diag=false)` → `List<List<Pt>>` | $O(N \log N)$ | Группировка смежных клеток с одинаковым символом (flood fill) |
+| Навигация и метрика | `NORTH`, `EAST`, `SOUTH`, `WEST`, `DIRS4`, `DIRS8`, `turn_left`, `turn_right`, `turn_back`, `manhattan(a, b)` | $O(1)$ | Симуляция агентов, лучей, оценка расстояний в 2D и 3D |
+
+---
+
+## Живые примеры на `aoclang`
+
+### Пример 1. Карта высот и мульти-старт BFS (в духе AoC 2022/12)
+
+В классической задаче *Hill Climbing Algorithm* разрешён переход из клетки с высотой `a` в соседнюю клетку `b`, если подъём не превышает 1 (`b.code() - a.code() <= 1`). В первой части ищем кратчайший путь от `S` до `E`, а во второй — от **любой** клетки высоты `"a"`.
+
+Вместо запуска отдельного `g.path` от каждой из сотен клеток `"a"` достаточно одного вызова `g.bfs_multi`:
+
+```aoclang
+common:
+    g = Grid(input())
+    start = g.only("S")
+    goal = g.only("E")
+    g[start] = "a"
+    g[goal] = "z"
+
+part1:
+    // passable(a, b) получает символы текущей и следующей клетки
+    route = g.path(start, goal, passable=(a, b) => b.code() - a.code() <= 1)
+    if route != null:
+        print(len(route) - 1)
+
+part2:
+    // Один мульти-старт BFS сразу от всех клеток высоты 'a' — O(W·H log(W·H))
+    starts = g.find_all("a")
+    dist = g.bfs_multi(starts, passable=(a, b) => b.code() - a.code() <= 1)
+    print(dist[goal])
+```
+
+<TryInPlayground preset="tour-maze" label="Открыть лабиринт в Playground" />
+
+### Пример 2. Подсчёт островов, площади и периметра (`g.regions`)
+
+Задача типа *Garden Groups (AoC 2024/12)*: разбить карту на связные участки одинаковых символов и вычислить сумму произведений `площадь × периметр`.
+
+Каждый участок получается вызовом `g.regions()`, а периметр клетки равен числу ортогональных сторон, смотрящих на другой символ или за границу сетки (`g.get(p + d, " ") != kind`).
+
+```aoclang
+common:
+    g = Grid(input())
+
+part1:
+    total = 0
+    for region in g.regions():
+        kind = g[region[0]]
+        area = len(region)
+        perim = 0
+        for p in region:
+            for d in DIRS4:
+                // g.get безопасно вернёт " ", если p + d вышел за пределы сетки
+                if g.get(p + d, " ") != kind:
+                    perim += 1
+        total += area * perim
+    print(total)
+```
+
+<TryInPlayground
+  name="garden_regions"
+  label="Запустить подсчёт областей в Playground"
+  code={`common:
+    g = Grid(input())
+
+part1:
+    total = 0
+    for region in g.regions():
+        kind = g[region[0]]
+        area = len(region)
+        perim = 0
+        for p in region:
+            for d in DIRS4:
+                if g.get(p + d, " ") != kind:
+                    perim += 1
+        total += area * perim
+    print(total)`}
+  input={`AAAA
+BBCD
+BBCC
+EEEC`}
+/>
+
+### Пример 3. Движение агента с поворотами и взвешенная сетка (`g.dijkstra`)
+
+<Tabs>
+  <TabItem label="Траектория с поворотами (Guard Gallivant)">
+```aoclang
+common:
+    g = Grid(input())
+    start = g.only("^")
+
+part1:
+    pos = start
+    dir = NORTH
+    visited = {pos}
+    while true:
+        nxt = pos + dir
+        if nxt not in g:
+            break
+        if g[nxt] == "#":
+            dir = turn_right(dir)
+        else:
+            pos = nxt
+            visited.add(pos)
+    print(len(visited))
+```
+  </TabItem>
+  <TabItem label="Разная стоимость клеток (g.dijkstra)">
+```aoclang
+common:
+    g = Grid(input())
+    start = g.only("S")
+    goal = g.only("E")
+
+part1:
+    // "#" непроходим (null), болото "~" стоит 4, обычная клетка — 1
+    dist = g.dijkstra(start, (_, b) => match b {
+        "#" => null,
+        "~" => 4,
+        _ => 1,
+    })
+    print(dist[goal])
+```
+  </TabItem>
+</Tabs>
+
+---
+
+## Подводные камни и антипаттерны
+
+<Aside type="caution" title="1. Порядок координат: (x, y) — это (столбец, строка)">
+В Python и C часто индексируют матрицу как `grid[row][col]`, то есть `(y, x)`. В `aoclang` сетка всегда индексируется декартово: `g[x, y]`, где `x` — номер столбца (`0..g.w`), а `y` — номер строки (`0..g.h`). Перебор `for x, y in g:` идёт построчно, отдавая пары `(x, y)`.
+</Aside>
+
+1. **Выход за границы в `g[p]` останавливает программу.** При проверке соседей вручную всегда либо проверяйте `p in g`, либо используйте `g.get(p, "#")`, либо перебирайте готовый список `g.neighbors(p)`.
+2. **`g.only(c)` vs `g.find(c)`.** Если символ может отсутствовать или встречаться больше одного раза, `g.only(c)` немедленно завершит программу с ошибкой. Используйте `g.only("S")`, когда уникальность гарантирована условием, и `g.find(c)` с проверкой `!= null` в остальных случаях.
+3. **Непрямоугольный вход.** `Grid(lines)` проверяет, что все строки имеют одинаковую длину в символах. Если во входе есть пустые строки или секции после карты, сначала разделите файл через `blocks = input().blocks()` и стройте `Grid(blocks[0])`.
+4. **Когда `g.bfs` / `g.dijkstra` уже не хватает.** В методах `Grid` состояние — это только позиция `(x, y)`, а функция `passable(a, b)` или `cost(a, b)` видит лишь символы клеток. Если стоимость шага зависит от **направления движения**, оставшейся энергии или собранных ключей, переходите к общим графовым алгоритмам (`dijkstra_path`, `dijkstra_best`, `astar`) с состоянием-кортежем `(pos, dir)`.
+5. **Отрицательный вес в `g.dijkstra`.** Возврат отрицательного числа из `cost(a, b)` останавливает программу во время выполнения — для запрета шага возвращайте `null`.
+
+---
+
+## Куда дальше
+
+- Если в состояние кроме координат нужно добавить направление, импульс или ключи → [Графы и поиск пути](../graphs-and-pathfinding/).
+- Если сетка обновляется по правилам клеточного автомата до стабилизации или на $10^9$ шагов → [Симуляция, автоматы и циклы](../simulation-and-cycles/).
+- Если нужно посчитать площадь замкнутой траектории на сетке миллионного размера без хранения всех клеток → [Теория чисел, СЛАУ и геометрия](../math-and-geometry/).

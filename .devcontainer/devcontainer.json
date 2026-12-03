@@ -1,0 +1,38 @@
+{
+  "name": "aoclang · Rust & Docs",
+  "image": "mcr.microsoft.com/devcontainers/rust:1-1-bookworm",
+  "features": {
+    "ghcr.io/devcontainers/features/node:1": {
+      "version": "22"
+    },
+    "ghcr.io/devcontainers/features/github-cli:1": {}
+  },
+  "postCreateCommand": "rustup target add wasm32-unknown-unknown && (command -v wasm-pack >/dev/null 2>&1 || curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh) && (python3 editors/vscode/install.py || true) && cargo check --workspace && cargo check --manifest-path aoclang-wasm/Cargo.toml && npm --prefix docs ci",
+  "postStartCommand": "sh -c 'pgrep -f \"astro dev\" >/dev/null 2>&1 || nohup npm --prefix docs run dev -- --host 0.0.0.0 --port 4321 >/tmp/aoclang-docs.log 2>&1 </dev/null &'",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "rust-lang.rust-analyzer",
+        "tamasfe.even-better-toml",
+        "vadimcn.vscode-lldb",
+        "astro-build.astro-vscode"
+      ],
+      "settings": {
+        "rust-analyzer.linkedProjects": [
+          "./Cargo.toml",
+          "./aoclang-wasm/Cargo.toml"
+        ],
+        "rust-analyzer.cargo.buildScripts.enable": true,
+        "rust-analyzer.procMacro.enable": true,
+        "editor.formatOnSave": true
+      }
+    }
+  },
+  "forwardPorts": [4321],
+  "portsAttributes": {
+    "4321": {
+      "label": "aoclang Docs (Astro Starlight)",
+      "onAutoForward": "openPreview"
+    }
+  }
+}

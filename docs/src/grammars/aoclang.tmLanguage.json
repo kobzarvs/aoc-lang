@@ -1,0 +1,209 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "aoclang",
+  "aliases": ["aoc"],
+  "scopeName": "source.aoclang",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#rust-wrapper" },
+    { "include": "#fn-def" },
+    { "include": "#sections" },
+    { "include": "#keywords" },
+    { "include": "#constants" },
+    { "include": "#numbers" },
+    { "include": "#operators" },
+    { "include": "#calls" },
+    { "include": "#types" },
+    { "include": "#punctuation" },
+    { "include": "#variables" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.aoclang",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.aoclang",
+          "begin": "/\\*",
+          "end": "\\*/"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.raw.aoclang",
+          "begin": "r#+\"",
+          "end": "\"#+"
+        },
+        {
+          "name": "string.quoted.double.aoclang",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.aoclang",
+              "match": "\\\\."
+            },
+            {
+              "name": "constant.character.escape.brace.aoclang",
+              "match": "\\{\\{|\\}\\}"
+            },
+            {
+              "name": "variable.parameter.placeholder.aoclang",
+              "match": "\\{(int|uint|float|ident|word|char|rest|ws|_)\\}"
+            }
+          ]
+        }
+      ]
+    },
+    "rust-wrapper": {
+      "patterns": [
+        {
+          "match": "\\b(use)\\s+(aoclang::aoc)\\s*;",
+          "captures": {
+            "1": { "name": "keyword.other.use.rust" },
+            "2": { "name": "entity.name.namespace.rust" }
+          }
+        },
+        {
+          "match": "\\b(aoc!)\\s*(\\{)\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*(\\{)",
+          "captures": {
+            "1": { "name": "entity.name.function.macro.rust" },
+            "2": { "name": "punctuation.brackets.curly.aoclang" },
+            "3": { "name": "entity.name.type.block.aoclang" },
+            "4": { "name": "punctuation.brackets.curly.aoclang" }
+          }
+        },
+        {
+          "match": "\\b(aoc!)\\b",
+          "captures": {
+            "1": { "name": "entity.name.function.macro.rust" }
+          }
+        }
+      ]
+    },
+    "fn-def": {
+      "match": "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
+      "captures": {
+        "1": { "name": "keyword.other.fn.aoclang storage.type.function.aoclang" },
+        "2": { "name": "entity.name.function.aoclang" }
+      }
+    },
+    "sections": {
+      "match": "^\\s*(const|common|part1|part2)(?=\\s*:)",
+      "captures": {
+        "1": { "name": "keyword.other.section.aoclang storage.type.aoclang" }
+      }
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.flow.aoclang",
+          "match": "(?<!\\.)\\b(if|elif|else|match|case|while|for|return|break|continue|pass|assert)\\b"
+        },
+        {
+          "name": "keyword.operator.logical.aoclang",
+          "match": "(?<!\\.)\\b(in|and|or|not)\\b"
+        },
+        {
+          "name": "keyword.other.section.aoclang",
+          "match": "(?<!\\.)\\b(const|common|part1|part2)\\b"
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        {
+          "name": "constant.language.null.aoclang",
+          "match": "(?<!\\.)\\b(null|None)\\b"
+        },
+        {
+          "name": "constant.language.boolean.aoclang",
+          "match": "(?<!\\.)\\b(true|false)\\b"
+        },
+        {
+          "name": "constant.language.direction.aoclang",
+          "match": "(?<!\\.)\\b(NORTH|EAST|SOUTH|WEST|DIRS4|DIRS8|LEFT|RIGHT|FORWARD|BACK)\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.float.aoclang",
+          "match": "\\b\\d+\\.\\d+([eE][+-]?\\d+)?\\b"
+        },
+        {
+          "name": "constant.numeric.integer.aoclang",
+          "match": "\\b\\d+\\b"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.arrow.fat.aoclang",
+          "match": "=>"
+        },
+        {
+          "name": "keyword.operator.range.aoclang",
+          "match": "\\.\\.=?"
+        },
+        {
+          "name": "keyword.operator.aoclang",
+          "match": "(\\?\\?|\\+\\+|--|\\*\\*|==|!=|<=|>=|\\+=|-=|\\*=|/=|%=|<<|>>|[+\\-*/%<>=&|^!:])"
+        },
+        {
+          "name": "punctuation.accessor.aoclang",
+          "match": "\\."
+        }
+      ]
+    },
+    "calls": {
+      "match": "\\b([a-z_][A-Za-z0-9_]*!?)(?=\\s*\\()",
+      "captures": {
+        "1": { "name": "entity.name.function.aoclang" }
+      }
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "support.class.builtin.aoclang entity.name.type.aoclang",
+          "match": "\\bGrid\\b"
+        },
+        {
+          "name": "entity.name.type.aoclang",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "punctuation": {
+      "patterns": [
+        {
+          "name": "punctuation.brackets.curly.aoclang",
+          "match": "[{}]"
+        },
+        {
+          "name": "punctuation.brackets.square.aoclang",
+          "match": "[\\[\\]]"
+        },
+        {
+          "name": "punctuation.brackets.round.aoclang",
+          "match": "[()]"
+        },
+        {
+          "name": "punctuation.separator.comma.aoclang",
+          "match": "[,;]"
+        }
+      ]
+    },
+    "variables": {
+      "name": "variable.other.aoclang",
+      "match": "\\b[a-z_][A-Za-z0-9_]*\\b"
+    }
+  }
+}

@@ -4,6 +4,19 @@ target/
 __pycache__/
 *.pyc
 
+# Документация Astro Starlight (зависимости и артефакты сборки)
+docs/node_modules/
+docs/dist/
+docs/.astro/
+
+# Расширение Chrome DevTools (WXT + Vue 3.5)
+devtools/node_modules/
+devtools/.output/
+devtools/.wxt/
+devtools/dist-harness/
+devtools/test-results/
+devtools/playwright-report/
+
 # Локальные настройки и cookie Advent of Code
 .env
 .env.*

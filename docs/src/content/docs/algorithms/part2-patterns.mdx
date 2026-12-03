@@ -1,0 +1,248 @@
+---
+title: Повороты Part 2 и оптимизация
+description: Эмпирический разбор 6 классических поворотов второй части Advent of Code по 126 задачам, 4 главные причины медленных решений и готовые рецепты ускорения в aoclang.
+sidebar:
+  order: 8
+---
+
+import TryInPlayground from '../../../components/TryInPlayground.astro';
+import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+В Advent of Code вторая часть — главный экзамен архитектуры решения. Анализ **126 реальных задач (2015–2025)** показывает, что почти любой «неожиданный» поворот Part 2 укладывается в **шесть повторяющихся сценариев**, а все действительно медленные решения объясняются **четырьмя одними и теми же причинами**.
+
+---
+
+## Сигналы задачи: как распознать поворот Part 2 заранее
+
+Обращайте внимание на три маркера ещё во время чтения первой части:
+
+- В условии первой части фигурирует **подозрительно малое число раундов** (`6`, `10`, `20`, `80` шагов) → во второй части оно вырастет до `40`, `256`, `10 000` или `1 000 000 000` (готовьте гистограмму счётчиков или `cycle`).
+- В первой части дан **один старт `S`** среди множества похожих клеток → во второй части спросят минимум по всем стартам (`g.bfs_multi` / обратный поиск от цели).
+- В первой части вы **перечисляете сами пути или объекты**, хотя в ответе просят лишь их **количество** → во второй части перебор взорвётся, понадобится ДП / `count_paths` / словарь-кэш.
+
+---
+
+## Визуализация и статистика по 126 задачам
+
+<figure style={{ margin: '1.5rem 0', border: '1px solid var(--sl-color-hairline, #cfd0c0)', borderRadius: '10px', overflow: 'hidden', background: '#fbf9f3' }}>
+  <svg viewBox="0 0 780 310" role="img" aria-label="Статистика 6 поворотов второй части и 4 причин медленных решений по 126 задачам Advent of Code" style={{ width: '100%', height: 'auto', display: 'block' }}>
+    <rect x="0" y="0" width="780" height="310" fill="#fbf9f3" />
+    <text x="24" y="32" fill="#1f241c" font-size="15" font-weight="700" font-family="IBM Plex Sans, system-ui, sans-serif">6 поворотов второй части (126 задач AoC)</text>
+    <text x="454" y="32" fill="#1f241c" font-size="15" font-weight="700" font-family="IBM Plex Sans, system-ui, sans-serif">Оценка оптимальности решений</text>
+    <line x1="432" y1="18" x2="432" y2="292" stroke="#cfd0c0" stroke-width="1" stroke-dasharray="4 4" />
+
+    {/* Left: 6 Part 2 Twists */}
+    <text x="24" y="68" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Тот же алгоритм</text>
+    <rect x="192" y="54" width="185" height="20" rx="4" fill="#2f5a2e" />
+    <text x="384" y="69" fill="#1f241c" font-size="12" font-weight="700" font-family="JetBrains Mono, monospace">37%</text>
+
+    <text x="24" y="106" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Другой алгоритм</text>
+    <rect x="192" y="92" width="155" height="20" rx="4" fill="#c96f08" />
+    <text x="354" y="107" fill="#1f241c" font-size="12" font-weight="700" font-family="JetBrains Mono, monospace">31%</text>
+
+    <text x="24" y="144" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Другой старт</text>
+    <rect x="192" y="130" width="80" height="20" rx="4" fill="#2f5a2e" />
+    <text x="279" y="145" fill="#1f241c" font-size="12" font-weight="700" font-family="JetBrains Mono, monospace">16%</text>
+
+    <text x="24" y="182" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Рост масштаба</text>
+    <rect x="192" y="168" width="60" height="20" rx="4" fill="#c96f08" />
+    <text x="259" y="183" fill="#1f241c" font-size="12" font-weight="700" font-family="JetBrains Mono, monospace">12%</text>
+
+    <text x="24" y="220" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Обратная задача</text>
+    <rect x="192" y="206" width="24" height="20" rx="4" fill="#53584b" />
+    <text x="223" y="221" fill="#1f241c" font-size="12" font-weight="700" font-family="JetBrains Mono, monospace">4%</text>
+
+    <text x="24" y="258" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Огромные шаги</text>
+    <rect x="192" y="244" width="10" height="20" rx="4" fill="#53584b" />
+    <text x="209" y="259" fill="#1f241c" font-size="12" font-weight="700" font-family="JetBrains Mono, monospace">1%</text>
+
+    <text x="24" y="290" fill="#53584b" font-size="12" font-family="IBM Plex Sans, system-ui, sans-serif">53% задач переиспользуют ядро Part 1 напрямую!</text>
+
+    {/* Right: Optimality + 4 causes of slowness */}
+    <text x="454" y="68" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Оптимально (56)</text>
+    <rect x="614" y="54" width="110" height="18" rx="4" fill="#2f5a2e" />
+    <text x="731" y="68" fill="#1f241c" font-size="12" font-weight="700" font-family="JetBrains Mono, monospace">44%</text>
+
+    <text x="454" y="98" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Есть проще (39)</text>
+    <rect x="614" y="84" width="78" height="18" rx="4" fill="#8c9180" />
+    <text x="699" y="98" fill="#1f241c" font-size="12" font-weight="700" font-family="JetBrains Mono, monospace">31%</text>
+
+    <text x="454" y="128" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Тривиально (18)</text>
+    <rect x="614" y="114" width="35" height="18" rx="4" fill="#cfd0c0" />
+    <text x="656" y="128" fill="#1f241c" font-size="12" font-weight="700" font-family="JetBrains Mono, monospace">14%</text>
+
+    <text x="454" y="158" fill="#c96f08" font-size="13" font-weight="700" font-family="IBM Plex Sans, system-ui, sans-serif">Медленно (12)</text>
+    <rect x="614" y="144" width="26" height="18" rx="4" fill="#c96f08" />
+    <text x="647" y="158" fill="#c96f08" font-size="12" font-weight="700" font-family="JetBrains Mono, monospace">10%</text>
+
+    {/* Box for the 4 root causes of slow solutions */}
+    <rect x="452" y="178" width="304" height="114" rx="8" fill="#f5f2e9" stroke="#c96f08" stroke-width="1.4" />
+    <text x="466" y="200" fill="#c96f08" font-size="13" font-weight="700" font-family="IBM Plex Sans, system-ui, sans-serif">4 причины всех 12 медленных задач:</text>
+    <text x="466" y="222" fill="#1f241c" font-size="12" font-family="IBM Plex Sans, system-ui, sans-serif">1. Повтор состояний без ДП / кэша (4)</text>
+    <text x="466" y="242" fill="#1f241c" font-size="12" font-family="IBM Plex Sans, system-ui, sans-serif">2. Список вместо Set / очереди (3)</text>
+    <text x="466" y="262" fill="#1f241c" font-size="12" font-family="IBM Plex Sans, system-ui, sans-serif">3. Пересчёт всего на каждом шаге (4)</text>
+    <text x="466" y="282" fill="#1f241c" font-size="12" font-family="IBM Plex Sans, system-ui, sans-serif">4. Перебор вместо закрытой формулы (1)</text>
+  </svg>
+  <figcaption style={{ padding: '0.65rem 1rem', fontSize: '0.875rem', color: '#53584b', borderTop: '1px solid #e3e2d5', background: '#f5f2e9' }}>
+    Более половины задач (37% + 16% = 53%) позволяют переиспользовать код Part 1 почти без переписывания, если вынести алгоритм в параметризованную функцию внутри секции <code>common:</code>.
+  </figcaption>
+</figure>
+
+---
+
+## Шесть классических поворотов Part 2
+
+| Поворот | Доля | Что меняется во второй части | Как проектировать `aoclang`-решение заранее |
+|---|---|---|---|
+| **1. Тот же алгоритм** | **37%** | Меняется формула подсчёта, размер окна или критерий отбора (пример: *Toboggan Trajectory*, 2020/03) | Выносите логику в `fn solve_for(param):` в секции `common:` — тогда `part2` займёт 2–4 строки |
+| **2. Другой алгоритм / озарение** | **31%** | Наивная модель не обобщается — нужен другой метод (пример: клика, раскраска углов, DAG-ДП) | Перечитайте условие свежим взглядом и сверьте признаки в [Навигаторе](../) |
+| **3. Другое стартовое состояние** | **16%** | Алгоритм прежний, но стартов много или параметры другие (пример: *Hill Climbing*, 2022/12) | Не зашивайте `start` константой внутри функции; для множества стартов берите `g.bfs_multi` / `bfs_multi` |
+| **4. Рост масштаба** | **12%** | Вход вырос в $10^3\text{–}10^{12}$ раз — старая сложность уже не проходит (пример: *Lanternfish*, *Seed Fertilizer*) | Меняйте представление: гистограмма счётчиков, полуоткрытые интервалы, мемоизация состояний |
+| **5. Обратная задача** | **4%** | Дан требуемый выход, нужно восстановить вход (пример: *Monkey Math*, *Program Alarm*) | Если зависимость монотонна — `bsearch`; если линейна — `solve`; для малого пространства — перебор `product` |
+| **6. Огромное число шагов** | **1%** | «Выполните $10^9$ или $10^{14}$ итераций» (пример: *Parabolic Reflector Dish*) | Применяйте `mu, period = cycle(s0, step)` и прыжок `mu + (n - mu) % period` |
+
+<Aside type="tip" title="Встроенная защита от главной ошибки Part 2 в aoclang">
+По статистике корпуса, один из самых частых багов в AoC — **утечка мутированного состояния** из первой части во вторую (испорченная доска бинго, изменённая сетка песка, отсортированный массив). В `aoclang` эта ошибка исключена на уровне дизайна языка: секция `const` неизменяема, а для секции `common` компилятор **автоматически выдаёт `part1` и `part2` независимые копии**.
+</Aside>
+
+---
+
+## Четыре причины медленных решений и как их лечить в `aoclang`
+
+| Причина замедления | Реальные задачи AoC | Наивный подход | В `aoclang` | Выигрыш |
+|---|---|---|---|---|
+| **1. Повтор состояний без кэша** | 2020/07, 2021/12, 2023/12, 2025/11 | Перечисление всех путей / рекурсия без кэша $O(2^n)$ | `count_paths(start, goal, nb)` или словарь-кэш `memo[state]` | $O(2^n) \to O((V + E)\log V)$ |
+| **2. Список как `set` или очередь** | 2022/12, 2022/18, 2024/12 | `if p not in visited_list:` и `q.pop(0)` — $O(V^2)$ | `set()`, `g.bfs`, `g.bfs_multi`, `g.regions` | $O(V^2) \to O(V \log V)$ |
+| **3. Пересчёт всего каждый раунд** | 2020/09, 2022/14, 2025/04, 2025/05 | Проверка каждой точки по диапазонам или повторные сканы $O(n^2)$ / $O(n^3)$ | `merge_intervals`, `bsearch`, `cumsum`, волновая очередь | $O(n^2) \to O(n \log n)$ |
+| **4. Перебор вместо формулы** | 2021/07, 2023/06, 2023/18, 2024/13 | Цикл по всем позициям $0..\max(x)$ или заливка сетки | `median(xs)`, `mean(xs)`, `shoelace2`, `solve`, `crt` | $O(M \cdot n) \to O(n \log n)$ или $O(n)$ |
+
+---
+
+## Живые примеры «До → После»
+
+### Кейс 1. Перебор вместо медианы и формулы (AoC 2021/07 — The Treachery of Whales)
+
+Сумма $\sum |x_i - p|$ математически минимизируется **медианой** `median(xs)`, а сумма треугольных чисел $\sum \frac{d(d+1)}{2}$ — в окрестности **среднего** `mean(xs)` (достаточно проверить `floor(m)` и `ceil(m)`):
+
+<Tabs>
+  <TabItem label="Наивно: O(max(x) · n)">
+```aoclang
+common:
+    xs = input().nums()
+
+part1:
+    // Перебор всех возможных позиций выравнивания
+    best = min([sum(abs(x - p) for x in xs) for p in min(xs)..=max(xs)])
+    print(best)
+```
+  </TabItem>
+  <TabItem label="Оптимально в aoclang: O(n log n)">
+```aoclang
+common:
+    xs = input().nums()
+
+    fn tri(d):
+        return d * (d + 1) / 2
+
+part1:
+    // Оптимум суммы |x - p| — медиана (в aoclang median возвращает Float, округляем)
+    m = round(median(xs))
+    print(sum(abs(x - m) for x in xs))
+
+part2:
+    // Оптимум квадратичного топлива — floor или ceil от среднего
+    avg = mean(xs)
+    c1 = floor(avg)
+    c2 = ceil(avg)
+    f1 = sum(tri(abs(x - c1)) for x in xs)
+    f2 = sum(tri(abs(x - c2)) for x in xs)
+    print(min([f1, f2]))
+```
+  </TabItem>
+</Tabs>
+
+### Кейс 2. Параметризованный `common` для обеих частей (AoC 2020/03 и 2021/06)
+
+Выделение чистой функции в `common:` делает код короче в 2 раза и сразу готовит решение к повороту «Тот же алгоритм» или «Другие параметры»:
+
+```aoclang
+common:
+    g = Grid(input())
+
+    fn trees_on_slope(dx, dy):
+        trees = 0
+        x = 0
+        y = 0
+        while y < g.h:
+            if g[x % g.w, y] == "#":
+                trees += 1
+            x += dx
+            y += dy
+        return trees
+
+part1:
+    print(trees_on_slope(3, 1))
+
+part2:
+    slopes = [(1, 1), (3, 1), (5, 1), (7, 1), (1, 2)]
+    print(prod([trees_on_slope(dx, dy) for dx, dy in slopes]))
+```
+
+<TryInPlayground preset="ex-y2020d03" label="Запустить Toboggan Trajectory (2020/03) в Playground" />
+<TryInPlayground preset="ex-y2021d06" label="Запустить Lanternfish (2021/06 — рост масштаба) в Playground" />
+
+### Кейс 3. Мемоизация в словаре при повторных состояниях (AoC 2024/11 — Plutonian Pebbles)
+
+Когда задача спрашивает «сколько камней получится после 75 миганий», прямая симуляция списка требует триллионов элементов. Поскольку каждый камень эволюционирует независимо, достаточно рекурсивной функции с **изменяемым словарём `memo`** (напомним: в `aoclang` словари, которые функция меняет, автоматически передаются по изменяемой ссылке!):
+
+```aoclang
+common:
+    stones = input().nums()
+
+    fn count_after(stone, steps, memo):
+        if steps == 0:
+            return 1
+        key = (stone, steps)
+        if key in memo:
+            return memo[key]
+        res = 0
+        if stone == 0:
+            res = count_after(1, steps - 1, memo)
+        else:
+            ds = digits(stone)
+            if len(ds) % 2 == 0:
+                mid = len(ds) / 2
+                left = from_digits(ds[:mid])
+                right = from_digits(ds[mid:])
+                res = count_after(left, steps - 1, memo) + count_after(right, steps - 1, memo)
+            else:
+                res = count_after(stone * 2024, steps - 1, memo)
+        memo[key] = res
+        return res
+
+part1:
+    memo = {}
+    print(sum(count_after(s, 25, memo) for s in stones))
+
+part2:
+    memo = {}
+    print(sum(count_after(s, 75, memo) for s in stones))
+```
+
+---
+
+## Чек-лист перед запуском Part 2 на полном входе
+
+1. **Режим сборки `--release`.** Всегда замеряйте время через `cargo run --release` — debug-сборка Rust бывает медленнее в 15–40 раз.
+2. **Проверка переполнения `i64`.** В профиле `release` обычные `+`, `-`, `*` в Rust переносятся по модулю $2^{64}$ без паники. Включите `overflow-checks = true` в `[profile.release]` вашего `Cargo.toml`, чтобы поймать тихое переполнение сразу.
+3. **Оценка числа операций.** Если произведение размеров циклов превышает $10^9$ — не оптимизируйте микроконстанты, меняйте алгоритм или представление состояния.
+4. **Проверка несимметричным тестом.** Если вы перепутали лево и право (`turn_left` vs `turn_right`) или оси `x` и `y`, симметричный вход может случайно дать верный ответ. Проверьте код на маленьком несимметричном примере через `input("day01.test.txt")`.
+5. **Определите правило при ничьей заранее.** В задачах на «самый частый символ» или «ближайшую точку» уточните, что делать при равенстве значений, и опирайтесь на гарантированный порядок (`sorted` в `aoclang` устойчив; `most_common` на словаре при равенстве сортирует по возрастанию ключа).
+
+---
+
+## Куда дальше
+
+- Вернуться к выбору алгоритма по признакам условия → [Навигатор алгоритмов](../).
+- Разобрать реальные готовые решения из репозитория → [Галерея примеров AoC](../../examples/).
+- Проверить ошибки компиляции и выполнения `aoclang` → [Диагностика и ошибки](../../reference/errors/).

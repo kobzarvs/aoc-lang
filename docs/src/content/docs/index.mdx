@@ -1,0 +1,374 @@
+---
+title: aoclang — язык для олимпиадных задач и Advent of Code
+description: Пишите решения на чистом псевдокоде с векторными масками, шаблонным разбором и встроенными алгоритмами на графах — компилируется в нативный Rust.
+template: splash
+head:
+  - tag: style
+    content: |
+      .content-panel:first-of-type:has(#_top) {
+        display: none;
+      }
+      main > .content-panel:nth-of-type(2) {
+        border-top: none;
+        padding-top: 0.5rem;
+      }
+---
+
+import Playground from '../../components/Playground.astro';
+import IdeLauncher from '../../components/IdeLauncher.astro';
+import FigureCard from '../../components/FigureCard.astro';
+import { withBase } from '../../data/paths';
+import {
+  ANTIGRAVITY_CLONE_URL,
+  VSCODE_CLONE_URL,
+  DEVCONTAINER_CLONE_URL,
+  CODESPACES_URL,
+} from '../../data/site';
+
+import heroConstellation from '../../assets/images/hero-constellation.png';
+import algoDataOctave from '../../assets/images/algo-data-octave.png';
+import algoGraphs from '../../assets/images/algo-graphs.png';
+import algoParsing from '../../assets/images/algo-parsing.png';
+
+<div class="aoc-splash">
+
+  {/* 1. Ravel-inspired Split Hero */}
+  <section class="aoc-hero not-content">
+    <div class="aoc-hero-copy">
+      <div class="aoc-eyebrow">
+        <span class="aoc-eyebrow-dot" aria-hidden="true"></span>
+        <span>Rust proc-macro · AoC DSL</span>
+      </div>
+
+      <h1 class="aoc-hero-title">
+        Язык для олимпиадных задач и <em>Advent of Code.</em>
+      </h1>
+
+      <p class="aoc-hero-lead">
+        Пишите решения так, как рассуждаете на бумаге: <strong>векторные маски</strong> в духе GNU Octave,
+        <strong>шаблонный разбор</strong> без регулярных выражений и <strong>готовые графовые алгоритмы</strong>.
+        Компилятор выводит все типы, страхует от <code>null</code> и генерирует чистый нативный Rust через <code>cargo build</code>.
+      </p>
+
+      <div class="aoc-hero-actions">
+        <a class="aoc-btn aoc-btn-primary" href={withBase('/playground/')}>
+          <span aria-hidden="true">▸</span>
+          <span>Открыть Playground</span>
+        </a>
+        <a class="aoc-btn aoc-btn-secondary" href={withBase('/guide/tour/')}>
+          <span>Пройти тур →</span>
+        </a>
+        <a class="aoc-btn aoc-btn-secondary" href={withBase('/algorithms/')}>
+          <span>Алгоритмы</span>
+        </a>
+      </div>
+
+      <div class="aoc-quick-ide-strip">
+        <span>Открыть проект:</span>
+        <a class="aoc-quick-ide-chip" href={ANTIGRAVITY_CLONE_URL}>
+          Antigravity
+        </a>
+        <a class="aoc-quick-ide-chip" href={VSCODE_CLONE_URL}>
+          VS Code
+        </a>
+        <a
+          class="aoc-quick-ide-chip"
+          href={DEVCONTAINER_CLONE_URL}
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          Dev Container
+        </a>
+        <a class="aoc-quick-ide-chip" href={CODESPACES_URL} target="_blank" rel="noopener noreferrer">
+          Codespaces ↗
+        </a>
+      </div>
+    </div>
+
+    <div class="aoc-hero-editor">
+      <Playground mode="hero" initialPreset="tour-parse" />
+    </div>
+  </section>
+
+  {/* 2. Hero Visual Strip & Philosophy */}
+  <section class="aoc-section">
+    <p class="aoc-section-kicker">Философия языка</p>
+    <h2 class="aoc-section-title">Никакого шаблонного шума — только алгоритм</h2>
+    <p class="aoc-section-desc">
+      Решения <code>aoclang</code> живут прямо внутри обычного Rust-проекта в макросе <code>aoc! &#123; day01 &#123; ... &#125; &#125;</code>.
+      Вы получаете выразительность сценарного языка и предсказуемую скорость скомпилированного бинарника.
+    </p>
+
+    <div class="aoc-philosophy-grid">
+      <FigureCard
+        src={heroConstellation}
+        alt="Архитектурная гравюра: изометрический лабиринт переходит в граф кратчайшего пути и золотую звезду Advent of Code"
+        badge="АРХИТЕКТУРА · AOCLANG"
+        caption="От сырого ввода до оптимального маршрута: единый конвейер для сеток, графов, интервалов и симуляций."
+      />
+
+      <div class="aoc-pillars not-content">
+        <article class="aoc-pillar">
+          <div class="aoc-pillar-num">01 · ВЫРАЗИТЕЛЬНОСТЬ</div>
+          <h3>Читается как псевдокод</h3>
+          <p>
+            Блоки на отступах, секции <code>const</code>, <code>common</code>, <code>part1</code> и <code>part2</code>,
+            распаковка кортежей, генераторные вызовы <code>count(a &lt; b for a, b in pairs(xs))</code> и цепочки сравнений <code>0 &lt;= x &lt; n</code>.
+          </p>
+        </article>
+
+        <article class="aoc-pillar">
+          <div class="aoc-pillar-num">02 · НАДЁЖНОСТЬ</div>
+          <h3>Безопасный null и вывод типов</h3>
+          <p>
+            Никаких аннотаций типов в коде, но строгая проверка при сборке с понятными сообщениями на русском,
+            подсказками опечаток и анализом потока для <code>null</code>, <code>??</code> и <code>!</code>.
+          </p>
+        </article>
+
+        <article class="aoc-pillar">
+          <div class="aoc-pillar-num">03 · ПРОИЗВОДИТЕЛЬНОСТЬ</div>
+          <h3>Скорость нативного Rust</h3>
+          <p>
+            Компилируется в чистый Rust-код через <code>cargo build</code> без виртуальной машины и сборщика мусора,
+            печатает время каждой части в <code>stderr</code> и умеет сохранять дамп через <code>AOCLANG_DUMP</code>.
+          </p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  {/* 3. Octave-inspired Scientific Showcase (2-column pairs) */}
+  <section class="aoc-section">
+    <p class="aoc-section-kicker">Научная выразительность</p>
+    <h2 class="aoc-section-title">Три суперсилы, экономящие десятки строк</h2>
+    <p class="aoc-section-desc">
+      Вдохновлённый лаконичностью Ravel и матричной математикой GNU Octave, язык превращает типичную рутину задач в одну читаемую формулу.
+    </p>
+
+    <div class="aoc-showcase-stack">
+      {/* Pair 1: Octave vectors & masks */}
+      <div class="aoc-showcase-pair">
+        <div class="aoc-showcase-text">
+          <h3>Векторные маски и алгебра наборов</h3>
+          <p>
+            Умножайте целые списки на числа, фильтруйте данные булевыми масками <code>xs[xs &gt; 2]</code>,
+            находите индексы через <code>find(...)</code> и комбинируйте списки или множества операторами
+            <code>++</code>, <code>--</code>, <code>&amp;</code>, <code>|</code>, <code>^</code>.
+          </p>
+
+```aoclang snippet
+xs = [3, 1, 4, 1, 5, 9, 2, 6]
+ys = xs * 2 + 1            // [7, 3, 9, 3, 11, 19, 5, 13]
+big = xs[xs > 3]           // [4, 5, 9, 6]
+idx = find(xs == 1)        // [1, 3]
+both = xs & [1, 2, 3, 5]   // [3, 1, 5, 2]
+```
+
+          <div class="aoc-showcase-links not-content">
+            <a class="aoc-text-link" href={withBase('/reference/datasets-octave/')}>Справочник векторных операций →</a>
+            <a class="aoc-text-link" href={withBase('/playground/?preset=tour-octave')}>Запустить в Playground ▸</a>
+          </div>
+        </div>
+
+        <FigureCard
+          src={algoDataOctave}
+          alt="Научная иллюстрация векторных преобразований, булевых масок и слияния интервалов"
+          badge="ВЕКТОРЫ И МАСКИ · OCTAVE"
+          caption="Поэлементная арифметика, фильтрация по булевой маске и операции над диапазонами без вложенных циклов."
+        />
+      </div>
+
+      {/* Pair 2: Grids & Graphs */}
+      <div class="aoc-showcase-pair reverse">
+        <div class="aoc-showcase-text">
+          <h3>Сетки и графы из коробки</h3>
+          <p>
+            Больше не нужно заново писать очереди с приоритетами в пять утра. Встроенные <code>Grid</code>,
+            <code>g.path</code>, <code>dijkstra_best</code>, <code>astar</code>, <code>toposort</code> и <code>count_paths</code>
+            принимают компактные стрелочные функции переходов и возвращают типобезопасный результат.
+          </p>
+
+```aoclang snippet
+g = wdigraph(edges)
+best = dijkstra_best("S", "E", v => g[v])
+if best != null:
+    cost, optimal_nodes = best
+    print(cost, len(optimal_nodes))
+```
+
+          <div class="aoc-showcase-links not-content">
+            <a class="aoc-text-link" href={withBase('/algorithms/graphs-and-pathfinding/')}>Графы и поиск пути →</a>
+            <a class="aoc-text-link" href={withBase('/playground/?preset=algo-dijkstra')}>Запустить Дейкстру ▸</a>
+          </div>
+        </div>
+
+        <FigureCard
+          src={algoGraphs}
+          alt="Техническая иллюстрация сравнения BFS, алгоритма Дейкстры и A*"
+          badge="ГРАФЫ · BFS / DIJKSTRA / A*"
+          caption="Волны BFS, взвешенные кратчайшие маршруты Дейкстры и направленный конус эвристики A*."
+        />
+      </div>
+
+      {/* Pair 3: Pattern Parsing */}
+      <div class="aoc-showcase-pair">
+        <div class="aoc-showcase-text">
+          <h3>Типобезопасный разбор строк в <code>match</code></h3>
+          <p>
+            Шаблоны <code>parse</code>, <code>scan</code> и <code>matches</code> проверяются <strong>во время компиляции</strong>.
+            Заполнители <code>&#123;int&#125;</code>, <code>&#123;uint&#125;</code>, <code>&#123;word&#125;</code> и <code>&#123;rest&#125;</code>
+            сразу дают переменные нужного типа прямо в ветви <code>case</code>.
+          </p>
+
+```aoclang snippet
+for line in input().lines():
+    match line:
+        case parse("{int},{int}", (x, y)):
+            pts.add((x, y))
+        case parse("fold {word}={int}", (axis, k)) if k > 0:
+            folds.append((axis, k))
+        case "" => pass
+```
+
+          <div class="aoc-showcase-links not-content">
+            <a class="aoc-text-link" href={withBase('/reference/io-and-parsing/')}>Разбор текста и ввод →</a>
+            <a class="aoc-text-link" href={withBase('/playground/?preset=tour-parse')}>Запустить разбор ▸</a>
+          </div>
+        </div>
+
+        <FigureCard
+          src={algoParsing}
+          alt="Оптическая призма преобразует поток сырых строк в структурированные токены и ветви match"
+          badge="ПАРСИНГ · MATCH + PARSE"
+          caption="Сырой текстовый ввод проходит через компилируемый шаблон и сразу раскладывается по типизированным ветвям."
+        />
+      </div>
+    </div>
+  </section>
+
+  {/* 4. Worked Examples Strip (Ravel-style) */}
+  <section class="aoc-section not-content">
+    <p class="aoc-section-kicker">Реальные решения</p>
+    <h2 class="aoc-section-title">Галерея задач Advent of Code</h2>
+    <p class="aoc-section-desc">
+      Все примеры взяты из рабочего набора тестов репозитория и запускаются в один клик прямо в браузере.
+    </p>
+
+    <div class="aoc-examples-grid">
+      <article class="aoc-example-card">
+        <div>
+          <div class="aoc-example-tag">2021 · ДЕНЬ 1</div>
+          <h3>Замеры глубин</h3>
+          <p><code>.nums()</code>, скользящие пары <code>pairs</code> и тройки <code>triples</code> — обе части в 7 строк.</p>
+        </div>
+        <div class="aoc-example-footer">
+          <a class="aoc-text-link" href={withBase('/playground/?preset=tour-depths')}>▸ Запустить</a>
+          <a class="aoc-text-link" href={withBase('/examples/')}>Разбор →</a>
+        </div>
+      </article>
+
+      <article class="aoc-example-card">
+        <div>
+          <div class="aoc-example-tag">2021 · ДЕНЬ 6</div>
+          <h3>Светящиеся рыбы</h3>
+          <p>Переход от экспоненциальной симуляции к гистограмме из 9 счётчиков за <code>O(days)</code>.</p>
+        </div>
+        <div class="aoc-example-footer">
+          <a class="aoc-text-link" href={withBase('/playground/?preset=ex-y2021d06')}>▸ Запустить</a>
+          <a class="aoc-text-link" href={withBase('/examples/')}>Разбор →</a>
+        </div>
+      </article>
+
+      <article class="aoc-example-card">
+        <div>
+          <div class="aoc-example-tag">2022 · ДЕНЬ 12</div>
+          <h3>Восхождение на холм</h3>
+          <p><code>Grid</code>, проверка <code>null</code>, и поиск пути <code>g.path</code> с ограничением перепада высот.</p>
+        </div>
+        <div class="aoc-example-footer">
+          <a class="aoc-text-link" href={withBase('/playground/?preset=tour-maze')}>▸ Запустить</a>
+          <a class="aoc-text-link" href={withBase('/examples/')}>Разбор →</a>
+        </div>
+      </article>
+
+      <article class="aoc-example-card">
+        <div>
+          <div class="aoc-example-tag">2020 · ДЕНЬ 3</div>
+          <h3>Спуск через лес</h3>
+          <p>Торическая сетка <code>g[x % g.w, y]</code> и перебор пяти углов наклона траектории.</p>
+        </div>
+        <div class="aoc-example-footer">
+          <a class="aoc-text-link" href={withBase('/playground/?preset=ex-y2020d03')}>▸ Запустить</a>
+          <a class="aoc-text-link" href={withBase('/examples/')}>Разбор →</a>
+        </div>
+      </article>
+    </div>
+  </section>
+
+  {/* 5. Algorithm Handbook Preview */}
+  <section class="aoc-section not-content">
+    <p class="aoc-section-kicker">Справочник алгоритмов</p>
+    <h2 class="aoc-section-title">Шесть ключевых классов задач с графикой и сложностью</h2>
+    <p class="aoc-section-desc">
+      Каждый раздел отвечает на главный вопрос контеста: <em>по каким признакам распознать алгоритм</em>,
+      какую асимптотику он даёт, какие подводные камни скрыты в Part 2 и как записать решение в <code>aoclang</code>.
+    </p>
+
+    <div class="aoc-algo-grid">
+      <a class="aoc-algo-tile" href={withBase('/algorithms/grids-and-directions/')}>
+        <span class="aoc-algo-tile-code">Grid · DIRS4 · g.regions</span>
+        <h3>Сетки и направления</h3>
+        <p>Координатная система <code>y</code> вниз, повороты на 90°, заливка областей и многостартовый BFS.</p>
+      </a>
+
+      <a class="aoc-algo-tile" href={withBase('/algorithms/graphs-and-pathfinding/')}>
+        <span class="aoc-algo-tile-code">dijkstra_best · astar · DAG</span>
+        <h3>Графы и поиск пути</h3>
+        <p>Интерактивный визуализатор BFS/Дейкстры/A*, все оптимальные маршруты, топосортировка и подсчёт путей.</p>
+      </a>
+
+      <a class="aoc-algo-tile" href={withBase('/algorithms/intervals-and-search/')}>
+        <span class="aoc-algo-tile-code">merge_intervals · bsearch</span>
+        <h3>Интервалы и бинпоиск</h3>
+        <p>Полуоткрытые интервалы <code>[lo, hi)</code> на миллиардных координатах и монотонный поиск ответа.</p>
+      </a>
+
+      <a class="aoc-algo-tile" href={withBase('/algorithms/simulation-and-cycles/')}>
+        <span class="aoc-algo-tile-code">cycle · fixpoint · repeat</span>
+        <h3>Симуляция и циклы</h3>
+        <p>Прыжок на 10⁹ итераций через префикс μ и период λ, стабилизация автоматов и гистограммы состояний.</p>
+      </a>
+
+      <a class="aoc-algo-tile" href={withBase('/algorithms/math-and-geometry/')}>
+        <span class="aoc-algo-tile-code">crt · extrapolate · shoelace2</span>
+        <h3>Математика и геометрия</h3>
+        <p>Китайская теорема об остатках, полиномиальные ряды, СЛАУ <code>solve</code> и теорема Пика без float-ошибок.</p>
+      </a>
+
+      <a class="aoc-algo-tile" href={withBase('/algorithms/combinatorics/')}>
+        <span class="aoc-algo-tile-code">combinations · subsets · choose</span>
+        <h3>Комбинаторика и перебор</h3>
+        <p>Когда полный перебор мгновенен в Rust, отличия <code>permutations</code>/<code>choices</code>/<code>subsets</code> и лимиты памяти.</p>
+      </a>
+    </div>
+
+    <div class="aoc-showcase-links" style="margin-top: 1.5rem;">
+      <a class="aoc-btn aoc-btn-primary" href={withBase('/algorithms/')}>Открыть матрицу выбора алгоритмов →</a>
+      <a class="aoc-btn aoc-btn-secondary" href={withBase('/algorithms/part2-patterns/')}>6 поворотов Part 2 и оптимизация</a>
+    </div>
+  </section>
+
+  {/* 6. Open Project Anywhere */}
+  <section class="aoc-section">
+    <p class="aoc-section-kicker">Мгновенный старт</p>
+    <h2 class="aoc-section-title">Откройте проект в любимой среде</h2>
+    <p class="aoc-section-desc">
+      Репозиторий поставляется с готовым <code>.devcontainer/devcontainer.json</code> (Rust, цель <code>wasm32</code>, Node 22)
+      и расширением подсветки синтаксиса для Antigravity IDE и VS Code.
+    </p>
+
+    <IdeLauncher />
+  </section>
+
+</div>

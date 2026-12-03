@@ -1,0 +1,347 @@
+---
+title: Теория чисел, СЛАУ и геометрия
+description: Синхронизация периодов (gcd, lcm, crt), модульная арифметика (mod_pow, mod_inv), полиномиальная экстраполяция (extrapolate), системы линейных уравнений (solve), точные площади многоугольников (shoelace2 + теорема Пика) и системы счисления в aoclang.
+sidebar:
+  order: 6
+---
+
+import TryInPlayground from '../../../components/TryInPlayground.astro';
+import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+Около **10% задач AoC** относятся к теории чисел и ещё **21% — используют математические и геометрические формулы** как ключ к оптимизации второй части. Вместо десятков строк расширенного алгоритма Евклида, метода Гаусса или ручной работы с `i128` в `aoclang` встроены проверенные примитивы с защитой от переполнений.
+
+---
+
+## Сигналы задачи: когда применять
+
+- **«Автобусы / призраки выходят одновременно / со сдвигом $k$ минут — когда они впервые совпадут?»** → `lcm(xs)` (если сдвиги нулевые) или `crt(r1, m1, r2, m2)` (Китайская теорема об остатках при ненулевых сдвигах).
+- **«Возведите в степень $10^{12}$ по модулю $M$» / «обратите линейное перемешивание по модулю $M$»** → `mod_pow(a, e, m)` и `mod_inv(a, m)`.
+- **«Дана последовательность значений полинома — предскажите следующее (или предыдущее) значение»** → `extrapolate(ys, x)`.
+- **«Нажмите кнопку A и кнопку B так, чтобы попасть в точку $(P_x + 10^{13}, P_y + 10^{13})$»** или **«пересечение траекторий в 3D»** → `solve(a, b)`.
+- **«Вырыта замкнутая траншея длиной в миллионы клеток — сколько клеток внутри и на границе?»** → `shoelace2(pts)` + теорема Пика.
+- **«Переведите число в систему счисления с основанием $b$ / разберите цифры»** → `digits(n, base)` и `from_digits(ds, base)`.
+
+---
+
+## Визуализация и интуиция: формула шнурков + теорема Пика
+
+Когда в задаче задана замкнутая ломаная по целочисленным координатам (например, траншея длиной $10^8$ шагов в *Lavaduct Lagoon, AoC 2023/18*), хранить сетку в памяти невозможно. Вычислительная геометрия даёт точный целочисленный ответ за $O(n)$ по числу **углов**:
+
+1. **Формула шнурков (Гаусса)** считает удвоенную площадь $2A$ многоугольника по координатам вершин $(x_i, y_i)$:
+   $$
+   2A = \left|\sum_{i=0}^{n-1} \left(x_i y_{i+1} - x_{i+1} y_i\right)\right| = \texttt{shoelace2(pts)}
+   $$
+2. **Теорема Пика** связывает площадь $A$, число целочисленных точек **на границе** $B$ и число точек **строго внутри** $I$:
+   $$
+   A = I + \frac{B}{2} - 1 \quad\Longrightarrow\quad I = \frac{2A - B}{2} + 1, \qquad I + B = \frac{2A + B}{2} + 1
+   $$
+
+<figure style={{ margin: '1.5rem 0', border: '1px solid var(--sl-color-hairline, #cfd0c0)', borderRadius: '10px', overflow: 'hidden', background: '#fbf9f3' }}>
+  <svg viewBox="0 0 760 320" role="img" aria-label="Многоугольник на целочисленной решётке: 14 граничных точек B, 4 внутренние точки I, удвоенная площадь shoelace2 равна 20" style={{ width: '100%', height: 'auto', display: 'block' }}>
+    <rect x="0" y="0" width="760" height="320" fill="#fbf9f3" />
+    <text x="28" y="32" fill="#1f241c" font-size="15" font-weight="700" font-family="IBM Plex Sans, system-ui, sans-serif">Многоугольник на целочисленной решётке: shoelace2 + теорема Пика</text>
+
+    {/* Lattice grid: x = 0..6 (step 56, origin x=56, y=58), y = 0..5 (step 48) */}
+    <g stroke="#e0dfd2" stroke-width="1">
+      <line x1="56" y1="58" x2="392" y2="58" />
+      <line x1="56" y1="106" x2="392" y2="106" />
+      <line x1="56" y1="154" x2="392" y2="154" />
+      <line x1="56" y1="202" x2="392" y2="202" />
+      <line x1="56" y1="250" x2="392" y2="250" />
+      <line x1="56" y1="298" x2="392" y2="298" />
+
+      <line x1="56" y1="58" x2="56" y2="298" />
+      <line x1="112" y1="58" x2="112" y2="298" />
+      <line x1="168" y1="58" x2="168" y2="298" />
+      <line x1="224" y1="58" x2="224" y2="298" />
+      <line x1="280" y1="58" x2="280" y2="298" />
+      <line x1="336" y1="58" x2="336" y2="298" />
+      <line x1="392" y1="58" x2="392" y2="298" />
+    </g>
+
+    {/* Polygon: (1,1)->(5,1)->(5,3)->(3,3)->(3,4)->(1,4)
+        pixel x = 56 + gx*56, pixel y = 58 + gy*48
+        (1,1) = (112, 106)
+        (5,1) = (336, 106)
+        (5,3) = (336, 202)
+        (3,3) = (224, 202)
+        (3,4) = (224, 250)
+        (1,4) = (112, 250)
+    */}
+    <polygon points="112,106 336,106 336,202 224,202 224,250 112,250" fill="#dce9d4" fill-opacity="0.72" stroke="#1f241c" stroke-width="2.5" />
+
+    {/* 14 Boundary lattice points B (amber) */}
+    <g fill="#c96f08" stroke="#fbf9f3" stroke-width="1.8">
+      <circle cx="112" cy="106" r="6" />
+      <circle cx="168" cy="106" r="6" />
+      <circle cx="224" cy="106" r="6" />
+      <circle cx="280" cy="106" r="6" />
+      <circle cx="336" cy="106" r="6" />
+      <circle cx="336" cy="154" r="6" />
+      <circle cx="336" cy="202" r="6" />
+      <circle cx="280" cy="202" r="6" />
+      <circle cx="224" cy="202" r="6" />
+      <circle cx="224" cy="250" r="6" />
+      <circle cx="168" cy="250" r="6" />
+      <circle cx="112" cy="250" r="6" />
+      <circle cx="112" cy="202" r="6" />
+      <circle cx="112" cy="154" r="6" />
+    </g>
+
+    {/* 4 Interior lattice points I (emerald) */}
+    <g fill="#2f5a2e" stroke="#fbf9f3" stroke-width="1.8">
+      <circle cx="168" cy="154" r="6.5" />
+      <circle cx="224" cy="154" r="6.5" />
+      <circle cx="280" cy="154" r="6.5" />
+      <circle cx="168" cy="202" r="6.5" />
+    </g>
+
+    {/* Vertex coordinate labels */}
+    <g font-family="JetBrains Mono, monospace" font-size="12" fill="#1f241c" font-weight="600">
+      <text x="104" y="92" text-anchor="end">(1,1)</text>
+      <text x="344" y="92">(5,1)</text>
+      <text x="346" y="216">(5,3)</text>
+      <text x="234" y="220">(3,3)</text>
+      <text x="234" y="268">(3,4)</text>
+      <text x="104" y="268" text-anchor="end">(1,4)</text>
+    </g>
+
+    {/* Right explanation panel */}
+    <rect x="424" y="62" width="310" height="232" rx="10" fill="#f5f2e9" stroke="#cfd0c0" stroke-width="1.4" />
+
+    {/* Legend */}
+    <circle cx="448" cy="92" r="6" fill="#c96f08" />
+    <text x="464" y="97" fill="#1f241c" font-size="13" font-weight="600" font-family="IBM Plex Sans, system-ui, sans-serif">Граница B = 14 узлов (периметр)</text>
+
+    <circle cx="448" cy="122" r="6.5" fill="#2f5a2e" />
+    <text x="464" y="127" fill="#1f241c" font-size="13" font-weight="600" font-family="IBM Plex Sans, system-ui, sans-serif">Внутри I = 4 узла</text>
+
+    <line x1="442" y1="144" x2="716" y2="144" stroke="#cfd0c0" stroke-width="1" />
+
+    <text x="444" y="170" fill="#1f241c" font-size="13" font-weight="700" font-family="JetBrains Mono, monospace">shoelace2(pts) = 20  (A = 10)</text>
+    <text x="444" y="198" fill="#2f5a2e" font-size="13" font-weight="700" font-family="JetBrains Mono, monospace">I     = (20 - 14) / 2 + 1 = 4</text>
+    <text x="444" y="226" fill="#c96f08" font-size="13" font-weight="700" font-family="JetBrains Mono, monospace">I + B = (20 + 14) / 2 + 1 = 18</text>
+
+    <line x1="442" y1="244" x2="716" y2="244" stroke="#cfd0c0" stroke-width="1" />
+    <text x="444" y="268" fill="#53584b" font-size="12" font-family="IBM Plex Sans, system-ui, sans-serif">Никаких float-погрешностей: вся формула</text>
+    <text x="444" y="284" fill="#53584b" font-size="12" font-family="IBM Plex Sans, system-ui, sans-serif">вычисляется в точной целой арифметике.</text>
+  </svg>
+  <figcaption style={{ padding: '0.65rem 1rem', fontSize: '0.875rem', color: '#53584b', borderTop: '1px solid #e3e2d5', background: '#f5f2e9' }}>
+    Сравните с обходом сетки: вместо заливки миллионов клеток достаточно хранить лишь 6 угловых вершин и суммарный периметр $B$.
+  </figcaption>
+</figure>
+
+---
+
+## Матрица выбора и сложность
+
+### Теория чисел и модульная арифметика
+
+| Функция | Сигнатура и результат | Сложность | Описание и особые случаи |
+|---|---|---|---|
+| `gcd` | `gcd(a, b)` → `Int` | $O(\log\min(|a|, |b|))$ | Неотрицательный НОД; остановка при переполнении (`gcd(i64::MIN, 0)`) |
+| `lcm` | `lcm(xs)` → `Int` | $O(n \log M)$ | НОК списка (`[]` → `1`, при наличии `0` → `0`); проверка переполнения `i64` |
+| `mod_pow` | `mod_pow(a, e, m)` → `Int` | $O(\log e)$ | $a^e \bmod m$ с промежуточной 128-битной арифметикой (`e >= 0, m > 0`) |
+| `mod_inv` | `mod_inv(a, m)` → `Opt<Int>` | $O(\log m)$ | Обратный $a^{-1} \bmod m$, или `null` при $\gcd(a, m) \ne 1$ или $m \le 0$ |
+| `crt` | `crt(r1, m1, r2, m2)` → `Opt<(Int, Int)>` | $O(\log\min(m_1, m_2))$ | Объединяет $x \equiv r_1 \pmod{m_1}$ и $x \equiv r_2 \pmod{m_2}$ в `(x, lcm)` или `null` |
+
+### Системы, многочлены, геометрия и системы счисления
+
+| Функция | Сигнатура и результат | Сложность | Описание и особые случаи |
+|---|---|---|---|
+| `solve` | `solve(a, b)` → `Opt<List<Float>>` | $O(n^3)$ | Решение СЛАУ $Ax = b$ (Гаусс — Жордан с масштабированным выбором ведущего элемента); `null` при вырожденной матрице |
+| `extrapolate` | `extrapolate(ys, x)` → `Float` | $O(n^2)$ | Интерполяция Лагранжа через $(0, y_0), \dots, (n-1, y_{n-1})$ в точке `x` |
+| `shoelace2` | `shoelace2(pts)` → `Int` | $O(n)$ | Точная удвоенная целая площадь $2A$ (`0`, если меньше 3 точек); 192-битная промежуточная сумма |
+| `shoelace` | `shoelace(pts)` → `Float` | $O(n)$ | Дробная площадь $A$ |
+| `digits` | `digits(n[, base])` → `List<Int>` | $O(\log_b |n|)$ | Цифры `|n|` от старших к младшим (`base >= 2`, по умолчанию `10`; `0` → `[0]`) |
+| `from_digits` | `from_digits(ds[, base])` → `Int` | $O(k)$ | Восстановление числа из списка цифр (`base >= 2`, проверка переполнения `i64`) |
+| `isqrt` | `isqrt(n)` → `Int` | $O(1)$ | Точный целый $\lfloor\sqrt{n}\rfloor$ без потерь `f64` (при `n < 0` — остановка) |
+| `divmod` | `divmod(a, b)` → `(Int, Int)` | $O(1)$ | Пара `(a / b, a % b)` с округлением вниз (как в Python) |
+
+---
+
+## Живые примеры на `aoclang`
+
+### Пример 1. Китайская теорема об остатках `crt` (AoC 2020/13 — Shuttle Search)
+
+Автобус с номером $m_i$ должен отправиться в момент $t + i$, то есть $t \equiv -i \pmod{m_i}$. В `aoclang` объединение всех сравнений — это 4 строки свёртки через `crt`:
+
+```aoclang
+common:
+    lines = input().lines()
+    earliest = lines[0].int()
+    buses = []
+    for offset, tok in lines[1].split(","):
+        if tok != "x":
+            buses.append((offset, tok.int()))
+
+part1:
+    // Ближайший автобус после earliest
+    best_wait = 1000000000
+    best_id = 0
+    for _, bus_id in buses:
+        wait = (-earliest) % bus_id
+        if wait < best_wait:
+            best_wait = wait
+            best_id = bus_id
+    print(best_wait * best_id)
+
+part2:
+    // Решаем систему t ≡ -offset (mod bus_id) через crt
+    rem = 0
+    mod = 1
+    for offset, bus_id in buses:
+        merged = crt(rem, mod, -offset, bus_id)
+        if merged == null:
+            fail("система сравнений несовместна")
+        rem, mod = merged
+    print(rem)
+```
+
+<TryInPlayground preset="algo-math" label="Открыть математику (CRT, extrapolate, shoelace2) в Playground" />
+
+### Пример 2. Экстраполяция многочлена и целочисленная проверка СЛАУ
+
+<Tabs>
+  <TabItem label="Mirage Maintenance (extrapolate)">
+```aoclang
+common:
+    series = [line.nums() for line in input().lines()]
+
+part1:
+    // Значение многочлена в следующей точке x = len(ys)
+    print(sum(round(extrapolate(ys, len(ys))) for ys in series))
+
+part2:
+    // Значение в предыдущей точке x = -1
+    print(sum(round(extrapolate(ys, -1)) for ys in series))
+```
+  </TabItem>
+  <TabItem label="Claw Contraption (solve 2×2)">
+```aoclang
+common:
+    // Каждая машина: 6 чисел (ax, ay, bx, by, px, py)
+    machines = [block.nums() for block in input().blocks()]
+
+    fn min_tokens(shift):
+        total = 0
+        for ax, ay, bx, by, px, py in machines:
+            tx = px + shift
+            ty = py + shift
+            ans = solve([[ax, bx], [ay, by]], [tx, ty])
+            if ans == null:
+                continue
+            a = round(ans[0])
+            b = round(ans[1])
+            // Обязательно проверяем точное целочисленное равенство!
+            if a >= 0 and b >= 0 and ax * a + bx * b == tx and ay * a + by * b == ty:
+                total += 3 * a + b
+        return total
+
+part1:
+    print(min_tokens(0))
+
+part2:
+    print(min_tokens(10000000000000))
+```
+  </TabItem>
+</Tabs>
+
+### Пример 3. Площадь траншеи за $O(n)$ через `shoelace2` и теорему Пика
+
+Мотив *Lavaduct Lagoon (AoC 2023/18)*: команды вида `R 6`, `D 5`, `L 2` задают контур. Даже если длины шагов измеряются десятками миллионов, достаточно накопить вершины и периметр:
+
+```aoclang
+common:
+    steps = []
+    for line in input().lines():
+        m = line.parse("{char} {int}")
+        if m != null:
+            steps.append(m)
+
+part1:
+    pos = (0, 0)
+    pts = []
+    perim = 0
+    for ch, dist in steps:
+        d = match ch {
+            "U" => NORTH,
+            "R" => EAST,
+            "D" => SOUTH,
+            "L" => WEST,
+            _ => fail("неизвестное направление"),
+        }
+        pos = pos + d * dist
+        pts.append(pos)
+        perim += dist
+
+    // По теореме Пика: всего клеток (внутри + граница) = (2A + B) / 2 + 1
+    total_cells = (shoelace2(pts) + perim) / 2 + 1
+    print(total_cells)
+```
+
+<TryInPlayground
+  name="shoelace_pick_lagoon"
+  label="Запустить расчёт площади (shoelace2 + Пик) в Playground"
+  code={`common:
+    steps = []
+    for line in input().lines():
+        m = line.parse("{char} {int}")
+        if m != null:
+            steps.append(m)
+
+part1:
+    pos = (0, 0)
+    pts = []
+    perim = 0
+    for ch, dist in steps:
+        d = match ch {
+            "U" => NORTH,
+            "R" => EAST,
+            "D" => SOUTH,
+            "L" => WEST,
+            _ => fail("неизвестное направление"),
+        }
+        pos = pos + d * dist
+        pts.append(pos)
+        perim += dist
+
+    total_cells = (shoelace2(pts) + perim) / 2 + 1
+    print(total_cells)`}
+  input={`R 6
+D 5
+L 2
+D 2
+R 2
+D 2
+L 5
+U 2
+L 1
+U 2
+R 2
+U 3
+L 2
+U 2`}
+/>
+
+---
+
+## Подводные камни и антипаттерны
+
+<Aside type="caution" title="1. Точность f64 в solve и extrapolate">
+Функции `solve` и `extrapolate` возвращают дробные числа `Float` (`f64`, 53 бита мантиссы — точное представление целых до $2^{53} \approx 9 \times 10^{15}$). При решении целочисленных СЛАУ (как *Claw Contraption*) **всегда** округляйте корни через `round(...)` и проверяйте подстановкой в исходные целочисленные уравнения, а для `extrapolate` на рядах длиной $> 20$ учитывайте рост численной погрешности Лагранжа (для очень длинных рядов надёжнее целочисленная таблица конечных разностей через `diff`).
+</Aside>
+
+1. **Совместимость модулей в `crt`.** В `aoclang` функция `crt(r1, m1, r2, m2)` работает **и для невзаимно простых модулей** (например, `crt(0, 4, 2, 6)` вернёт `(8, 12)`), но возвращает `null`, если система несовместна ($(r_2 - r_1) \not\equiv 0 \pmod{\gcd(m_1, m_2)}$), если один из модулей равен `0`, или если $\text{lcm}(m_1, m_2)$ переполнил `i64`.
+2. **Обратный по модулю `mod_inv`.** Возвращает `null`, если $\gcd(a, m) \ne 1$ или $m \le 0$. Обязательно проверяйте результат на `null` перед умножением.
+3. **Переполнение `i64` в `shoelace2` и `lcm`.** Промежуточная сумма `shoelace2` считается точно в 192 битах, но если итоговая удвоенная площадь $2A$ превышает `i64::MAX` ($\approx 9.22 \times 10^{18}$), `shoelace2` останавливает программу; аналогично `lcm` проверяет переполнение `i64`.
+4. **Отрицательные числа в `digits`.** `digits(-42)` возвращает цифры модуля числа (`[4, 2]`), а `digits(0)` возвращает `[0]`. Для обратного преобразования `from_digits` проверяйте знак отдельно.
+5. **Отрицательное `n` в `isqrt` или `e < 0` в `mod_pow`.** Оба случая останавливают программу с номером строки; для отрицательной степени по модулю найдите обратный `inv = mod_inv(a, m)` и возводите `mod_pow(inv, -e, m)`.
+
+---
+
+## Куда дальше
+
+- Если нужно сначала найти периоды процессов перед вызовом `lcm` или `crt` → [Симуляция, автоматы и циклы](../simulation-and-cycles/).
+- Если число шагов нужно искать по монотонной формуле → [Интервалы, окна и бинарный поиск](../intervals-and-search/).
+- Если вместо замкнутой формулы нужно перебрать небольшие комбинации параметров → [Комбинаторика и перебор](../combinatorics/).

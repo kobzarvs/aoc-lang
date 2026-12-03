@@ -1,0 +1,80 @@
+---
+import { Image } from 'astro:assets';
+import type { ImageMetadata } from 'astro';
+
+interface Props {
+  src: ImageMetadata;
+  alt: string;
+  caption: string;
+  badge?: string;
+}
+
+const { src, alt, caption, badge } = Astro.props;
+---
+
+<figure class="aoc-figure-card not-content">
+  {badge && (
+    <div class="aoc-figure-header">
+      <span class="aoc-figure-badge">{badge}</span>
+    </div>
+  )}
+  <div class="aoc-figure-plate">
+    <Image src={src} alt={alt} class="aoc-figure-img" loading="lazy" decoding="async" />
+  </div>
+  <figcaption class="aoc-figure-caption">{caption}</figcaption>
+</figure>
+
+<style>
+  .aoc-figure-card {
+    margin: 1.65rem 0;
+    background: var(--aoc-card);
+    border: 1px solid var(--aoc-border-strong);
+    border-radius: 5px;
+    overflow: hidden;
+    box-shadow: var(--aoc-shadow-offset);
+  }
+
+  .aoc-figure-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0.5rem 0.95rem;
+    background: var(--aoc-card-alt);
+    border-bottom: 1px solid var(--aoc-border);
+  }
+
+  .aoc-figure-badge {
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--aoc-emerald);
+  }
+
+  .aoc-figure-plate {
+    background: #f5f2e9;
+    padding: 0.5rem;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+  }
+
+  .aoc-figure-img {
+    display: block;
+    width: 100%;
+    height: auto;
+    border-radius: 2px;
+  }
+
+  .aoc-figure-caption {
+    padding: 0.75rem 1rem;
+    border-top: 1px solid var(--aoc-border);
+    font-family: var(--aoc-font-serif);
+    font-style: italic;
+    font-size: 0.9375rem;
+    line-height: 1.5;
+    color: var(--aoc-muted);
+    background: var(--aoc-card);
+  }
+</style>

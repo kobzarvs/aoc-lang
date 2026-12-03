@@ -1,0 +1,443 @@
+---
+title: Галерея решений Advent of Code
+description: Разбор всех 9 реальных решений задач Advent of Code из репозитория aoclang с объяснением приёмов, алгоритмов и запуском в браузере.
+sidebar:
+  order: 1
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import TryInPlayground from '../../../components/TryInPlayground.astro';
+
+В каталоге `examples/src/bin/` репозитория `aoc-lang` собраны **9 реальных решений задач Advent of Code** (2015–2022). Каждое из них можно запустить локально командой:
+
+```bash
+cargo run --offline -p aoclang-examples --bin y2022d12
+```
+
+или открыть прямо в браузерной песочнице по кнопке под кодом.
+
+## Обзор всех 9 задач
+
+| Задача | Суть | Ключевые возможности `aoclang` | Ответ на тестовом входе |
+|---|---|---|---|
+| [2015 / День 1](#2015-день-1--not-quite-lisp) | Баланс скобок и первый вход в подвал | `strip()`, `for i, c in text`, `break` | `0` · `5` |
+| [2015 / День 2](#2015-день-2--i-was-told-there-would-be-no-math) | Площадь бумаги и длина ленты для коробок | `line.nums()`, `for l, w, h in boxes`, `sum`, `min` | `717` · `722` |
+| [2020 / День 3](#2020-день-3--toboggan-trajectory) | Спуск по зацикленной сетке деревьев | `Grid(input())`, `g[x % g.w, y]`, `range(g.h)` | `7` · `336` |
+| [2020 / День 10](#2020-день-10--adapter-array) | Разности адаптеров и число цепочек (DP) | `++`, `sorted`, `diff`, `count_by`, `ways.get(...)` | `35` · `8` |
+| [2021 / День 1](#2021-день-1--sonar-sweep) | Подсчёт роста глубин и скользящих сумм | `input().nums()`, `pairs`, `triples`, включения | `7` · `5` |
+| [2021 / День 2](#2021-день-2--dive) | Симуляция команд подводной лодки | `lines()`, `split()`, распаковка, `.int()` | `150` · `900` |
+| [2021 / День 6](#2021-день-6--lanternfish) | Экспоненциальный рост популяции за 256 дней | `fn` в `common`, `repeat(0, 9)`, сдвиг срезом `++` | `5934` · `26984457539` |
+| [2022 / День 1](#2022-день-1--calorie-counting) | Топ-3 эльфов по сумме калорий в абзацах | `input().blocks()`, `elf.nums()`, `sorted(..., reverse=true)[:3]` | `24000` · `45000` |
+| [2022 / День 12](#2022-день-12--hill-climbing-algorithm) | Кратчайший путь в лабиринте с высотами | `Grid`, `g.find`, безопасный `null`, `g.path(passable=...)` | `31` · `29` |
+
+---
+
+## 2015, день 1 — Not Quite Lisp
+
+**Суть задачи:** строка из скобок `(` (+1 этаж) и `)` (−1 этаж). В части 1 нужно найти конечный этаж, в части 2 — номер первого символа (с `1`), на котором этаж становится отрицательным.
+
+**Приёмы:** [обход строки по символам](../reference/collections/) и [двухпеременная форма `for i, c in text:`](../reference/syntax/), которая автоматически даёт индекс с `0` и символ без вызова `enumerate`.
+
+```aoclang
+common:
+    text = input().strip()
+
+part1:
+    floor = 0
+    for c in text:
+        if c == "(":
+            floor += 1
+        else:
+            floor -= 1
+    print(floor)
+
+part2:
+    floor = 0
+    for i, c in text:
+        if c == "(":
+            floor += 1
+        else:
+            floor -= 1
+        if floor < 0:
+            print(i + 1)
+            break
+```
+
+<TryInPlayground
+  name="y2015d01"
+  title="2015/01 — Not Quite Lisp"
+  label="Запустить 2015/01 в Playground"
+  code={`common:
+    text = input().strip()
+
+part1:
+    floor = 0
+    for c in text:
+        if c == "(":
+            floor += 1
+        else:
+            floor -= 1
+    print(floor)
+
+part2:
+    floor = 0
+    for i, c in text:
+        if c == "(":
+            floor += 1
+        else:
+            floor -= 1
+        if floor < 0:
+            print(i + 1)
+            break`}
+  input={`()())(`}
+/>
+
+---
+
+## 2015, день 2 — I Was Told There Would Be No Math
+
+**Суть задачи:** даны размеры коробок `2x3x4`. Нужно посчитать суммарную площадь обёрточной бумаги (поверхность + минимальная грань) и длину ленты (минимальный периметр грани + объём для банта).
+
+**Приёмы:** [извлечение чисел `line.nums()`](../reference/io-and-parsing/) игнорирует разделитель `x` без `split("x")`, а заголовок `for l, w, h in boxes:` сразу [распаковывает список из трёх чисел](../reference/syntax/).
+
+```aoclang
+common:
+    boxes = [line.nums() for line in input().lines()]
+
+part1:
+    total = 0
+    for l, w, h in boxes:
+        areas = [l * w, w * h, h * l]
+        total += 2 * sum(areas) + min(areas)
+    print(total)
+
+part2:
+    total = 0
+    for l, w, h in boxes:
+        ribbons = [2 * (l + w), 2 * (w + h), 2 * (h + l)]
+        total += l * w * h + min(ribbons)
+    print(total)
+```
+
+<TryInPlayground
+  name="y2015d02"
+  title="2015/02 — I Was Told There Would Be No Math"
+  label="Запустить 2015/02 в Playground"
+  code={`common:
+    boxes = [line.nums() for line in input().lines()]
+
+part1:
+    total = 0
+    for l, w, h in boxes:
+        areas = [l * w, w * h, h * l]
+        total += 2 * sum(areas) + min(areas)
+    print(total)
+
+part2:
+    total = 0
+    for l, w, h in boxes:
+        ribbons = [2 * (l + w), 2 * (w + h), 2 * (h + l)]
+        total += l * w * h + min(ribbons)
+    print(total)`}
+  input={`2x3x4
+20x3x11`}
+/>
+
+---
+
+## 2020, день 3 — Toboggan Trajectory
+
+**Суть задачи:** карта леса повторяется горизонтально бесконечно. Нужно посчитать число деревьев `#`, встреченных на спуске с наклоном `(3, 1)`, а во второй части — перемножить результаты для пяти разных наклонов.
+
+**Приёмы:** встроенный тип [`Grid(input())`](../algorithms/grids-and-directions/), индексация `g[x % g.w, y]` с остатком по ширине и перебор пар смещений `for dx, dy in [...]`.
+
+```aoclang
+common:
+    g = Grid(input())
+
+part1:
+    trees = 0
+    for y in range(g.h):
+        if g[(y * 3) % g.w, y] == "#":
+            trees += 1
+    print(trees)
+
+part2:
+    total = 1
+    for dx, dy in [(1, 1), (3, 1), (5, 1), (7, 1), (1, 2)]:
+        trees = 0
+        x = 0
+        y = 0
+        while y < g.h:
+            if g[x % g.w, y] == "#":
+                trees += 1
+            x += dx
+            y += dy
+        total *= trees
+    print(total)
+```
+
+<TryInPlayground preset="ex-y2020d03" label="Запустить 2020/03 в Playground" />
+
+---
+
+## 2020, день 10 — Adapter Array
+
+**Суть задачи:** выстроить адаптеры от розетки (`0`) до устройства (`max + 3`), посчитать произведение числа перепадов в 1 и 3 джольта, а во второй части — общее количество допустимых цепочек (перебор всех вариантов безнадёжно медленный, нужно динамическое программирование).
+
+**Приёмы:** [сцепка `++`](../reference/datasets-octave/), [`sorted`, `diff`, `count_by`](../reference/collections/), словарь DP `ways` с безопасным чтением `ways.get(n - d, 0)` и отрицательный индекс `chain[-1]`. Подробнее о переходе от перебора к DP — в [Поворотах Part 2](../algorithms/part2-patterns/).
+
+```aoclang
+common:
+    nums = input().nums()
+    chain = [0] ++ sorted(nums) ++ [max(nums) + 3]
+
+part1:
+    diffs = count_by(diff(chain))
+    print(diffs[1] * diffs[3])
+
+part2:
+    ways = {0: 1}
+    for n in chain[1:]:
+        total = 0
+        for d in [1, 2, 3]:
+            total += ways.get(n - d, 0)
+        ways[n] = total
+    print(ways[chain[-1]])
+```
+
+<TryInPlayground
+  name="y2020d10"
+  title="2020/10 — Adapter Array"
+  label="Запустить 2020/10 в Playground"
+  code={`common:
+    nums = input().nums()
+    chain = [0] ++ sorted(nums) ++ [max(nums) + 3]
+
+part1:
+    diffs = count_by(diff(chain))
+    print(diffs[1] * diffs[3])
+
+part2:
+    ways = {0: 1}
+    for n in chain[1:]:
+        total = 0
+        for d in [1, 2, 3]:
+            total += ways.get(n - d, 0)
+        ways[n] = total
+    print(ways[chain[-1]])`}
+  input={`16
+10
+15
+5
+1
+11
+7
+19
+6
+12
+4`}
+/>
+
+---
+
+## 2021, день 1 — Sonar Sweep
+
+**Суть задачи:** посчитать, сколько раз глубина растёт по сравнению с предыдущим измерением, и повторить подсчёт для скользящей суммы трёх подряд идущих замеров.
+
+**Приёмы:** `input().nums()`, скользящие окна `pairs` и `triples` из [справочника коллекций](../reference/collections/) и [списковые включения](../reference/syntax/) (см. также [Интервалы, окна и бинарный поиск](../algorithms/intervals-and-search/)).
+
+```aoclang
+common:
+    depths = input().nums()
+
+part1:
+    print(sum([1 for a, b in pairs(depths) if a < b]))
+
+part2:
+    sums = [a + b + c for a, b, c in triples(depths)]
+    print(sum([1 for a, b in pairs(sums) if a < b]))
+```
+
+<TryInPlayground preset="tour-depths" label="Запустить 2021/01 в Playground" />
+
+---
+
+## 2021, день 2 — Dive!
+
+**Суть задачи:** обработать список команд `forward X`, `down X`, `up X` и вычислить произведение итоговой горизонтальной координаты на глубину — сначала напрямую, затем с учётом угла наклона (`aim`).
+
+**Приёмы:** [`input().lines()` и `line.split()`](../reference/io-and-parsing/), распаковка `cmd, n = line.split()`, приведение `n.int()` и цепочка `if` / `elif` / `else`.
+
+```aoclang
+common:
+    lines = input().lines()
+
+part1:
+    x = 0
+    depth = 0
+    for line in lines:
+        cmd, n = line.split()
+        amount = n.int()
+        if cmd == "forward":
+            x += amount
+        elif cmd == "down":
+            depth += amount
+        else:
+            depth -= amount
+    print(x * depth)
+
+part2:
+    x = 0
+    depth = 0
+    aim = 0
+    for line in lines:
+        cmd, n = line.split()
+        amount = n.int()
+        if cmd == "forward":
+            x += amount
+            depth += aim * amount
+        elif cmd == "down":
+            aim += amount
+        else:
+            aim -= amount
+    print(x * depth)
+```
+
+<TryInPlayground
+  name="y2021d02"
+  title="2021/02 — Dive!"
+  label="Запустить 2021/02 в Playground"
+  code={`common:
+    lines = input().lines()
+
+part1:
+    x = 0
+    depth = 0
+    for line in lines:
+        cmd, n = line.split()
+        amount = n.int()
+        if cmd == "forward":
+            x += amount
+        elif cmd == "down":
+            depth += amount
+        else:
+            depth -= amount
+    print(x * depth)
+
+part2:
+    x = 0
+    depth = 0
+    aim = 0
+    for line in lines:
+        cmd, n = line.split()
+        amount = n.int()
+        if cmd == "forward":
+            x += amount
+            depth += aim * amount
+        elif cmd == "down":
+            aim += amount
+        else:
+            aim -= amount
+    print(x * depth)`}
+  input={`forward 5
+down 5
+forward 8
+up 3
+down 8
+forward 2`}
+/>
+
+---
+
+## 2021, день 6 — Lanternfish
+
+**Суть задачи:** каждая рыба-фонарь раз в 7 дней порождает новую с таймером 8. Нужно узнать размер популяции через 80 дней (часть 1) и через 256 дней (часть 2, где прямой список рыб переполнит память).
+
+**Приёмы:** классический паттерн [перехода от объектов к счётчикам состояний](../algorithms/simulation-and-cycles/) (`counts = repeat(0, 9)`), сдвиг очереди срезом `counts[1:] ++ [born]` и общая функция `fn evolve(timers, days):` в секции [`common`](../guide/program-structure/).
+
+```aoclang
+common:
+    fish = input().nums()
+
+    fn evolve(timers, days):
+        counts = repeat(0, 9)
+        for t in timers:
+            counts[t] += 1
+        for d in range(days):
+            born = counts[0]
+            counts = counts[1:] ++ [born]
+            counts[6] += born
+        return sum(counts)
+
+part1:
+    print(evolve(fish, 80))
+
+part2:
+    print(evolve(fish, 256))
+```
+
+<TryInPlayground preset="ex-y2021d06" label="Запустить 2021/06 в Playground" />
+
+---
+
+## 2022, день 1 — Calorie Counting
+
+**Суть задачи:** список калорий разбит пустыми строками на абзацы по одному на каждого эльфа. Найти максимум и сумму трёх крупнейших.
+
+**Приёмы:** [`input().blocks()`](../reference/io-and-parsing/) сразу делит текст на абзацы, `elf.nums()` извлекает все числа блока, а [`sorted(..., reverse=true)[:3]`](../reference/collections/) берёт топ-3.
+
+<Aside type="tip" title="Топ-k за O(n) без полной сортировки">
+  Для больших списков можно использовать параметр `first=3`: `sorted(calories, reverse=true, first=3)` устойчиво находит первые три элемента без полной сортировки всего массива.
+</Aside>
+
+```aoclang
+common:
+    elves = input().blocks()
+    calories = [sum(elf.nums()) for elf in elves]
+
+part1:
+    print(max(calories))
+
+part2:
+    print(sum(sorted(calories, reverse=true)[:3]))
+```
+
+<TryInPlayground preset="ex-y2022d01" label="Запустить 2022/01 в Playground" />
+
+---
+
+## 2022, день 12 — Hill Climbing Algorithm
+
+**Суть задачи:** найти кратчайший путь на карте высот от клетки `S` (`a`) до вершины `E` (`z`), если за шаг можно подняться максимум на 1 уровень (спускаться можно на любую высоту). Во второй части — найти кратчайший путь от любой клетки высоты `a`.
+
+**Приёмы:** встроенный поиск пути по сетке [`g.path(start, goal, passable=...)`](../algorithms/grids-and-directions/) со стрелочным предикатом `b.code() - a.code() <= 1`, [проверка `null` по потоку управления](../guide/types-and-null/) и досрочный выход `return` в `part2`.
+
+```aoclang
+common:
+    g = Grid(input())
+    start = g.find("S")
+    goal = g.find("E")
+    if start != null and goal != null:
+        g[start] = "a"
+        g[goal] = "z"
+
+part1:
+    if start != null and goal != null:
+        route = g.path(start, goal, passable=(a, b) => b.code() - a.code() <= 1)
+        if route != null:
+            print(len(route) - 1)
+
+part2:
+    if goal == null:
+        return
+    best = g.w * g.h
+    for x, y in g:
+        if g[x, y] == "a":
+            route = g.path((x, y), goal, passable=(a, b) => b.code() - a.code() <= 1)
+            if route != null and len(route) - 1 < best:
+                best = len(route) - 1
+    print(best)
+```
+
+<TryInPlayground preset="tour-maze" label="Запустить 2022/12 в Playground" />

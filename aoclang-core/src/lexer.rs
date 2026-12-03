@@ -1,0 +1,649 @@
+//! Лексер: текст блока -> токены. Отступы превращаются в токены `Indent` и `Dedent`,
+//! поэтому парсеру не нужно знать о пробелах.
+
+use crate::diag::CompileError;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Tok {
+    Ident(String),
+    Int(String),
+    Float(String),
+    Str(String),
+    Newline,
+    Indent,
+    Dedent,
+    Eof,
+    Kw(&'static str),
+    Punct(&'static str),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Token {
+    pub tok: Tok,
+    pub line: u32,
+    pub col: u32,
+}
+
+const KEYWORDS: &[&str] = &[
+    "if", "elif", "else", "while", "for", "in", "fn", "return", "break", "continue", "pass",
+    "assert", "and", "or", "not", "null", "true", "false", "const", "common", "part1", "part2",
+    "match", "case",
+];
+
+/// Многосимвольные операторы стоят раньше коротких префиксов: `..=` раньше `..` и `.`,
+/// `=>` не распадается на `=` и `>`, `!=` раньше `!`, `<<`/`>>` раньше `<`/`>`.
+const PUNCT: &[&str] = &[
+    "..=", "..", "??", "<<", ">>", "=>", "++", "--", "**", "==", "!=", "<=", ">=", "+=", "-=",
+    "*=", "/=", "%=", "+", "-", "*", "/", "%", "<", ">", "=", "!", "(", ")", "[", "]", "{", "}",
+    ",", ":", ";", ".", "&", "|", "^",
+];
+
+fn top(indents: &[u32]) -> u32 {
+    *indents.last().expect("стек отступов не пуст")
+}
+
+/// Ширина начального отступа; табуляция доводит позицию до кратной восьми.
+fn leading_indent(chars: &[char]) -> (u32, usize) {
+    let (mut width, mut i) = (0u32, 0usize);
+    while i < chars.len() {
+        match chars[i] {
+            ' ' => width += 1,
+            '\t' => width += 8 - width % 8,
+            _ => break,
+        }
+        i += 1;
+    }
+    (width, i)
+}
+
+/// Начало строчного комментария `//`.
+fn is_comment(chars: &[char], pos: usize) -> bool {
+    chars.get(pos) == Some(&'/') && chars.get(pos + 1) == Some(&'/')
+}
+
+/// Отступ первой содержательной строки (не пустой и не из одних комментариев).
+fn base_indent(source: &str) -> u32 {
+    for raw in source.split('\n') {
+        let raw = raw.trim_end_matches('\r');
+        let chars: Vec<char> = raw.chars().collect();
+        let (width, start) = leading_indent(&chars);
+        let blank = chars[start..].iter().all(|c| c.is_whitespace());
+        if !blank && !is_comment(&chars, start) {
+            return width;
+        }
+    }
+    0
+}
+
+pub(crate) const MAX_NESTING: usize = 32;
+
+pub fn lex(source: &str) -> Result<Vec<Token>, CompileError> {
+    let mut out: Vec<Token> = Vec::new();
+    // блок обычно записан с отступом внутри вызова aoc!: отступ первой строки считается нулевым
+    let base = base_indent(source);
+    let mut indents: Vec<u32> = vec![0];
+    let mut depth = 0usize; // вложенность скобок: внутри скобок перевод строки не заканчивает оператор
+    let mut open_line = 0u32; // строка, где открыта первая незакрытая скобка
+    let mut last_line = 0u32; // строка последнего законченного оператора
+    for (index, raw) in source.split('\n').enumerate() {
+        let line = index as u32 + 1;
+        let raw = raw.trim_end_matches('\r');
+        let chars: Vec<char> = raw.chars().collect();
+        let (width, start) = leading_indent(&chars);
+        let rest_blank = chars[start..].iter().all(|c| c.is_whitespace());
+        if rest_blank || is_comment(&chars, start) {
+            continue; // пустые строки и комментарии не влияют на отступы
+        }
+        if depth == 0 {
+            let indent = width.checked_sub(base).ok_or_else(|| {
+                CompileError::new(line, "отступ не совпадает ни с одним из открытых блоков")
+            })?;
+            if last_line > 0 {
+                out.push(Token {
+                    tok: Tok::Newline,
+                    line: last_line,
+                    col: 1,
+                });
+            }
+            last_line = line;
+            if indent > top(&indents) {
+                indents.push(indent);
+                out.push(Token {
+                    tok: Tok::Indent,
+                    line,
+                    col: 1,
+                });
+            } else {
+                while indent < top(&indents) {
+                    indents.pop();
+                    out.push(Token {
+                        tok: Tok::Dedent,
+                        line,
+                        col: 1,
+                    });
+                }
+                if indent != top(&indents) {
+                    return Err(CompileError::new(
+                        line,
+                        "отступ не совпадает ни с одним из открытых блоков",
+                    ));
+                }
+            }
+        }
+        let new_depth = lex_line(&chars, start, line, &mut out, depth)?;
+        if depth == 0 && new_depth > 0 {
+            open_line = line;
+        }
+        depth = new_depth;
+    }
+    if depth > 0 {
+        return Err(CompileError::new(open_line, "не закрыта скобка"));
+    }
+    if last_line > 0 {
+        out.push(Token {
+            tok: Tok::Newline,
+            line: last_line,
+            col: 1,
+        });
+    }
+    for _ in 1..indents.len() {
+        out.push(Token {
+            tok: Tok::Dedent,
+            line: last_line,
+            col: 1,
+        });
+    }
+    out.push(Token {
+        tok: Tok::Eof,
+        line: last_line + 1,
+        col: 1,
+    });
+    Ok(out)
+}
+
+fn lex_line(
+    chars: &[char],
+    start: usize,
+    line: u32,
+    out: &mut Vec<Token>,
+    mut depth: usize,
+) -> Result<usize, CompileError> {
+    let mut i = start;
+    while i < chars.len() {
+        let c = chars[i];
+        let col = i as u32 + 1;
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if is_comment(chars, i) {
+            break;
+        }
+        let (tok, next) = if c == '"' || c == '\'' {
+            let (text, next) = lex_string(chars, i, line)?;
+            (Tok::Str(text), next)
+        } else if c.is_ascii_digit() {
+            let (is_float, text, next) = lex_number(chars, i);
+            (
+                if is_float {
+                    Tok::Float(text)
+                } else {
+                    Tok::Int(text)
+                },
+                next,
+            )
+        } else if c.is_ascii_alphabetic() || c == '_' {
+            let next = i
+                + 1
+                + chars[i + 1..]
+                    .iter()
+                    .take_while(|c| c.is_ascii_alphanumeric() || **c == '_')
+                    .count();
+            let word: String = chars[i..next].iter().collect();
+            let found = KEYWORDS.iter().find(|k| **k == word);
+            (
+                match found {
+                    Some(k) => Tok::Kw(k),
+                    None => Tok::Ident(word),
+                },
+                next,
+            )
+        } else {
+            let rest = &chars[i..];
+            let found = PUNCT.iter().copied().find(|p| {
+                rest.len() >= p.len() && p.bytes().enumerate().all(|(k, b)| rest[k] == b as char)
+            });
+            let punct = found
+                .ok_or_else(|| CompileError::new(line, format!("неизвестный символ {c:?}")))?;
+            match punct {
+                "(" | "[" | "{" => {
+                    depth += 1;
+                    if depth > MAX_NESTING {
+                        return Err(CompileError::new(line, "слишком глубокая вложенность скобок"));
+                    }
+                }
+                ")" | "]" | "}" => {
+                    depth = depth
+                        .checked_sub(1)
+                        .ok_or_else(|| CompileError::new(line, "лишняя закрывающая скобка"))?;
+                }
+                _ => {}
+            }
+            (Tok::Punct(punct), i + punct.len())
+        };
+        out.push(Token { tok, line, col });
+        i = next;
+    }
+    Ok(depth)
+}
+
+/// Число: `42`, `1_000`, `3.14`, `2e9`, `1.5e-3`.
+/// Точка относится к числу, только когда за ней идёт цифра: `xs[1:2]`, `m[1].f()`, `0..10` и `0..=10`
+/// разбираются верно.
+fn lex_number(chars: &[char], start: usize) -> (bool, String, usize) {
+    let mut i = start;
+    let mut is_float = false;
+    let digits = |i: usize| i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '_');
+    while digits(i) {
+        i += 1;
+    }
+    if i + 1 < chars.len() && chars[i] == '.' && chars[i + 1].is_ascii_digit() {
+        is_float = true;
+        i += 1;
+        while digits(i) {
+            i += 1;
+        }
+    }
+    if i < chars.len() && (chars[i] == 'e' || chars[i] == 'E') {
+        let mut j = i + 1;
+        if j < chars.len() && (chars[j] == '+' || chars[j] == '-') {
+            j += 1;
+        }
+        if j < chars.len() && chars[j].is_ascii_digit() {
+            is_float = true;
+            i = j;
+            while digits(i) {
+                i += 1;
+            }
+        }
+    }
+    (is_float, chars[start..i].iter().collect(), i)
+}
+
+/// Строка в двойных или одинарных кавычках с escapes: `\n \t \r \0 \\ \" \' \xHH`.
+fn lex_string(chars: &[char], start: usize, line: u32) -> Result<(String, usize), CompileError> {
+    let quote = chars[start];
+    let mut i = start + 1;
+    let mut text = String::new();
+    while i < chars.len() {
+        let c = chars[i];
+        if c == quote {
+            return Ok((text, i + 1));
+        }
+        if c != '\\' {
+            text.push(c);
+            i += 1;
+            continue;
+        }
+        let esc = *chars
+            .get(i + 1)
+            .ok_or_else(|| CompileError::new(line, "незакрытая строка"))?;
+        let (decoded, len) = match esc {
+            'n' => ('\n', 2),
+            't' => ('\t', 2),
+            'r' => ('\r', 2),
+            '0' => ('\0', 2),
+            '\\' => ('\\', 2),
+            '"' => ('"', 2),
+            '\'' => ('\'', 2),
+            'x' => {
+                let hex: String = chars
+                    .get(i + 2..i + 4)
+                    .map(|s| s.iter().collect())
+                    .unwrap_or_default();
+                let value = u32::from_str_radix(&hex, 16).map_err(|_| {
+                    CompileError::new(line, "после \\x ожидались две шестнадцатеричные цифры")
+                })?;
+                (
+                    char::from_u32(value)
+                        .ok_or_else(|| CompileError::new(line, "недопустимый код символа в \\x"))?,
+                    4,
+                )
+            }
+            other => {
+                return Err(CompileError::new(
+                    line,
+                    format!("неизвестная escape-последовательность \\{other}"),
+                ));
+            }
+        };
+        text.push(decoded);
+        i += len;
+    }
+    Err(CompileError::new(line, "незакрытая строка"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Только виды токенов: позиции проверяются отдельными тестами.
+    fn kinds(source: &str) -> Vec<Tok> {
+        lex(source)
+            .expect("лексика без ошибок")
+            .into_iter()
+            .map(|t| t.tok)
+            .collect()
+    }
+
+    fn err(source: &str) -> CompileError {
+        lex(source).expect_err("ожидалась ошибка лексики")
+    }
+
+    #[test]
+    fn sections_and_indentation() {
+        let toks =
+            kinds("part1:\n    x = 1\n    if x > 0:\n        x = 2\n    y = 3\npart2:\n    pass\n");
+        assert_eq!(
+            toks,
+            vec![
+                Tok::Kw("part1"),
+                Tok::Punct(":"),
+                Tok::Newline,
+                Tok::Indent,
+                Tok::Ident("x".into()),
+                Tok::Punct("="),
+                Tok::Int("1".into()),
+                Tok::Newline,
+                Tok::Kw("if"),
+                Tok::Ident("x".into()),
+                Tok::Punct(">"),
+                Tok::Int("0".into()),
+                Tok::Punct(":"),
+                Tok::Newline,
+                Tok::Indent,
+                Tok::Ident("x".into()),
+                Tok::Punct("="),
+                Tok::Int("2".into()),
+                Tok::Newline,
+                Tok::Dedent,
+                Tok::Ident("y".into()),
+                Tok::Punct("="),
+                Tok::Int("3".into()),
+                Tok::Newline,
+                Tok::Dedent,
+                Tok::Kw("part2"),
+                Tok::Punct(":"),
+                Tok::Newline,
+                Tok::Indent,
+                Tok::Kw("pass"),
+                Tok::Newline,
+                Tok::Dedent,
+                Tok::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn positions_are_one_based() {
+        let toks = lex("x = 1\n  y = \"ab\"\n").unwrap();
+        let y = toks
+            .iter()
+            .find(|t| t.tok == Tok::Ident("y".into()))
+            .unwrap();
+        assert_eq!((y.line, y.col), (2, 3));
+        let s = toks
+            .iter()
+            .find(|t| t.tok == Tok::Str("ab".into()))
+            .unwrap();
+        assert_eq!((s.line, s.col), (2, 7));
+    }
+
+    #[test]
+    fn blank_and_comment_lines_are_ignored() {
+        let toks = kinds("\n// комментарий\nx = 1   // хвост\n\ny = 2\n");
+        // x = 1, перевод строки, y = 2, перевод строки, конец: 9 токенов
+        assert_eq!(toks.len(), 9, "{toks:?}");
+        // деление, /= и «//» внутри строки по-прежнему разбираются корректно
+        assert_eq!(
+            kinds("a = 10 / 2 // comment\na /= 5\ns = \"https://example.com\"\n"),
+            vec![
+                Tok::Ident("a".into()),
+                Tok::Punct("="),
+                Tok::Int("10".into()),
+                Tok::Punct("/"),
+                Tok::Int("2".into()),
+                Tok::Newline,
+                Tok::Ident("a".into()),
+                Tok::Punct("/="),
+                Tok::Int("5".into()),
+                Tok::Newline,
+                Tok::Ident("s".into()),
+                Tok::Punct("="),
+                Tok::Str("https://example.com".into()),
+                Tok::Newline,
+                Tok::Eof,
+            ]
+        );
+        // `#` вне строки больше не комментарий
+        assert_eq!(err("x = 1 # old\n").message, "неизвестный символ '#'");
+    }
+
+    #[test]
+    fn a_block_written_with_indent_reads_the_same() {
+        let flat = kinds("part1:\n    x = 1\n    if x > 0:\n        x = 2\npart2:\n    pass\n");
+        let indented = kinds(
+            "    part1:\n        x = 1\n        if x > 0:\n            x = 2\n    part2:\n        pass\n    ",
+        );
+        assert_eq!(indented, flat);
+    }
+
+    #[test]
+    fn windows_line_endings_are_ignored() {
+        let toks = lex("part1:\r\n    x = 1\r\n").unwrap();
+        assert_eq!(toks.iter().filter(|t| t.tok == Tok::Newline).count(), 2);
+    }
+
+    #[test]
+    fn non_ascii_outside_strings_and_comments_is_an_error() {
+        assert_eq!(
+            err("part1:\n    сумма = 1\n").message,
+            "неизвестный символ 'с'"
+        );
+    }
+
+    #[test]
+    fn brackets_continue_the_line() {
+        let toks = kinds("x = f(1,\n      2) + [3,\n 4][0]\n");
+        assert!(!toks.contains(&Tok::Indent));
+        assert_eq!(toks.iter().filter(|t| *t == &Tok::Newline).count(), 1);
+    }
+
+    #[test]
+    fn operators_need_no_spaces() {
+        assert_eq!(
+            kinds("a -- b\n")[..5],
+            [
+                Tok::Ident("a".into()),
+                Tok::Punct("--"),
+                Tok::Ident("b".into()),
+                Tok::Newline,
+                Tok::Eof
+            ][..]
+        );
+        assert_eq!(
+            kinds("a - -b\n")[..6],
+            [
+                Tok::Ident("a".into()),
+                Tok::Punct("-"),
+                Tok::Punct("-"),
+                Tok::Ident("b".into()),
+                Tok::Newline,
+                Tok::Eof
+            ][..]
+        );
+        assert_eq!(kinds("x => x + 1\n")[1], Tok::Punct("=>"));
+        assert_eq!(kinds("x >= 1\n")[1], Tok::Punct(">="));
+    }
+
+    #[test]
+    fn numbers_and_strings() {
+        assert_eq!(
+            kinds("1_000 3.14 2e9 1.5e-3 42\n")[..5],
+            [
+                Tok::Int("1_000".into()),
+                Tok::Float("3.14".into()),
+                Tok::Float("2e9".into()),
+                Tok::Float("1.5e-3".into()),
+                Tok::Int("42".into()),
+            ]
+        );
+        assert_eq!(
+            kinds("\"a\\n\\x41b\" 'c\\'d'\n")[..2],
+            [Tok::Str("a\nAb".into()), Tok::Str("c'd".into()),]
+        );
+    }
+
+    #[test]
+    fn tab_counts_eight_columns() {
+        let toks = lex("if x:\n\ty = 1\nelse:\n\ty = 2\n").unwrap();
+        assert_eq!(toks.iter().filter(|t| t.tok == Tok::Indent).count(), 2);
+        assert_eq!(toks.iter().filter(|t| t.tok == Tok::Dedent).count(), 2);
+    }
+
+    #[test]
+    fn errors() {
+        assert_eq!(err("x = \"abc\n").message, "незакрытая строка");
+        assert_eq!(
+            err("x = \"a\\q\"\n").message,
+            "неизвестная escape-последовательность \\q"
+        );
+        // отступ 2 меньше открытого блока 4, но больше нулевого: ни с одним блоком не совпадает
+        assert_eq!(err("if x:\n    y = 1\n  z = 2\n").line, 3);
+        assert_eq!(
+            err("if x:\n    y = 1\n  z = 2\n").message,
+            "отступ не совпадает ни с одним из открытых блоков"
+        );
+        assert_eq!(err("x = 1 @ 2\n").message, "неизвестный символ '@'");
+        assert_eq!(err("x = (1 + 2\n").message, "не закрыта скобка");
+        assert_eq!(err("x = 1)\n").message, "лишняя закрывающая скобка");
+    }
+
+    #[test]
+    fn indent_less_than_base_is_rejected_except_blanks_and_comments() {
+        // содержательная строка с отступом меньше базового (2 < 4 и 0 < 4) — ошибка
+        let e1 = err("    part1:\n        x = 1\n  part2:\n        pass\n");
+        assert_eq!(e1.line, 3);
+        assert_eq!(
+            e1.message,
+            "отступ не совпадает ни с одним из открытых блоков"
+        );
+
+        let e2 = err("    part1:\n        x = 1\npart2:\n    pass\n");
+        assert_eq!(e2.line, 3);
+        assert_eq!(
+            e2.message,
+            "отступ не совпадает ни с одним из открытых блоков"
+        );
+
+        // пустые строки, комментарии на колонке 0 и продолжение внутри скобок допускаются
+        let ok = lex(
+            "    part1:\n\n// комментарий без отступа\n  // комментарий с меньшим отступом\n        x = (1 +\n2)\n    part2:\n        pass\n",
+        );
+        assert!(ok.is_ok(), "{ok:?}");
+    }
+
+    #[test]
+    fn match_case_and_new_punct_tokens() {
+        assert_eq!(
+            kinds("match x:\n    case 0..10: a = b ?? c!\n    case 0..=10: d = 1 << 2 >> 1\n"),
+            vec![
+                Tok::Kw("match"),
+                Tok::Ident("x".into()),
+                Tok::Punct(":"),
+                Tok::Newline,
+                Tok::Indent,
+                Tok::Kw("case"),
+                Tok::Int("0".into()),
+                Tok::Punct(".."),
+                Tok::Int("10".into()),
+                Tok::Punct(":"),
+                Tok::Ident("a".into()),
+                Tok::Punct("="),
+                Tok::Ident("b".into()),
+                Tok::Punct("??"),
+                Tok::Ident("c".into()),
+                Tok::Punct("!"),
+                Tok::Newline,
+                Tok::Kw("case"),
+                Tok::Int("0".into()),
+                Tok::Punct("..="),
+                Tok::Int("10".into()),
+                Tok::Punct(":"),
+                Tok::Ident("d".into()),
+                Tok::Punct("="),
+                Tok::Int("1".into()),
+                Tok::Punct("<<"),
+                Tok::Int("2".into()),
+                Tok::Punct(">>"),
+                Tok::Int("1".into()),
+                Tok::Newline,
+                Tok::Dedent,
+                Tok::Eof,
+            ]
+        );
+        assert_eq!(
+            kinds("0..10 0..=10 1.5..2.5 x! != y x!=y a; b\n")[..17],
+            [
+                Tok::Int("0".into()),
+                Tok::Punct(".."),
+                Tok::Int("10".into()),
+                Tok::Int("0".into()),
+                Tok::Punct("..="),
+                Tok::Int("10".into()),
+                Tok::Float("1.5".into()),
+                Tok::Punct(".."),
+                Tok::Float("2.5".into()),
+                Tok::Ident("x".into()),
+                Tok::Punct("!"),
+                Tok::Punct("!="),
+                Tok::Ident("y".into()),
+                Tok::Ident("x".into()),
+                Tok::Punct("!="),
+                Tok::Ident("y".into()),
+                Tok::Ident("a".into()),
+            ]
+        );
+        assert_eq!(
+            kinds("a; b\n")[..3],
+            [
+                Tok::Ident("a".into()),
+                Tok::Punct(";"),
+                Tok::Ident("b".into()),
+            ]
+        );
+        assert_eq!(
+            kinds("a<<1>>2 a<=b a>=b a<b a>b\n")[..17],
+            [
+                Tok::Ident("a".into()),
+                Tok::Punct("<<"),
+                Tok::Int("1".into()),
+                Tok::Punct(">>"),
+                Tok::Int("2".into()),
+                Tok::Ident("a".into()),
+                Tok::Punct("<="),
+                Tok::Ident("b".into()),
+                Tok::Ident("a".into()),
+                Tok::Punct(">="),
+                Tok::Ident("b".into()),
+                Tok::Ident("a".into()),
+                Tok::Punct("<"),
+                Tok::Ident("b".into()),
+                Tok::Ident("a".into()),
+                Tok::Punct(">"),
+                Tok::Ident("b".into()),
+            ]
+        );
+        assert_eq!(err("x = a ? b\n").message, "неизвестный символ '?'");
+    }
+}

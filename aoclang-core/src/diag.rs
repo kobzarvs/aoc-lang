@@ -1,0 +1,61 @@
+//! Диагностика компилятора: сообщение с номером строки внутри блока `aoc!`.
+//! Строки нумеруются с единицы; строка 1 — первая строка тела блока (если после открывающей
+//! скобки или кавычки сразу стоит перевод строки, отсчёт начинается со следующей физической строки).
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompileError {
+    pub line: u32,
+    pub message: String,
+}
+
+impl CompileError {
+    pub fn new(line: u32, message: impl Into<String>) -> Self {
+        Self {
+            line,
+            message: message.into(),
+        }
+    }
+}
+
+/// Собирает список ошибок в готовый для показа текст (по одной на строку).
+pub fn render(name: &str, source: &str, errors: &[CompileError]) -> String {
+    let lines: Vec<&str> = source.split('\n').collect();
+    errors
+        .iter()
+        .map(|error| {
+            let text = lines
+                .get(error.line.saturating_sub(1) as usize)
+                .copied()
+                .unwrap_or("")
+                .trim_end();
+            if text.is_empty() {
+                format!("aoc! {name}, строка {}: {}", error.line, error.message)
+            } else {
+                format!(
+                    "aoc! {name}, строка {}: {}\n    {text}\n    ^",
+                    error.line, error.message
+                )
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_points_at_the_line() {
+        let source = "x = 1\ny = \"a\" + 2\n";
+        let text = render(
+            "day01",
+            source,
+            &[CompileError::new(2, "типы не совпадают")],
+        );
+        assert_eq!(
+            text,
+            "aoc! day01, строка 2: типы не совпадают\n    y = \"a\" + 2\n    ^"
+        );
+    }
+}

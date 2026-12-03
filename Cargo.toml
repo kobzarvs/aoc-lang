@@ -1,0 +1,3 @@
+[workspace]
+resolver = "3"
+members = ["aoclang", "aoclang-core", "aoclang-macros", "examples", "kb/rust"]

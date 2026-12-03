@@ -1,0 +1,11 @@
+[package]
+name = "aoclang-macros"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+aoclang-core = { path = "../aoclang-core" }
+proc-macro2 = "1"

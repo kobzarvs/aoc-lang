@@ -1,0 +1,3941 @@
+//! Вывод типов для данных: списки, словари, множества, кортежи, строки, включения, стрелочные
+//! функции, методы и встроенные функции над наборами.
+//!
+//! Правила, общие для всего модуля:
+//! * коллекции не хранят `null` — элемент, который «может отсутствовать», ошибка с подсказкой;
+//! * значение «может отсутствовать» нельзя читать (индекс, срез, метод, перебор), пока оно не проверено;
+//! * метод, меняющий контейнер на месте, помечает переменную — от этого зависит способ передачи
+//!   параметра функции;
+//! * если тип получателя ещё не известен (первый проход), ошибка не сообщается — следующий проход
+//!   знает типы из предыдущего.
+
+use super::*;
+
+/// Что перебирается в цикле.
+enum Iterable {
+    List(Type),
+    Str,
+    Dict(Type, Type),
+    Set(Type),
+    Range,
+    Grid,
+}
+
+/// Методы по типам получателя — для подсказки при опечатке.
+const METHODS: &[(&str, &[&str])] = &[
+    (
+        "строки",
+        &[
+            "lines", "nums", "blocks", "words", "split", "int", "float", "strip", "replace",
+            "upper", "lower", "starts", "ends", "find", "join", "chars", "parse", "scan",
+            "matches", "rotate", "roll", "rotate!", "roll!", "rotate_to", "roll_to",
+            "rotate_to!", "roll_to!",
+        ],
+    ),
+    (
+        "списка",
+        &[
+            "append",
+            "extend",
+            "pop",
+            "insert",
+            "remove",
+            "index",
+            "count",
+            "sort",
+            "sorted",
+            "sorted!",
+            "reverse",
+            "rotate",
+            "roll",
+            "rotate!",
+            "roll!",
+            "rotate_to",
+            "roll_to",
+            "rotate_to!",
+            "roll_to!",
+            "map",
+            "filter",
+            "reduce",
+            "windows",
+            "chunks",
+            "take",
+            "drop",
+            "enumerate",
+            "indices",
+            "flat_map",
+            "filter_map",
+            "find",
+            "fold",
+            "scan",
+            "partition",
+            "rle",
+            "any",
+            "all",
+            "count_if",
+            "count_distinct_by",
+            "to_set",
+        ],
+    ),
+    (
+        "словаря",
+        &[
+            "get",
+            "keys",
+            "values",
+            "items",
+            "pop",
+            "update",
+            "most_common",
+            "least_common",
+        ],
+    ),
+    ("множества", &["add", "discard"]),
+    (
+        "сетки",
+        &[
+            "find",
+            "find_all",
+            "only",
+            "get",
+            "count",
+            "neighbors",
+            "rows",
+            "cols",
+            "show",
+            "rotate",
+            "flip",
+            "transpose",
+            "bfs",
+            "bfs_multi",
+            "dijkstra",
+            "path",
+            "regions",
+        ],
+    ),
+];
+
+fn plural(n: usize, one: &str, few: &str, many: &str) -> String {
+    let word = match n {
+        1 => one,
+        2..=4 => few,
+        _ => many,
+    };
+    format!("{n} {word}")
+}
+
+/// Может ли тип быть ключом словаря или элементом множества.
+pub(super) fn is_key_type(ty: &Type) -> bool {
+    match ty {
+        Type::Int | Type::Bool | Type::Str | Type::Char => true,
+        Type::Tuple(items) => items.iter().all(is_key_type),
+        _ => false,
+    }
+}
+
+fn list(item: Type) -> Type {
+    Type::List(Box::new(item))
+}
+
+/// Позиция сетки: пара «столбец, строка».
+fn point() -> Type {
+    Type::Tuple(vec![Type::Int, Type::Int])
+}
+
+fn set_flag(set: &mut std::collections::HashSet<String>, name: &str, value: bool) {
+    if value {
+        set.insert(name.to_string());
+    } else {
+        set.remove(name);
+    }
+}
+
+/// Название типа получателя для подсказки.
+fn owner_name(ty: &Type) -> &'static str {
+    match ty {
+        Type::Str => "строки",
+        Type::Char => "символа",
+        Type::List(_) => "списка",
+        Type::Dict(..) => "словаря",
+        Type::Set(_) => "множества",
+        Type::Grid => "сетки",
+        Type::Int | Type::Float => "числа",
+        Type::Bool => "логического значения",
+        Type::Tuple(_) => "кортежа",
+        _ => "значения",
+    }
+}
+
+impl<'a> Infer<'a> {
+    /// Название типа для сообщений: подвижные литералы показываются своим типом по умолчанию,
+    /// чтобы сообщение не говорило «не удалось вывести» о числе `1`.
+    pub(super) fn type_name(&self, ty: &Type) -> String {
+        name(&self.table.resolve_default(ty))
+    }
+
+    /// Решённый тип с переменными текущего прохода. Если тип известен только из прошлого прохода,
+    /// его структура связывается с типом из свежих переменных: переменные прошлого прохода нельзя
+    /// унифицировать с текущими (у них другая нумерация).
+    pub(super) fn resolved_fresh(&mut self, line: u32, ty: &Type, expr: Option<&Expr>) -> Type {
+        let current = self.table.resolve(ty);
+        if !matches!(current, Type::Var(_)) {
+            return current;
+        }
+        let known = self.resolved(ty, expr);
+        if matches!(known, Type::Var(_)) && self.table.is_flex_literal(ty) {
+            // подвижный литерал, о котором ничего не известно: для решений берётся тип по умолчанию
+            // (1 — целое, "a" — строка), но сама переменная остаётся свободной — литерал подстроится
+            return self.table.resolve_default(ty);
+        }
+        // непроверенное значение «может отсутствовать»: callers всё равно сообщат об ошибке,
+        // а связывать параметр с «может отсутствовать» нельзя — вызов с проверенным значением
+        // сделает его необязательным навсегда
+        if matches!(known, Type::Opt(_)) {
+            return known;
+        }
+        if matches!(known, Type::Var(_) | Type::Error | Type::Null) {
+            return current;
+        }
+        let shape = self.freshen_shape(&known);
+        self.unify(line, ty, &shape.clone());
+        shape
+    }
+
+    /// Переносит известную структуру типа из прошлого прохода в текущую таблицу,
+    /// заменяя любые нерешённые переменные/заглушки прошлого прохода на свежие переменные текущего.
+    pub(super) fn freshen_shape(&mut self, ty: &Type) -> Type {
+        match ty {
+            Type::List(item) => Type::List(Box::new(self.freshen_shape(item))),
+            Type::Dict(key, value) => Type::Dict(
+                Box::new(self.freshen_shape(key)),
+                Box::new(self.freshen_shape(value)),
+            ),
+            Type::Tuple(items) => {
+                Type::Tuple(items.iter().map(|item| self.freshen_shape(item)).collect())
+            }
+            Type::Func(params, ret) => Type::Func(
+                params.iter().map(|p| self.freshen_shape(p)).collect(),
+                Box::new(self.freshen_shape(ret)),
+            ),
+            Type::Opt(inner) => Type::Opt(Box::new(self.freshen_shape(inner))),
+            Type::Set(item) => Type::Set(Box::new(self.freshen_shape(item))),
+            Type::Str
+            | Type::Int
+            | Type::Float
+            | Type::Bool
+            | Type::Char
+            | Type::Grid
+            | Type::Unit => ty.clone(),
+            Type::Var(_) | Type::Error | Type::Null => self.table.fresh(),
+        }
+    }
+
+    /// Непроверенное значение «может отсутствовать»: ошибка записана, возвращается `true`.
+    pub(super) fn unchecked(&mut self, expr: &Expr, ty: &Type) -> bool {
+        if self.is_optional(ty, Some(expr)) {
+            self.errors
+                .push(CompileError::new(expr.line, friendly(" или null")));
+            return true;
+        }
+        false
+    }
+
+    /// Ошибка без сообщения: тип ещё неизвестен в первом проходе — следующий проход разберётся.
+    pub(super) fn silent(&self) -> Type {
+        Type::Error
+    }
+
+    /// Элемент коллекции не может оказаться `null`.
+    fn check_collection_item(&mut self, line: u32, expr: &Expr, ty: &Type) -> bool {
+        if self.is_optional(ty, Some(expr)) {
+            self.errors.push(CompileError::new(
+                line,
+                "в коллекции не может храниться null: проверьте значение на null до использования",
+            ));
+            return false;
+        }
+        // тип замыкания нельзя выписать в типе элемента: функция-значение живёт только в переменной
+        if matches!(self.resolved(ty, Some(expr)), Type::Func(..)) {
+            self.errors.push(CompileError::new(
+                line,
+                "в коллекции не может храниться функция-значение",
+            ));
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn check_named(&mut self, name: &str, args: &[Arg], named: &[&str]) -> bool {
+        if let Some(arg) = args.iter().find(|arg| {
+            arg.name
+                .as_ref()
+                .is_some_and(|n| !named.contains(&n.as_str()))
+        }) {
+            let given = arg.name.as_deref().unwrap_or_default().to_string();
+            self.error(
+                arg.value.line,
+                format!("у «{name}» нет именованного аргумента «{given}»"),
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Число позиционных аргументов в допустимых пределах; именованные допускаются только из `named`.
+    pub(super) fn arity(
+        &mut self,
+        line: u32,
+        name: &str,
+        args: &[Arg],
+        range: std::ops::RangeInclusive<usize>,
+        named: &[&str],
+    ) -> bool {
+        if !self.check_named(name, args, named) {
+            return false;
+        }
+        let positional = args.iter().filter(|arg| arg.name.is_none()).count();
+        if !range.contains(&positional) {
+            let allowed = range.clone().collect::<Vec<_>>();
+            let expected = match (allowed.first(), allowed.last()) {
+                (Some(a), Some(b)) if a == b => plural(*a, "аргумент", "аргумента", "аргументов"),
+                (Some(a), Some(b)) => format!("от {a} до {b} аргументов"),
+                _ => String::new(),
+            };
+            self.error(
+                line,
+                format!("«{name}» принимает {expected}, а передано {positional}"),
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Первый позиционный аргумент (после проверки числа аргументов).
+    pub(super) fn arg(
+        &mut self,
+        scope: &Scope,
+        args: &[Arg],
+        index: usize,
+        state: &FlowState,
+    ) -> (Expr, Type) {
+        let arg = args
+            .iter()
+            .filter(|arg| arg.name.is_none())
+            .nth(index)
+            .expect("число аргументов проверено");
+        let ty = self.expr(scope, &arg.value, state);
+        (arg.value.clone(), ty)
+    }
+
+    /// Аргумент должен быть целым числом.
+    pub(super) fn expect_int(&mut self, line: u32, expr: &Expr, ty: &Type) {
+        if self.unchecked(expr, ty) {
+            return;
+        }
+        self.unify(line, &Type::Int, ty);
+    }
+
+    /// Аргумент должен быть символом (литерал из одного символа подходит).
+    fn expect_char(&mut self, line: u32, expr: &Expr, ty: &Type) {
+        if self.unchecked(expr, ty) {
+            return;
+        }
+        self.unify(line, &Type::Char, ty);
+    }
+
+    /// Аргумент должен быть парой целых — позицией сетки.
+    fn expect_point(&mut self, line: u32, expr: &Expr, ty: &Type) {
+        if self.unchecked(expr, ty) {
+            return;
+        }
+        self.unify(line, &point(), ty);
+    }
+
+    /// Именованный аргумент `name` — логическое значение.
+    fn bool_option(&mut self, scope: &Scope, args: &[Arg], name: &str, state: &FlowState) {
+        if let Some(arg) = args.iter().find(|arg| arg.name.as_deref() == Some(name)) {
+            let ty = self.expr(scope, &arg.value, state);
+            self.require_bool(&arg.value, &ty);
+        }
+    }
+
+    /// Именованный аргумент `dir` (`LEFT`/`FORWARD` или `RIGHT`/`BACK`).
+    fn dir_option(&mut self, scope: &Scope, args: &[Arg], state: &FlowState) {
+        if let Some(arg) = args.iter().find(|arg| arg.name.as_deref() == Some("dir")) {
+            let ty = self.expr(scope, &arg.value, state);
+            self.expect_int(arg.value.line, &arg.value, &ty);
+        }
+    }
+
+    /// Именованный аргумент `passable` — функция «из символа в символ» → логическое значение.
+    fn passable_option(&mut self, scope: &Scope, args: &[Arg], state: &FlowState) {
+        if let Some(arg) = args
+            .iter()
+            .find(|arg| arg.name.as_deref() == Some("passable"))
+        {
+            let ty = self.expr(scope, &arg.value, state);
+            self.unify_function(
+                scope,
+                arg.value.line,
+                &arg.value,
+                &ty,
+                vec![Type::Char, Type::Char],
+                Type::Bool,
+                state,
+            );
+        }
+    }
+
+    /// Аргумент должен быть строкой (допускается литерал из одного символа).
+    pub(super) fn expect_str(&mut self, line: u32, expr: &Expr, ty: &Type) {
+        if self.unchecked(expr, ty) {
+            return;
+        }
+        self.unify(line, &Type::Str, ty);
+    }
+
+    /// Проверяет, что все захваченные сохранённой стрелочной функцией значения
+    /// «может отсутствовать» проверены в точке вызова или передачи.
+    pub(super) fn check_stored_lambda_use(
+        &mut self,
+        line: u32,
+        scope: &Scope,
+        fname: &str,
+        state: &FlowState,
+    ) {
+        let Some((owner, internal, _)) = self.find_var(scope, fname) else {
+            return;
+        };
+        let Some(lambdas) = self.lambda_of_var.get(&(owner, internal)).cloned() else {
+            return;
+        };
+        for id in lambdas {
+            for name in self.lambda_captures.get(&id).into_iter().flatten() {
+                if !state.nonnull.contains(name) {
+                    self.errors.push(CompileError::new(
+                        line,
+                        format!(
+                            "стрелочная функция «{fname}» использует «{name}», которое здесь может оказаться null: проверьте «{name}» до вызова"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Аргумент-функция: связывает тип значения-функции с параметрами и результатом.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn unify_function(
+        &mut self,
+        scope: &Scope,
+        line: u32,
+        arg: &Expr,
+        ty: &Type,
+        params: Vec<Type>,
+        ret: Type,
+        state: &FlowState,
+    ) {
+        if self.unchecked(arg, ty) {
+            return;
+        }
+        if let ExprKind::Name(fname) = &arg.kind {
+            self.check_stored_lambda_use(arg.line, scope, fname, state);
+        }
+        self.unify(line, ty, &Type::Func(params, Box::new(ret)));
+    }
+
+    /// Опции `sort`/`sorted`: `key=` — функция от элемента, `reverse=` — логическое значение.
+    fn sort_options(&mut self, scope: &Scope, args: &[Arg], item: &Type, state: &FlowState) {
+        if let Some(arg) = args.iter().find(|arg| arg.name.as_deref() == Some("key")) {
+            let ty = self.expr(scope, &arg.value, state);
+            let key = self.table.fresh();
+            self.unify_function(
+                scope,
+                arg.value.line,
+                &arg.value,
+                &ty,
+                vec![item.clone()],
+                key,
+                state,
+            );
+        }
+        if let Some(arg) = args
+            .iter()
+            .find(|arg| arg.name.as_deref() == Some("reverse"))
+        {
+            let ty = self.expr(scope, &arg.value, state);
+            self.require_bool(&arg.value, &ty);
+        }
+    }
+
+    /// Переменная, стоящая в корне выражения (имя или цепочка индексов), меняется на месте.
+    pub(super) fn mark_mutated(&mut self, scope: &Scope, expr: &Expr) {
+        match &expr.kind {
+            ExprKind::Name(name) => {
+                // переменная может принадлежать объемлющей функции, если меняют её из стрелочной функции
+                if let Some((owner, internal, _)) = self.find_var(scope, name) {
+                    if owner == Scope::Common && self.building_const {
+                        return;
+                    }
+                    if owner == Scope::Common && self.constants.contains(&internal) {
+                        self.error(
+                            expr.line,
+                            format!("константу «{name}» нельзя изменять — скопируйте её в переменную"),
+                        );
+                        return;
+                    }
+                    let is_common = owner == Scope::Common;
+                    self.mutated.insert((owner, internal.clone()));
+                    if is_common {
+                        self.mutated_where
+                            .entry(scope.clone())
+                            .or_default()
+                            .insert(internal);
+                    }
+                }
+            }
+            ExprKind::IndexDefault { .. } => {
+                self.error(expr.line, crate::params::DEFAULT_READ_ONLY);
+            }
+            ExprKind::Unwrap(recv) | ExprKind::Index { recv, .. }
+            | ExprKind::Attr { recv, .. } => self.mark_mutated(scope, recv),
+            _ => {}
+        }
+    }
+
+    /// Индекс — проверенное целое число.
+    fn integer_index(&mut self, index: &Expr, ty: &Type) -> bool {
+        if !self.numeric(index, ty) {
+            return false;
+        }
+        if matches!(self.table.resolve(ty), Type::Float) {
+            self.error(index.line, "индекс — целое число, а здесь дробное");
+            return false;
+        }
+        self.unify(index.line, &Type::Int, ty);
+        !matches!(self.table.resolve(ty), Type::Float)
+    }
+
+    /// Тип элемента списка должен быть числом: без подстановки типа всего выражения из прошлого прохода.
+    pub(super) fn numeric_element(&mut self, line: u32, ty: &Type) -> bool {
+        match self.table.resolve_default(ty) {
+            Type::Int | Type::Float | Type::Var(_) | Type::Error => true,
+            other => {
+                let what = self.type_name(&other);
+                self.error(line, format!("ожидалось число, а получено {what}"));
+                false
+            }
+        }
+    }
+
+    pub(super) fn owner_section(scope: &Scope) -> SectionKind {
+        match scope {
+            Scope::Common => SectionKind::Common,
+            Scope::Part(kind) => *kind,
+            Scope::Fn { section, .. } => *section,
+        }
+    }
+
+    /// Список в аргументе: тип элемента. `None` — ошибка или тип ещё неизвестен.
+    pub(super) fn list_element(
+        &mut self,
+        line: u32,
+        name: &str,
+        expr: &Expr,
+        ty: &Type,
+    ) -> Option<Type> {
+        if self.unchecked(expr, ty) {
+            return None;
+        }
+        match self.resolved_fresh(line, ty, Some(expr)) {
+            Type::List(item) => {
+                self.need_element(line, &item, name);
+                Some(*item)
+            }
+            Type::Var(_) => Some(self.table.fresh()),
+            other => {
+                self.error(
+                    line,
+                    format!("«{name}» ожидает список, а это {}", self.type_name(&other)),
+                );
+                None
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- литералы
+
+    pub(super) fn list_literal(
+        &mut self,
+        scope: &Scope,
+        expr: &Expr,
+        items: &[Expr],
+        state: &FlowState,
+    ) -> Type {
+        let item = self.table.fresh();
+        for element in items {
+            let ty = self.expr(scope, element, state);
+            self.check_collection_item(expr.line, element, &ty);
+            self.unify(element.line, &item, &ty);
+        }
+        list(item)
+    }
+
+    pub(super) fn set_literal(
+        &mut self,
+        scope: &Scope,
+        expr: &Expr,
+        items: &[Expr],
+        state: &FlowState,
+    ) -> Type {
+        let item = self.table.fresh();
+        for element in items {
+            let ty = self.expr(scope, element, state);
+            self.check_collection_item(expr.line, element, &ty);
+            self.unify(element.line, &item, &ty);
+        }
+        self.key_sites.push((expr.line, item.clone()));
+        Type::Set(Box::new(item))
+    }
+
+    pub(super) fn dict_literal(
+        &mut self,
+        scope: &Scope,
+        expr: &Expr,
+        pairs: &[(Expr, Expr)],
+        state: &FlowState,
+    ) -> Type {
+        let key = self.table.fresh();
+        let value = self.table.fresh();
+        for (k, v) in pairs {
+            let kt = self.expr(scope, k, state);
+            self.check_collection_item(expr.line, k, &kt);
+            let vt = self.expr(scope, v, state);
+            self.check_collection_item(expr.line, v, &vt);
+            self.unify(k.line, &key, &kt);
+            self.unify(v.line, &value, &vt);
+        }
+        self.key_sites.push((expr.line, key.clone()));
+        Type::Dict(Box::new(key), Box::new(value))
+    }
+
+    pub(super) fn tuple_literal(
+        &mut self,
+        scope: &Scope,
+        expr: &Expr,
+        items: &[Expr],
+        state: &FlowState,
+    ) -> Type {
+        if items.len() > 12 {
+            self.error(expr.line, "кортеж может содержать не более 12 элементов");
+        }
+        // внутри кортежа значение «может отсутствовать» допустимо: кортеж — запись, а не коллекция;
+        // функция-значение — нет: тип элемента кортежа тоже выписывается в коде
+        Type::Tuple(
+            items
+                .iter()
+                .map(|item| {
+                    let ty = self.expr(scope, item, state);
+                    if matches!(self.resolved(&ty, Some(item)), Type::Func(..)) {
+                        self.errors.push(CompileError::new(
+                            item.line,
+                            "в кортеже не может храниться функция-значение",
+                        ));
+                    }
+                    ty
+                })
+                .collect(),
+        )
+    }
+
+    // ---------------------------------------------------------------- индекс, срез, in
+
+    pub(super) fn index(
+        &mut self,
+        scope: &Scope,
+        expr: &Expr,
+        recv: &Expr,
+        index: &Expr,
+        state: &FlowState,
+    ) -> Type {
+        let recv_ty = self.expr(scope, recv, state);
+        if self.unchecked(recv, &recv_ty) {
+            return Type::Error;
+        }
+        let kind = self.resolved_fresh(expr.line, &recv_ty, Some(recv));
+        let index_ty = self.expr(scope, index, state);
+        let index_ok = !self.unchecked(index, &index_ty);
+        match &kind {
+            Type::List(item) => {
+                // маска: xs[xs > 2] — элементы, для которых маска истинна
+                if matches!(self.resolved_fresh(index.line, &index_ty, Some(index)), Type::List(mask) if matches!(*mask, Type::Bool | Type::Var(_)))
+                {
+                    return list((**item).clone());
+                }
+                if index_ok && self.integer_index(index, &index_ty) {
+                    (**item).clone()
+                } else {
+                    Type::Error
+                }
+            }
+            Type::Str => {
+                if index_ok && self.integer_index(index, &index_ty) {
+                    Type::Char
+                } else {
+                    Type::Error
+                }
+            }
+            Type::Dict(key, value) => {
+                if index_ok {
+                    self.unify(index.line, key, &index_ty);
+                }
+                (**value).clone()
+            }
+            Type::Tuple(items) => match index.kind {
+                ExprKind::Int(n) => match items.get(n as usize) {
+                    Some(item) => item.clone(),
+                    None => self.error(
+                        expr.line,
+                        format!(
+                            "в кортеже из {} нет элемента с номером {n}",
+                            plural(items.len(), "элемента", "элементов", "элементов")
+                        ),
+                    ),
+                },
+                _ => self.error(expr.line, "элемент кортежа выбирается номером: t[0]"),
+            },
+            Type::Grid => self.grid_index(index, &index_ty),
+            Type::Var(_) => {
+                // тип получателя ещё неизвестен: следующий проход возьмёт его из прошлого результата
+                self.table.fresh()
+            }
+            Type::Set(_) => self.error(
+                expr.line,
+                "элементы множества не выбираются по индексу: переберите их в цикле for",
+            ),
+            other => self.error(
+                expr.line,
+                format!(
+                    "у {other} нет элементов по индексу",
+                    other = self.type_name(other)
+                ),
+            ),
+        }
+    }
+
+    fn grid_index(&mut self, index: &Expr, ty: &Type) -> Type {
+        match self.resolved_fresh(index.line, ty, Some(index)) {
+            Type::Tuple(parts) if parts.len() == 2 => {
+                for part in &parts {
+                    self.unify(index.line, &Type::Int, part);
+                }
+                Type::Char
+            }
+            _ => self.error(index.line, "у сетки индекс — пара координат: g[x, y]"),
+        }
+    }
+
+    /// Чтение из словаря со значением по умолчанию: `m[k, default=expr]`.
+    pub(super) fn index_default(
+        &mut self,
+        scope: &Scope,
+        expr: &Expr,
+        recv: &Expr,
+        index: &Expr,
+        default: &Expr,
+        state: &FlowState,
+    ) -> Type {
+        let recv_ty = self.expr(scope, recv, state);
+        if self.unchecked(recv, &recv_ty) {
+            return Type::Error;
+        }
+        let kind = self.resolved_fresh(expr.line, &recv_ty, Some(recv));
+        let index_ty = self.expr(scope, index, state);
+        let index_ok = !self.unchecked(index, &index_ty);
+        let default_ty = self.expr(scope, default, state);
+        let default_ok = self.check_collection_item(expr.line, default, &default_ty);
+        match &kind {
+            Type::Dict(key, value) => {
+                if index_ok {
+                    self.unify(index.line, key, &index_ty);
+                }
+                if default_ok {
+                    self.unify(default.line, value, &default_ty);
+                }
+                (**value).clone()
+            }
+            Type::Var(_) => self.table.fresh(),
+            other => self.error(
+                expr.line,
+                format!(
+                    "индекс с default= определён только для словаря, а это {}",
+                    self.type_name(other)
+                ),
+            ),
+        }
+    }
+
+    /// Запись в контейнер: `xs[i] = v`, `m[k] = v`, `g[x, y] = c`.
+    // аргументы повторяют части синтаксической конструкции, которую проверяет функция
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn assign_index(
+        &mut self,
+        scope: &Scope,
+        target: &Expr,
+        recv: &Expr,
+        index: &Expr,
+        value: &Type,
+        value_expr: &Expr,
+        state: &FlowState,
+    ) {
+        let recv_ty = self.expr(scope, recv, state);
+        if self.unchecked(recv, &recv_ty) {
+            return;
+        }
+        let kind = self.resolved_fresh(target.line, &recv_ty, Some(recv));
+        let index_ty = self.expr(scope, index, state);
+        let index_ok = !self.unchecked(index, &index_ty);
+        let item_ok = self.check_collection_item(target.line, value_expr, value);
+        match &kind {
+            Type::List(item) => {
+                if index_ok && self.integer_index(index, &index_ty) && item_ok {
+                    self.unify(target.line, item, value);
+                    self.mark_mutated(scope, recv);
+                }
+            }
+            Type::Dict(key, item) => {
+                if index_ok && item_ok {
+                    self.unify(index.line, key, &index_ty);
+                    self.unify(target.line, item, value);
+                    self.mark_mutated(scope, recv);
+                }
+            }
+            Type::Grid => {
+                self.grid_index(index, &index_ty);
+                self.unify(target.line, &Type::Char, value);
+                self.mark_mutated(scope, recv);
+            }
+            Type::Str => {
+                self.error(
+                    target.line,
+                    "строка не меняется по индексу: соберите новую строку",
+                );
+            }
+            Type::Var(_) => {
+                self.mark_mutated(scope, recv);
+            }
+            other => {
+                self.error(
+                    target.line,
+                    format!(
+                        "слева от «[» ожидается список, словарь или сетка, а это {}",
+                        self.type_name(other)
+                    ),
+                );
+            }
+        }
+    }
+
+    pub(super) fn slice_of(
+        &mut self,
+        scope: &Scope,
+        expr: &Expr,
+        recv: &Expr,
+        start: Option<&Expr>,
+        stop: Option<&Expr>,
+        state: &FlowState,
+    ) -> Type {
+        let recv_ty = self.expr(scope, recv, state);
+        if self.unchecked(recv, &recv_ty) {
+            return Type::Error;
+        }
+        for bound in start.into_iter().chain(stop) {
+            let ty = self.expr(scope, bound, state);
+            if self.unchecked(bound, &ty) || !self.integer_index(bound, &ty) {
+                return Type::Error;
+            }
+        }
+        match self.resolved_fresh(expr.line, &recv_ty, Some(recv)) {
+            Type::List(item) => list(*item),
+            Type::Str => Type::Str,
+            Type::Var(_) => self.silent(),
+            other => self.error(
+                expr.line,
+                format!(
+                    "срез берётся у списка или строки, а это {}",
+                    self.type_name(&other)
+                ),
+            ),
+        }
+    }
+
+    /// `item in xs` / `item not in xs`.
+    fn contains(
+        &mut self,
+        scope: &Scope,
+        expr: &Expr,
+        item: &Expr,
+        container: &Expr,
+        state: &FlowState,
+    ) -> Type {
+        let item_ty = self.expr(scope, item, state);
+        let container_ty = self.expr(scope, container, state);
+        if self.unchecked(container, &container_ty) {
+            return Type::Error;
+        }
+        match self.resolved_fresh(expr.line, &container_ty, Some(container)) {
+            Type::List(element) | Type::Set(element) => {
+                if !self.unchecked(item, &item_ty) {
+                    self.unify(item.line, &element, &item_ty);
+                }
+            }
+            Type::Dict(key, _) => {
+                if !self.unchecked(item, &item_ty) {
+                    self.unify(item.line, &key, &item_ty);
+                }
+            }
+            Type::Str => {
+                let kind = self.resolved(&item_ty, Some(item));
+                if !matches!(kind, Type::Str | Type::Char | Type::Var(_) | Type::Error) {
+                    let what = self.type_name(&kind);
+                    self.error(
+                        item.line,
+                        format!("в строке ищут строку или символ, а здесь {what}"),
+                    );
+                }
+            }
+            Type::Grid => {
+                if !self.unchecked(item, &item_ty) {
+                    self.expect_point(item.line, item, &item_ty);
+                }
+            }
+            Type::Var(_) => {}
+            other => {
+                let what = self.type_name(&other);
+                self.error(expr.line, format!("операция in определена для списка, словаря, множества и строки, а это {what}"));
+            }
+        }
+        Type::Bool
+    }
+
+    /// Цепочка сравнений и `in`.
+    pub(super) fn compare(
+        &mut self,
+        scope: &Scope,
+        expr: &Expr,
+        first: &Expr,
+        rest: &[(CmpOp, Expr)],
+        state: &FlowState,
+    ) -> Type {
+        if let [(op, rhs)] = rest
+            && matches!(op, CmpOp::In | CmpOp::NotIn)
+        {
+            return self.contains(scope, expr, first, rhs, state);
+        }
+        if let [(op, rhs)] = rest
+            && !matches!(op, CmpOp::Eq | CmpOp::Ne)
+            && (matches!(first.kind, ExprKind::Null) || matches!(rhs.kind, ExprKind::Null))
+        {
+            return self.error(
+                expr.line,
+                "с null можно сравнивать только на равенство: == или !=",
+            );
+        }
+        if rest
+            .iter()
+            .any(|(op, _)| matches!(op, CmpOp::In | CmpOp::NotIn))
+        {
+            return self.error(
+                expr.line,
+                "операция in не сочетается в цепочке с другими сравнениями",
+            );
+        }
+        let mut left = self.expr(scope, first, state);
+        let mut left_expr = first;
+        for (op, rhs) in rest {
+            // сравнение со списком даёт маску — список логических значений
+            let right = self.expr(scope, rhs, state);
+            // сравнение со списком даёт маску — список логических значений
+            if rest.len() == 1
+                && let Some(mask) = self.dataset_compare(expr.line, &left, left_expr, &right, rhs)
+            {
+                return mask;
+            }
+            let with_null =
+                matches!(left_expr.kind, ExprKind::Null) || matches!(rhs.kind, ExprKind::Null);
+            if with_null && matches!(op, CmpOp::Eq | CmpOp::Ne) {
+                if matches!(left_expr.kind, ExprKind::Null) {
+                    self.null_handled_uses.insert(rhs.id);
+                }
+                if matches!(rhs.kind, ExprKind::Null) {
+                    self.null_handled_uses.insert(left_expr.id);
+                }
+            }
+            // сравнение с чем-либо, кроме null, требует проверенного значения
+            let unchecked = !with_null
+                && (self.is_optional(&left, Some(left_expr))
+                    || self.is_optional(&right, Some(rhs)));
+            if unchecked {
+                self.errors
+                    .push(CompileError::new(expr.line, friendly(" или null")));
+            }
+            // у функции-значения нет сравнения: замыкания не сравниваются
+            let func = matches!(self.resolved(&left, Some(left_expr)), Type::Func(..))
+                || matches!(self.resolved(&right, Some(rhs)), Type::Func(..));
+            match op {
+                CmpOp::Eq | CmpOp::Ne if with_null => {}
+                _ if unchecked => {}
+                _ if func => {
+                    self.errors.push(CompileError::new(
+                        expr.line,
+                        "функцию-значение нельзя сравнивать",
+                    ));
+                }
+                _ if self.defer_unknown(&left, &right) => {}
+                _ => self.unify(expr.line, &left, &right),
+            }
+            left = right;
+            left_expr = rhs;
+        }
+        Type::Bool
+    }
+
+    // ---------------------------------------------------------------- цикл for
+
+    fn iterable_kind(&mut self, scope: &Scope, iter: &Expr, state: &FlowState) -> Option<Iterable> {
+        if let ExprKind::Call { func, args } = &iter.kind
+            && let ExprKind::Name(n) = &func.kind
+            && n == "range"
+            && (1..=2).contains(&args.len())
+        {
+            for arg in args {
+                let ty = self.expr(scope, &arg.value, state);
+                if self.numeric(&arg.value, &ty) {
+                    self.unify(arg.value.line, &Type::Int, &ty);
+                }
+            }
+            return Some(Iterable::Range);
+        }
+        let ty = self.expr(scope, iter, state);
+        if self.unchecked(iter, &ty) {
+            return None;
+        }
+        match self.resolved_fresh(iter.line, &ty, Some(iter)) {
+            Type::List(item) => Some(Iterable::List(*item)),
+            Type::Str => Some(Iterable::Str),
+            Type::Dict(key, value) => Some(Iterable::Dict(*key, *value)),
+            Type::Set(item) => Some(Iterable::Set(*item)),
+            Type::Grid => Some(Iterable::Grid),
+            Type::Var(_) => None,
+            other => {
+                let what = self.type_name(&other);
+                self.error(iter.line, format!("{what} нельзя перебрать в цикле: ожидается список, строка, словарь, множество или range(…)"));
+                None
+            }
+        }
+    }
+
+    fn element_of(kind: &Iterable) -> Type {
+        match kind {
+            Iterable::List(t) | Iterable::Set(t) => t.clone(),
+            Iterable::Str => Type::Char,
+            Iterable::Dict(k, v) => Type::Tuple(vec![k.clone(), v.clone()]),
+            Iterable::Range => Type::Int,
+            Iterable::Grid => Type::Tuple(vec![Type::Int, Type::Int]),
+        }
+    }
+
+    /// Имена образца с типами (в порядке листьев) и внутренними именами; затенение действует до `pop`.
+    fn pattern_bindings(
+        &mut self,
+        scope: &Scope,
+        line: u32,
+        pattern: &Pattern,
+        kind: &Iterable,
+    ) -> Vec<(String, String, Type)> {
+        let element = Self::element_of(kind);
+        let mut out = Vec::new();
+        self.bind_pattern(scope, line, pattern, &element, kind, &mut out);
+        out
+    }
+
+    /// Правило имён в цикле (раздел 4): одно имя — элемент (для словаря — ключ); несколько имён
+    /// без скобок — естественные части элемента, если элемент — кортеж той же длины, иначе номер и элемент;
+    /// в скобках — разбор элемента на части всегда.
+    fn bind_pattern(
+        &mut self,
+        scope: &Scope,
+        line: u32,
+        pattern: &Pattern,
+        element: &Type,
+        kind: &Iterable,
+        out: &mut Vec<(String, String, Type)>,
+    ) {
+        match pattern {
+            Pattern::Wild => {
+                let ty = match kind {
+                    Iterable::Dict(k, _) => k.clone(),
+                    _ => element.clone(),
+                };
+                out.push(("_".to_string(), "_".to_string(), ty));
+            }
+            Pattern::Name(n) => {
+                // одно имя по словарю перебирает ключи
+                let ty = match kind {
+                    Iterable::Dict(k, _) => k.clone(),
+                    _ => element.clone(),
+                };
+                let internal = self.push_binding(scope, n);
+                out.push((n.clone(), internal, ty));
+            }
+            Pattern::Tuple { parts, paren } => {
+                // части элемента: простые имена (или «_»), явные внешние скобки, или три и более частей;
+                // два элемента без внешних скобок со вложенным образцом — «номер и элемент»
+                let plain = parts
+                    .iter()
+                    .all(|part| matches!(part, Pattern::Name(_) | Pattern::Wild));
+                let parts_of = match element {
+                    Type::Tuple(items)
+                        if items.len() == parts.len() && (plain || *paren || parts.len() != 2) =>
+                    {
+                        Some(items.clone())
+                    }
+                    _ => None,
+                };
+                if let Some(items) = parts_of {
+                    for (part, ty) in parts.iter().zip(items) {
+                        self.bind_pattern(scope, line, part, &ty, &Iterable::Range, out);
+                    }
+                } else if *paren {
+                    let what = self.type_name(element);
+                    self.error(
+                        line,
+                        format!(
+                            "элемент нельзя разобрать на {}: это {what}",
+                            plural(parts.len(), "часть", "части", "частей")
+                        ),
+                    );
+                } else if let Type::List(item) = element
+                    && parts.len() != 2
+                    && parts
+                        .iter()
+                        .all(|part| matches!(part, Pattern::Name(_) | Pattern::Wild))
+                {
+                    // элемент-список разбирается на все имена, кроме двух (те — номер и элемент);
+                    // длину проверяет выполнение
+                    for part in parts {
+                        self.bind_pattern(scope, line, part, item, &Iterable::Range, out);
+                    }
+                } else if parts.len() == 2 {
+                    // два имени без скобок: номер и элемент
+                    self.bind_pattern(scope, line, &parts[0], &Type::Int, &Iterable::Range, out);
+                    self.bind_pattern(scope, line, &parts[1], element, &Iterable::Range, out);
+                } else {
+                    let what = self.type_name(element);
+                    self.error(
+                        line,
+                        format!(
+                            "элемент нельзя разобрать на {}: это {what}",
+                            plural(parts.len(), "часть", "части", "частей")
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    pub(super) fn for_statement(
+        &mut self,
+        scope: &Scope,
+        stmt: &Stmt,
+        pattern: &Pattern,
+        iter: &Expr,
+        body: &[Stmt],
+        state: &mut FlowState,
+    ) {
+        let Some(kind) = self.iterable_kind(scope, iter, state) else {
+            return;
+        };
+        let element = Self::element_of(&kind);
+        let names = self.pattern_bindings(scope, stmt.line, pattern, &kind);
+        self.loop_vars.insert(
+            stmt.id,
+            names
+                .iter()
+                .map(|(_, internal, _)| internal.clone())
+                .collect(),
+        );
+        self.loop_elements.insert(stmt.id, element);
+        // факты о затенённых именах после цикла возвращаются к прежним
+        let saved: Vec<(String, bool, bool)> = names
+            .iter()
+            .filter(|(_, internal, _)| internal != "_")
+            .map(|(source, _, _)| {
+                (
+                    source.clone(),
+                    state.defined.contains(source),
+                    state.nonnull.contains(source),
+                )
+            })
+            .collect();
+        let entry = state.clone();
+        self.loop_depth += 1;
+        self.break_states.push(Vec::new());
+        // тело выполняется много раз: на входе в очередную итерацию верно только то, что верно
+        // и до цикла, и в конце предыдущей — анализ идёт до неподвижной точки
+        let mut current = entry.clone();
+        loop {
+            let mark = self.errors.len();
+            let marks = (
+                self.unwrapped.len(),
+                self.pending_strip.len(),
+                self.element_uses.len(),
+            );
+            let mut probe = current.clone();
+            for (source, internal, ty) in &names {
+                if internal != "_" {
+                    self.define_loop_var(scope, source, internal, ty, iter, &mut probe);
+                }
+            }
+            self.continue_states.push(Vec::new());
+            let diverged = self.block(scope, body, &mut probe);
+            let continues = self.continue_states.pop().unwrap_or_default();
+            if let Some(exits) = self.break_states.last_mut() {
+                exits.clear();
+            }
+            self.errors.truncate(mark);
+            self.unwrapped.truncate(marks.0);
+            self.pending_strip.truncate(marks.1);
+            self.element_uses.truncate(marks.2);
+            let iter_end = (!diverged)
+                .then_some(probe)
+                .into_iter()
+                .chain(continues)
+                .reduce(|a, b| FlowState::merge(&a, &b));
+            let next = match iter_end {
+                Some(end) => FlowState::merge(&entry, &end),
+                None => entry.clone(),
+            };
+            if next == current {
+                break;
+            }
+            current = next;
+        }
+        // последний проход — с сообщениями
+        let mut body_state = current.clone();
+        for (source, internal, ty) in &names {
+            if internal != "_" {
+                self.define_loop_var(scope, source, internal, ty, iter, &mut body_state);
+            }
+        }
+        self.continue_states.push(Vec::new());
+        let final_diverged = self.block(scope, body, &mut body_state);
+        let final_continues = self.continue_states.pop().unwrap_or_default();
+        self.loop_depth -= 1;
+        let exits = self.break_states.pop().unwrap_or_default();
+        // цикл может не выполниться ни разу: верно только то, что верно и до, и на всех выходах тела
+        let mut after = entry;
+        for exit in (!final_diverged)
+            .then_some(body_state)
+            .into_iter()
+            .chain(final_continues)
+            .chain(exits)
+        {
+            after = FlowState::merge(&after, &exit);
+        }
+        *state = after;
+        for (source, defined, nonnull) in saved {
+            set_flag(&mut state.defined, &source, defined);
+            set_flag(&mut state.nonnull, &source, nonnull);
+        }
+        for (source, internal, _) in &names {
+            if internal != "_" {
+                self.pop_binding(scope, source);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- включения
+
+    fn with_comp_clauses<R>(
+        &mut self,
+        scope: &Scope,
+        expr: &Expr,
+        clauses: &[CompClause],
+        state: &FlowState,
+        body: impl FnOnce(&mut Self, &FlowState) -> R,
+    ) -> Option<R> {
+        let mut inner = state.clone();
+        let mut pushed: Vec<String> = Vec::new();
+        let mut meta: Vec<(Vec<String>, Type)> = Vec::new();
+        let mut ok = true;
+        for clause in clauses {
+            let Some(kind) = self.iterable_kind(scope, &clause.iter, &inner) else {
+                ok = false;
+                break;
+            };
+            let element = Self::element_of(&kind);
+            let names = self.pattern_bindings(scope, clause.iter.line, &clause.pattern, &kind);
+            let clause_vars: Vec<String> = names
+                .iter()
+                .map(|(_, internal, _)| internal.clone())
+                .collect();
+            meta.push((clause_vars, element));
+            for (source, internal, ty) in &names {
+                if internal != "_" {
+                    self.define_internal(scope, source, internal, ty, &clause.iter, &mut inner);
+                    pushed.push(source.clone());
+                }
+            }
+            if let Some(cond) = &clause.cond {
+                let (then_facts, _) = self.condition(scope, cond, &inner);
+                // `[p + x for x in xs if p != null]`: условие проверяет p для элемента
+                for name in then_facts {
+                    inner.nonnull.insert(name.clone());
+                    inner.local_nonnull.insert(name);
+                }
+            }
+        }
+        let result = if ok {
+            self.comp_clauses.insert(expr.id, meta);
+            Some(body(self, &inner))
+        } else {
+            None
+        };
+        for source in pushed.into_iter().rev() {
+            self.pop_binding(scope, &source);
+        }
+        result
+    }
+
+    pub(super) fn comprehension(
+        &mut self,
+        scope: &Scope,
+        expr: &Expr,
+        item: &Expr,
+        clauses: &[CompClause],
+        state: &FlowState,
+    ) -> Type {
+        self.with_comp_clauses(scope, expr, clauses, state, |this, inner| {
+            let ty = this.expr(scope, item, inner);
+            this.check_collection_item(expr.line, item, &ty);
+            list(ty)
+        })
+        .unwrap_or(Type::Error)
+    }
+
+    pub(super) fn set_comp(
+        &mut self,
+        scope: &Scope,
+        expr: &Expr,
+        item: &Expr,
+        clauses: &[CompClause],
+        state: &FlowState,
+    ) -> Type {
+        self.with_comp_clauses(scope, expr, clauses, state, |this, inner| {
+            let ty = this.expr(scope, item, inner);
+            this.check_collection_item(expr.line, item, &ty);
+            this.key_sites.push((expr.line, ty.clone()));
+            Type::Set(Box::new(ty))
+        })
+        .unwrap_or(Type::Error)
+    }
+
+    pub(super) fn dict_comp(
+        &mut self,
+        scope: &Scope,
+        expr: &Expr,
+        key: &Expr,
+        value: &Expr,
+        clauses: &[CompClause],
+        state: &FlowState,
+    ) -> Type {
+        self.with_comp_clauses(scope, expr, clauses, state, |this, inner| {
+            let kt = this.expr(scope, key, inner);
+            this.check_collection_item(expr.line, key, &kt);
+            let vt = this.expr(scope, value, inner);
+            this.check_collection_item(expr.line, value, &vt);
+            this.key_sites.push((expr.line, kt.clone()));
+            Type::Dict(Box::new(kt), Box::new(vt))
+        })
+        .unwrap_or(Type::Error)
+    }
+
+    // ---------------------------------------------------------------- match
+
+    fn define_pattern_var(
+        &mut self,
+        scope: &Scope,
+        source: &str,
+        internal: &str,
+        ty: &Type,
+        line: u32,
+        state: &mut FlowState,
+    ) {
+        let key = (scope.clone(), internal.to_string());
+        let var = self.table.fresh();
+        self.vars.insert(key.clone(), var.clone());
+        self.var_lines.insert(key, line);
+        self.unify(line, &var, ty);
+        state.defined.insert(source.to_string());
+        if matches!(
+            self.resolved_preserving_opt(ty, None),
+            Type::Opt(_) | Type::Null
+        ) {
+            state.nonnull.remove(source);
+        } else {
+            state.nonnull.insert(source.to_string());
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_match_pat(
+        &mut self,
+        scope: &Scope,
+        line: u32,
+        pat: &MatchPat,
+        target: &Type,
+        target_is_opt: bool,
+        root_inner: Option<&Type>,
+        arm_vars: &mut HashMap<String, String>,
+        bound: &mut Vec<(String, String, Type)>,
+    ) {
+        if target_is_opt {
+            match pat {
+                MatchPat::Wild | MatchPat::Null => return,
+                MatchPat::Or(alts) => {
+                    for alt in alts {
+                        if matches!(alt, MatchPat::Null | MatchPat::Wild) {
+                            continue;
+                        }
+                        let inner = match root_inner {
+                            Some(inner) => inner.clone(),
+                            None => self.inner_type(target, line),
+                        };
+                        self.bind_match_pat(scope, line, alt, &inner, false, None, arm_vars, bound);
+                    }
+                    return;
+                }
+                _ => {
+                    let inner = match root_inner {
+                        Some(inner) => inner.clone(),
+                        None => self.inner_type(target, line),
+                    };
+                    self.bind_match_pat(scope, line, pat, &inner, false, None, arm_vars, bound);
+                    return;
+                }
+            }
+        }
+        match pat {
+            MatchPat::Wild | MatchPat::Null => {}
+            MatchPat::Name(n) => {
+                let internal = self.push_binding(scope, n);
+                arm_vars.insert(n.clone(), internal.clone());
+                bound.push((n.clone(), internal, target.clone()));
+            }
+            MatchPat::Int(_) | MatchPat::Range { .. } => {
+                self.unify(line, target, &Type::Int);
+            }
+            MatchPat::Float(_) => {
+                self.unify(line, target, &Type::Float);
+            }
+            MatchPat::Bool(_) => {
+                self.unify(line, target, &Type::Bool);
+            }
+            MatchPat::Str(s) => {
+                if s.chars().count() == 1 {
+                    let lit = self.table.fresh_flex(Flex::CharLit);
+                    self.unify(line, target, &lit);
+                } else {
+                    self.unify(line, target, &Type::Str);
+                }
+            }
+            MatchPat::Tuple(ps) => {
+                let prev_opt: Vec<bool> = match self.resolved_preserving_opt(target, None) {
+                    Type::Tuple(prev_items) if prev_items.len() == ps.len() => prev_items
+                        .iter()
+                        .map(|t| matches!(t, Type::Opt(_) | Type::Null))
+                        .collect(),
+                    _ => vec![false; ps.len()],
+                };
+                let elem_tys: Vec<Type> = (0..ps.len()).map(|_| self.table.fresh()).collect();
+                self.unify(line, target, &Type::Tuple(elem_tys.clone()));
+                for ((p, e_ty), was_opt) in ps.iter().zip(&elem_tys).zip(prev_opt) {
+                    let e_opt =
+                        matches!(self.table.resolve(e_ty), Type::Opt(_) | Type::Null) || was_opt;
+                    self.bind_match_pat(scope, line, p, e_ty, e_opt, None, arm_vars, bound);
+                }
+            }
+            MatchPat::List { prefix, rest } => {
+                let elem = self.table.fresh();
+                self.unify(line, target, &list(elem.clone()));
+                for p in prefix {
+                    self.bind_match_pat(scope, line, p, &elem, false, None, arm_vars, bound);
+                }
+                if let Some(rest_pat) = rest {
+                    let rest_ty = list(elem);
+                    self.bind_match_pat(
+                        scope, line, rest_pat, &rest_ty, false, None, arm_vars, bound,
+                    );
+                }
+            }
+            MatchPat::Or(alts) => {
+                for alt in alts {
+                    self.bind_match_pat(scope, line, alt, target, false, None, arm_vars, bound);
+                }
+            }
+            MatchPat::Parse { parts, inner, .. } => {
+                self.unify(line, target, &Type::Str);
+                if let Some(inner_pat) = inner
+                    && let Some(cap_ty) = template_capture_type(parts)
+                {
+                    self.bind_match_pat(
+                        scope, line, inner_pat, &cap_ty, false, None, arm_vars, bound,
+                    );
+                }
+            }
+        }
+    }
+
+    pub(super) fn match_stmt(
+        &mut self,
+        scope: &Scope,
+        stmt: &Stmt,
+        subject: &Expr,
+        arms: &[MatchStmtArm],
+        state: &mut FlowState,
+    ) -> bool {
+        let subj_ty = self.expr(scope, subject, state);
+        let subj_literal = matches!(
+            subject.kind,
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_)
+        );
+        let root_opt = !subj_literal
+            && matches!(
+                self.resolved_preserving_opt(&subj_ty, Some(subject)),
+                Type::Opt(_) | Type::Null
+            );
+        let root_inner = if root_opt {
+            self.null_handled_uses.insert(subject.id);
+            let inner = self.inner_type(&subj_ty, subject.line);
+            if self.table.resolve(&subj_ty) == Type::Null
+                && let ExprKind::Name(n) = &subject.kind
+                && let Some((owner, internal, _)) = self.find_var(scope, n)
+            {
+                self.null_inner.insert((owner, internal), inner.clone());
+            }
+            Some(inner)
+        } else {
+            None
+        };
+        let subj_opt_name = match &subject.kind {
+            ExprKind::Name(n) if self.name_is_optional(scope, n, state) => Some(n.clone()),
+            _ => None,
+        };
+
+        let mut outcomes = Vec::new();
+        let mut null_handled = false;
+        for (arm_idx, arm) in arms.iter().enumerate() {
+            let mut arm_vars = HashMap::new();
+            let mut bound = Vec::new();
+            self.bind_match_pat(
+                scope,
+                arm.line,
+                &arm.pat,
+                &subj_ty,
+                root_opt,
+                root_inner.as_ref(),
+                &mut arm_vars,
+                &mut bound,
+            );
+            self.match_stmt_vars.insert((stmt.id, arm_idx), arm_vars);
+
+            let saved: Vec<(String, bool, bool)> = bound
+                .iter()
+                .map(|(source, _, _)| {
+                    (
+                        source.clone(),
+                        state.defined.contains(source),
+                        state.nonnull.contains(source),
+                    )
+                })
+                .collect();
+            let mut arm_state = state.clone();
+            if let Some(subj_name) = &subj_opt_name
+                && (null_handled || !pat_covers_null(&arm.pat))
+            {
+                arm_state.nonnull.insert(subj_name.clone());
+            }
+            for (source, internal, ty) in &bound {
+                self.define_pattern_var(scope, source, internal, ty, arm.line, &mut arm_state);
+            }
+            if let Some(guard) = &arm.guard {
+                let (then_facts, _) = self.condition(scope, guard, &arm_state);
+                for n in then_facts {
+                    arm_state.nonnull.insert(n);
+                }
+            }
+            let break_mark = self.break_states.last().map_or(0, Vec::len);
+            let cont_mark = self.continue_states.last().map_or(0, Vec::len);
+            let diverges = self.block(scope, &arm.body, &mut arm_state);
+            if let Some(exits) = self.break_states.last_mut() {
+                for exit in &mut exits[break_mark..] {
+                    for (source, defined, nonnull) in &saved {
+                        set_flag(&mut exit.defined, source, *defined);
+                        set_flag(&mut exit.nonnull, source, *nonnull);
+                    }
+                }
+            }
+            if let Some(continues) = self.continue_states.last_mut() {
+                for cont in &mut continues[cont_mark..] {
+                    for (source, defined, nonnull) in &saved {
+                        set_flag(&mut cont.defined, source, *defined);
+                        set_flag(&mut cont.nonnull, source, *nonnull);
+                    }
+                }
+            }
+            for (source, defined, nonnull) in saved {
+                set_flag(&mut arm_state.defined, &source, defined);
+                set_flag(&mut arm_state.nonnull, &source, nonnull);
+            }
+            for (source, _, _) in bound.into_iter().rev() {
+                self.pop_binding(scope, &source);
+            }
+            if !diverges {
+                outcomes.push(arm_state);
+            }
+            if arm.guard.is_none() && pat_covers_null(&arm.pat) {
+                null_handled = true;
+            }
+        }
+        if outcomes.is_empty() {
+            return true;
+        }
+        *state = outcomes
+            .into_iter()
+            .reduce(|a, b| FlowState::merge(&a, &b))
+            .expect("исходов не меньше одного");
+        false
+    }
+
+    pub(super) fn match_expr(
+        &mut self,
+        scope: &Scope,
+        expr: &Expr,
+        subject: &Expr,
+        arms: &[MatchExprArm],
+        state: &FlowState,
+    ) -> Type {
+        let subj_ty = self.expr(scope, subject, state);
+        let subj_literal = matches!(
+            subject.kind,
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_)
+        );
+        let root_opt = !subj_literal
+            && matches!(
+                self.resolved_preserving_opt(&subj_ty, Some(subject)),
+                Type::Opt(_) | Type::Null
+            );
+        let root_inner = if root_opt {
+            self.null_handled_uses.insert(subject.id);
+            let inner = self.inner_type(&subj_ty, subject.line);
+            if self.table.resolve(&subj_ty) == Type::Null
+                && let ExprKind::Name(n) = &subject.kind
+                && let Some((owner, internal, _)) = self.find_var(scope, n)
+            {
+                self.null_inner.insert((owner, internal), inner.clone());
+            }
+            Some(inner)
+        } else {
+            None
+        };
+        let subj_opt_name = match &subject.kind {
+            ExprKind::Name(n) if self.name_is_optional(scope, n, state) => Some(n.clone()),
+            _ => None,
+        };
+
+        let mut arm_results: Vec<(&Expr, Type)> = Vec::with_capacity(arms.len());
+        let mut null_handled = false;
+        for (arm_idx, arm) in arms.iter().enumerate() {
+            let mut arm_vars = HashMap::new();
+            let mut bound = Vec::new();
+            self.bind_match_pat(
+                scope,
+                arm.line,
+                &arm.pat,
+                &subj_ty,
+                root_opt,
+                root_inner.as_ref(),
+                &mut arm_vars,
+                &mut bound,
+            );
+            self.match_expr_vars.insert((expr.id, arm_idx), arm_vars);
+
+            let mut arm_state = state.clone();
+            if let Some(subj_name) = &subj_opt_name
+                && (null_handled || !pat_covers_null(&arm.pat))
+            {
+                arm_state.nonnull.insert(subj_name.clone());
+                arm_state.local_nonnull.insert(subj_name.clone());
+            }
+            for (source, internal, ty) in &bound {
+                self.define_pattern_var(scope, source, internal, ty, arm.line, &mut arm_state);
+            }
+            if let Some(guard) = &arm.guard {
+                let (then_facts, _) = self.condition(scope, guard, &arm_state);
+                for n in then_facts {
+                    arm_state.nonnull.insert(n.clone());
+                    arm_state.local_nonnull.insert(n);
+                }
+            }
+            let body_ty = self.expr(scope, &arm.body, &arm_state);
+            arm_results.push((&arm.body, body_ty));
+            for (source, _, _) in bound.into_iter().rev() {
+                self.pop_binding(scope, &source);
+            }
+            if arm.guard.is_none() && pat_covers_null(&arm.pat) {
+                null_handled = true;
+            }
+        }
+
+        let any_opt = arm_results
+            .iter()
+            .any(|(b, t)| matches!(b.kind, ExprKind::Null) || self.is_optional(t, Some(b)));
+        if !any_opt {
+            let result = self.table.fresh();
+            for (b, t) in &arm_results {
+                self.unify(b.line, &result, t);
+            }
+            return result;
+        }
+        let all_null = arm_results.iter().all(|(b, t)| {
+            matches!(b.kind, ExprKind::Null)
+                || self.resolved_preserving_opt(t, Some(b)) == Type::Null
+        });
+        if all_null {
+            return Type::Null;
+        }
+        let inner = self.table.fresh();
+        for (b, t) in &arm_results {
+            if matches!(b.kind, ExprKind::Null) {
+                continue;
+            }
+            if self.is_optional(t, Some(b)) {
+                if self.resolved_preserving_opt(t, Some(b)) == Type::Null {
+                    if self.table.is_null_bound(t) {
+                        let Type::Var(index) = self.table.fresh() else {
+                            unreachable!("fresh создаёт переменную")
+                        };
+                        self.table.rebind_optional(t, index);
+                        self.unify(b.line, &Type::Var(index), &inner);
+                    }
+                } else {
+                    let arm_inner = self.inner_type(t, b.line);
+                    self.unify(b.line, &inner, &arm_inner);
+                }
+            } else {
+                self.unify(b.line, &inner, t);
+            }
+        }
+        Type::Opt(Box::new(inner))
+    }
+
+    // ---------------------------------------------------------------- стрелочные функции
+
+    pub(super) fn lambda(
+        &mut self,
+        scope: &Scope,
+        expr: &Expr,
+        params: &[String],
+        body: &Expr,
+        state: &FlowState,
+    ) -> Type {
+        let lambda_scope = Scope::Fn {
+            section: Self::owner_section(scope),
+            name: format!("λ{id}", id = expr.id),
+        };
+        self.lambda_parents
+            .insert(lambda_scope.clone(), scope.clone());
+        self.lambda_roots
+            .insert(lambda_scope.clone(), self.lambda_root(&lambda_scope));
+        let mut types = Vec::new();
+        let mut inner = state.clone();
+        if !is_lambda(scope) {
+            inner.local_nonnull.clear();
+        }
+        for (position, param) in params.iter().enumerate() {
+            if param == "_" {
+                types.push(self.table.fresh());
+                continue;
+            }
+            if params[..position].contains(param) {
+                self.error(expr.line, format!("параметр «{param}» повторяется"));
+            }
+            let ty = self.table.fresh();
+            let key = (lambda_scope.clone(), param.clone());
+            self.vars.insert(key.clone(), ty.clone());
+            self.var_lines.insert(key, expr.line);
+            inner.defined.insert(param.clone());
+            // параметр «может отсутствовать», только если так решил предыдущий проход
+            let optional = matches!(
+                self.previous_var(&lambda_scope, param),
+                Some(Type::Opt(_) | Type::Null)
+            );
+            set_flag(&mut inner.nonnull, param, !optional);
+            inner.local_nonnull.remove(param);
+            types.push(ty);
+        }
+        let ret = self.expr(&lambda_scope, body, &inner);
+        // результат стрелочной функции не может быть стрелочной функцией (`x => y => …`):
+        // тип замыкания нельзя выписать в типе результата
+        if matches!(self.resolved(&ret, Some(body)), Type::Func(..)) {
+            self.error(
+                expr.line,
+                "стрелочная функция не может вернуть стрелочную функцию: запишите параметры вместе, (x, y) => x + y",
+            );
+        }
+        // захваченные значения «может отсутствовать»: при вызове сохранённой функции они должны быть проверены
+        let mut refs: Vec<(usize, String)> = Vec::new();
+        let mut bound_lambdas = Vec::new();
+        crate::params::walk_expr_scoped(body, &mut bound_lambdas, &mut |sub, bound| {
+            if let ExprKind::Name(name) = &sub.kind
+                && !bound.iter().any(|ps| ps.iter().any(|p| p == name))
+            {
+                refs.push((sub.id, name.clone()));
+            }
+        });
+        let mut captured = BTreeSet::new();
+        for (id, name) in refs {
+            let internal = self.names.get(&id).cloned().unwrap_or_else(|| name.clone());
+            if self.vars.contains_key(&(lambda_scope.clone(), internal)) {
+                continue;
+            }
+            if self.name_is_optional(&lambda_scope, &name, &inner)
+                && !self.null_handled_uses.contains(&id)
+            {
+                captured.insert(name.clone());
+            }
+            if let Some((owner, resolved, _)) = self.find_var(&lambda_scope, &name)
+                && let Some(lambdas) = self.lambda_of_var.get(&(owner, resolved))
+            {
+                for nested_id in lambdas {
+                    if let Some(nested) = self.lambda_captures.get(nested_id) {
+                        captured.extend(nested.iter().cloned());
+                    }
+                }
+            }
+        }
+        self.lambda_captures.insert(expr.id, captured);
+        Type::Func(types, Box::new(ret))
+    }
+
+    /// Вызов функции-значения: стрелочной функции или переменной, в которой она сохранена.
+    pub(super) fn call_value(
+        &mut self,
+        expr: &Expr,
+        func_ty: &Type,
+        args: &[Arg],
+        scope: &Scope,
+        state: &FlowState,
+    ) -> Type {
+        if let Some(arg) = args.iter().find(|arg| arg.name.is_some()) {
+            return self.error(
+                arg.value.line,
+                "у функции-значения аргументы только позиционные",
+            );
+        }
+        let kind = self.resolved_fresh(expr.line, func_ty, Some(expr));
+        let Type::Func(params, ret) = kind else {
+            return if matches!(kind, Type::Var(_)) {
+                self.silent()
+            } else {
+                self.error(expr.line, "это значение — не функция: вызвать его нельзя")
+            };
+        };
+        if args.len() != params.len() {
+            return self.error(
+                expr.line,
+                format!(
+                    "функция принимает {}, а передано {}",
+                    plural(params.len(), "аргумент", "аргумента", "аргументов"),
+                    args.len()
+                ),
+            );
+        }
+        for (arg, param) in args.iter().zip(&params) {
+            let ty = self.expr(scope, &arg.value, state);
+            if self.is_optional(&ty, Some(&arg.value)) {
+                let inner = self.inner_type(&ty, arg.value.line);
+                self.unify(arg.value.line, param, &Type::Opt(Box::new(inner)));
+            } else {
+                self.unify(arg.value.line, param, &ty);
+            }
+        }
+        (*ret).clone()
+    }
+
+    // ---------------------------------------------------------------- обращение к полю
+
+    pub(super) fn attr(
+        &mut self,
+        scope: &Scope,
+        expr: &Expr,
+        recv: &Expr,
+        name: &str,
+        state: &FlowState,
+    ) -> Type {
+        let recv_ty = self.expr(scope, recv, state);
+        if self.unchecked(recv, &recv_ty) {
+            return Type::Error;
+        }
+        match self.resolved_fresh(expr.line, &recv_ty, Some(recv)) {
+            Type::Grid => match name {
+                "w" | "h" => Type::Int,
+                "rows" | "cols" => list(Type::Str),
+                other => self.error(
+                    expr.line,
+                    format!("у сетки нет поля «{other}»: есть w, h, rows, cols"),
+                ),
+            },
+            Type::Var(_) => self.silent(),
+            other => self.error(expr.line, format!("у {} нет полей", self.type_name(&other))),
+        }
+    }
+
+    // ---------------------------------------------------------------- распаковка
+
+    /// `x, y = …`: части кортежа или элементы списка известного типа.
+    pub(super) fn unpack(
+        &mut self,
+        scope: &Scope,
+        line: u32,
+        parts: &[Expr],
+        value: &Type,
+        value_expr: &Expr,
+        state: &mut FlowState,
+    ) {
+        match self.resolved_fresh(value_expr.line, value, Some(value_expr)) {
+            Type::Tuple(items) if items.len() == parts.len() => {
+                for (part, item) in parts.iter().zip(items) {
+                    self.bind_target(scope, part, &item, value_expr, state);
+                }
+            }
+            Type::List(item) => {
+                for part in parts {
+                    self.bind_target(scope, part, &item, value_expr, state);
+                }
+            }
+            Type::Var(_) => {}
+            other => {
+                let what = self.type_name(&other);
+                self.error(
+                    line,
+                    format!(
+                        "значение нельзя разобрать на {}: это {what}",
+                        plural(parts.len(), "часть", "части", "частей")
+                    ),
+                );
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- методы
+
+    pub(super) fn method(
+        &mut self,
+        scope: &Scope,
+        expr: &Expr,
+        recv: &Expr,
+        name: &str,
+        args: &[Arg],
+        state: &FlowState,
+    ) -> Type {
+        let recv_ty = self.expr(scope, recv, state);
+        if self.unchecked(recv, &recv_ty) {
+            return Type::Error;
+        }
+        let kind = self.resolved_fresh(expr.line, &recv_ty, Some(recv));
+        let line = expr.line;
+        match (&kind, name) {
+            // ---- строки
+            (Type::Str, "lines" | "words") => {
+                self.arity(line, name, args, 0..=0, &[]);
+                list(Type::Str)
+            }
+            (Type::Str, "chars") => {
+                self.arity(line, name, args, 0..=0, &[]);
+                list(Type::Char)
+            }
+            (Type::Str, "nums") => {
+                self.arity(line, name, args, 0..=0, &[]);
+                list(Type::Int)
+            }
+            // все числа нескольких строк — как у целого текста
+            (Type::List(item), "nums") if matches!(**item, Type::Str | Type::Var(_)) => {
+                self.arity(line, name, args, 0..=0, &[]);
+                self.unify(line, item, &Type::Str);
+                list(Type::Int)
+            }
+            (Type::Str, "blocks") => {
+                self.arity(line, name, args, 0..=0, &[]);
+                list(list(Type::Str))
+            }
+            (Type::Str, "int") => {
+                self.arity(line, name, args, 0..=0, &[]);
+                Type::Int
+            }
+            (Type::Str, "float") => {
+                self.arity(line, name, args, 0..=0, &[]);
+                Type::Float
+            }
+            (Type::Str, "strip" | "upper" | "lower") => {
+                self.arity(line, name, args, 0..=0, &[]);
+                Type::Str
+            }
+            (Type::Str, "replace") => {
+                if self.arity(line, name, args, 2..=2, &[]) {
+                    for index in 0..2 {
+                        let (arg_expr, ty) = self.arg(scope, args, index, state);
+                        self.expect_str(arg_expr.line, &arg_expr, &ty);
+                    }
+                }
+                Type::Str
+            }
+            // без разделителя — по любым пробелам
+            (Type::Str, "split") => {
+                if self.arity(line, name, args, 0..=1, &[]) && !args.is_empty() {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    self.expect_str(arg_expr.line, &arg_expr, &ty);
+                }
+                list(Type::Str)
+            }
+            (Type::Str, "starts" | "ends" | "find" | "join") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    if name == "join" {
+                        if !self.unchecked(&arg_expr, &ty) {
+                            self.unify(line, &list(Type::Str), &ty);
+                        }
+                    } else {
+                        self.expect_str(arg_expr.line, &arg_expr, &ty);
+                    }
+                }
+                match name {
+                    "find" => Type::Int,
+                    "join" => Type::Str,
+                    _ => Type::Bool,
+                }
+            }
+            (Type::Str, "parse" | "scan" | "matches") => {
+                if !self.arity(line, name, args, 1..=1, &[]) {
+                    return Type::Error;
+                }
+                let (arg_expr, _) = self.arg(scope, args, 0, state);
+                let ExprKind::Str(raw) = &arg_expr.kind else {
+                    return self.error(
+                        arg_expr.line,
+                        format!("аргумент «{name}» должен быть строковым литералом-шаблоном"),
+                    );
+                };
+                match crate::template::parse_template(raw, arg_expr.line) {
+                    Ok(parts) => {
+                        let cap_ty = template_capture_type(&parts);
+                        self.parsed_templates.insert(expr.id, parts);
+                        match name {
+                            "matches" => Type::Bool,
+                            "parse" => match cap_ty {
+                                None => Type::Bool,
+                                Some(t) => Type::Opt(Box::new(t)),
+                            },
+                            "scan" => match cap_ty {
+                                None => list(Type::Str),
+                                Some(t) => list(t),
+                            },
+                            _ => unreachable!(),
+                        }
+                    }
+                    Err(err) => {
+                        self.errors.push(err);
+                        Type::Error
+                    }
+                }
+            }
+            (Type::Str, "rotate" | "roll" | "rotate!" | "roll!") => {
+                if self.arity(line, name, args, 1..=1, &["dir"]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    self.expect_int(arg_expr.line, &arg_expr, &ty);
+                    self.dir_option(scope, args, state);
+                }
+                if name.ends_with('!') {
+                    self.mark_mutated(scope, recv);
+                    Type::Unit
+                } else {
+                    Type::Str
+                }
+            }
+            (Type::Str, "rotate_to" | "roll_to" | "rotate_to!" | "roll_to!") => {
+                if self.arity(line, name, args, 1..=1, &["dir"]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    self.expect_char(arg_expr.line, &arg_expr, &ty);
+                    self.dir_option(scope, args, state);
+                }
+                if name.ends_with('!') {
+                    self.mark_mutated(scope, recv);
+                    Type::Int
+                } else {
+                    Type::Tuple(vec![Type::Str, Type::Int])
+                }
+            }
+            // ---- списки
+            (Type::List(item), "append") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    if self.check_collection_item(line, &arg_expr, &ty) {
+                        self.unify(line, item, &ty);
+                    }
+                }
+                self.mark_mutated(scope, recv);
+                Type::Unit
+            }
+            (Type::List(item), "extend") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    if !self.unchecked(&arg_expr, &ty) {
+                        self.unify(line, &list((**item).clone()), &ty);
+                    }
+                }
+                self.mark_mutated(scope, recv);
+                Type::Unit
+            }
+            (Type::List(item), "pop") => {
+                if self.arity(line, name, args, 0..=1, &[]) && !args.is_empty() {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    self.integer_index(&arg_expr, &ty);
+                }
+                self.mark_mutated(scope, recv);
+                (**item).clone()
+            }
+            (Type::List(item), "insert") => {
+                if self.arity(line, name, args, 2..=2, &[]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    self.integer_index(&arg_expr, &ty);
+                    let (value_expr, value) = self.arg(scope, args, 1, state);
+                    if self.check_collection_item(line, &value_expr, &value) {
+                        self.unify(line, item, &value);
+                    }
+                }
+                self.mark_mutated(scope, recv);
+                Type::Unit
+            }
+            (Type::List(item), "remove") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    if !self.unchecked(&arg_expr, &ty) {
+                        self.unify(line, item, &ty);
+                    }
+                }
+                self.mark_mutated(scope, recv);
+                Type::Unit
+            }
+            (Type::List(item), "index" | "count") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    if !self.unchecked(&arg_expr, &ty) {
+                        self.unify(line, item, &ty);
+                    }
+                }
+                Type::Int
+            }
+            (Type::List(item), "sort") => {
+                if self.arity(line, name, args, 0..=0, &["key", "reverse"]) {
+                    self.sort_options(scope, args, item, state);
+                }
+                self.mark_mutated(scope, recv);
+                Type::Unit
+            }
+            (Type::List(item), "sorted" | "sorted!") => {
+                if self.arity(line, name, args, 0..=0, &["key", "reverse", "first"]) {
+                    self.sort_options(scope, args, item, state);
+                    if let Some(first_arg) =
+                        args.iter().find(|arg| arg.name.as_deref() == Some("first"))
+                    {
+                        let first_ty = self.expr(scope, &first_arg.value, state);
+                        self.expect_int(first_arg.value.line, &first_arg.value, &first_ty);
+                    }
+                }
+                if name == "sorted!" {
+                    self.mark_mutated(scope, recv);
+                    Type::Unit
+                } else {
+                    list((**item).clone())
+                }
+            }
+            (Type::List(_), "reverse") => {
+                self.arity(line, name, args, 0..=0, &[]);
+                self.mark_mutated(scope, recv);
+                Type::Unit
+            }
+            (Type::List(item), "rotate" | "roll" | "rotate!" | "roll!") => {
+                if self.arity(line, name, args, 1..=1, &["dir"]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    self.expect_int(arg_expr.line, &arg_expr, &ty);
+                    self.dir_option(scope, args, state);
+                }
+                if name.ends_with('!') {
+                    self.mark_mutated(scope, recv);
+                    Type::Unit
+                } else {
+                    list((**item).clone())
+                }
+            }
+            (Type::List(item), "rotate_to" | "roll_to" | "rotate_to!" | "roll_to!") => {
+                if self.arity(line, name, args, 1..=1, &["dir"]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    if !self.unchecked(&arg_expr, &ty) {
+                        self.unify(line, item, &ty);
+                    }
+                    self.dir_option(scope, args, state);
+                }
+                if name.ends_with('!') {
+                    self.mark_mutated(scope, recv);
+                    Type::Int
+                } else {
+                    Type::Tuple(vec![list((**item).clone()), Type::Int])
+                }
+            }
+            (Type::List(item), "map") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    let ret = self.table.fresh();
+                    self.unify_function(
+                        scope,
+                        arg_expr.line,
+                        &arg_expr,
+                        &ty,
+                        vec![(**item).clone()],
+                        ret.clone(),
+                        state,
+                    );
+                    match self.resolved_preserving_opt(&ret, None) {
+                        Type::Opt(_) | Type::Null => {
+                            self.errors.push(CompileError::new(
+                                line,
+                                "в коллекции не может храниться null: проверьте значение на null до использования",
+                            ));
+                        }
+                        Type::Func(..) => {
+                            self.errors.push(CompileError::new(
+                                line,
+                                "в коллекции не может храниться функция-значение",
+                            ));
+                        }
+                        _ => {}
+                    }
+                    return list(ret);
+                }
+                Type::Error
+            }
+            (Type::List(item), "filter") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    self.unify_function(
+                        scope,
+                        arg_expr.line,
+                        &arg_expr,
+                        &ty,
+                        vec![(**item).clone()],
+                        Type::Bool,
+                        state,
+                    );
+                }
+                list((**item).clone())
+            }
+            (Type::List(item), "reduce") => {
+                if self.arity(line, name, args, 2..=2, &[]) {
+                    let (func_expr, func) = self.arg(scope, args, 0, state);
+                    let (init_expr, init) = self.arg(scope, args, 1, state);
+                    let acc = self.table.fresh();
+                    if !self.unchecked(&init_expr, &init) {
+                        self.unify(init_expr.line, &acc, &init);
+                        self.unify_function(
+                            scope,
+                            func_expr.line,
+                            &func_expr,
+                            &func,
+                            vec![acc.clone(), (**item).clone()],
+                            acc.clone(),
+                            state,
+                        );
+                        return acc;
+                    }
+                }
+                Type::Error
+            }
+            (Type::List(item), "fold" | "scan") => {
+                if self.arity(line, name, args, 2..=2, &[]) {
+                    let (init_expr, init) = self.arg(scope, args, 0, state);
+                    let (func_expr, func) = self.arg(scope, args, 1, state);
+                    let init_ok = if name == "scan" {
+                        self.check_collection_item(init_expr.line, &init_expr, &init)
+                    } else {
+                        !self.unchecked(&init_expr, &init)
+                    };
+                    if init_ok {
+                        let acc = self.table.fresh();
+                        self.unify(init_expr.line, &acc, &init);
+                        self.unify_function(
+                            scope,
+                            func_expr.line,
+                            &func_expr,
+                            &func,
+                            vec![acc.clone(), (**item).clone()],
+                            acc.clone(),
+                            state,
+                        );
+                        if name == "scan" {
+                            match self.resolved_preserving_opt(&acc, None) {
+                                Type::Opt(_) | Type::Null => {
+                                    self.errors.push(CompileError::new(
+                                        line,
+                                        "в коллекции не может храниться null: проверьте значение на null до использования",
+                                    ));
+                                }
+                                Type::Func(..) => {
+                                    self.errors.push(CompileError::new(
+                                        line,
+                                        "в коллекции не может храниться функция-значение",
+                                    ));
+                                }
+                                _ => {}
+                            }
+                            return list(acc);
+                        }
+                        return acc;
+                    }
+                }
+                Type::Error
+            }
+            (Type::List(item), "windows" | "chunks") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    self.expect_int(arg_expr.line, &arg_expr, &ty);
+                }
+                list(list((**item).clone()))
+            }
+            (Type::List(item), "take" | "drop") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    self.expect_int(arg_expr.line, &arg_expr, &ty);
+                }
+                list((**item).clone())
+            }
+            (Type::List(item), "enumerate") => {
+                self.arity(line, name, args, 0..=0, &[]);
+                list(Type::Tuple(vec![Type::Int, (**item).clone()]))
+            }
+            (Type::List(_), "indices") => {
+                self.arity(line, name, args, 0..=0, &[]);
+                list(Type::Int)
+            }
+            (Type::List(item), "flat_map") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    let ret_elem = self.table.fresh();
+                    self.unify_function(
+                        scope,
+                        arg_expr.line,
+                        &arg_expr,
+                        &ty,
+                        vec![(**item).clone()],
+                        list(ret_elem.clone()),
+                        state,
+                    );
+                    return list(ret_elem);
+                }
+                Type::Error
+            }
+            (Type::List(item), "filter_map") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    let raw_ret = self.table.fresh();
+                    self.unify_function(
+                        scope,
+                        arg_expr.line,
+                        &arg_expr,
+                        &ty,
+                        vec![(**item).clone()],
+                        raw_ret.clone(),
+                        state,
+                    );
+                    return match self.table.resolve(&raw_ret) {
+                        Type::Opt(inner) => list(*inner),
+                        Type::Null => list(self.table.fresh()),
+                        Type::Error => Type::Error,
+                        Type::Var(_) => list(self.inner_type(&raw_ret, arg_expr.line)),
+                        other => {
+                            if matches!(
+                                self.resolved_preserving_opt(&raw_ret, None),
+                                Type::Opt(_) | Type::Null
+                            ) {
+                                list(self.inner_type(&raw_ret, arg_expr.line))
+                            } else {
+                                self.errors.push(CompileError::new(
+                                    arg_expr.line,
+                                    "функция в filter_map должна возвращать значение, которое может быть null",
+                                ));
+                                list(other)
+                            }
+                        }
+                    };
+                }
+                Type::Error
+            }
+            (Type::List(item), "find") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    self.unify_function(
+                        scope,
+                        arg_expr.line,
+                        &arg_expr,
+                        &ty,
+                        vec![(**item).clone()],
+                        Type::Bool,
+                        state,
+                    );
+                }
+                Type::Opt(Box::new((**item).clone()))
+            }
+            (Type::List(item), "partition") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    self.unify_function(
+                        scope,
+                        arg_expr.line,
+                        &arg_expr,
+                        &ty,
+                        vec![(**item).clone()],
+                        Type::Bool,
+                        state,
+                    );
+                }
+                Type::Tuple(vec![list((**item).clone()), list((**item).clone())])
+            }
+            (Type::List(item), "rle") => {
+                self.arity(line, name, args, 0..=0, &[]);
+                list(Type::Tuple(vec![(**item).clone(), Type::Int]))
+            }
+            (Type::List(item), "any" | "all" | "count_if") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    self.unify_function(
+                        scope,
+                        arg_expr.line,
+                        &arg_expr,
+                        &ty,
+                        vec![(**item).clone()],
+                        Type::Bool,
+                        state,
+                    );
+                }
+                if name == "count_if" {
+                    Type::Int
+                } else {
+                    Type::Bool
+                }
+            }
+            (Type::List(item), "count_distinct_by") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    let key = self.table.fresh();
+                    self.unify_function(
+                        scope,
+                        arg_expr.line,
+                        &arg_expr,
+                        &ty,
+                        vec![(**item).clone()],
+                        key.clone(),
+                        state,
+                    );
+                    self.key_sites.push((line, key));
+                }
+                Type::Int
+            }
+            (Type::List(item), "to_set") => {
+                self.arity(line, name, args, 0..=0, &[]);
+                self.key_sites.push((line, (**item).clone()));
+                Type::Set(item.clone())
+            }
+            // ---- словари
+            (Type::Dict(key, value), "get") => {
+                if self.arity(line, name, args, 2..=2, &[]) {
+                    let (key_expr, key_ty) = self.arg(scope, args, 0, state);
+                    if !self.unchecked(&key_expr, &key_ty) {
+                        self.unify(line, key, &key_ty);
+                    }
+                    let (default_expr, default) = self.arg(scope, args, 1, state);
+                    if self.check_collection_item(line, &default_expr, &default) {
+                        self.unify(line, value, &default);
+                    }
+                }
+                (**value).clone()
+            }
+            (Type::Dict(key, value), "keys" | "values") => {
+                self.arity(line, name, args, 0..=0, &[]);
+                let item = if name == "keys" { key } else { value };
+                list((**item).clone())
+            }
+            (Type::Dict(key, value), "items") => {
+                self.arity(line, name, args, 0..=0, &[]);
+                list(Type::Tuple(vec![(**key).clone(), (**value).clone()]))
+            }
+            (Type::Dict(key, value), "most_common" | "least_common") => {
+                if self.arity(line, name, args, 0..=1, &[]) && !args.is_empty() {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    self.expect_int(arg_expr.line, &arg_expr, &ty);
+                }
+                self.unify(line, value, &Type::Int);
+                list(Type::Tuple(vec![(**key).clone(), Type::Int]))
+            }
+            (Type::Dict(key, value), "pop") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (key_expr, key_ty) = self.arg(scope, args, 0, state);
+                    if !self.unchecked(&key_expr, &key_ty) {
+                        self.unify(line, key, &key_ty);
+                    }
+                }
+                self.mark_mutated(scope, recv);
+                (**value).clone()
+            }
+            (Type::Dict(key, value), "update") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    if !self.unchecked(&arg_expr, &ty) {
+                        self.unify(line, &Type::Dict(key.clone(), value.clone()), &ty);
+                    }
+                }
+                self.mark_mutated(scope, recv);
+                Type::Unit
+            }
+            (Type::Str, "code") => {
+                // строка из одного символа — его код
+                self.arity(line, name, args, 0..=0, &[]);
+                Type::Int
+            }
+            // ---- символы и числа
+            (Type::Char, "code") => {
+                self.arity(line, name, args, 0..=0, &[]);
+                Type::Int
+            }
+            (Type::Int, "chr") => {
+                self.arity(line, name, args, 0..=0, &[]);
+                Type::Char
+            }
+            // ---- сетка
+            (Type::Grid, "find") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    self.expect_char(line, &arg_expr, &ty);
+                }
+                Type::Opt(Box::new(point()))
+            }
+            (Type::Grid, "find_all") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    self.expect_char(line, &arg_expr, &ty);
+                }
+                list(point())
+            }
+            (Type::Grid, "only") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    self.expect_char(line, &arg_expr, &ty);
+                }
+                point()
+            }
+            (Type::Grid, "get") => {
+                if self.arity(line, name, args, 2..=3, &[]) {
+                    let positional = args.iter().filter(|a| a.name.is_none()).count();
+                    if positional == 2 {
+                        let (p_expr, p_ty) = self.arg(scope, args, 0, state);
+                        self.expect_point(p_expr.line, &p_expr, &p_ty);
+                        let (d_expr, d_ty) = self.arg(scope, args, 1, state);
+                        self.expect_char(d_expr.line, &d_expr, &d_ty);
+                    } else {
+                        let (x_expr, x_ty) = self.arg(scope, args, 0, state);
+                        self.expect_int(x_expr.line, &x_expr, &x_ty);
+                        let (y_expr, y_ty) = self.arg(scope, args, 1, state);
+                        self.expect_int(y_expr.line, &y_expr, &y_ty);
+                        let (d_expr, d_ty) = self.arg(scope, args, 2, state);
+                        self.expect_char(d_expr.line, &d_expr, &d_ty);
+                    }
+                }
+                Type::Char
+            }
+            (Type::Grid, "bfs_multi") => {
+                if self.arity(line, name, args, 1..=1, &["passable", "diag"]) {
+                    let (starts_expr, starts_ty) = self.arg(scope, args, 0, state);
+                    if let Some(elem) = self.list_element(line, name, &starts_expr, &starts_ty) {
+                        self.unify(starts_expr.line, &point(), &elem);
+                    }
+                    self.passable_option(scope, args, state);
+                    self.bool_option(scope, args, "diag", state);
+                }
+                Type::Dict(Box::new(point()), Box::new(Type::Int))
+            }
+            (Type::Grid, "dijkstra") => {
+                if self.arity(line, name, args, 2..=2, &["diag"]) {
+                    let (start_expr, start_ty) = self.arg(scope, args, 0, state);
+                    self.expect_point(start_expr.line, &start_expr, &start_ty);
+                    let (cost_expr, cost_ty) = self.arg(scope, args, 1, state);
+                    let raw_ret = self.table.fresh();
+                    self.unify_function(
+                        scope,
+                        cost_expr.line,
+                        &cost_expr,
+                        &cost_ty,
+                        vec![Type::Char, Type::Char],
+                        raw_ret.clone(),
+                        state,
+                    );
+                    match self.table.resolve(&raw_ret) {
+                        Type::Opt(inner) => self.unify(cost_expr.line, &inner, &Type::Int),
+                        Type::Null | Type::Error => {}
+                        Type::Var(_) => {
+                            if matches!(
+                                self.resolved_preserving_opt(&raw_ret, None),
+                                Type::Opt(_) | Type::Null
+                            ) {
+                                let inner = self.inner_type(&raw_ret, cost_expr.line);
+                                self.unify(cost_expr.line, &inner, &Type::Int);
+                            } else {
+                                self.unify(cost_expr.line, &raw_ret, &Type::Int);
+                            }
+                        }
+                        _ => self.unify(cost_expr.line, &raw_ret, &Type::Int),
+                    }
+                    self.bool_option(scope, args, "diag", state);
+                }
+                Type::Dict(Box::new(point()), Box::new(Type::Int))
+            }
+            (Type::Grid, "count") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    self.expect_char(line, &arg_expr, &ty);
+                }
+                Type::Int
+            }
+            (Type::Grid, "neighbors") => {
+                if self.arity(line, name, args, 1..=1, &["diag"]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    self.expect_point(line, &arg_expr, &ty);
+                    self.bool_option(scope, args, "diag", state);
+                }
+                list(point())
+            }
+            (Type::Grid, "show") => {
+                self.arity(line, name, args, 0..=0, &[]);
+                Type::Unit
+            }
+            (Type::Grid, "rotate" | "flip" | "transpose") => {
+                self.arity(line, name, args, 0..=0, &[]);
+                Type::Grid
+            }
+            (Type::Grid, "bfs" | "path") => {
+                let positional = args.iter().filter(|arg| arg.name.is_none()).count();
+                let wanted = if name == "bfs" { 1 } else { 2 };
+                if self.arity(line, name, args, wanted..=wanted, &["passable", "diag"]) {
+                    for position in 0..wanted {
+                        let (arg_expr, ty) = self.arg(scope, args, position, state);
+                        self.expect_point(line, &arg_expr, &ty);
+                    }
+                    self.passable_option(scope, args, state);
+                    self.bool_option(scope, args, "diag", state);
+                }
+                let _ = positional;
+                if name == "bfs" {
+                    Type::Dict(Box::new(point()), Box::new(Type::Int))
+                } else {
+                    Type::Opt(Box::new(list(point())))
+                }
+            }
+            (Type::Grid, "regions") => {
+                if self.arity(line, name, args, 0..=0, &["diag"]) {
+                    self.bool_option(scope, args, "diag", state);
+                }
+                list(list(point()))
+            }
+            // ---- множества
+            (Type::Set(item), "add" | "discard") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    if !self.unchecked(&arg_expr, &ty) {
+                        self.unify(line, item, &ty);
+                        if name == "add" {
+                            self.key_sites.push((line, (**item).clone()));
+                        }
+                    }
+                }
+                self.mark_mutated(scope, recv);
+                Type::Unit
+            }
+            (Type::Var(_), _) => self.silent(),
+            (other, method) => {
+                let hint = suggest_method(other, method);
+                self.error(
+                    line,
+                    format!("у {} нет метода «{method}»{hint}", owner_name(other)),
+                )
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- встроенные функции
+
+    /// Математическая функция от числа или от каждого элемента списка.
+    // аргументы повторяют части синтаксической конструкции, которую проверяет функция
+    #[allow(clippy::too_many_arguments)]
+    fn math1(
+        &mut self,
+        scope: &Scope,
+        expr: &Expr,
+        name: &str,
+        args: &[Arg],
+        state: &FlowState,
+        scalar: Type,
+        element: Type,
+    ) -> Type {
+        if !self.arity(expr.line, name, args, 1..=1, &[]) {
+            return Type::Error;
+        }
+        let (arg_expr, ty) = self.arg(scope, args, 0, state);
+        if self.unchecked(&arg_expr, &ty) {
+            return Type::Error;
+        }
+        match self.resolved_fresh(expr.line, &ty, Some(&arg_expr)) {
+            Type::Int | Type::Float | Type::Var(_) => scalar,
+            Type::List(item) => {
+                if !self.numeric_element(expr.line, &item) {
+                    return Type::Error;
+                }
+                let _ = &arg_expr;
+                list(element)
+            }
+            other => self.error(
+                expr.line,
+                format!(
+                    "«{name}» ожидает число или список чисел, а это {}",
+                    self.type_name(&other)
+                ),
+            ),
+        }
+    }
+
+    /// Встроенные функции над наборами; `None` — такой функции здесь нет.
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn collection_builtin(
+        &mut self,
+        scope: &Scope,
+        expr: &Expr,
+        name: &str,
+        args: &[Arg],
+        state: &FlowState,
+    ) -> Option<Type> {
+        let line = expr.line;
+        Some(match name {
+            "len" => {
+                let [arg] = args else {
+                    self.arity(line, name, args, 1..=1, &[]);
+                    return Some(Type::Error);
+                };
+                let ty = self.expr(scope, &arg.value, state);
+                if self.unchecked(&arg.value, &ty) {
+                    Type::Error
+                } else {
+                    match self.resolved_fresh(line, &ty, Some(&arg.value)) {
+                        Type::List(_) | Type::Str | Type::Dict(..) | Type::Set(_) | Type::Grid => Type::Int,
+                        Type::Var(_) => self.silent(),
+                        other => self.error(line, format!("в len(…) ожидается список, строка, словарь, множество или сетка, а это {}", self.type_name(&other))),
+                    }
+                }
+            }
+            "sum" | "prod" => {
+                let (_, item) = self.element_arg(line, name, args, state, scope);
+                match item {
+                    None => Type::Error,
+                    Some(item) => {
+                        let result = self.table.fresh();
+                        let kind = self.table.resolve(&item);
+                        if matches!(kind, Type::Bool) {
+                            self.unify(line, &result, &Type::Int);
+                        } else if self.numeric_element(line, &item) {
+                            self.unify(line, &result, &item);
+                        }
+                        result
+                    }
+                }
+            }
+            "mean" => match self.element_arg(line, name, args, state, scope).1 {
+                Some(item) if self.numeric_element(line, &item) => Type::Float,
+                _ => Type::Error,
+            },
+            "median" => match self.element_arg(line, name, args, state, scope).1 {
+                Some(item) if self.numeric_element(line, &item) => item,
+                _ => Type::Error,
+            },
+            "cumsum" | "diff" => match self.element_arg(line, name, args, state, scope).1 {
+                Some(item) if self.numeric_element(line, &item) => list(item),
+                _ => Type::Error,
+            },
+            "find" => match self.element_arg(line, name, args, state, scope).1 {
+                Some(item) => {
+                    self.unify(line, &Type::Bool, &item);
+                    list(Type::Int)
+                }
+                None => Type::Error,
+            },
+            "all" | "any" => match self.element_arg(line, name, args, state, scope).1 {
+                Some(item) => {
+                    self.unify(line, &Type::Bool, &item);
+                    Type::Bool
+                }
+                None => Type::Error,
+            },
+            "sorted" | "sorted!" => {
+                if !self.arity(line, name, args, 1..=1, &["key", "reverse", "first"]) {
+                    Type::Error
+                } else {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    match self.list_element(line, name, &arg_expr, &ty) {
+                        Some(item) => {
+                            self.sort_options(scope, args, &item, state);
+                            if let Some(first_arg) =
+                                args.iter().find(|arg| arg.name.as_deref() == Some("first"))
+                            {
+                                let first_ty = self.expr(scope, &first_arg.value, state);
+                                self.expect_int(first_arg.value.line, &first_arg.value, &first_ty);
+                            }
+                            if name == "sorted!" {
+                                self.mark_mutated(scope, &arg_expr);
+                                Type::Unit
+                            } else {
+                                list(item)
+                            }
+                        }
+                        None => Type::Error,
+                    }
+                }
+            }
+            "reversed" => {
+                let [arg] = args else {
+                    self.arity(line, name, args, 1..=1, &[]);
+                    return Some(Type::Error);
+                };
+                let ty = self.expr(scope, &arg.value, state);
+                if self.unchecked(&arg.value, &ty) {
+                    Type::Error
+                } else {
+                    match self.resolved_fresh(line, &ty, Some(&arg.value)) {
+                        Type::List(item) => list(*item),
+                        Type::Str => Type::Str,
+                        Type::Var(_) => self.silent(),
+                        other => self.error(
+                            line,
+                            format!(
+                                "в reversed(…) ожидается список или строка, а это {}",
+                                self.type_name(&other)
+                            ),
+                        ),
+                    }
+                }
+            }
+            "rotate" | "roll" | "rotate!" | "roll!" => {
+                if !self.arity(line, name, args, 2..=2, &["dir"]) {
+                    Type::Error
+                } else {
+                    let (seq_expr, seq_ty) = self.arg(scope, args, 0, state);
+                    let (k_expr, k_ty) = self.arg(scope, args, 1, state);
+                    self.expect_int(k_expr.line, &k_expr, &k_ty);
+                    self.dir_option(scope, args, state);
+                    if self.unchecked(&seq_expr, &seq_ty) {
+                        Type::Error
+                    } else {
+                        let resolved = self.resolved_fresh(line, &seq_ty, Some(&seq_expr));
+                        if name.ends_with('!') {
+                            self.mark_mutated(scope, &seq_expr);
+                        }
+                        match resolved {
+                            Type::List(item) => {
+                                if name.ends_with('!') {
+                                    Type::Unit
+                                } else {
+                                    list(*item)
+                                }
+                            }
+                            Type::Str => {
+                                if name.ends_with('!') {
+                                    Type::Unit
+                                } else {
+                                    Type::Str
+                                }
+                            }
+                            Type::Var(_) => self.silent(),
+                            other => self.error(
+                                line,
+                                format!(
+                                    "в {name}(…) ожидается список или строка, а это {}",
+                                    self.type_name(&other)
+                                ),
+                            ),
+                        }
+                    }
+                }
+            }
+            "rotate_to" | "roll_to" | "rotate_to!" | "roll_to!" => {
+                if !self.arity(line, name, args, 2..=2, &["dir"]) {
+                    Type::Error
+                } else {
+                    let (seq_expr, seq_ty) = self.arg(scope, args, 0, state);
+                    let (val_expr, val_ty) = self.arg(scope, args, 1, state);
+                    self.dir_option(scope, args, state);
+                    if self.unchecked(&seq_expr, &seq_ty) {
+                        Type::Error
+                    } else {
+                        let resolved = self.resolved_fresh(line, &seq_ty, Some(&seq_expr));
+                        if name.ends_with('!') {
+                            self.mark_mutated(scope, &seq_expr);
+                        }
+                        match resolved {
+                            Type::List(item) => {
+                                if !self.unchecked(&val_expr, &val_ty) {
+                                    self.unify(line, &item, &val_ty);
+                                }
+                                if name.ends_with('!') {
+                                    Type::Int
+                                } else {
+                                    Type::Tuple(vec![list(*item), Type::Int])
+                                }
+                            }
+                            Type::Str => {
+                                self.expect_char(val_expr.line, &val_expr, &val_ty);
+                                if name.ends_with('!') {
+                                    Type::Int
+                                } else {
+                                    Type::Tuple(vec![Type::Str, Type::Int])
+                                }
+                            }
+                            Type::Var(_) => self.silent(),
+                            other => self.error(
+                                line,
+                                format!(
+                                    "в {name}(…) ожидается список или строка, а это {}",
+                                    self.type_name(&other)
+                                ),
+                            ),
+                        }
+                    }
+                }
+            }
+            "zip" => {
+                if !self.arity(line, name, args, 2..=4, &[]) {
+                    Type::Error
+                } else {
+                    let mut items = Vec::new();
+                    for arg in args {
+                        let ty = self.expr(scope, &arg.value, state);
+                        match self.list_element(line, name, &arg.value, &ty) {
+                            Some(item) => items.push(item),
+                            None => return Some(Type::Error),
+                        }
+                    }
+                    list(Type::Tuple(items))
+                }
+            }
+            "pairs" | "triples" => match self.element_arg(line, name, args, state, scope).1 {
+                Some(item) => {
+                    let count = if name == "pairs" { 2 } else { 3 };
+                    list(Type::Tuple(vec![item; count]))
+                }
+                None => Type::Error,
+            },
+            "count_by" => match self.element_arg(line, name, args, state, scope).1 {
+                Some(item) => {
+                    self.key_sites.push((line, item.clone()));
+                    Type::Dict(Box::new(item), Box::new(Type::Int))
+                }
+                None => Type::Error,
+            },
+            "group_by" => {
+                if !self.arity(line, name, args, 2..=2, &[]) {
+                    Type::Error
+                } else {
+                    let (list_expr, list_ty) = self.arg(scope, args, 0, state);
+                    match self.list_element(line, name, &list_expr, &list_ty) {
+                        Some(item) => {
+                            let (func_expr, func) = self.arg(scope, args, 1, state);
+                            let key = self.table.fresh();
+                            self.unify_function(
+                                scope,
+                                func_expr.line,
+                                &func_expr,
+                                &func,
+                                vec![item.clone()],
+                                key.clone(),
+                                state,
+                            );
+                            self.key_sites.push((line, key.clone()));
+                            Type::Dict(Box::new(key), Box::new(list(item)))
+                        }
+                        None => Type::Error,
+                    }
+                }
+            }
+            "unique" => match self.element_arg(line, name, args, state, scope).1 {
+                Some(item) => {
+                    self.key_sites.push((line, item.clone()));
+                    list(item)
+                }
+                None => Type::Error,
+            },
+            "transpose" | "flatten" => match self.element_arg(line, name, args, state, scope).1 {
+                Some(item) => {
+                    // список строк -> список столбцов того же типа; список списков -> список
+                    let inner = self.table.fresh();
+                    self.unify(line, &list(inner.clone()), &item);
+                    if name == "transpose" {
+                        list(list(inner))
+                    } else {
+                        list(inner)
+                    }
+                }
+                None => Type::Error,
+            },
+            "repeat" => {
+                // repeat(x, n) — список из n копий; repeat(x, step, n) — применить step n раз
+                if args.iter().filter(|arg| arg.name.is_none()).count() == 3 {
+                    if !self.arity(line, name, args, 3..=3, &[]) {
+                        Type::Error
+                    } else {
+                        let (start, start_ty) = self.arg(scope, args, 0, state);
+                        let (step, step_ty) = self.arg(scope, args, 1, state);
+                        let (count, count_ty) = self.arg(scope, args, 2, state);
+                        let node = self.table.fresh();
+                        self.unify(start.line, &node, &start_ty);
+                        self.unify_function(
+                            scope,
+                            step.line,
+                            &step,
+                            &step_ty,
+                            vec![node.clone()],
+                            node.clone(),
+                            state,
+                        );
+                        self.integer_index(&count, &count_ty);
+                        node
+                    }
+                } else if !self.arity(line, name, args, 2..=2, &[]) {
+                    Type::Error
+                } else {
+                    let (value_expr, value) = self.arg(scope, args, 0, state);
+                    let (count_expr, count) = self.arg(scope, args, 1, state);
+                    let value_ok = self.check_collection_item(line, &value_expr, &value);
+                    let count_ok = !self.unchecked(&count_expr, &count)
+                        && self.integer_index(&count_expr, &count);
+                    if value_ok && count_ok {
+                        list(value)
+                    } else {
+                        Type::Error
+                    }
+                }
+            }
+            "set" => {
+                if !self.arity(line, name, args, 0..=1, &[]) {
+                    Type::Error
+                } else if args.is_empty() {
+                    let item = self.table.fresh();
+                    self.key_sites.push((line, item.clone()));
+                    Type::Set(Box::new(item))
+                } else {
+                    match self.element_arg(line, name, args, state, scope).1 {
+                        Some(item) => {
+                            self.key_sites.push((line, item.clone()));
+                            Type::Set(Box::new(item))
+                        }
+                        None => Type::Error,
+                    }
+                }
+            }
+            "Grid" => {
+                // сетка из списка строк или из целого текста
+                if !self.arity(line, name, args, 1..=1, &[]) {
+                    Type::Error
+                } else {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    match self.resolved_fresh(line, &ty, Some(&arg_expr)) {
+                        Type::Str => Type::Grid,
+                        Type::List(item) => {
+                            self.unify(line, &item, &Type::Str);
+                            Type::Grid
+                        }
+                        Type::Var(_) => self.silent(),
+                        other => self.error(
+                            line,
+                            format!(
+                                "Grid(…) строится из списка строк или из целого текста, а это {}",
+                                self.type_name(&other)
+                            ),
+                        ),
+                    }
+                }
+            }
+            "bfs" | "dijkstra" => {
+                if !self.arity(line, name, args, 2..=2, &[]) {
+                    Type::Error
+                } else {
+                    let (start, start_ty) = self.arg(scope, args, 0, state);
+                    let (step, step_ty) = self.arg(scope, args, 1, state);
+                    let node = self.table.fresh();
+                    self.unify(start.line, &node, &start_ty);
+                    self.key_sites.push((line, node.clone()));
+                    let edge = if name == "bfs" {
+                        node.clone()
+                    } else {
+                        Type::Tuple(vec![node.clone(), Type::Int])
+                    };
+                    self.unify_function(
+                        scope,
+                        step.line,
+                        &step,
+                        &step_ty,
+                        vec![node.clone()],
+                        list(edge),
+                        state,
+                    );
+                    Type::Dict(Box::new(node), Box::new(Type::Int))
+                }
+            }
+            "dfs" | "components" => {
+                if !self.arity(line, name, args, 2..=2, &[]) {
+                    Type::Error
+                } else {
+                    let (first, first_ty) = self.arg(scope, args, 0, state);
+                    let (step, step_ty) = self.arg(scope, args, 1, state);
+                    let node = self.table.fresh();
+                    let first_ty = self.resolved_fresh(line, &first_ty, Some(&first));
+                    if name == "components" {
+                        self.unify(first.line, &first_ty, &list(node.clone()));
+                    } else {
+                        self.unify(first.line, &node, &first_ty);
+                    }
+                    self.key_sites.push((line, node.clone()));
+                    self.unify_function(
+                        scope,
+                        step.line,
+                        &step,
+                        &step_ty,
+                        vec![node.clone()],
+                        list(node.clone()),
+                        state,
+                    );
+                    if name == "dfs" {
+                        list(node)
+                    } else {
+                        list(list(node))
+                    }
+                }
+            }
+            "path" => {
+                if !self.arity(line, name, args, 3..=3, &[]) {
+                    Type::Error
+                } else {
+                    let (start, start_ty) = self.arg(scope, args, 0, state);
+                    let (goal, goal_ty) = self.arg(scope, args, 1, state);
+                    let (step, step_ty) = self.arg(scope, args, 2, state);
+                    let node = self.table.fresh();
+                    if !self.unchecked(&start, &start_ty) {
+                        self.unify(start.line, &node, &start_ty);
+                    }
+                    self.unify_goal_arg(scope, &goal, &goal_ty, &node, state);
+                    self.key_sites.push((line, node.clone()));
+                    self.unify_function(
+                        scope,
+                        step.line,
+                        &step,
+                        &step_ty,
+                        vec![node.clone()],
+                        list(node.clone()),
+                        state,
+                    );
+                    Type::Opt(Box::new(list(node)))
+                }
+            }
+            "bfs_multi" => {
+                if !self.arity(line, name, args, 2..=2, &[]) {
+                    Type::Error
+                } else {
+                    let (starts, starts_ty) = self.arg(scope, args, 0, state);
+                    let (step, step_ty) = self.arg(scope, args, 1, state);
+                    if let Some(node) = self.list_element(line, name, &starts, &starts_ty) {
+                        self.key_sites.push((line, node.clone()));
+                        self.unify_function(
+                            scope,
+                            step.line,
+                            &step,
+                            &step_ty,
+                            vec![node.clone()],
+                            list(node.clone()),
+                            state,
+                        );
+                        Type::Dict(Box::new(node), Box::new(Type::Int))
+                    } else {
+                        Type::Error
+                    }
+                }
+            }
+            "dijkstra_path" | "dijkstra_best" => {
+                if !self.arity(line, name, args, 3..=3, &[]) {
+                    Type::Error
+                } else {
+                    let (start, start_ty) = self.arg(scope, args, 0, state);
+                    let (goal, goal_ty) = self.arg(scope, args, 1, state);
+                    let (step, step_ty) = self.arg(scope, args, 2, state);
+                    let node = self.table.fresh();
+                    if !self.unchecked(&start, &start_ty) {
+                        self.unify(start.line, &node, &start_ty);
+                    }
+                    self.unify_goal_arg(scope, &goal, &goal_ty, &node, state);
+                    self.key_sites.push((line, node.clone()));
+                    self.unify_function(
+                        scope,
+                        step.line,
+                        &step,
+                        &step_ty,
+                        vec![node.clone()],
+                        list(Type::Tuple(vec![node.clone(), Type::Int])),
+                        state,
+                    );
+                    let payload = if name == "dijkstra_path" {
+                        list(node)
+                    } else {
+                        Type::Set(Box::new(node))
+                    };
+                    Type::Opt(Box::new(Type::Tuple(vec![Type::Int, payload])))
+                }
+            }
+            "astar" => {
+                if !self.arity(line, name, args, 4..=4, &[]) {
+                    Type::Error
+                } else {
+                    let (start, start_ty) = self.arg(scope, args, 0, state);
+                    let (goal, goal_ty) = self.arg(scope, args, 1, state);
+                    let (step, step_ty) = self.arg(scope, args, 2, state);
+                    let (heur, heur_ty) = self.arg(scope, args, 3, state);
+                    let node = self.table.fresh();
+                    if !self.unchecked(&start, &start_ty) {
+                        self.unify(start.line, &node, &start_ty);
+                    }
+                    self.unify_goal_arg(scope, &goal, &goal_ty, &node, state);
+                    self.key_sites.push((line, node.clone()));
+                    self.unify_function(
+                        scope,
+                        step.line,
+                        &step,
+                        &step_ty,
+                        vec![node.clone()],
+                        list(Type::Tuple(vec![node.clone(), Type::Int])),
+                        state,
+                    );
+                    self.unify_function(
+                        scope,
+                        heur.line,
+                        &heur,
+                        &heur_ty,
+                        vec![node.clone()],
+                        Type::Int,
+                        state,
+                    );
+                    Type::Opt(Box::new(Type::Tuple(vec![Type::Int, list(node)])))
+                }
+            }
+            "graph" | "digraph" => {
+                if !self.arity(line, name, args, 1..=1, &[]) {
+                    Type::Error
+                } else {
+                    let (edges, edges_ty) = self.arg(scope, args, 0, state);
+                    if let Some(edge) = self.list_element(line, name, &edges, &edges_ty) {
+                        let v = self.table.fresh();
+                        self.unify(edges.line, &edge, &Type::Tuple(vec![v.clone(), v.clone()]));
+                        self.need_element(line, &v, name);
+                        self.key_sites.push((line, v.clone()));
+                        Type::Dict(Box::new(v.clone()), Box::new(list(v)))
+                    } else {
+                        Type::Error
+                    }
+                }
+            }
+            "wgraph" | "wdigraph" => {
+                if !self.arity(line, name, args, 1..=1, &[]) {
+                    Type::Error
+                } else {
+                    let (edges, edges_ty) = self.arg(scope, args, 0, state);
+                    if let Some(edge) = self.list_element(line, name, &edges, &edges_ty) {
+                        let v = self.table.fresh();
+                        self.unify(
+                            edges.line,
+                            &edge,
+                            &Type::Tuple(vec![v.clone(), v.clone(), Type::Int]),
+                        );
+                        self.need_element(line, &v, name);
+                        self.key_sites.push((line, v.clone()));
+                        Type::Dict(
+                            Box::new(v.clone()),
+                            Box::new(list(Type::Tuple(vec![v, Type::Int]))),
+                        )
+                    } else {
+                        Type::Error
+                    }
+                }
+            }
+            "count_paths" => {
+                if !self.arity(line, name, args, 3..=3, &[]) {
+                    Type::Error
+                } else {
+                    let (start, start_ty) = self.arg(scope, args, 0, state);
+                    let (goal, goal_ty) = self.arg(scope, args, 1, state);
+                    let (step, step_ty) = self.arg(scope, args, 2, state);
+                    let node = self.table.fresh();
+                    if !self.unchecked(&start, &start_ty) {
+                        self.unify(start.line, &node, &start_ty);
+                    }
+                    if !self.unchecked(&goal, &goal_ty) {
+                        self.unify(goal.line, &node, &goal_ty);
+                    }
+                    self.key_sites.push((line, node.clone()));
+                    self.unify_function(
+                        scope,
+                        step.line,
+                        &step,
+                        &step_ty,
+                        vec![node.clone()],
+                        list(node),
+                        state,
+                    );
+                    Type::Int
+                }
+            }
+            "max_clique" => {
+                if !self.arity(line, name, args, 1..=1, &[]) {
+                    Type::Error
+                } else {
+                    let (adj, adj_ty) = self.arg(scope, args, 0, state);
+                    if self.unchecked(&adj, &adj_ty) {
+                        Type::Error
+                    } else {
+                        let v = self.table.fresh();
+                        self.unify(
+                            adj.line,
+                            &adj_ty,
+                            &Type::Dict(Box::new(v.clone()), Box::new(list(v.clone()))),
+                        );
+                        self.key_sites.push((line, v.clone()));
+                        list(v)
+                    }
+                }
+            }
+            "bsearch" => {
+                if !self.arity(line, name, args, 3..=3, &[]) {
+                    Type::Error
+                } else {
+                    let (lo, lo_ty) = self.arg(scope, args, 0, state);
+                    let (hi, hi_ty) = self.arg(scope, args, 1, state);
+                    let (pred, pred_ty) = self.arg(scope, args, 2, state);
+                    self.expect_int(lo.line, &lo, &lo_ty);
+                    self.expect_int(hi.line, &hi, &hi_ty);
+                    self.unify_function(
+                        scope,
+                        pred.line,
+                        &pred,
+                        &pred_ty,
+                        vec![Type::Int],
+                        Type::Bool,
+                        state,
+                    );
+                    Type::Int
+                }
+            }
+            "merge_intervals" => {
+                if !self.arity(line, name, args, 1..=1, &[]) {
+                    Type::Error
+                } else {
+                    let (ivs, ivs_ty) = self.arg(scope, args, 0, state);
+                    if let Some(item) = self.list_element(line, name, &ivs, &ivs_ty) {
+                        self.unify(ivs.line, &point(), &item);
+                        list(point())
+                    } else {
+                        Type::Error
+                    }
+                }
+            }
+            "subtract_intervals" => {
+                if !self.arity(line, name, args, 2..=2, &[]) {
+                    Type::Error
+                } else {
+                    let (from, from_ty) = self.arg(scope, args, 0, state);
+                    let (what, what_ty) = self.arg(scope, args, 1, state);
+                    let a = self.list_element(line, name, &from, &from_ty);
+                    let b = self.list_element(line, name, &what, &what_ty);
+                    if let (Some(ai), Some(bi)) = (a, b) {
+                        self.unify(from.line, &point(), &ai);
+                        self.unify(what.line, &point(), &bi);
+                        list(point())
+                    } else {
+                        Type::Error
+                    }
+                }
+            }
+            "covered_len" => {
+                if !self.arity(line, name, args, 1..=1, &[]) {
+                    Type::Error
+                } else {
+                    let (ivs, ivs_ty) = self.arg(scope, args, 0, state);
+                    if let Some(item) = self.list_element(line, name, &ivs, &ivs_ty) {
+                        self.unify(ivs.line, &point(), &item);
+                        Type::Int
+                    } else {
+                        Type::Error
+                    }
+                }
+            }
+            "turn_left" | "turn_right" | "turn_back" => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (d, d_ty) = self.arg(scope, args, 0, state);
+                    self.expect_point(d.line, &d, &d_ty);
+                }
+                point()
+            }
+            "manhattan" => {
+                if !self.arity(line, name, args, 2..=2, &[]) {
+                    Type::Error
+                } else {
+                    let (a_expr, a_ty) = self.arg(scope, args, 0, state);
+                    let (b_expr, b_ty) = self.arg(scope, args, 1, state);
+                    if self.unchecked(&a_expr, &a_ty) || self.unchecked(&b_expr, &b_ty) {
+                        Type::Error
+                    } else {
+                        let ak = self.resolved_fresh(line, &a_ty, Some(&a_expr));
+                        let bk = self.resolved_fresh(line, &b_ty, Some(&b_expr));
+                        match (&ak, &bk) {
+                            (Type::Tuple(pa), Type::Tuple(pb))
+                                if pa.len() == pb.len() && (pa.len() == 2 || pa.len() == 3) =>
+                            {
+                                for item in pa {
+                                    self.unify(a_expr.line, &Type::Int, item);
+                                }
+                                for item in pb {
+                                    self.unify(b_expr.line, &Type::Int, item);
+                                }
+                                Type::Int
+                            }
+                            (Type::Tuple(pa), Type::Var(_)) if pa.len() == 2 || pa.len() == 3 => {
+                                for item in pa {
+                                    self.unify(a_expr.line, &Type::Int, item);
+                                }
+                                let pt = Type::Tuple(vec![Type::Int; pa.len()]);
+                                self.unify(b_expr.line, &b_ty, &pt);
+                                Type::Int
+                            }
+                            (Type::Var(_), Type::Tuple(pb)) if pb.len() == 2 || pb.len() == 3 => {
+                                for item in pb {
+                                    self.unify(b_expr.line, &Type::Int, item);
+                                }
+                                let pt = Type::Tuple(vec![Type::Int; pb.len()]);
+                                self.unify(a_expr.line, &a_ty, &pt);
+                                Type::Int
+                            }
+                            (Type::Var(_), Type::Var(_)) => {
+                                self.unify(line, &a_ty, &b_ty);
+                                Type::Int
+                            }
+                            _ => self.error(
+                                line,
+                                "«manhattan» принимает две пары или две тройки целых чисел",
+                            ),
+                        }
+                    }
+                }
+            }
+            "permutations" => {
+                if !self.arity(line, name, args, 1..=2, &[]) {
+                    Type::Error
+                } else {
+                    let (xs, xs_ty) = self.arg(scope, args, 0, state);
+                    if args.len() == 2 {
+                        let (k, k_ty) = self.arg(scope, args, 1, state);
+                        self.expect_int(k.line, &k, &k_ty);
+                    }
+                    match self.list_element(line, name, &xs, &xs_ty) {
+                        Some(item) => {
+                            self.need_element(line, &item, name);
+                            list(list(item))
+                        }
+                        None => Type::Error,
+                    }
+                }
+            }
+            "combinations" | "comb_rep" | "choices" => {
+                if !self.arity(line, name, args, 2..=2, &[]) {
+                    Type::Error
+                } else {
+                    let (xs, xs_ty) = self.arg(scope, args, 0, state);
+                    let (k, k_ty) = self.arg(scope, args, 1, state);
+                    self.expect_int(k.line, &k, &k_ty);
+                    match self.list_element(line, name, &xs, &xs_ty) {
+                        Some(item) => {
+                            self.need_element(line, &item, name);
+                            list(list(item))
+                        }
+                        None => Type::Error,
+                    }
+                }
+            }
+            "product" => {
+                if !self.arity(line, name, args, 2..=3, &[]) {
+                    Type::Error
+                } else {
+                    let mut items = Vec::new();
+                    for arg in args {
+                        let ty = self.expr(scope, &arg.value, state);
+                        match self.list_element(line, name, &arg.value, &ty) {
+                            Some(item) => {
+                                self.need_element(line, &item, name);
+                                items.push(item);
+                            }
+                            None => return Some(Type::Error),
+                        }
+                    }
+                    list(Type::Tuple(items))
+                }
+            }
+            "subsets" => match self.element_arg(line, name, args, state, scope).1 {
+                Some(item) => list(list(item)),
+                None => Type::Error,
+            },
+            "all_pairs" => match self.element_arg(line, name, args, state, scope).1 {
+                Some(item) => list(Type::Tuple(vec![item.clone(), item])),
+                None => Type::Error,
+            },
+            "choose" => {
+                if self.arity(line, name, args, 2..=2, &[]) {
+                    for index in 0..2 {
+                        let (arg_expr, ty) = self.arg(scope, args, index, state);
+                        self.expect_int(arg_expr.line, &arg_expr, &ty);
+                    }
+                }
+                Type::Int
+            }
+            "factorial" | "isqrt" => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    self.expect_int(arg_expr.line, &arg_expr, &ty);
+                }
+                Type::Int
+            }
+            "mod_pow" => {
+                if self.arity(line, name, args, 3..=3, &[]) {
+                    for index in 0..3 {
+                        let (arg_expr, ty) = self.arg(scope, args, index, state);
+                        self.expect_int(arg_expr.line, &arg_expr, &ty);
+                    }
+                }
+                Type::Int
+            }
+            "mod_inv" => {
+                if self.arity(line, name, args, 2..=2, &[]) {
+                    for index in 0..2 {
+                        let (arg_expr, ty) = self.arg(scope, args, index, state);
+                        self.expect_int(arg_expr.line, &arg_expr, &ty);
+                    }
+                }
+                Type::Opt(Box::new(Type::Int))
+            }
+            "digits" => {
+                if self.arity(line, name, args, 1..=2, &[]) {
+                    for index in 0..args.len() {
+                        let (arg_expr, ty) = self.arg(scope, args, index, state);
+                        self.expect_int(arg_expr.line, &arg_expr, &ty);
+                    }
+                }
+                list(Type::Int)
+            }
+            "from_digits" => {
+                if self.arity(line, name, args, 1..=2, &[]) {
+                    let (ds, ds_ty) = self.arg(scope, args, 0, state);
+                    if let Some(item) = self.list_element(line, name, &ds, &ds_ty) {
+                        self.unify(ds.line, &Type::Int, &item);
+                    }
+                    if args.len() == 2 {
+                        let (base, base_ty) = self.arg(scope, args, 1, state);
+                        self.expect_int(base.line, &base, &base_ty);
+                    }
+                }
+                Type::Int
+            }
+            "divmod" => {
+                if self.arity(line, name, args, 2..=2, &[]) {
+                    for index in 0..2 {
+                        let (arg_expr, ty) = self.arg(scope, args, index, state);
+                        self.expect_int(arg_expr.line, &arg_expr, &ty);
+                    }
+                }
+                point()
+            }
+            "clamp" => {
+                if !self.arity(line, name, args, 3..=3, &[]) {
+                    Type::Error
+                } else {
+                    let mut ok = true;
+                    let res = self.table.fresh();
+                    for index in 0..3 {
+                        let (arg_expr, ty) = self.arg(scope, args, index, state);
+                        if !self.numeric(&arg_expr, &ty) {
+                            ok = false;
+                        } else {
+                            self.unify(arg_expr.line, &res, &ty);
+                        }
+                    }
+                    if ok { res } else { Type::Error }
+                }
+            }
+            "shoelace" | "shoelace2" => {
+                if !self.arity(line, name, args, 1..=1, &[]) {
+                    Type::Error
+                } else {
+                    let (pts, pts_ty) = self.arg(scope, args, 0, state);
+                    if let Some(item) = self.list_element(line, name, &pts, &pts_ty) {
+                        self.unify(pts.line, &point(), &item);
+                        if name == "shoelace" {
+                            Type::Float
+                        } else {
+                            Type::Int
+                        }
+                    } else {
+                        Type::Error
+                    }
+                }
+            }
+            "windows" | "chunks" => {
+                if !self.arity(line, name, args, 2..=2, &[]) {
+                    Type::Error
+                } else {
+                    let (xs, xs_ty) = self.arg(scope, args, 0, state);
+                    let (k, k_ty) = self.arg(scope, args, 1, state);
+                    self.expect_int(k.line, &k, &k_ty);
+                    match self.list_element(line, name, &xs, &xs_ty) {
+                        Some(item) => {
+                            self.need_element(line, &item, name);
+                            list(list(item))
+                        }
+                        None => Type::Error,
+                    }
+                }
+            }
+            "take" | "drop" => {
+                if !self.arity(line, name, args, 2..=2, &[]) {
+                    Type::Error
+                } else {
+                    let (xs, xs_ty) = self.arg(scope, args, 0, state);
+                    let (n, n_ty) = self.arg(scope, args, 1, state);
+                    self.expect_int(n.line, &n, &n_ty);
+                    match self.list_element(line, name, &xs, &xs_ty) {
+                        Some(item) => {
+                            self.need_element(line, &item, name);
+                            list(item)
+                        }
+                        None => Type::Error,
+                    }
+                }
+            }
+            "enumerate" => match self.element_arg(line, name, args, state, scope).1 {
+                Some(item) => list(Type::Tuple(vec![Type::Int, item])),
+                None => Type::Error,
+            },
+            "rle" => match self.element_arg(line, name, args, state, scope).1 {
+                Some(item) => list(Type::Tuple(vec![item, Type::Int])),
+                None => Type::Error,
+            },
+            "count" => {
+                if !self.arity(line, name, args, 1..=2, &[]) {
+                    Type::Error
+                } else if args.len() == 1 {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    if let Some(item) = self.list_element(line, name, &arg_expr, &ty) {
+                        self.need_element(line, &item, name);
+                        self.unify(line, &Type::Bool, &item);
+                    }
+                    Type::Int
+                } else {
+                    let (xs, xs_ty) = self.arg(scope, args, 0, state);
+                    let (pred, pred_ty) = self.arg(scope, args, 1, state);
+                    if let Some(item) = self.list_element(line, name, &xs, &xs_ty) {
+                        self.unify_function(
+                            scope,
+                            pred.line,
+                            &pred,
+                            &pred_ty,
+                            vec![item],
+                            Type::Bool,
+                            state,
+                        );
+                    }
+                    Type::Int
+                }
+            }
+            "most_common" | "least_common" => {
+                if !self.arity(line, name, args, 1..=2, &[]) {
+                    Type::Error
+                } else {
+                    let (src, src_ty) = self.arg(scope, args, 0, state);
+                    if args.len() == 2 {
+                        let (n, n_ty) = self.arg(scope, args, 1, state);
+                        self.expect_int(n.line, &n, &n_ty);
+                    }
+                    if self.unchecked(&src, &src_ty) {
+                        Type::Error
+                    } else {
+                        match self.resolved_fresh(line, &src_ty, Some(&src)) {
+                            Type::List(item) => {
+                                self.need_element(line, &item, name);
+                                self.key_sites.push((line, (*item).clone()));
+                                list(Type::Tuple(vec![*item, Type::Int]))
+                            }
+                            Type::Dict(key, val) => {
+                                self.unify(line, &val, &Type::Int);
+                                self.key_sites.push((line, (*key).clone()));
+                                list(Type::Tuple(vec![*key, Type::Int]))
+                            }
+                            Type::Var(_) => self.silent(),
+                            other => self.error(
+                                line,
+                                format!(
+                                    "«{name}» ожидает список или словарь счётчиков, а это {}",
+                                    self.type_name(&other)
+                                ),
+                            ),
+                        }
+                    }
+                }
+            }
+            "toposort" => {
+                if !self.arity(line, name, args, 2..=2, &[]) {
+                    Type::Error
+                } else {
+                    let (nodes, nodes_ty) = self.arg(scope, args, 0, state);
+                    let (edges, edges_ty) = self.arg(scope, args, 1, state);
+                    let node = self.table.fresh();
+                    self.unify(nodes.line, &nodes_ty, &list(node.clone()));
+                    self.unify(
+                        edges.line,
+                        &edges_ty,
+                        &Type::Dict(Box::new(node.clone()), Box::new(list(node.clone()))),
+                    );
+                    self.key_sites.push((line, node.clone()));
+                    Type::Opt(Box::new(list(node)))
+                }
+            }
+            "fixpoint" | "cycle" => {
+                if !self.arity(line, name, args, 2..=2, &[]) {
+                    Type::Error
+                } else {
+                    let (start, start_ty) = self.arg(scope, args, 0, state);
+                    let (step, step_ty) = self.arg(scope, args, 1, state);
+                    let node = self.table.fresh();
+                    self.unify(start.line, &node, &start_ty);
+                    self.unify_function(
+                        scope,
+                        step.line,
+                        &step,
+                        &step_ty,
+                        vec![node.clone()],
+                        node.clone(),
+                        state,
+                    );
+                    if name == "fixpoint" {
+                        Type::Tuple(vec![node, Type::Int])
+                    } else {
+                        Type::Tuple(vec![Type::Int, Type::Int])
+                    }
+                }
+            }
+            "crt" => {
+                if !self.arity(line, name, args, 4..=4, &[]) {
+                    Type::Error
+                } else {
+                    for position in 0..4 {
+                        let (arg_expr, ty) = self.arg(scope, args, position, state);
+                        self.integer_index(&arg_expr, &ty);
+                    }
+                    Type::Opt(Box::new(Type::Tuple(vec![Type::Int, Type::Int])))
+                }
+            }
+            "solve" => {
+                if !self.arity(line, name, args, 2..=2, &[]) {
+                    Type::Error
+                } else {
+                    let (a, a_ty) = self.arg(scope, args, 0, state);
+                    let (b, b_ty) = self.arg(scope, args, 1, state);
+                    let row = self.table.fresh();
+                    let item = self.table.fresh();
+                    self.unify(a.line, &a_ty, &list(row.clone()));
+                    self.unify(a.line, &row, &list(item.clone()));
+                    self.unify(b.line, &b_ty, &list(item.clone()));
+                    if self.numeric_element(line, &item) {
+                        Type::Opt(Box::new(list(Type::Float)))
+                    } else {
+                        Type::Error
+                    }
+                }
+            }
+            "extrapolate" => {
+                if !self.arity(line, name, args, 2..=2, &[]) {
+                    Type::Error
+                } else {
+                    let (ys, ys_ty) = self.arg(scope, args, 0, state);
+                    let (x, x_ty) = self.arg(scope, args, 1, state);
+                    let _ = &x;
+                    let item = self.table.fresh();
+                    self.unify(ys.line, &ys_ty, &list(item.clone()));
+                    let ok = self.numeric_element(line, &item) & self.numeric_element(line, &x_ty);
+                    if ok { Type::Float } else { Type::Error }
+                }
+            }
+            "sign" => self.math1(scope, expr, name, args, state, Type::Int, Type::Int),
+            "sqrt" => self.math1(scope, expr, name, args, state, Type::Float, Type::Float),
+            "floor" | "ceil" | "round" => {
+                self.math1(scope, expr, name, args, state, Type::Int, Type::Int)
+            }
+            "gcd" => {
+                if !self.arity(line, name, args, 2..=2, &[]) {
+                    Type::Error
+                } else {
+                    for index in 0..2 {
+                        let (arg_expr, ty) = self.arg(scope, args, index, state);
+                        self.integer_index(&arg_expr, &ty);
+                    }
+                    Type::Int
+                }
+            }
+            "lcm" => match self.element_arg(line, name, args, state, scope).1 {
+                Some(item) => {
+                    self.unify(line, &Type::Int, &item);
+                    Type::Int
+                }
+                None => Type::Error,
+            },
+            _ => return None,
+        })
+    }
+
+    /// Цель в `path` / `dijkstra_path` / `dijkstra_best` / `astar`: либо узел `T`, либо предикат `T => Bool`.
+    fn unify_goal_arg(
+        &mut self,
+        scope: &Scope,
+        goal: &Expr,
+        goal_ty: &Type,
+        node: &Type,
+        state: &FlowState,
+    ) {
+        let is_pred = matches!(goal.kind, ExprKind::Lambda { .. })
+            || matches!(self.resolved(goal_ty, Some(goal)), Type::Func(..));
+        if is_pred {
+            self.unify_function(
+                scope,
+                goal.line,
+                goal,
+                goal_ty,
+                vec![node.clone()],
+                Type::Bool,
+                state,
+            );
+        } else if !self.unchecked(goal, goal_ty) {
+            self.unify(goal.line, node, goal_ty);
+        }
+    }
+
+    /// Запоминает, что встроенной функции понадобился тип элемента: если он не выяснится,
+    /// в конце прохода сообщается об этом (например, `sum(xs)` для пустого списка).
+    pub(super) fn need_element(&mut self, line: u32, item: &Type, function: &str) {
+        self.element_uses
+            .push((line, item.clone(), function.to_string()));
+    }
+
+    /// Единственный аргумент-список после проверки числа аргументов: выражение и тип элемента.
+    fn element_arg(
+        &mut self,
+        line: u32,
+        name: &str,
+        args: &[Arg],
+        state: &FlowState,
+        scope: &Scope,
+    ) -> (Expr, Option<Type>) {
+        if !self.arity(line, name, args, 1..=1, &[]) {
+            return (dummy_expr(), None);
+        }
+        let (arg_expr, ty) = self.arg(scope, args, 0, state);
+        let item = self.list_element(line, name, &arg_expr, &ty);
+        (arg_expr, item)
+    }
+}
+
+fn pat_covers_null(pat: &MatchPat) -> bool {
+    match pat {
+        MatchPat::Null | MatchPat::Wild => true,
+        MatchPat::Or(alts) => alts.iter().any(pat_covers_null),
+        _ => false,
+    }
+}
+
+fn placeholder_type(slot: crate::template::Placeholder) -> Type {
+    use crate::template::Placeholder;
+    match slot {
+        Placeholder::Int | Placeholder::UInt => Type::Int,
+        Placeholder::Float => Type::Float,
+        Placeholder::Ident | Placeholder::Word | Placeholder::Rest => Type::Str,
+        Placeholder::Char => Type::Char,
+        Placeholder::Ws | Placeholder::Skip => Type::Unit,
+    }
+}
+
+fn template_capture_type(parts: &[crate::template::TemplatePart]) -> Option<Type> {
+    let caps = crate::template::captures(parts);
+    match caps.as_slice() {
+        [] => None,
+        [only] => Some(placeholder_type(*only)),
+        many => Some(Type::Tuple(
+            many.iter().copied().map(placeholder_type).collect(),
+        )),
+    }
+}
+
+/// Заполнитель выражения для сообщений там, где аргумента нет.
+fn dummy_expr() -> Expr {
+    Expr {
+        id: usize::MAX,
+        line: 0,
+        kind: ExprKind::Null,
+    }
+}
+
+/// Подсказка при опечатке в имени метода.
+fn suggest_method(owner: &Type, method: &str) -> String {
+    let owner = owner_name(owner);
+    let Some((_, names)) = METHODS.iter().find(|(name, _)| *name == owner) else {
+        return String::new();
+    };
+    best_of(names.iter().copied(), method)
+        .map(|m| format!("; может, «{m}»?"))
+        .unwrap_or_default()
+}
+fn best_of<'x>(candidates: impl Iterator<Item = &'x str>, target: &str) -> Option<&'x str> {
+    candidates
+        .filter(|c| edit_distance(c, target) <= 2)
+        .min_by_key(|c| edit_distance(c, target))
+}

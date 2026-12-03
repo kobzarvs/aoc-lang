@@ -1,0 +1,882 @@
+//! Способ передачи параметров функций пользователя: по значению, по ссылке для чтения или по
+//! изменяемой ссылке.
+//!
+//! Зависит от всех функций сразу: если функция меняет параметр на месте, всякий вызов, передающий
+//! в неё свой параметр, тоже считается меняющим его — поэтому правила применяются до неподвижной точки.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use crate::ast::*;
+use crate::diag::CompileError;
+use crate::infer::{FnInfo, ParamMode, Scope, assigned_names};
+use crate::types::Type;
+
+pub fn analyze(
+    program: &Program,
+    functions: &HashMap<(Scope, String), FnInfo>,
+    mutated: &HashSet<(Scope, String)>,
+) -> HashMap<(Scope, String), Vec<ParamMode>> {
+    // ключ функции — её параметры
+    let mut signatures: Vec<(Scope, Scope, Vec<String>)> = Vec::new();
+    for section in &program.sections {
+        let owner = match section.kind {
+            SectionKind::Const | SectionKind::Common => Scope::Common,
+            other => Scope::Part(other),
+        };
+        for stmt in &section.body {
+            if let StmtKind::FnDef { name, params, .. } = &stmt.kind {
+                let scope = Scope::Fn {
+                    section: section.kind,
+                    name: name.clone(),
+                };
+                signatures.push((owner.clone(), scope, params.clone()));
+            }
+        }
+    }
+
+    // прямые изменения: параметр меняется на месте в теле своей функции
+    let mut changing: HashMap<(Scope, String), HashSet<usize>> = HashMap::new();
+    let mut reassigned: HashMap<(Scope, String), HashSet<usize>> = HashMap::new();
+    for (_, scope, params) in &signatures {
+        let key = fn_key(scope);
+        let body = body_of(program, scope);
+        let assigned = assigned_names(body);
+        for (index, param) in params.iter().enumerate() {
+            if mutated.contains(&(scope.clone(), param.clone())) {
+                changing.entry(key.clone()).or_default().insert(index);
+            }
+            if assigned.contains(param) {
+                reassigned.entry(key.clone()).or_default().insert(index);
+            }
+        }
+    }
+
+    // вызовы, передающие параметр вызывающего функции в параметр вызываемой
+    let mut edges: Vec<Edge> = Vec::new();
+    for (owner, scope, params) in &signatures {
+        let body = body_of(program, scope);
+        let caller = fn_key(scope);
+        walk_statements(body, &mut |expr| {
+            let ExprKind::Call { func, args } = &expr.kind else {
+                return;
+            };
+            let ExprKind::Name(callee) = &func.kind else {
+                return;
+            };
+            let target = if functions.contains_key(&(owner.clone(), callee.clone())) {
+                (owner.clone(), callee.clone())
+            } else if owner != &Scope::Common
+                && functions.contains_key(&(Scope::Common, callee.clone()))
+            {
+                (Scope::Common, callee.clone())
+            } else {
+                return;
+            };
+            let arity = functions[&target].params.len();
+            if args.len() != arity {
+                return;
+            }
+            for (position, arg) in args.iter().enumerate() {
+                if let Some(name) = place_root(&arg.value)
+                    && let Some(index) = params.iter().position(|p| p == name)
+                {
+                    edges.push((caller.clone(), index, target.clone(), position));
+                }
+            }
+        });
+    }
+
+    // неподвижная точка: изменение распространяется от вызываемой функции к вызывающей
+    loop {
+        let mut progress = false;
+        for (caller, caller_param, callee, callee_param) in &edges {
+            if changing
+                .get(callee)
+                .is_some_and(|set| set.contains(callee_param))
+                && changing
+                    .entry(caller.clone())
+                    .or_default()
+                    .insert(*caller_param)
+            {
+                progress = true;
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+
+    let mut modes = HashMap::new();
+    for (_, scope, params) in &signatures {
+        let key = fn_key(scope);
+        let info = &functions[&key];
+        let none = HashSet::new();
+        let changed = changing.get(&key).unwrap_or(&none);
+        let rebound = reassigned.get(&key).unwrap_or(&none);
+        modes.insert(
+            key,
+            params
+                .iter()
+                .enumerate()
+                .map(|(index, _)| {
+                    let ty = info.params.get(index).cloned().unwrap_or(Type::Error);
+                    if is_copy(&ty) || rebound.contains(&index) {
+                        ParamMode::Value
+                    } else if changed.contains(&index) {
+                        ParamMode::Mutate
+                    } else {
+                        ParamMode::Read
+                    }
+                })
+                .collect(),
+        );
+    }
+    modes
+}
+
+fn fn_key(scope: &Scope) -> (Scope, String) {
+    match scope {
+        Scope::Fn { section, name } => (
+            match section {
+                SectionKind::Const | SectionKind::Common => Scope::Common,
+                other => Scope::Part(*other),
+            },
+            name.clone(),
+        ),
+        _ => unreachable!("способ передачи считается для функции пользователя"),
+    }
+}
+
+fn body_of<'p>(program: &'p Program, scope: &Scope) -> &'p [Stmt] {
+    let Scope::Fn { section, name, .. } = scope else {
+        unreachable!()
+    };
+    program
+        .section(*section)
+        .and_then(|s| {
+            s.body.iter().find_map(|stmt| match &stmt.kind {
+                StmtKind::FnDef { name: n, body, .. } if n == name => Some(body.as_slice()),
+                _ => None,
+            })
+        })
+        .unwrap_or(&[])
+}
+
+/// Вызов, передающий параметр вызывающей функции в параметр вызываемой:
+/// (вызывающая, номер параметра, вызываемая, номер параметра).
+type Edge = ((Scope, String), usize, (Scope, String), usize);
+
+/// Копируемые типы передаются по значению.
+fn is_copy(ty: &Type) -> bool {
+    match ty {
+        Type::Int | Type::Float | Type::Bool | Type::Char | Type::Unit | Type::Null => true,
+        Type::Tuple(items) => items.iter().all(is_copy),
+        Type::Opt(inner) => is_copy(inner),
+        _ => false,
+    }
+}
+
+fn walk_statements(stmts: &[Stmt], visit: &mut impl FnMut(&Expr)) {
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::Assign { targets, value } => {
+                targets.iter().for_each(|t| walk_expr(t, visit));
+                walk_expr(value, visit);
+            }
+            StmtKind::AugAssign { target, value, .. } => {
+                walk_expr(target, visit);
+                walk_expr(value, visit);
+            }
+            StmtKind::Expr(expr) | StmtKind::Assert(expr) => walk_expr(expr, visit),
+            StmtKind::If { arms, otherwise } => {
+                for (cond, body) in arms {
+                    walk_expr(cond, visit);
+                    walk_statements(body, visit);
+                }
+                otherwise
+                    .iter()
+                    .for_each(|body| walk_statements(body, visit));
+            }
+            StmtKind::Match { subject, arms } => {
+                walk_expr(subject, visit);
+                for arm in arms {
+                    arm.guard.iter().for_each(|g| walk_expr(g, visit));
+                    walk_statements(&arm.body, visit);
+                }
+            }
+            StmtKind::While { cond, body } => {
+                walk_expr(cond, visit);
+                walk_statements(body, visit);
+            }
+            StmtKind::For { iter, body, .. } => {
+                walk_expr(iter, visit);
+                walk_statements(body, visit);
+            }
+            StmtKind::Return(value) => value.iter().for_each(|e| walk_expr(e, visit)),
+            StmtKind::FnDef { .. } | StmtKind::Break | StmtKind::Continue | StmtKind::Pass => {}
+        }
+    }
+}
+
+/// Обходит выражение и все вложенные, вызывая `visit` для каждого узла.
+pub(crate) fn walk_expr(expr: &Expr, visit: &mut impl FnMut(&Expr)) {
+    visit(expr);
+    expr.kind.for_each_child(&mut |child| walk_expr(child, visit));
+}
+
+pub(crate) const DEFAULT_READ_ONLY: &str =
+    "результат чтения с default= нельзя изменить: используйте m[k] или составное присваивание";
+
+fn default_read(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::IndexDefault { .. } => true,
+        ExprKind::Index { recv, .. } | ExprKind::Unwrap(recv) | ExprKind::Attr { recv, .. } => default_read(recv),
+        _ => false,
+    }
+}
+
+/// Имя переменной, в которой лежит значение выражения-места: само имя, элемент по индексу,
+/// поле. Остальные выражения — временные значения, они ни с чем не совпадают.
+fn place_root_expr(expr: &Expr) -> Option<(&Expr, &str)> {
+    match &expr.kind {
+        ExprKind::Name(name) => Some((expr, name)),
+        ExprKind::Index { recv, .. } | ExprKind::Unwrap(recv) | ExprKind::Attr { recv, .. } => place_root_expr(recv),
+        _ => None,
+    }
+}
+
+pub(crate) fn place_root(expr: &Expr) -> Option<&str> {
+    place_root_expr(expr).map(|(_, name)| name)
+}
+
+fn section_scope(kind: SectionKind) -> Scope {
+    match kind {
+        SectionKind::Const | SectionKind::Common => Scope::Common,
+        other => Scope::Part(other),
+    }
+}
+
+fn resolve_callee(
+    owner: &Scope,
+    callee: &str,
+    functions: &HashMap<(Scope, String), FnInfo>,
+) -> Option<(Scope, String)> {
+    if functions.contains_key(&(owner.clone(), callee.to_string())) {
+        Some((owner.clone(), callee.to_string()))
+    } else if *owner != Scope::Common
+        && functions.contains_key(&(Scope::Common, callee.to_string()))
+    {
+        Some((Scope::Common, callee.to_string()))
+    } else {
+        None
+    }
+}
+
+fn walk_statements_scoped<'a>(
+    stmts: &'a [Stmt],
+    bound_lambdas: &mut Vec<&'a [String]>,
+    visit: &mut impl FnMut(&'a Expr, &[&'a [String]]),
+) {
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::Assign { targets, value } => {
+                targets
+                    .iter()
+                    .for_each(|t| walk_expr_scoped(t, bound_lambdas, visit));
+                walk_expr_scoped(value, bound_lambdas, visit);
+            }
+            StmtKind::AugAssign { target, value, .. } => {
+                walk_expr_scoped(target, bound_lambdas, visit);
+                walk_expr_scoped(value, bound_lambdas, visit);
+            }
+            StmtKind::Expr(expr) | StmtKind::Assert(expr) => {
+                walk_expr_scoped(expr, bound_lambdas, visit)
+            }
+            StmtKind::If { arms, otherwise } => {
+                for (cond, body) in arms {
+                    walk_expr_scoped(cond, bound_lambdas, visit);
+                    walk_statements_scoped(body, bound_lambdas, visit);
+                }
+                otherwise
+                    .iter()
+                    .for_each(|body| walk_statements_scoped(body, bound_lambdas, visit));
+            }
+            StmtKind::Match { subject, arms } => {
+                walk_expr_scoped(subject, bound_lambdas, visit);
+                for arm in arms {
+                    arm.guard
+                        .iter()
+                        .for_each(|g| walk_expr_scoped(g, bound_lambdas, visit));
+                    walk_statements_scoped(&arm.body, bound_lambdas, visit);
+                }
+            }
+            StmtKind::While { cond, body } => {
+                walk_expr_scoped(cond, bound_lambdas, visit);
+                walk_statements_scoped(body, bound_lambdas, visit);
+            }
+            StmtKind::For { iter, body, .. } => {
+                walk_expr_scoped(iter, bound_lambdas, visit);
+                walk_statements_scoped(body, bound_lambdas, visit);
+            }
+            StmtKind::Return(value) => value
+                .iter()
+                .for_each(|e| walk_expr_scoped(e, bound_lambdas, visit)),
+            StmtKind::FnDef { .. } | StmtKind::Break | StmtKind::Continue | StmtKind::Pass => {}
+        }
+    }
+}
+
+pub(crate) fn walk_expr_scoped<'a>(
+    expr: &'a Expr,
+    bound_lambdas: &mut Vec<&'a [String]>,
+    visit: &mut impl FnMut(&'a Expr, &[&'a [String]]),
+) {
+    visit(expr, bound_lambdas);
+    match &expr.kind {
+        ExprKind::Unary { operand, .. } | ExprKind::Not(operand) | ExprKind::Unwrap(operand) => {
+            walk_expr_scoped(operand, bound_lambdas, visit)
+        }
+        ExprKind::Binary { lhs, rhs, .. } | ExprKind::Coalesce { lhs, rhs } => {
+            walk_expr_scoped(lhs, bound_lambdas, visit);
+            walk_expr_scoped(rhs, bound_lambdas, visit);
+        }
+        ExprKind::Range { start, stop, .. } => {
+            walk_expr_scoped(start, bound_lambdas, visit);
+            walk_expr_scoped(stop, bound_lambdas, visit);
+        }
+        ExprKind::Compare { first, rest } => {
+            walk_expr_scoped(first, bound_lambdas, visit);
+            rest.iter()
+                .for_each(|(_, e)| walk_expr_scoped(e, bound_lambdas, visit));
+        }
+        ExprKind::Boolean { operands, .. } => operands
+            .iter()
+            .for_each(|e| walk_expr_scoped(e, bound_lambdas, visit)),
+        ExprKind::Call { func, args } => {
+            walk_expr_scoped(func, bound_lambdas, visit);
+            args.iter()
+                .for_each(|a| walk_expr_scoped(&a.value, bound_lambdas, visit));
+        }
+        ExprKind::Method { recv, args, .. } => {
+            walk_expr_scoped(recv, bound_lambdas, visit);
+            args.iter()
+                .for_each(|a| walk_expr_scoped(&a.value, bound_lambdas, visit));
+        }
+        ExprKind::Index { recv, index } => {
+            walk_expr_scoped(recv, bound_lambdas, visit);
+            walk_expr_scoped(index, bound_lambdas, visit);
+        }
+        ExprKind::IndexDefault {
+            recv,
+            index,
+            default,
+        } => {
+            walk_expr_scoped(recv, bound_lambdas, visit);
+            walk_expr_scoped(index, bound_lambdas, visit);
+            walk_expr_scoped(default, bound_lambdas, visit);
+        }
+        ExprKind::Attr { recv, .. } => walk_expr_scoped(recv, bound_lambdas, visit),
+        ExprKind::Slice { recv, start, stop } => {
+            walk_expr_scoped(recv, bound_lambdas, visit);
+            start
+                .iter()
+                .for_each(|e| walk_expr_scoped(e, bound_lambdas, visit));
+            stop.iter()
+                .for_each(|e| walk_expr_scoped(e, bound_lambdas, visit));
+        }
+        ExprKind::List(items) | ExprKind::Set(items) | ExprKind::Tuple(items) => {
+            items
+                .iter()
+                .for_each(|e| walk_expr_scoped(e, bound_lambdas, visit));
+        }
+        ExprKind::Dict(pairs) => pairs.iter().for_each(|(k, v)| {
+            walk_expr_scoped(k, bound_lambdas, visit);
+            walk_expr_scoped(v, bound_lambdas, visit);
+        }),
+        ExprKind::Lambda { params, body } => {
+            bound_lambdas.push(params.as_slice());
+            walk_expr_scoped(body, bound_lambdas, visit);
+            bound_lambdas.pop();
+        }
+        ExprKind::Comprehension { expr, clauses } | ExprKind::SetComp { expr, clauses } => {
+            walk_expr_scoped(expr, bound_lambdas, visit);
+            for clause in clauses {
+                walk_expr_scoped(&clause.iter, bound_lambdas, visit);
+                clause
+                    .cond
+                    .iter()
+                    .for_each(|e| walk_expr_scoped(e, bound_lambdas, visit));
+            }
+        }
+        ExprKind::DictComp {
+            key,
+            value,
+            clauses,
+        } => {
+            walk_expr_scoped(key, bound_lambdas, visit);
+            walk_expr_scoped(value, bound_lambdas, visit);
+            for clause in clauses {
+                walk_expr_scoped(&clause.iter, bound_lambdas, visit);
+                clause
+                    .cond
+                    .iter()
+                    .for_each(|e| walk_expr_scoped(e, bound_lambdas, visit));
+            }
+        }
+        ExprKind::IfExp {
+            cond,
+            then,
+            otherwise,
+        } => {
+            walk_expr_scoped(cond, bound_lambdas, visit);
+            walk_expr_scoped(then, bound_lambdas, visit);
+            walk_expr_scoped(otherwise, bound_lambdas, visit);
+        }
+        ExprKind::Match { subject, arms } => {
+            walk_expr_scoped(subject, bound_lambdas, visit);
+            for arm in arms {
+                arm.guard
+                    .iter()
+                    .for_each(|g| walk_expr_scoped(g, bound_lambdas, visit));
+                walk_expr_scoped(&arm.body, bound_lambdas, visit);
+            }
+        }
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Str(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Null
+        | ExprKind::Name(_) => {}
+    }
+}
+
+fn is_common_root(
+    expr: &Expr,
+    common: &BTreeSet<String>,
+    vars: &HashMap<(Scope, String), Type>,
+    names: &HashMap<usize, String>,
+    caller_fn_scope: Option<&Scope>,
+    bound_lambdas: &[&[String]],
+) -> Option<String> {
+    let (root_expr, x) = place_root_expr(expr)?;
+    if !common.contains(x) {
+        return None;
+    }
+    // переменная цикла или включения затеняет общую (суффикс `#N`)
+    if names
+        .get(&root_expr.id)
+        .is_none_or(|internal| internal.contains('#'))
+    {
+        return None;
+    }
+    // параметр объемлющей стрелочной функции затеняет общую
+    if bound_lambdas.iter().any(|ps| ps.iter().any(|p| p == x)) {
+        return None;
+    }
+    // локальная переменная или параметр вызывающей функции затеняет общую
+    if let Some(fn_scope) = caller_fn_scope
+        && vars.contains_key(&(fn_scope.clone(), x.to_string()))
+    {
+        return None;
+    }
+    Some(x.to_string())
+}
+
+/// Дополняет `mutated_where` общими переменными, которые функция меняет косвенно —
+/// передавая общую переменную параметром с режимом `ParamMode::Mutate`.
+pub(crate) fn record_indirect_common_mutations(
+    program: &Program,
+    functions: &HashMap<(Scope, String), FnInfo>,
+    modes: &HashMap<(Scope, String), Vec<ParamMode>>,
+    vars: &HashMap<(Scope, String), Type>,
+    names: &HashMap<usize, String>,
+    mutated_where: &mut HashMap<Scope, BTreeSet<String>>,
+) {
+    let common: BTreeSet<String> = vars
+        .keys()
+        .filter(|(scope, name)| *scope == Scope::Common && !name.contains('#'))
+        .map(|(_, name)| name.clone())
+        .collect();
+    if common.is_empty() {
+        return;
+    }
+    for section in &program.sections {
+        let owner = section_scope(section.kind);
+        for stmt in &section.body {
+            let StmtKind::FnDef { name, body, .. } = &stmt.kind else {
+                continue;
+            };
+            let fn_scope = Scope::Fn {
+                section: section.kind,
+                name: name.clone(),
+            };
+            let mut bound = Vec::new();
+            walk_statements_scoped(body, &mut bound, &mut |expr, bound| {
+                let ExprKind::Call { func, args } = &expr.kind else {
+                    return;
+                };
+                let ExprKind::Name(callee) = &func.kind else {
+                    return;
+                };
+                let Some(key) = resolve_callee(&owner, callee, functions) else {
+                    return;
+                };
+                let Some(param_modes) = modes.get(&key) else {
+                    return;
+                };
+                if param_modes.len() != args.len() {
+                    return;
+                }
+                for (idx, arg) in args.iter().enumerate() {
+                    if param_modes[idx] != ParamMode::Mutate {
+                        continue;
+                    }
+                    if let Some(x) =
+                        is_common_root(&arg.value, &common, vars, names, Some(&fn_scope), bound)
+                    {
+                        mutated_where.entry(fn_scope.clone()).or_default().insert(x);
+                    }
+                }
+            });
+        }
+    }
+}
+
+type CommonAccess = (
+    HashMap<(Scope, String), BTreeSet<String>>,
+    HashMap<(Scope, String), BTreeSet<String>>,
+);
+
+/// Транзитивные чтения и изменения общих переменных для каждой функции пользователя.
+fn transitive_common_access(
+    program: &Program,
+    functions: &HashMap<(Scope, String), FnInfo>,
+    common_reads: &HashMap<Scope, BTreeSet<String>>,
+    mutated_where: &HashMap<Scope, BTreeSet<String>>,
+    lambda_roots: &HashMap<Scope, Scope>,
+    vars: &HashMap<(Scope, String), Type>,
+    common: &BTreeSet<String>,
+) -> CommonAccess {
+    let mut trans_reads: HashMap<(Scope, String), BTreeSet<String>> = HashMap::new();
+    for (scope, read_names) in common_reads {
+        let owner = lambda_roots.get(scope).unwrap_or(scope);
+        if let Scope::Fn { section, name } = owner
+            && !name.starts_with('λ')
+        {
+            let key = (section_scope(*section), name.clone());
+            for n in read_names {
+                if common.contains(n) {
+                    trans_reads
+                        .entry(key.clone())
+                        .or_default()
+                        .insert(n.clone());
+                }
+            }
+        }
+    }
+    let mut trans_muts: HashMap<(Scope, String), BTreeSet<String>> = HashMap::new();
+    for (scope, mut_names) in mutated_where {
+        let owner = lambda_roots.get(scope).unwrap_or(scope);
+        if let Scope::Fn { section, name } = owner
+            && !name.starts_with('λ')
+        {
+            let key = (section_scope(*section), name.clone());
+            for n in mut_names {
+                if common.contains(n) && !vars.contains_key(&(owner.clone(), n.clone())) {
+                    trans_muts.entry(key.clone()).or_default().insert(n.clone());
+                }
+            }
+        }
+    }
+    // рёбра вызовов между функциями пользователя
+    let mut edges: Vec<((Scope, String), (Scope, String))> = Vec::new();
+    for section in &program.sections {
+        let owner = section_scope(section.kind);
+        for stmt in &section.body {
+            let StmtKind::FnDef { name, body, .. } = &stmt.kind else {
+                continue;
+            };
+            let caller = (owner.clone(), name.clone());
+            let mut callees = Vec::new();
+            walk_statements(body, &mut |expr| {
+                if let ExprKind::Call { func, .. } = &expr.kind
+                    && let ExprKind::Name(callee) = &func.kind
+                {
+                    callees.push(callee.clone());
+                }
+            });
+            for callee in callees {
+                if let Some(target) = resolve_callee(&owner, &callee, functions) {
+                    edges.push((caller.clone(), target));
+                }
+            }
+        }
+    }
+    propagate_access(&mut trans_reads, &edges);
+    propagate_access(&mut trans_muts, &edges);
+    (trans_reads, trans_muts)
+}
+
+/// Распространяет зависимости по рёбрам вызовов, включая циклы взаимной рекурсии.
+pub(crate) fn propagate_access<'a, K: Clone + Eq + std::hash::Hash + 'a>(
+    access: &mut HashMap<K, BTreeSet<String>>,
+    edges: impl IntoIterator<Item = &'a (K, K)> + Copy,
+) {
+    loop {
+        let mut progress = false;
+        for (caller, callee) in edges {
+            if let Some(fields) = access.get(callee).cloned() {
+                let entry = access.entry(caller.clone()).or_default();
+                let before = entry.len();
+                entry.extend(fields);
+                progress |= entry.len() != before;
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+}
+
+/// Один контейнер в двух аргументах вызова, которые функция читает или меняет по ссылке,
+/// либо общий контейнер, переданный параметром функции, которая сама обращается к нему
+/// (при изменении хотя бы с одной стороны): обе ссылки на него Rust не пропустит.
+/// Возвращаются ошибки с номером строки вызова.
+#[allow(clippy::too_many_arguments)]
+pub fn aliasing_errors(
+    program: &Program,
+    functions: &HashMap<(Scope, String), FnInfo>,
+    modes: &HashMap<(Scope, String), Vec<ParamMode>>,
+    vars: &HashMap<(Scope, String), Type>,
+    names: &HashMap<usize, String>,
+    common_reads: &HashMap<Scope, BTreeSet<String>>,
+    mutated_where: &HashMap<Scope, BTreeSet<String>>,
+    lambda_roots: &HashMap<Scope, Scope>,
+    constants: &BTreeSet<String>,
+) -> Vec<CompileError> {
+    let common: BTreeSet<String> = vars
+        .keys()
+        .filter(|(scope, name)| *scope == Scope::Common && !name.contains('#'))
+        .map(|(_, name)| name.clone())
+        .collect();
+    let (trans_reads, trans_muts) = transitive_common_access(
+        program,
+        functions,
+        common_reads,
+        mutated_where,
+        lambda_roots,
+        vars,
+        &common,
+    );
+    let mut errors = Vec::new();
+    for section in &program.sections {
+        let owner = section_scope(section.kind);
+        // часть задачи и тела её функций: вызовы в них видят функции своей секции и общие
+        let mut check = |body: &[Stmt], scope: &Scope, caller_fn_scope: Option<&Scope>| {
+            let mut bound = Vec::new();
+            walk_statements_scoped(body, &mut bound, &mut |expr, bound| {
+                let ExprKind::Call { func, args } = &expr.kind else {
+                    return;
+                };
+                let ExprKind::Name(callee) = &func.kind else {
+                    return;
+                };
+                let Some(key) = resolve_callee(scope, callee, functions) else {
+                    return;
+                };
+                let Some(param_modes) = modes.get(&key) else {
+                    return;
+                };
+                if param_modes.len() != args.len() {
+                    return;
+                }
+                for (arg, mode) in args.iter().zip(param_modes) {
+                    if *mode == ParamMode::Mutate && default_read(&arg.value) {
+                        errors.push(CompileError::new(arg.value.line, DEFAULT_READ_ONLY));
+                    }
+                    if *mode == ParamMode::Mutate
+                        && let Some(c) = is_common_root(
+                            &arg.value,
+                            constants,
+                            vars,
+                            names,
+                            caller_fn_scope,
+                            bound,
+                        )
+                    {
+                        errors.push(CompileError::new(
+                            arg.value.line,
+                            format!(
+                                "константу «{c}» нельзя передавать в «{callee}», которая меняет аргумент — скопируйте её в переменную"
+                            ),
+                        ));
+                    }
+                }
+                for first in 0..args.len() {
+                    for second in first + 1..args.len() {
+                        let (a, b) = (&param_modes[first], &param_modes[second]);
+                        if *a != ParamMode::Mutate && *b != ParamMode::Mutate {
+                            continue;
+                        }
+                        // значение копируется до вызова и не занимает ссылку
+                        if *a == ParamMode::Value || *b == ParamMode::Value {
+                            continue;
+                        }
+                        let (Some(x), Some(y)) = (
+                            place_root(&args[first].value),
+                            place_root(&args[second].value),
+                        ) else {
+                            continue;
+                        };
+                        if x != y {
+                            continue;
+                        }
+                        let plain = matches!(args[first].value.kind, ExprKind::Name(_))
+                            && matches!(args[second].value.kind, ExprKind::Name(_));
+                        let both_change = *a == ParamMode::Mutate && *b == ParamMode::Mutate;
+                        let message = if plain && both_change {
+                            format!(
+                                "один и тот же контейнер передан двум параметрам, которые функция «{callee}» меняет"
+                            )
+                        } else if plain {
+                            format!(
+                                "один и тот же контейнер передан двум параметрам функции «{callee}», и один из них она меняет"
+                            )
+                        } else {
+                            format!(
+                                "параметры функции «{callee}» получают части одного контейнера «{x}», и один из них она меняет: передайте контейнер один раз, а индексы — отдельно"
+                            )
+                        };
+                        errors.push(CompileError::new(expr.line, message));
+                    }
+                }
+                if common.is_empty() {
+                    return;
+                }
+                let mut reported_common: HashSet<String> = HashSet::new();
+                for (idx, arg) in args.iter().enumerate() {
+                    if param_modes[idx] == ParamMode::Value {
+                        continue;
+                    }
+                    let Some(x) =
+                        is_common_root(&arg.value, &common, vars, names, caller_fn_scope, bound)
+                    else {
+                        continue;
+                    };
+                    let callee_muts = trans_muts.get(&key).is_some_and(|s| s.contains(&x));
+                    let callee_reads = trans_reads.get(&key).is_some_and(|s| s.contains(&x));
+                    if (callee_muts || (param_modes[idx] == ParamMode::Mutate && callee_reads))
+                        && reported_common.insert(x.clone())
+                    {
+                        errors.push(CompileError::new(
+                            expr.line,
+                            format!(
+                                "общий контейнер «{x}» передан параметром функции «{callee}», которая сама обращается к «{x}»"
+                            ),
+                        ));
+                    }
+                }
+            });
+        };
+        check(&section.body, &owner, None);
+        for stmt in &section.body {
+            if let StmtKind::FnDef { name, body, .. } = &stmt.kind {
+                let fn_scope = Scope::Fn {
+                    section: section.kind,
+                    name: name.clone(),
+                };
+                check(body, &owner, Some(&fn_scope));
+            }
+        }
+    }
+    errors
+}
+
+/// Функции, которым общая структура нужна изменяемой: они сами (или стрелочная функция в них)
+/// меняют общую переменную на месте либо вызывают такую функцию.
+pub fn ctx_mutable(
+    program: &Program,
+    functions: &HashMap<(Scope, String), FnInfo>,
+    mutated_where: &HashMap<Scope, BTreeSet<String>>,
+    lambda_roots: &HashMap<Scope, Scope>,
+    common: &BTreeSet<String>,
+) -> HashSet<(Scope, String)> {
+    let mut signatures: Vec<(Scope, Scope, String)> = Vec::new();
+    for section in &program.sections {
+        let owner = match section.kind {
+            SectionKind::Const | SectionKind::Common => Scope::Common,
+            other => Scope::Part(other),
+        };
+        for stmt in &section.body {
+            if let StmtKind::FnDef { name, .. } = &stmt.kind {
+                signatures.push((
+                    owner.clone(),
+                    Scope::Fn {
+                        section: section.kind,
+                        name: name.clone(),
+                    },
+                    name.clone(),
+                ));
+            }
+        }
+    }
+    let mut direct: HashSet<(Scope, String)> = HashSet::new();
+    for (scope, names) in mutated_where {
+        if names.iter().any(|n| common.contains(n)) {
+            // место изменения — сама функция или стрелочная функция в ней
+            let owner = lambda_roots.get(scope).unwrap_or(scope);
+            if let Scope::Fn { section, name } = owner
+                && !name.starts_with('λ')
+            {
+                let key = match section {
+                    SectionKind::Const | SectionKind::Common => Scope::Common,
+                    other => Scope::Part(*other),
+                };
+                direct.insert((key, name.clone()));
+            }
+        }
+    }
+    // вызовы между функциями пользователя
+    let mut edges: Vec<((Scope, String), (Scope, String))> = Vec::new();
+    for (owner, scope, _) in &signatures {
+        let caller = match scope {
+            Scope::Fn { section, name } => (
+                match section {
+                    SectionKind::Const | SectionKind::Common => Scope::Common,
+                    other => Scope::Part(*other),
+                },
+                name.clone(),
+            ),
+            _ => unreachable!(),
+        };
+        let mut callees = Vec::new();
+        walk_statements(body_of(program, scope), &mut |expr| {
+            if let ExprKind::Call { func, .. } = &expr.kind
+                && let ExprKind::Name(callee) = &func.kind
+            {
+                callees.push(callee.clone());
+            }
+        });
+        for callee in callees {
+            if functions.contains_key(&(owner.clone(), callee.clone())) {
+                edges.push((caller.clone(), (owner.clone(), callee)));
+            } else if *owner != Scope::Common
+                && functions.contains_key(&(Scope::Common, callee.clone()))
+            {
+                edges.push((caller.clone(), (Scope::Common, callee)));
+            }
+        }
+    }
+    loop {
+        let mut progress = false;
+        for (caller, callee) in &edges {
+            if direct.contains(callee) && direct.insert(caller.clone()) {
+                progress = true;
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+    direct
+}

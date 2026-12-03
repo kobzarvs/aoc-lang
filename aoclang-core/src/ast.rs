@@ -1,0 +1,395 @@
+//! Синтаксическое дерево языка.
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Expr {
+    /// Уникальный номер: по нему вывод типов хранит тип каждого выражения.
+    pub id: usize,
+    pub line: u32,
+    pub kind: ExprKind,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExprKind {
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Bool(bool),
+    Null,
+    Name(String),
+    /// Обращение к полю без скобок: `g.w`, `g.rows`.
+    Attr {
+        recv: Box<Expr>,
+        name: String,
+    },
+    Tuple(Vec<Expr>),
+    List(Vec<Expr>),
+    Dict(Vec<(Expr, Expr)>),
+    Set(Vec<Expr>),
+    Unary {
+        op: UnOp,
+        operand: Box<Expr>,
+    },
+    Binary {
+        op: BinOp,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+    },
+    /// Цепочка сравнений: `0 <= x < n` — `first`, затем пары «оператор, операнд».
+    Compare {
+        first: Box<Expr>,
+        rest: Vec<(CmpOp, Expr)>,
+    },
+    Boolean {
+        op: BoolOp,
+        operands: Vec<Expr>,
+    },
+    Not(Box<Expr>),
+    Call {
+        func: Box<Expr>,
+        args: Vec<Arg>,
+    },
+    Method {
+        recv: Box<Expr>,
+        name: String,
+        args: Vec<Arg>,
+    },
+    /// `a[i]`; для `a[i, j]` в `index` лежит кортеж.
+    Index {
+        recv: Box<Expr>,
+        index: Box<Expr>,
+    },
+    /// `m[k, default=expr]`: чтение по ключу со значением по умолчанию.
+    IndexDefault {
+        recv: Box<Expr>,
+        index: Box<Expr>,
+        default: Box<Expr>,
+    },
+    Slice {
+        recv: Box<Expr>,
+        start: Option<Box<Expr>>,
+        stop: Option<Box<Expr>>,
+    },
+    /// Диапазон `start..stop` или `start..=stop`.
+    Range {
+        start: Box<Expr>,
+        stop: Box<Expr>,
+        inclusive: bool,
+    },
+    /// Постфиксный `!`: извлечение значения из `Option`.
+    Unwrap(Box<Expr>),
+    /// Значение по умолчанию для `Option`: `a ?? b`.
+    Coalesce {
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+    },
+    Lambda {
+        params: Vec<String>,
+        body: Box<Expr>,
+    },
+    IfExp {
+        cond: Box<Expr>,
+        then: Box<Expr>,
+        otherwise: Box<Expr>,
+    },
+    /// Выражение сопоставления с образцом: `match expr { pat => expr, ... }`.
+    Match {
+        subject: Box<Expr>,
+        arms: Vec<MatchExprArm>,
+    },
+    /// Списковое включение: `[expr for pat in iter [if cond] ...]`.
+    Comprehension {
+        expr: Box<Expr>,
+        clauses: Vec<CompClause>,
+    },
+    /// Включение множества: `{expr for pat in iter [if cond] ...}`.
+    SetComp {
+        expr: Box<Expr>,
+        clauses: Vec<CompClause>,
+    },
+    /// Словарное включение: `{key: value for pat in iter [if cond] ...}`.
+    DictComp {
+        key: Box<Expr>,
+        value: Box<Expr>,
+        clauses: Vec<CompClause>,
+    },
+}
+
+impl ExprKind {
+    pub(crate) fn for_each_child(&self, visit: &mut impl FnMut(&Expr)) {
+        match self {
+            ExprKind::Unary { operand, .. }
+            | ExprKind::Not(operand)
+            | ExprKind::Unwrap(operand) => visit(operand),
+            ExprKind::Binary { lhs, rhs, .. } | ExprKind::Coalesce { lhs, rhs } => {
+                visit(lhs);
+                visit(rhs);
+            }
+            ExprKind::Range { start, stop, .. } => {
+                visit(start);
+                visit(stop);
+            }
+            ExprKind::Compare { first, rest } => {
+                visit(first);
+                rest.iter().for_each(|(_, e)| visit(e));
+            }
+            ExprKind::Boolean { operands, .. } => operands.iter().for_each(&mut *visit),
+            ExprKind::Call { func, args } => {
+                visit(func);
+                args.iter().for_each(|a| visit(&a.value));
+            }
+            ExprKind::Method { recv, args, .. } => {
+                visit(recv);
+                args.iter().for_each(|a| visit(&a.value));
+            }
+            ExprKind::Index { recv, index } => {
+                visit(recv);
+                visit(index);
+            }
+            ExprKind::IndexDefault {
+                recv,
+                index,
+                default,
+            } => {
+                visit(recv);
+                visit(index);
+                visit(default);
+            }
+            ExprKind::Attr { recv, .. } => visit(recv),
+            ExprKind::Slice { recv, start, stop } => {
+                visit(recv);
+                start.iter().for_each(|e| visit(e));
+                stop.iter().for_each(|e| visit(e));
+            }
+            ExprKind::List(items) | ExprKind::Set(items) | ExprKind::Tuple(items) => {
+                items.iter().for_each(&mut *visit);
+            }
+            ExprKind::Dict(pairs) => pairs.iter().for_each(|(k, v)| {
+                visit(k);
+                visit(v);
+            }),
+            ExprKind::Lambda { body, .. } => visit(body),
+            ExprKind::Comprehension { expr, clauses } | ExprKind::SetComp { expr, clauses } => {
+                visit(expr);
+                for clause in clauses {
+                    visit(&clause.iter);
+                    clause.cond.iter().for_each(&mut *visit);
+                }
+            }
+            ExprKind::DictComp {
+                key,
+                value,
+                clauses,
+            } => {
+                visit(key);
+                visit(value);
+                for clause in clauses {
+                    visit(&clause.iter);
+                    clause.cond.iter().for_each(&mut *visit);
+                }
+            }
+            ExprKind::IfExp {
+                cond,
+                then,
+                otherwise,
+            } => {
+                visit(cond);
+                visit(then);
+                visit(otherwise);
+            }
+            ExprKind::Match { subject, arms } => {
+                visit(subject);
+                for arm in arms {
+                    arm.guard.iter().for_each(&mut *visit);
+                    visit(&arm.body);
+                }
+            }
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Str(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Null
+            | ExprKind::Name(_) => {}
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompClause {
+    pub pattern: Pattern,
+    pub iter: Expr,
+    pub cond: Option<Expr>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum MatchPat {
+    Wild,
+    Name(String),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+    Null,
+    Tuple(Vec<MatchPat>),
+    List {
+        prefix: Vec<MatchPat>,
+        rest: Option<Box<MatchPat>>,
+    },
+    Range {
+        lo: i64,
+        hi: i64,
+        inclusive: bool,
+    },
+    Or(Vec<MatchPat>),
+    Parse {
+        template: String,
+        parts: Vec<crate::template::TemplatePart>,
+        inner: Option<Box<MatchPat>>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MatchExprArm {
+    pub line: u32,
+    pub pat: MatchPat,
+    pub guard: Option<Expr>,
+    pub body: Expr,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MatchStmtArm {
+    pub line: u32,
+    pub pat: MatchPat,
+    pub guard: Option<Expr>,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Arg {
+    /// Имя для аргумента вида `key=…`; у позиционных — `None`.
+    pub name: Option<String>,
+    pub value: Expr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnOp {
+    Neg,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Pow,
+    Concat,
+    Exclude,
+    Intersect,
+    Union,
+    SymDiff,
+    Shl,
+    Shr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    In,
+    NotIn,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoolOp {
+    And,
+    Or,
+}
+
+/// Имена в цикле `for` и включениях. Поле `paren` отличает `for a, b in xs` от `for (a, b) in xs`:
+/// в скобках — всегда разбор элемента на части, без скобок — по типу элемента.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Pattern {
+    Wild,
+    Name(String),
+    Tuple { parts: Vec<Pattern>, paren: bool },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stmt {
+    /// Уникальный номер оператора в программе.
+    pub id: usize,
+    pub line: u32,
+    pub kind: StmtKind,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum StmtKind {
+    /// `targets` — несколько имён для `x, y = …`; вложенный кортеж остаётся одним элементом.
+    Assign {
+        targets: Vec<Expr>,
+        value: Expr,
+    },
+    AugAssign {
+        target: Expr,
+        op: BinOp,
+        value: Expr,
+    },
+    Expr(Expr),
+    If {
+        arms: Vec<(Expr, Vec<Stmt>)>,
+        otherwise: Option<Vec<Stmt>>,
+    },
+    Match {
+        subject: Expr,
+        arms: Vec<MatchStmtArm>,
+    },
+    While {
+        cond: Expr,
+        body: Vec<Stmt>,
+    },
+    For {
+        pattern: Pattern,
+        iter: Expr,
+        body: Vec<Stmt>,
+    },
+    FnDef {
+        name: String,
+        params: Vec<String>,
+        body: Vec<Stmt>,
+    },
+    Return(Option<Expr>),
+    Break,
+    Continue,
+    Pass,
+    Assert(Expr),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SectionKind {
+    Const,
+    Common,
+    Part1,
+    Part2,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Section {
+    pub kind: SectionKind,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Program {
+    pub sections: Vec<Section>,
+}
+
+impl Program {
+    pub fn section(&self, kind: SectionKind) -> Option<&Section> {
+        self.sections.iter().find(|s| s.kind == kind)
+    }
+}

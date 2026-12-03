@@ -1,0 +1,15 @@
+{
+  "_comment": "Названия задач, заполненные вручную с adventofcode.com (ключ — год/день). Применяются при --merge-from.",
+  "2025/1": "Secret Entrance",
+  "2025/2": "Gift Shop",
+  "2025/3": "Lobby",
+  "2025/4": "Printing Department",
+  "2025/5": "Cafeteria",
+  "2025/6": "Trash Compactor",
+  "2025/7": "Laboratories",
+  "2025/8": "Playground",
+  "2025/9": "Movie Theater",
+  "2025/10": "Factory",
+  "2025/11": "Reactor",
+  "2025/12": "Christmas Tree Farm"
+}

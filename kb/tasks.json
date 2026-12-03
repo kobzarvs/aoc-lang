@@ -1,0 +1,4893 @@
+[
+ {
+  "year": 2015,
+  "day": 1,
+  "title": "Not Quite Lisp",
+  "domain": "strings",
+  "domain_secondary": [
+   "math"
+  ],
+  "input": "lines",
+  "algos": [
+   "char_arith",
+   "prefix_sum",
+   "reduce_accumulate",
+   "count_freq"
+  ],
+  "ds": [
+   "list",
+   "array",
+   "struct"
+  ],
+  "p1": "Считаем этажи: '(' = +1, ')' = -1, ответ — итоговая сумма (Py: data.count('(') - data.count(')'); C/Rust: символы заранее отображаются в массив ±1 и суммируются; C++: вектор префиксных уровней через views::transform, ответ back()).",
+  "p2": "Бегущий уровень (prefix sum) при проходе слева направо; ответ — 1-based индекс первого символа, после которого уровень стал < 0 (Py: наивно, с пересчётом count по срезу data[:i+1] для каждого i).",
+  "twist": "same_algo",
+  "complexity": "O(n)",
+  "insight": "Часть 2 — та же сумма с ранним выходом на первом отрицательном префиксе; вместо пересчёта срезов достаточно одной переменной level.",
+  "langs": {
+   "py": "python/y2015/aoc_2015_01.py",
+   "c": "C/2015/aoc_2015_01.c",
+   "cpp": "C++/2015/aoc_2015_01.cpp",
+   "rs": "Rust/2015/day01/src/main.rs"
+  },
+  "loc": {
+   "py": 20,
+   "c": 78,
+   "cpp": 70,
+   "rs": 75
+  },
+  "lang_diff": "Python: part 1 через str.count, part 2 квадратичная (два count по заново созданному срезу на каждый i); C: struct Input с int data[10000], parse_data один раз переводит строку в ±1, обе части — линейный проход; Rust: Vec<i32> из input.bytes().map(..), sum() и enumerate() с бегущим уровнем, unreachable!() как заглушка; C++: ленивый views::transform с мутируемой захваченной переменной строит префиксные суммы, part 2 через views::enumerate (или zip с iota) + filter + take(1) + keys.",
+  "hard": 1,
+  "optimal": "fine",
+  "better": "Во второй части достаточно одной бегущей суммы level += ±1 с выходом при level < 0 (как уже сделано в C/Rust/C++), а не пересчитывать count по срезам data[:i+1] для каждого i.",
+  "perf": false
+ },
+ {
+  "year": 2015,
+  "day": 2,
+  "title": "I Was Told There Would Be No Math",
+  "domain": "math",
+  "domain_secondary": [
+   "geometry"
+  ],
+  "input": "lines",
+  "algos": [
+   "parse_split",
+   "math_formula",
+   "sort",
+   "reduce_accumulate"
+  ],
+  "ds": [
+   "list",
+   "tuple",
+   "array"
+  ],
+  "p1": "Для каждой строки 'LxWxH': площадь поверхности 2(lw+wh+hl) плюс площадь наименьшей грани (Py/Rust: sorted()/sort_unstable() и два наименьших; C/C++: MIN из трёх попарных произведений); сумма по всем строкам.",
+  "p2": "Длина ленты: 2·(сумма двух наименьших сторон) + l·w·h; сумма по строкам.",
+  "twist": "same_algo",
+  "complexity": "O(n)",
+  "insight": "Наименьшая грань и наименьший периметр определяются двумя наименьшими сторонами — достаточно один раз отсортировать тройку (Rust делает это прямо в parse_input).",
+  "langs": {
+   "py": "python/y2015/aoc_2015_02.py",
+   "c": "C/2015/aoc_2015_02.c",
+   "cpp": "C++/2015/aoc_2015_02.cpp",
+   "rs": "Rust/2015/day02/src/main.rs"
+  },
+  "loc": {
+   "py": 31,
+   "c": 61,
+   "cpp": 84,
+   "rs": 57
+  },
+  "lang_diff": "Rust сортирует размеры в parse_input (sort_unstable), в part 1 берёт l*w как slack, в part 2 — 2*(l+w); Python сортирует в aggfunc/ribbon через sorted(x)[:2]; C берёт MIN от всех трёх граней/периметров; C++ part 1 — min трёх граней, part 2 — формула 2*min(l,w)+2*min(w,h) (верна только когда w — наименьшая сторона), агрегация std::reduce по views::transform.",
+  "hard": 1,
+  "optimal": "n/a",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2015,
+  "day": 3,
+  "title": "Perfectly Spheres in a Vacuum",
+  "domain": "geometry",
+  "domain_secondary": [
+   "simulation"
+  ],
+  "input": "instructions",
+  "algos": [
+   "grid_walk",
+   "direction_vectors",
+   "hash_set_lookup"
+  ],
+  "ds": [
+   "point_set",
+   "hash_map",
+   "tuple",
+   "struct",
+   "aoc_lib"
+  ],
+  "p1": "Агент стартует в (0,0) и идёт по командам ^v<> (Py: словарь delta, C/Rust/C++: switch/match по символу), каждая позиция добавляется в set посещённых; ответ — размер set.",
+  "p2": "Два агента (Санта и Робо-Санта) получают команды по очереди: Py — обобщённый solver(data, agents) с pos[index % agents], Rust — chunks(2) со slice-паттерном и слияние HashSet, C++ — чередование по (it - begin) % 2 и слияние unordered_map; ответ — размер объединения.",
+  "twist": "stateful",
+  "complexity": "O(n)",
+  "insight": "Параметризация числом агентов (index % agents) превращает часть 2 в вызов той же функции; координаты не ограничены, поэтому set вместо сетки.",
+  "langs": {
+   "py": "python/y2015/aoc_2015_03.py",
+   "c": "C/2015/aoc_2015_03.c",
+   "cpp": "C++/2015/aoc_2015_03.cpp",
+   "rs": "Rust/2015/day03/src/main.rs"
+  },
+  "loc": {
+   "py": 59,
+   "c": 89,
+   "cpp": 118,
+   "rs": 107
+  },
+  "lang_diff": "Python: один solver с pos = [(0,0)]*agents и index % agents, set кортежей (и забытый print на каждом шаге); C: массив Point (calloc) + aoc_hash_table_create_custom(AOC_POINT), ключи Point выделяются calloc на каждый шаг и освобождаются free-деструктором таблицы, switch по символу; Rust: struct Agent{x, y, coords: HashSet<(i32,i32)>} с make_step(&mut self), split(\"\") + chunks(2) со slice-паттерном [santa, robosanta], слияние через insert; C++: класс SantaAgent с unordered_map<pair<int,int>,int> (своя специализация std::hash для pair: first<<32|second), export_coords() и insert диапазона для слияния.",
+  "hard": 1,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2015,
+  "day": 4,
+  "title": "The Ideal Stocking Stuffer",
+  "domain": "bits-encoding",
+  "domain_secondary": [
+   "search"
+  ],
+  "input": "lines",
+  "algos": [
+   "brute_force",
+   "custom_hash",
+   "string_ops"
+  ],
+  "ds": [
+   "array",
+   "enum"
+  ],
+  "p1": "Перебор n = 1, 2, ... пока MD5(ключ + str(n)) не получит 5 ведущих нулей (Py: hexdigest().startswith; C: GLib GChecksum по сырым байтам digest; Rust: крейт md5, matches! по байтам [0,0,b,..] с b>>4==0).",
+  "p2": "Тот же перебор с 6 нулями (solve_part_1(data, zeros=6)), счётчик снова начинается с 1 — примерно в 16 раз больше попыток, чем в части 1.",
+  "twist": "same_algo",
+  "complexity": "O(16^z * len) (z = 5 / 6 ведущих нулей)",
+  "insight": "Проверять сырые байты digest вместо hex-строки и хэшировать префикс ключа один раз (Rust: clone() готового md5::Context на каждую попытку).",
+  "langs": {
+   "py": "python/y2015/aoc_2015_04.py",
+   "c": "C/2015/aoc_2015_04.c",
+   "rs": "Rust/2015/day04/src/main.rs"
+  },
+  "loc": {
+   "py": 54,
+   "c": 75,
+   "rs": 73
+  },
+  "lang_diff": "Python: hashlib.md5(f'{data}{n}'.encode()).hexdigest().startswith('0'*zeros), каждый раз хэшируется вся строка; C: GLib GChecksum (g_checksum_update/get_digest/reset на одном объекте), условие byte0==0 && byte1==0 && byte2<16 — без hex-конвертации; Rust: md5::Context с префиксом consume один раз, на попытку — clone() + consume(число), проверка matches!(res.0, [0, 0, b, ..] if b >> 4 == 0), ошибки через собственный enum PartError + anyhow, вход через aoc_get_bytes! (compile-time include).",
+  "hard": 1,
+  "optimal": "yes",
+  "better": "",
+  "perf": true
+ },
+ {
+  "year": 2015,
+  "day": 5,
+  "title": "Doesn't He Have Intern-Elves For This?",
+  "domain": "strings",
+  "domain_secondary": [],
+  "input": "lines",
+  "algos": [
+   "zip_pairwise",
+   "count_freq",
+   "string_ops",
+   "parse_manual"
+  ],
+  "ds": [
+   "hash_map",
+   "tuple",
+   "list",
+   "array"
+  ],
+  "p1": "Посчитать строки, где >= 3 гласных (count по 'aeiou'), есть две одинаковые буквы подряд и нет подстрок ab/cd/pq/xy (in/strstr/contains).",
+  "p2": "Посчитать строки, где некоторая пара букв встречается дважды без наложения (Py: dict 'пара -> индекс первого вхождения', проверка < index-1; C: strstr пары в остатке строки; Rust/C++: rposition/find_if последнего вхождения) и есть буква, повторяющаяся через одну (zip(line, line[2:])).",
+  "twist": "new_algo",
+  "complexity": "O(n·L^2) в C/Rust/C++ (поиск пары в остатке строки), O(n·L) в Python",
+  "insight": "Непересекающаяся пара: достаточно помнить индекс первого вхождения каждой пары и сравнивать с index-1; 'xyx' — это просто zip(line, line[2:]) с равными элементами.",
+  "langs": {
+   "py": "python/y2015/aoc_2015_05.py",
+   "c": "C/2015/aoc_2015_05.c",
+   "cpp": "C++/2015/aoc_2015_05.cpp",
+   "rs": "Rust/2015/day05/src/main.rs"
+  },
+  "loc": {
+   "py": 61,
+   "c": 135,
+   "cpp": 113,
+   "rs": 105
+  },
+  "lang_diff": "Python: str.count для гласных, dict пар->первый индекс, zip(line, line[1:]) / zip(line, line[2:]), подсчёт len(list(filter(pred, data))); C: index-циклы и strstr (гласные — вложенный цикл 5×strlen с strlen в условии), пары ищутся в остатке строки line + i + 2; Rust: chars().zip(chars().skip(1|2)) собираются в Vec пар, диапазон .rev().skip(2).rev().enumerate() отбрасывает последние две пары, rposition ищет последнее вхождение, гласные без regex; C++: те же идеи на views::zip/drop/reverse/enumerate + find_if по развёрнутому диапазону, подсчёт через distance по filter-представлению, все проверки — constexpr-лямбды.",
+  "hard": 2,
+  "optimal": "fine",
+  "better": "Непересекающуюся пару проще проверить regex-ом (..).*\\1 (или словарём 'пара -> первый индекс', как в Python), а xyx — regex-ом (.).\\1 вместо O(L^2)-поиска strstr/rposition в остатке строки.",
+  "perf": false
+ },
+ {
+  "year": 2015,
+  "day": 6,
+  "title": "Probably a Fire Hazard",
+  "domain": "intervals",
+  "domain_secondary": [
+   "geometry",
+   "simulation"
+  ],
+  "input": "instructions",
+  "algos": [
+   "simulate_steps",
+   "parse_regex",
+   "parse_manual",
+   "brute_force",
+   "reduce_accumulate"
+  ],
+  "ds": [
+   "matrix_2d",
+   "array",
+   "struct",
+   "enum",
+   "tuple"
+  ],
+  "p1": "Сетка 1000×1000, каждая команда (turn on/off/toggle + прямоугольник) применяется ко всем клеткам: Py — срезы numpy arr[y0:y1, x0:x1] = ... / logical_not; C — вложенные циклы по плоскому массиву lights[c + r*1000] с ^= 1; Rust — inclusive диапазоны ..= по [[bool;1000];1000]; ответ — число включённых.",
+  "p2": "Яркость: on +1, off −1 (не ниже 0), toggle +2 на том же прямоугольнике, ответ — сумма (Py: float-массив numpy и clamp arr[arr<0]=0 после каждой команды; C: unsigned short с clamp; Rust: не реализовано — Err(\"Not implemented\")).",
+  "twist": "same_algo",
+  "complexity": "O(n · 1000^2)",
+  "insight": "Прямоугольник — это срез (numpy) или два вложенных цикла; для 1000 команд на сетке 1000×1000 наивного обновления клеток достаточно, 2D difference array не нужен.",
+  "langs": {
+   "py": "python/y2015/aoc_2015_06.py",
+   "c": "C/2015/aoc_2015_06.c",
+   "rs": "Rust/2015/day06/src/main.rs"
+  },
+  "loc": {
+   "py": 49,
+   "c": 159,
+   "rs": 125
+  },
+  "lang_diff": "Python: re.findall(r'(on|off|toggle|\\d+)') и срезы numpy с булевыми/арифметическими операциями, arr[arr < 0] = 0, sum(); C: обходит библиотечный get_data — fopen по AOC_DATA_LOCATION и флагу --test, парсинг пропусками до isdigit + sscanf + strstr, статический unsigned short lights[10000000] (используется 1M) с индексом c + r*1000, switch по enum Operation, memset между частями; Rust: replace(\"turn o\", \"turn_o\") делает режим одним токеном, split_whitespace + split(',') + parse, [[bool; 1000]; 1000], подсчёт iter().map(|row| row.iter().filter(..).count()).sum(), part 2 отсутствует.",
+  "hard": 2,
+  "optimal": "fine",
+  "better": "2D difference array (прибавить delta в углы прямоугольника, затем один проход префиксных сумм) даёт O(n + 1000^2) вместо O(n·area) по-клеточного обновления, но на входе 1000×1000 наивное обновление и так быстро.",
+  "perf": false
+ },
+ {
+  "year": 2015,
+  "day": 7,
+  "title": "Some Assembly Required",
+  "domain": "bits-encoding",
+  "domain_secondary": [
+   "graphs",
+   "logic"
+  ],
+  "input": "instructions",
+  "algos": [
+   "bit_ops",
+   "fixed_point",
+   "parse_split",
+   "hash_set_lookup"
+  ],
+  "ds": [
+   "hash_map",
+   "deque",
+   "list",
+   "struct"
+  ],
+  "p1": "Инструкции ('x AND y -> z', 'NOT x -> z', '123 -> x') кладутся в очередь; инструкция извлекается с начала и выполняется, если операнды уже вычислены, иначе возвращается в конец очереди — повторять до опустошения; значения — 16-битные (np.uint16), ответ — result['a'].",
+  "p2": "Тот же проход с пресетом b = ответ части 1 (инструкции с назначением 'b' пропускаются), снова ответ по 'a'.",
+  "twist": "stateful",
+  "complexity": "O(n^2)",
+  "insight": "Явная топологическая сортировка не нужна: очередь с возвратом неразрешённых инструкций в конец сходится не более чем за n проходов; главное — 16-битная арифметика (NOT и LSHIFT с переполнением).",
+  "langs": {
+   "py": "python/y2015/aoc_2015_07.py",
+   "rs": "Rust/2015/day07/src/main.rs"
+  },
+  "loc": {
+   "py": 98,
+   "rs": 170
+  },
+  "lang_diff": "Python: list как очередь (pop(0)/append), dict значений, str.isnumeric() для литералов, np.uint16 для всех значений (поэтому ~ и << работают как 16-битные), preset = dict(b=...); Rust: VecDeque<&Instructions> с pop_front/push_back, HashMap<&str, u32> с ключами, заимствованными из инструкций, число операндов через expression.clone().count(), preset как Option<(&str, u32)>, значения u32 — !right и left << right вычисляются в 32 битах (main.rs:73,108), т.е. совпадает с 16-битным ответом только если такие значения не влияют на 'a'.",
+  "hard": 2,
+  "optimal": "fine",
+  "better": "Рекурсивное вычисление провода с мемоизацией (ленивый DFS по DAG зависимостей, значения в u16) даёт O(n) и заметно короче, чем очередь с возвратом неразрешённых инструкций.",
+  "perf": false
+ },
+ {
+  "year": 2015,
+  "day": 8,
+  "title": "Matchsticks",
+  "domain": "strings",
+  "domain_secondary": [],
+  "input": "lines",
+  "algos": [
+   "parse_regex",
+   "string_ops",
+   "state_machine",
+   "reduce_accumulate"
+  ],
+  "ds": [
+   "list",
+   "tuple"
+  ],
+  "p1": "Разница сумм длин исходных строк и их содержимого: Py обрезает кавычки и заменяет regex-ом \\xhh, \\\" и \\\\ на один символ (re.split + join), затем sum(len) - sum(len); Rust — fold по символам с флагом escape, сразу накапливающий разницу (+3 за \\xhh, +1 за \\\" и \\\\, +2 за кавычки).",
+  "p2": "Обратная задача — сколько символов добавит экранирование: Py строит новые строки через replace('\\\\', '\\\\\\\\') и replace('\"', '\\\"') и оборачивает в кавычки; Rust считает число '\\' и '\"' в строке + 2.",
+  "twist": "inverse",
+  "complexity": "O(n·L)",
+  "insight": "Строку не нужно реально декодировать/кодировать — достаточно посчитать разницу длин по правилам: escape-флаг + один проход (Rust fold) даёт ответ без аллокаций.",
+  "langs": {
+   "py": "python/y2015/aoc_2015_08.py",
+   "rs": "Rust/2015/day08/src/main.rs"
+  },
+  "loc": {
+   "py": 78,
+   "rs": 65
+  },
+  "lang_diff": "Python материализует очищенные/экранированные строки (re.split по скомпилированному шаблону, 'A'.join, str.replace) и берёт разности сумм длин; Rust считает дельту напрямую: fold((flag, count)) с четырьмя ветками (true,'x')→+3, (true,_)→+1, (false,'\\\\')→flag, в part 2 — map по символам ('\\\\' | '\"' → 1) + 2, без построения строк.",
+  "hard": 2,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2015,
+  "day": 9,
+  "title": "All in a Single Night",
+  "domain": "graphs",
+  "domain_secondary": [
+   "combinatorics",
+   "search"
+  ],
+  "input": "pairs",
+  "algos": [
+   "graph_build",
+   "permutation_enum",
+   "brute_force",
+   "reduce_accumulate"
+  ],
+  "ds": [
+   "hash_map",
+   "list",
+   "tuple"
+  ],
+  "p1": "Из строк 'A to B = d' строится симметричный словарь расстояний city -> {city: d}; перебираются все permutations(cities), длина маршрута — сумма по соседним городам, ответ — минимум.",
+  "p2": "Тот же перебор (get_distances и calc_routes вызываются заново), ответ — максимум длины маршрута.",
+  "twist": "same_algo",
+  "complexity": "O(n! · n)",
+  "insight": "Городов мало, поэтому полный перебор перестановок через itertools.permutations решает обе части (TSP-путь без возврата в начало); часть 2 отличается только min -> max.",
+  "langs": {
+   "py": "python/y2015/aoc_2015_09.py"
+  },
+  "loc": {
+   "py": 74
+  },
+  "lang_diff": "",
+  "hard": 2,
+  "optimal": "fine",
+  "better": "При n <= 10 полный перебор перестановок — правильный выбор, но длины маршрутов достаточно посчитать один раз и взять min и max из одного списка; при росте n — Held-Karp DP за O(n^2·2^n).",
+  "perf": false
+ },
+ {
+  "year": 2015,
+  "day": 10,
+  "title": "Elves Look, Elves Say",
+  "domain": "strings",
+  "domain_secondary": [
+   "simulation"
+  ],
+  "input": "lines",
+  "algos": [
+   "group_by",
+   "grammar_expansion",
+   "simulate_steps",
+   "string_ops"
+  ],
+  "ds": [
+   "list",
+   "tuple"
+  ],
+  "p1": "look-and-say: itertools.groupby сжимает строку в серии одинаковых символов, каждая серия записывается как f'{count}{char}' (run-length encoding); 40 итераций, ответ — длина строки.",
+  "p2": "Тот же процесс с loops=50 (solve_part_1(data, loops=50)), вычисляется заново с исходной строки.",
+  "twist": "scale_up",
+  "complexity": "O(L · 1.303^n)",
+  "insight": "itertools.groupby — готовый run-length encoder, одна итерация — генераторное выражение; длина растёт примерно в 1.3 раза за шаг (константа Конвея), поэтому 50 итераций — это лишь больше времени, а не другая задача.",
+  "langs": {
+   "py": "python/y2015/aoc_2015_10.py"
+  },
+  "loc": {
+   "py": 51
+  },
+  "lang_diff": "",
+  "hard": 2,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2015,
+  "day": 11,
+  "title": "Corporate Policy",
+  "domain": "strings",
+  "domain_secondary": [
+   "search"
+  ],
+  "input": "lines",
+  "algos": [
+   "parse_regex",
+   "char_arith",
+   "brute_force",
+   "string_ops"
+  ],
+  "ds": [
+   "list",
+   "array"
+  ],
+  "p1": "Пароль инкрементируется как одометр (справа налево, перенос при 'a', буквы i/o/l пропускаются при инкременте) до первого валидного: Py — три regex (возрастающая тройка через сгенерированный alternation, две непересекающиеся пары (\\w)\\1.*(\\w)\\2, отсутствие [iol]); C — циклы has_triplets/has_doubles/invalid_letters.",
+  "p2": "От ответа части 1 делается ещё один next() (Py — объект Password сохраняется в self.password, C — строка мутируется на месте) и снова ищется валидный пароль.",
+  "twist": "stateful",
+  "complexity": "O(k · L), k — число инкрементов",
+  "insight": "Не нужно генерировать всех кандидатов: инкремент одометра с пропуском i/o/l + проверка regex-ами сразу находит следующий валидный пароль; часть 2 — тот же поиск с нового старта.",
+  "langs": {
+   "py": "python/y2015/aoc_2015_11.py",
+   "c": "C/2015/aoc_2015_11.c"
+  },
+  "loc": {
+   "py": 74,
+   "c": 137
+  },
+  "lang_diff": "Python: класс Password со list(password), next_letter через string.ascii_lowercase.index и пропуск i/o/l, alternation допустимых троек строится в __init__ (из ascii_lowercase, вычищается re.findall(r'\\|\\w*[iol]\\w*', triplets)), проверка is_valid тремя re.search; C: char-арифметика ((letter + 1) - 'a') % 26 + 'a' и switch для i/o/l, проверки циклами, причём has_doubles требует разные буквы в парах (password[j] != password[i]) — строже, чем regex Python, который допускает 'aaaa'; password_next не переносит переполнение в index 0 (цикл до index != 0); часть 2 продолжает мутировать входную строку (aoc_str_array_index).",
+  "hard": 2,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2016,
+  "day": 1,
+  "title": "No Time for a Taxicab",
+  "domain": "geometry",
+  "domain_secondary": [
+   "simulation"
+  ],
+  "input": "instructions",
+  "algos": [
+   "grid_walk",
+   "direction_vectors",
+   "manhattan_distance",
+   "hash_set_lookup",
+   "parse_split"
+  ],
+  "ds": [
+   "tuple",
+   "array",
+   "point_set",
+   "struct",
+   "hash_set"
+  ],
+  "p1": "Направление — элемент кольца из 4-х единичных векторов (индекс ±1 по модулю 4 при повороте L/R), позиция сдвигается сразу на steps; ответ — манхэттенское расстояние от старта.",
+  "p2": "Тот же маршрут, но идём по одной клетке и каждую позицию кладём в set; первое повторение — ответ.",
+  "twist": "stateful",
+  "complexity": "O(total_steps)",
+  "insight": "Поворот на 90° — это ±1 по индексу в циклическом списке направлений; для поиска повторного посещения нужно шагать по клеткам, а не прыгать сразу на всю длину.",
+  "langs": {
+   "py": "python/y2016/aoc_2016_01.py",
+   "rs": "Rust/2016/day01/src/part1.rs, Rust/2016/day01/src/part2.rs",
+   "c": "C/2016/aoc_2016_01.c",
+   "cpp": "C++/2016/aoc_2016_01.cpp"
+  },
+  "loc": {
+   "py": 61,
+   "rs": 170,
+   "c": 113,
+   "cpp": 134
+  },
+  "lang_diff": "Python: список кортежей-направлений + list.index(current), в part 1 позиция прыгает сразу на steps (отрицательный индекс directions[-1]), в part 2 — по клетке с set и % 4; Rust: enum Direction и match по паре (Instruction, Direction) с or-паттернами (4 ветки вместо индексной арифметики), HashSet<Position> где visited.insert() возвращает false при повторе; C: одна функция solution(part_two), Point и AocHashTable(AOC_POINT) из aoc_lib, part 1 тоже идёт по клетке; C++: std::rotate физически циклически сдвигает std::array направлений, unordered_set<pair<int,int>> со своей специализацией std::hash (x<<32|y), парсинг через std::views::lazy_split.",
+  "hard": 1,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2016,
+  "day": 2,
+  "title": "Bathroom Security",
+  "domain": "simulation",
+  "domain_secondary": [
+   "geometry"
+  ],
+  "input": "lines",
+  "algos": [
+   "grid_walk",
+   "direction_vectors",
+   "simulate_steps"
+  ],
+  "ds": [
+   "matrix_2d",
+   "struct",
+   "enum",
+   "list",
+   "hash_map"
+  ],
+  "p1": "Клавиатура 3x3 как 2D-список; позиция (row, col) сдвигается по словарю направлений U/D/L/R, шаг за край игнорируется; после каждой строки ввода в код добавляется символ под позицией.",
+  "p2": "Тот же класс с раскладкой 5x5, где пустые клетки помечены '0': шаг на '0' игнорируется, старт на '5'.",
+  "twist": "stateful",
+  "complexity": "O(lines * len)",
+  "insight": "Пустые клетки нестандартной клавиатуры закодировать sentinel-ом ('0' / 'X') в полной прямоугольной матрице — тогда проверка «цель валидна?» одна для обеих раскладок.",
+  "langs": {
+   "py": "python/y2016/aoc_2016_02.py",
+   "rs": "Rust/2016/day02/src/part1.rs, Rust/2016/day02/src/part2.rs",
+   "c": "C/2016/aoc_2016_02.c"
+  },
+  "loc": {
+   "py": 90,
+   "rs": 158,
+   "c": 202
+  },
+  "lang_diff": "Python: класс KeyPad (матрица list-of-list, dict направлений, pos как list); C: struct KeyPad_t, клавиатура хранится одной строкой \"0010002340567890ABC000D00\" и разворачивается в char**, невалидная клетка = выход за границы за счёт unsigned-переполнения координат; Rust: два независимых solve_part с vec![vec!['1',..]], bounds-check через явные if x > 0 / x < 4 и sentinel 'X'.",
+  "hard": 1,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2016,
+  "day": 3,
+  "title": "Squares With Three Sides",
+  "domain": "geometry",
+  "domain_secondary": [],
+  "input": "tokens",
+  "algos": [
+   "parse_split",
+   "group_by",
+   "reduce_accumulate"
+  ],
+  "ds": [
+   "tuple",
+   "list",
+   "array"
+  ],
+  "p1": "Каждая строка → кортеж из 3 чисел; считаем строки, где сумма любых двух сторон больше третьей (filter + len).",
+  "p2": "Те же числа, но тройки собираются по столбцам из каждой группы из 3 строк (транспонирование блоками), затем тот же подсчёт.",
+  "twist": "same_algo",
+  "complexity": "O(n)",
+  "insight": "Проверка треугольника — три сравнения сумм; часть 2 меняет только разбиение потока чисел на тройки (по столбцам, а не по строкам).",
+  "langs": {
+   "py": "python/y2016/aoc_2016_03.py",
+   "rs": "Rust/2016/day03/src/part1.rs, Rust/2016/day03/src/part2.rs",
+   "c": "C/2016/aoc_2016_03.c"
+  },
+  "loc": {
+   "py": 55,
+   "rs": 97,
+   "c": 90
+  },
+  "lang_diff": "Python: convert_data строит тройки списковым выражением (col внешний, i шагом 3) и переиспользует count_valid; Rust: part2::parse_input тянет из итератора по 3 строки и собирает c1/c2/c3, но main.rs вызывает part1::solve_part для обеих частей (функции идентичны); C: три column-массива int* через sscanf, затем i += 3 по каждому столбцу.",
+  "hard": 1,
+  "optimal": "n/a",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2016,
+  "day": 4,
+  "title": "Security Through Obscurity",
+  "domain": "strings",
+  "domain_secondary": [
+   "bits-encoding",
+   "math"
+  ],
+  "input": "lines",
+  "algos": [
+   "parse_regex",
+   "count_freq",
+   "sort",
+   "char_arith",
+   "parse_manual"
+  ],
+  "ds": [
+   "hash_map",
+   "list",
+   "tuple"
+  ],
+  "p1": "regex разбивает строку на (имя, sectorID, checksum); Counter считает буквы, сортировка по (-count, буква) даёт топ-5; суммируются sectorID валидных комнат.",
+  "p2": "Для валидных комнат имя расшифровывается сдвигом каждой буквы на sectorID по модулю 26 ('-' → пробел); ответ — sectorID комнаты, где встречается 'northpole' (в Rust печатаются все имена и возвращается 0 — ответ выбирается глазами).",
+  "twist": "new_algo",
+  "complexity": "O(n * L)",
+  "insight": "Checksum — это сортировка букв по ключу (-частота, буква); шифр — простой Caesar shift по модулю 26.",
+  "langs": {
+   "py": "python/y2016/aoc_2016_04.py",
+   "rs": "Rust/2016/day04/src/part1.rs, Rust/2016/day04/src/part2.rs"
+  },
+  "loc": {
+   "py": 72,
+   "rs": 112
+  },
+  "lang_diff": "Python: re.compile с группами, Counter + sorted(key=(-cnt, ch)), индекс буквы через string.ascii_lowercase.index; Rust: ручной разбор (is_numeric / is_ascii_alphabetic / split('[')), HashMap<char,_> через get/insert, два стабильных sort_by_key (по букве, затем по -count) вместо составного ключа, rotate_string работает с u8-кодами символов.",
+  "hard": 1,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2016,
+  "day": 5,
+  "title": "How About a Nice Game of Chess?",
+  "domain": "bits-encoding",
+  "domain_secondary": [
+   "search"
+  ],
+  "input": "lines",
+  "algos": [
+   "brute_force",
+   "custom_hash",
+   "string_ops"
+  ],
+  "ds": [
+   "array",
+   "list"
+  ],
+  "p1": "Перебор index от 0: md5(doorID + index), если hex-строка начинается с '00000', шестой hex-символ дописывается в пароль; стоп после 8 символов.",
+  "p2": "Тот же перебор, но шестой символ — позиция (0-7), седьмой — буква; писать только в ещё пустую позицию, стоп, когда все 8 позиций заполнены.",
+  "twist": "stateful",
+  "complexity": "O(N) MD5-хэшей, N ~ 10^7 (p1) / ~5*10^7 (p2)",
+  "insight": "Условие зависит только от префикса хэша; собственный MD5 в C проверяет первые байты дайджеста (buf[0]==0 && buf[1]==0 && buf[2]>>4==0) без конвертации в hex-строку.",
+  "langs": {
+   "py": "python/y2016/aoc_2016_05.py",
+   "rs": "Rust/2016/day05/src/part1.rs, Rust/2016/day05/src/part2.rs",
+   "c": "C/2016/aoc_2016_05.c"
+  },
+  "loc": {
+   "py": 81,
+   "rs": 70,
+   "c": 343
+  },
+  "lang_diff": "Python: hashlib.md5().hexdigest()[:5], позиция через int(h, 16), ASCII-анимация прогресса; Rust: крейт md5 (md5::compute + format!(\"{:x}\")), пароль как [u8; 8] из *b\"........\", позиция через to_digit(10); C: GLib GChecksum в solve_part_1/2 (strncasecmp, digit_value) и дополнительная solve() с собственным MD5 (~140 строк), которая считает обе части за один проход по сырым байтам дайджеста.",
+  "hard": 2,
+  "perf": true,
+  "optimal": "fine",
+  "better": "Перебор индексов с MD5 — единственно возможный алгоритм, ускорить можно только константно: один проход на обе части (не хэшировать заново диапазон части 1 в части 2) и проверка префикса по сырым байтам дайджеста вместо hex-строки — ровно это автор сделал в C-функции solve()."
+ },
+ {
+  "year": 2016,
+  "day": 6,
+  "title": "Signals and Noise",
+  "domain": "strings",
+  "domain_secondary": [
+   "algebra"
+  ],
+  "input": "grid_chars",
+  "algos": [
+   "count_freq",
+   "zip_pairwise",
+   "char_arith"
+  ],
+  "ds": [
+   "index_map",
+   "hash_map",
+   "matrix_2d",
+   "array"
+  ],
+  "p1": "Строки транспонируются (zip(*data)), для каждого столбца берётся самый частый символ (Counter.most_common(1)).",
+  "p2": "Тот же столбцовый подсчёт частот, но берётся самый редкий символ (most_common()[-1]).",
+  "twist": "same_algo",
+  "complexity": "O(R*C)",
+  "insight": "zip(*lines) даёт столбцы одной строкой; на столбец достаточно счётчика из 26 элементов и argmax/argmin.",
+  "langs": {
+   "py": "python/y2016/aoc_2016_06.py",
+   "rs": "Rust/2016/day06/src/part1.rs, Rust/2016/day06/src/part2.rs",
+   "c": "C/2016/aoc_2016_06.c"
+  },
+  "loc": {
+   "py": 37,
+   "rs": 57,
+   "c": 164
+  },
+  "lang_diff": "Python: однострочник zip(*data) + Counter.most_common; Rust: на столбец HashMap<char,u32> через entry().or_insert(0), символ достаётся row.chars().nth(col), max_by_key/min_by_key; C: transpose_array строит char* на столбец, счётчик int[26] (c - 'a'), argmax через int_array_max + линейный arr_index, argmin через min_non_zero.",
+  "hard": 1,
+  "optimal": "fine",
+  "better": "Считать частоты напрямую по строкам в массиве count[col][26] без транспонирования и HashMap, затем argmax/argmin по каждому столбцу; python-вариант с zip(*data) + Counter уже минимален.",
+  "perf": false
+ },
+ {
+  "year": 2016,
+  "day": 7,
+  "title": "Internet Protocol Version 7",
+  "domain": "strings",
+  "domain_secondary": [],
+  "input": "lines",
+  "algos": [
+   "parse_regex",
+   "string_ops",
+   "reduce_accumulate"
+  ],
+  "ds": [
+   "list",
+   "array"
+  ],
+  "p1": "regex для ABBA (группа, negative lookahead на другую букву, две backreference) по всей строке; строка валидна, если есть ABBA и ни одно совпадение не является подстрокой сегмента [hypernet].",
+  "p2": "Строка делится на supernet (re.split по [..], склеено через '|') и hypernet (склеено без разделителя); lookahead-regex (?=(ABA)) находит перекрывающиеся ABA в supernet; валидна, если соответствующий BAB есть в hypernet-строке.",
+  "twist": "new_algo",
+  "complexity": "O(n * L)",
+  "insight": "Разделить строку на два «канала» (supernet / hypernet); перекрывающиеся ABA ловятся lookahead (?=(...)) в Python и ручным сдвигом offset += 1 в C.",
+  "langs": {
+   "py": "python/y2016/aoc_2016_07.py",
+   "c": "C/2016/aoc_2016_07.c"
+  },
+  "loc": {
+   "py": 71,
+   "c": 180
+  },
+  "lang_diff": "Python: re с backreference и lookahead, вхождение в hypernet проверяется вхождением подстроки; C: PCRE2 через pcre2posix (regcomp/regexec), get_match_string / regex_split / str_join из aoc_lib, перекрытия — ручной offset += 1, BAB ищется strstr.",
+  "hard": 2,
+  "optimal": "fine",
+  "better": "Разбить строку по '[' и ']' на чередующиеся supernet/hypernet сегменты и искать ABBA/ABA скользящим окном из 3–4 символов (s[i]==s[i+3] && s[i+1]==s[i+2] && s[i]!=s[i+1]) — короче и надёжнее, чем regex с lookahead и проверкой вхождения подстроки.",
+  "perf": false
+ },
+ {
+  "year": 2016,
+  "day": 8,
+  "title": "Two-Factor Authentication",
+  "domain": "simulation",
+  "domain_secondary": [
+   "geometry"
+  ],
+  "input": "instructions",
+  "algos": [
+   "simulate_steps",
+   "parse_regex",
+   "parse_manual",
+   "rotate_flip"
+  ],
+  "ds": [
+   "matrix_2d",
+   "aoc_lib",
+   "struct",
+   "enum",
+   "tuple"
+  ],
+  "p1": "Команды парсятся regex-ом и применяются к numpy-массиву 6x50: rect — присвоение срезу [0:y, 0:x], rotate — np.roll строки или столбца; ответ — сумма массива.",
+  "p2": "Алгоритма нет: ответ читается по итоговой картинке (Python анимирует кадры и возвращает chr(0x261D), C печатает grid символами █ и возвращает 'See above').",
+  "twist": "same_algo",
+  "complexity": "O(commands * max(R, C))",
+  "insight": "Часть 2 не требует нового кода — достаточно вывести итоговую сетку символами и прочитать буквы.",
+  "langs": {
+   "py": "python/y2016/aoc_2016_08.py",
+   "c": "C/2016/aoc_2016_08.c"
+  },
+  "loc": {
+   "py": 57,
+   "c": 178
+  },
+  "lang_diff": "Python: новый class-based шаблон (Puzzle), numpy: срезы + np.roll, парсинг regex + startswith; C: AocGrid из aoc_lib (aoc_grid_set с malloc'd int32_t*, aoc_grid_rotate_row/column, aoc_grid_elements считает непустые клетки), sscanf по буквальному формату, clean_input передаётся в get_data как callback.",
+  "hard": 2,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2017,
+  "day": 1,
+  "title": "Inverse Captcha",
+  "domain": "math",
+  "domain_secondary": [
+   "strings"
+  ],
+  "input": "lines",
+  "algos": [
+   "zip_pairwise",
+   "string_ops",
+   "char_arith",
+   "reduce_accumulate"
+  ],
+  "ds": [
+   "list",
+   "aoc_lib"
+  ],
+  "p1": "Сумма цифр, равных следующей по кругу: строка сравнивается zip-ом со своей циклически сдвинутой на 1 копией (C: индекс (i+step) % n, C++: std::ranges::rotate), совпавшие цифры суммируются.",
+  "p2": "Тот же solver со сдвигом на n/2 (len(data) // 2).",
+  "twist": "same_algo",
+  "complexity": "O(n)",
+  "insight": "Обе части — одна функция с параметром сдвига (1 и n/2); циклический сдвиг делается срезом строки, skip+chain или модульным индексом.",
+  "langs": {
+   "py": "python/y2017/aoc_2017_01.py",
+   "c": "C/2017/aoc_2017_01.c",
+   "rs": "Rust/2017/day01/src/main.rs",
+   "cpp": "C++/2017/aoc_2017_01.cpp"
+  },
+  "loc": {
+   "py": 20,
+   "c": 64,
+   "rs": 43,
+   "cpp": 78
+  },
+  "lang_diff": "Python: zip(data, data[step:] + data[:step]) прямо на строках; Rust: iter().skip(skip).chain(iter().take(skip)).zip(input) без копии, парсинг через split('') + parse; C: массив int32 из aoc_lib (str[i] - '0') и индекс (i + step) % length; C++: копия вектора + std::ranges::rotate + std::views::zip + std::reduce.",
+  "hard": 1,
+  "optimal": "n/a",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2017,
+  "day": 2,
+  "title": "Corruption Checksum",
+  "domain": "math",
+  "domain_secondary": [],
+  "input": "tokens",
+  "algos": [
+   "brute_force",
+   "permutation_enum",
+   "reduce_accumulate",
+   "parse_split"
+  ],
+  "ds": [
+   "list",
+   "aoc_lib"
+  ],
+  "p1": "Сумма по строкам разности max - min.",
+  "p2": "Для каждой строки перебор упорядоченных пар чисел (itertools.permutations(2) / вложенный цикл / views::cartesian_product); если одно число делится на другое, прибавляется частное.",
+  "twist": "new_algo",
+  "complexity": "O(n * k^2)",
+  "insight": "В каждой строке ровно одна пара делится нацело, а k мало — достаточно перебрать все пары.",
+  "langs": {
+   "py": "python/y2017/aoc_2017_02.py",
+   "c": "C/2017/aoc_2017_02.c",
+   "rs": "Rust/2017/day02/src/main.rs",
+   "cpp": "C++/2017/aoc_2017_02.cpp"
+  },
+  "loc": {
+   "py": 24,
+   "c": 90,
+   "rs": 52,
+   "cpp": 89
+  },
+  "lang_diff": "Python и Rust: itertools permutations(line, 2); C++: views::cartesian_product(line, line) с фильтром num2 != num1 и ranges::minmax_element для части 1; C: вложенный цикл по aoc_int32-массивам из aoc_lib (aoc_ptr_array строк), min/max в одном проходе с приведением к unsigned.",
+  "hard": 1,
+  "optimal": "n/a",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2017,
+  "day": 3,
+  "title": "Spiral Memory",
+  "domain": "geometry",
+  "domain_secondary": [
+   "simulation"
+  ],
+  "input": "numbers_list",
+  "algos": [
+   "grid_walk",
+   "direction_vectors",
+   "manhattan_distance",
+   "simulate_steps"
+  ],
+  "ds": [
+   "hash_map",
+   "tuple",
+   "struct",
+   "array"
+  ],
+  "p1": "Пошаговый обход спирали от 1 до target (правило поворота из 4 случаев по знакам и модулям x, y), ответ — манхэттенское расстояние от (0,0).",
+  "p2": "Тот же обход, но значение каждой ячейки — сумма значений 8 соседей (dict / HashMap / aoc::Grid, в C — линейный поиск по массиву ранее записанных точек); ответ — первое значение > target.",
+  "twist": "stateful",
+  "complexity": "O(n) (C: O(n^2))",
+  "insight": "Формула не нужна: правило поворота по знакам и модулям x, y даёт координаты шаг за шагом, а словарь координата -> значение делает сумму соседей тривиальной.",
+  "langs": {
+   "py": "python/y2017/aoc_2017_03.py",
+   "c": "C/2017/aoc_2017_03.c",
+   "rs": "Rust/2017/day03/src/main.rs",
+   "cpp": "C++/2017/aoc_2017_03.cpp"
+  },
+  "loc": {
+   "py": 67,
+   "c": 132,
+   "rs": 83,
+   "cpp": 114
+  },
+  "lang_diff": "Python: класс Spiral с dict {(x,y): value}, смещения соседей через itertools.product; Rust: struct Pos (derive Hash) + HashMap<Pos,u32>, (-1..=1).cartesian_product(-1..=1), loop с break val; C: calloc-массив GridPoint и поиск каждого соседа линейным проходом по всем ранее записанным точкам (O(n^2)); C++: класс Spiral поверх aoc::Grid (unordered_map<pair>) с deltas() и std::reduce.",
+  "hard": 2,
+  "optimal": "fine",
+  "better": "Для части 1 есть O(1)-формула по номеру кольца (r = ceil((sqrt(n)-1)/2), расстояние = r + |смещение внутри стороны от её середины|), но пошаговый обход мгновенен и всё равно нужен для части 2; в C соседей стоит искать по хэш-таблице или массиву, а не линейным сканированием всех записанных точек (O(n^2)).",
+  "perf": false
+ },
+ {
+  "year": 2018,
+  "day": 1,
+  "title": "Chronal Calibration",
+  "domain": "math",
+  "domain_secondary": [],
+  "input": "numbers_list",
+  "algos": [
+   "reduce_accumulate",
+   "hash_set_lookup",
+   "cycle_detection"
+  ],
+  "ds": [
+   "hash_set",
+   "sorted_map",
+   "aoc_lib"
+  ],
+  "p1": "Сумма всех чисел списка.",
+  "p2": "Бесконечный повторный проход по списку с накоплением частоты; ответ — первая повторившаяся частота (множество виденных значений).",
+  "twist": "cycle",
+  "complexity": "O(n * k), k — число проходов до повтора",
+  "insight": "Сумма за период может быть отрицательной, поэтому повтор не обязательно встречается в первом проходе — нужно множество виденных частот и внешний цикл по списку.",
+  "langs": {
+   "c": "C/2018/aoc_2018_01.c",
+   "rs": "Rust/2018/day01/src/main.rs",
+   "cpp": "C++/2018/aoc_2018_01.cpp"
+  },
+  "loc": {
+   "c": 73,
+   "rs": 42,
+   "cpp": 62
+  },
+  "lang_diff": "Rust: HashSet<i32>, loop { for f in input }; C++: std::set<int> (сбалансированное дерево, O(log n) на проверку) и итераторы; C: aoc_hash_table_create(AOC_PTR), значение частоты кастуется в void* как ключ, результат int через timer_func_int.",
+  "hard": 1,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2018,
+  "day": 2,
+  "title": "Inventory Management System",
+  "domain": "strings",
+  "domain_secondary": [],
+  "input": "lines",
+  "algos": [
+   "count_freq",
+   "brute_force",
+   "zip_pairwise",
+   "string_ops"
+  ],
+  "ds": [
+   "hash_map",
+   "index_map",
+   "sorted_map"
+  ],
+  "p1": "Для каждой строки считаются частоты букв (Counter / массив из 30 счётчиков / std::map<char,int>); считаются строки, где какая-то буква встречается ровно 2 и ровно 3 раза; ответ — произведение.",
+  "p2": "Перебор всех пар строк (срезы, combinations(2), два итератора); пара с ровно одной различающейся позицией даёт ответ — общие буквы (join).",
+  "twist": "new_algo",
+  "complexity": "O(n^2 * L)",
+  "insight": "Строк мало (сотни), поэтому O(n^2) попарных сравнений дешевле, чем хэши по маскам; различие ровно в одной позиции означает общую часть длины L-1.",
+  "langs": {
+   "py": "python/y2018/aoc_2018_02.py",
+   "rs": "Rust/2018/day02/src/main.rs",
+   "cpp": "C++/2018/aoc_2018_02.cpp"
+  },
+  "loc": {
+   "py": 25,
+   "rs": 58,
+   "cpp": 108
+  },
+  "lang_diff": "Python: collections.Counter, проверка 2 in n.values(); Rust: массив [0; 30] с индексом b - b'a' (прямая адресация) и fold, combinations(2) из itertools с ленивым .next().unwrap() и клонированием Zip-итератора внутри filter; C++: std::map<char,int>, find_if с предикатами is_two/is_three, ручной двойной цикл итераторов со сборкой общих символов.",
+  "hard": 1,
+  "optimal": "fine",
+  "better": "Часть 2 ускоряется до O(n*L), если для каждой строки положить в хэш-таблицу L вариантов с одной замаскированной позицией и ждать первого совпадения, но при сотнях строк попарный перебор и так мгновенен.",
+  "perf": false
+ },
+ {
+  "year": 2018,
+  "day": 3,
+  "title": "No Matter How You Slice It",
+  "domain": "geometry",
+  "domain_secondary": [],
+  "input": "tokens",
+  "algos": [
+   "line_drawing",
+   "parse_manual",
+   "reduce_accumulate"
+  ],
+  "ds": [
+   "matrix_2d",
+   "struct",
+   "enum"
+  ],
+  "p1": "Каждый прямоугольник растеризуется в плоский массив счётчиков 1000x1000 (C++ 1100x1100), ответ — число клеток со счётчиком >= 2.",
+  "p2": "По той же сетке ищется (iter().find / ranges::filter) прямоугольник, все клетки которого имеют счётчик 1; ответ — его id.",
+  "twist": "same_algo",
+  "complexity": "O(A + R*C), A — суммарная площадь прямоугольников",
+  "insight": "Одна сетка счётчиков решает обе части: перекрытия — клетки >= 2, искомый прямоугольник — все клетки равны 1.",
+  "langs": {
+   "rs": "Rust/2018/day03/src/main.rs",
+   "cpp": "C++/2018/aoc_2018_03.cpp"
+  },
+  "loc": {
+   "rs": 177,
+   "cpp": 128
+  },
+  "lang_diff": "Rust: FromStr для Point/Dimensions/Spec (split_once, strip_prefix + replace), Vec<u32> на 10^6 клеток, ввод через include_str!(env!(AOC_DATA_LOCATION)); C++: парсинг через stringstream (seekg(1), >> id >> tmp >> coords >> size), вектор 1100*1100, ranges::filter + ranges::to.",
+  "hard": 2,
+  "perf": true,
+  "optimal": "yes",
+  "better": ""
+ },
+ {
+  "year": 2018,
+  "day": 4,
+  "title": "Repose Record",
+  "domain": "simulation",
+  "domain_secondary": [
+   "strings",
+   "algebra"
+  ],
+  "input": "lines",
+  "algos": [
+   "sort",
+   "state_machine",
+   "parse_fixed_width",
+   "count_freq"
+  ],
+  "ds": [
+   "struct",
+   "enum",
+   "hash_map",
+   "index_map",
+   "list"
+  ],
+  "p1": "Лог парсится в (Time, Event) и сортируется по времени; один проход с состоянием (текущий охранник, время засыпания) заполняет для каждого охранника гистограмму минут сна [60]; ответ id * минута для охранника с максимальной суммой сна и его самой частой минуты.",
+  "p2": "По тем же гистограммам выбирается охранник с максимальным значением гистограммы (максимально частая минута среди всех), ответ id * минута.",
+  "twist": "same_algo",
+  "complexity": "O(n log n)",
+  "insight": "Строки приходят перемешанными — сортировка по таймстампу делает события последовательными, дальше линейный FSM-проход; обе части — разные argmax по одной и той же гистограмме из 60 значений.",
+  "langs": {
+   "rs": "Rust/2018/day04/src/lib.rs, Rust/2018/day04/src/main.rs",
+   "cpp": "C++/2018/aoc_2018_04.cpp"
+  },
+  "loc": {
+   "rs": 199,
+   "cpp": 222
+  },
+  "lang_diff": "Rust: thiserror-enum ParseError, FromStr для Time/Event/LogEntry (срезы s[0..4]), sort_by_key, HashMap::entry().or_insert (хранит &mut Guard между итерациями), zip(0..).max() для argmax; C++: struct Time с operator<=> = default, enum struct EventType, unordered_map + contains, ranges::stable_sort, ranges::max с проекцией, std::optional<Time> для fell_asleep, distance до max_element для argmax.",
+  "hard": 2,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2018,
+  "day": 5,
+  "title": "Alchemical Reduction",
+  "domain": "strings",
+  "domain_secondary": [
+   "data-structures"
+  ],
+  "input": "lines",
+  "algos": [
+   "stack_cancel",
+   "brute_force",
+   "bit_ops",
+   "string_ops"
+  ],
+  "ds": [
+   "stack",
+   "list"
+  ],
+  "p1": "Один проход по полимеру со стеком (Vec<u8>): если верх стека и текущий символ различаются ровно битом 0x20 (одна буква в разных регистрах), верх извлекается, иначе символ заталкивается; ответ — длина стека.",
+  "p2": "Для каждой из 26 букв строка очищается от неё в обоих регистрах (str::replace) и прогоняется через то же стековое сокращение; ответ — минимальная длина.",
+  "twist": "scale_up",
+  "complexity": "O(26 * L)",
+  "insight": "Реагирующая пара — одна буква в разных регистрах: (a ^ b) == 0x20; стек обрабатывает каскадные реакции (abBA) за один проход, поэтому 26 повторных прогонов для части 2 дёшевы.",
+  "langs": {
+   "rs": "Rust/2018/day05/src/lib.rs, Rust/2018/day05/src/main.rs"
+  },
+  "loc": {
+   "rs": 44
+  },
+  "lang_diff": "",
+  "hard": 2,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2018,
+  "day": 6,
+  "title": "Chronal Coordinates",
+  "domain": "geometry",
+  "domain_secondary": [],
+  "input": "pairs",
+  "algos": [
+   "manhattan_distance",
+   "brute_force",
+   "reduce_accumulate"
+  ],
+  "ds": [
+   "struct",
+   "index_map",
+   "list"
+  ],
+  "p1": "Для каждой клетки ограничивающего прямоугольника (0..=max_x, 0..=max_y) считаются манхэттенские расстояния до всех точек; клетка приписывается ближайшей (при ничьей — никому); точки, получившие клетку на границе, помечаются бесконечными; ответ — максимальная площадь среди остальных.",
+  "p2": "Число клеток того же прямоугольника, суммарное манхэттенское расстояние от которых до всех точек < 10000.",
+  "twist": "new_algo",
+  "complexity": "O(R*C*n)",
+  "insight": "Область конечна, только если точка не получила ни одной граничной клетки прямоугольника — дополнительные проходы не нужны; часть 2 — тот же перебор клеток, но с суммой расстояний вместо минимума.",
+  "langs": {
+   "rs": "Rust/2018/day06/src/lib.rs, Rust/2018/day06/src/main.rs"
+  },
+  "loc": {
+   "rs": 148
+  },
+  "lang_diff": "",
+  "hard": 2,
+  "optimal": "fine",
+  "better": "Перебор клеток ограничивающего прямоугольника — учебное решение; мелкое улучшение — не выделять Vec расстояний на каждую клетку, а искать минимум, второй минимум и индекс одним проходом итератора; известный приём с выпуклостью области для части 2 (O(n^2)) здесь избыточен.",
+  "perf": false
+ },
+ {
+  "year": 2019,
+  "day": 1,
+  "title": "The Tyranny of the Rocket Equation",
+  "domain": "math",
+  "domain_secondary": [],
+  "input": "numbers_list",
+  "algos": [
+   "math_formula",
+   "recursion",
+   "reduce_accumulate"
+  ],
+  "ds": [
+   "list",
+   "aoc_lib"
+  ],
+  "p1": "Сумма (mass // 3 - 2) по всем модулям.",
+  "p2": "Для каждого модуля топливо считается рекурсивно (calc_fuel / fuel_cost: топливо для топлива, пока значение >= 0) и суммируется с топливом первого уровня.",
+  "twist": "same_algo",
+  "complexity": "O(n log m)",
+  "insight": "Топливо для топлива убывает примерно в 3 раза за шаг — достаточно цикла или рекурсии до нулевого значения.",
+  "langs": {
+   "py": "python/y2019/aoc_2019_01.py",
+   "c": "C/2019/aoc_2019_01.c",
+   "rs": "Rust/2019/day01/src/main.rs",
+   "cpp": "C++/2019/aoc_2019_01.cpp"
+  },
+  "loc": {
+   "py": 31,
+   "c": 82,
+   "rs": 34,
+   "cpp": 77
+  },
+  "lang_diff": "Python/C/C++: рекурсивная calc_fuel/fuel_cost с базой fuel < 0 -> 0; Rust: та же рекурсия fuel(i64) в lines().map(parse).map(fuel).sum() без библиотеки и таймера; C++: views::transform + std::reduce, reserve вектора при парсинге.",
+  "hard": 1,
+  "optimal": "n/a",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2019,
+  "day": 2,
+  "title": "1202 Program Alarm",
+  "domain": "simulation",
+  "domain_secondary": [
+   "search"
+  ],
+  "input": "instructions",
+  "algos": [
+   "vm_interpreter",
+   "brute_force",
+   "parse_split"
+  ],
+  "ds": [
+   "aoc_lib",
+   "list"
+  ],
+  "p1": "Intcode-программа (общая VM из C/2019/intcode) запускается после записи 12 и 2 в адреса 1 и 2, ответ — значение ячейки 0.",
+  "p2": "Перебор 100x100 значений для адресов 1 и 2 (в коде переменные названы наоборот: verb пишется в адрес 1, noun — в адрес 2), на каждую попытку копия памяти через aoc_array_copy; когда в ячейке 0 оказывается 19690720, ответ 100 * addr1 + addr2.",
+  "twist": "inverse",
+  "complexity": "O(10^4 * L)",
+  "insight": "Пространство входов всего 100x100 — дешевле перебрать, чем анализировать программу; каждую попытку надо запускать на копии памяти.",
+  "langs": {
+   "c": "C/2019/aoc_2019_02.c"
+  },
+  "loc": {
+   "c": 86
+  },
+  "lang_diff": "",
+  "hard": 2,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2019,
+  "day": 3,
+  "title": "Crossed Wires",
+  "domain": "geometry",
+  "domain_secondary": [],
+  "input": "instructions",
+  "algos": [
+   "grid_walk",
+   "hash_set_lookup",
+   "segment_intersection",
+   "manhattan_distance",
+   "parse_manual"
+  ],
+  "ds": [
+   "hash_map",
+   "point_set",
+   "sorted_map",
+   "aoc_lib",
+   "struct"
+  ],
+  "p1": "C: каждый провод — список отрезков (Line), перебор всех пар отрезков через библиотечную line_intersection (параметрическая формула), минимум манхэттенского расстояния (первая найденная точка (0,0) пропускается); C++: проход по клеткам с map<Point,steps>, пересечения — общие ключи двух проводов, минимум манхэттенского расстояния.",
+  "p2": "Проход по клеткам каждого провода со счётчиком шагов (hash-таблица / std::map с try_emplace сохраняют первый, минимальный номер шага), пересечение множеств клеток, минимум суммы шагов по общим клеткам.",
+  "twist": "stateful",
+  "complexity": "O(s1*s2 + L log L)",
+  "insight": "Проход по клеткам с запоминанием номера шага первого посещения решает обе части; минимум суммы шагов берётся только по общим клеткам двух проводов.",
+  "langs": {
+   "c": "C/2019/aoc_2019_03.c",
+   "cpp": "C++/2019/aoc_2019_03.cpp"
+  },
+  "loc": {
+   "c": 196,
+   "cpp": 129
+  },
+  "lang_diff": "C: часть 1 — отрезки + line_intersection, часть 2 — point_new_m на каждую клетку, aoc_hash_table_create_custom(30, ...) (таблица растёт рехэшем при 75% загрузки), aoc_hash_table_insert (сохраняет первое значение) и set_intersection через итератор — 0.545 s на часть 2 по README; C++: обе части на проходе по клеткам, std::map<Point,int>::try_emplace, std::map<Point,Point> как множество, ranges::min.",
+  "hard": 2,
+  "optimal": "fine",
+  "better": "Учебное решение — один проход по клеткам с картой «точка -> номер первого шага» для обеих частей (так сделано в C++); в C стоит хранить точки в массиве, а не выделять malloc-ом каждую, и явно отфильтровать (0,0) вместо начала цикла с i = 1.",
+  "perf": false
+ },
+ {
+  "year": 2019,
+  "day": 4,
+  "title": "Secure Container",
+  "domain": "math",
+  "domain_secondary": [
+   "search"
+  ],
+  "input": "pairs",
+  "algos": [
+   "brute_force",
+   "zip_pairwise",
+   "count_freq",
+   "parse_split"
+  ],
+  "ds": [
+   "array",
+   "aoc_lib"
+  ],
+  "p1": "Перебор всех чисел диапазона; число форматируется в строку (snprintf), проверяются неубывание цифр и наличие пары равных соседних цифр; счётчик.",
+  "p2": "Тот же перебор, но требуется серия ровно из двух равных цифр: минимальная длина серии (в парах) среди всех серий должна быть ровно 1.",
+  "twist": "same_algo",
+  "complexity": "O(R * 6)",
+  "insight": "«Ровно два» означает существует серия равных цифр длины ровно 2; проверяется через минимальную длину серии среди всех серий, а не через наличие пары.",
+  "langs": {
+   "c": "C/2019/aoc_2019_04.c"
+  },
+  "loc": {
+   "c": 117
+  },
+  "lang_diff": "",
+  "hard": 1,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2019,
+  "day": 5,
+  "title": "Sunny with a Chance of Asteroids",
+  "domain": "simulation",
+  "domain_secondary": [],
+  "input": "instructions",
+  "algos": [
+   "vm_interpreter",
+   "parse_split"
+  ],
+  "ds": [
+   "aoc_lib",
+   "list"
+  ],
+  "p1": "Общая Intcode VM (опкоды 1,2,3,4,5,6,7,8,99, режимы position/immediate) запускается с вводом 1; ответ — последний элемент буфера вывода (диагностический код после нулевых проверок).",
+  "p2": "Та же VM с вводом 5; ответ — последний (единственный ненулевой) элемент буфера вывода.",
+  "twist": "stateful",
+  "complexity": "O(L)",
+  "insight": "Одна VM покрывает обе части — меняется только вход (1 -> 5); VM останавливается на первом ненулевом выводе, поэтому последний элемент буфера и есть ответ.",
+  "langs": {
+   "c": "C/2019/aoc_2019_05.c"
+  },
+  "loc": {
+   "c": 84
+  },
+  "lang_diff": "",
+  "hard": 2,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2019,
+  "day": 6,
+  "title": "Universal Orbit Map",
+  "domain": "graphs",
+  "domain_secondary": [],
+  "input": "pairs",
+  "algos": [
+   "tree_traversal",
+   "recursion",
+   "group_by",
+   "parse_split"
+  ],
+  "ds": [
+   "hash_map",
+   "string_keys",
+   "aoc_lib"
+  ],
+  "p1": "Пары A)B группируются в hash-таблицу центр -> список орбитеров (дерево детей); count_direct рекурсивно возвращает размер поддерева, и сумма размеров поддеревьев по всем узлам (COM отдельно, остальные — через итератор таблицы) равна числу прямых и непрямых орбит.",
+  "p2": "На C не решена: solve_part_2 просто возвращает NULL.",
+  "twist": "new_algo",
+  "complexity": "O(n * h)",
+  "insight": "Число прямых и непрямых орбит равно сумме глубин всех узлов, то есть сумме размеров поддеревьев; достаточно дерева детей и рекурсивного подсчёта.",
+  "langs": {
+   "c": "C/2019/aoc_2019_06.c"
+  },
+  "loc": {
+   "c": 94
+  },
+  "lang_diff": "",
+  "hard": 2,
+  "optimal": "fine",
+  "better": "Один DFS от COM с передачей глубины: сумма глубин всех узлов даёт ответ за O(n) без повторных обходов поддеревьев; у автора для каждого узла заново считается размер поддерева (O(n*h)), что на практике быстро.",
+  "perf": false
+ },
+ {
+  "year": 2020,
+  "day": 1,
+  "title": "Report Repair",
+  "domain": "math",
+  "domain_secondary": [
+   "search"
+  ],
+  "input": "numbers_list",
+  "algos": [
+   "hash_set_lookup",
+   "brute_force"
+  ],
+  "ds": [
+   "index_map",
+   "hash_set",
+   "array",
+   "list"
+  ],
+  "p1": "Поиск пары с суммой 2020: для каждого числа проверяется наличие дополнения 2020-n (Python — булева фильтрация numpy-массива, C — массив флагов set[2021], C++ — unordered_set::contains), возвращается произведение.",
+  "p2": "Вложенный перебор двух чисел и проверка третьего (2020-n1-n2) через ту же структуру (массив флагов / unordered_set / numpy-фильтр), возвращается произведение тройки.",
+  "twist": "same_algo",
+  "complexity": "O(n^2)",
+  "insight": "Задача о сумме двух: вместо перебора пар достаточно проверить наличие дополнения 2020-n за O(1) через set или массив флагов; для тройки — один вложенный цикл плюс та же проверка.",
+  "langs": {
+   "py": "python/y2020/aoc_2020_01.py",
+   "c": "C/2020/aoc_2020_01.c",
+   "cpp": "C++/2020/aoc_2020_01.cpp"
+  },
+  "loc": {
+   "py": 30,
+   "c": 87,
+   "cpp": 76
+  },
+  "lang_diff": "Python: numpy-массив + булева фильтрация self.data[self.data >= (2020 - num)] вместо set; C: массив флагов unsigned short set[2021] (прямая адресация) для проверки дополнения, part 2 — двойной цикл + lookup третьего числа; C++: vector<int> + unordered_set<int>::contains, та же структура, ввод через std::views::istream<int> | ranges::to<vector>. Алгоритм во всех трёх языках одинаков.",
+  "hard": 1,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2020,
+  "day": 2,
+  "title": "Password Philosophy",
+  "domain": "strings",
+  "domain_secondary": [
+   "logic"
+  ],
+  "input": "tokens",
+  "algos": [
+   "parse_regex",
+   "parse_split",
+   "count_freq",
+   "string_ops"
+  ],
+  "ds": [
+   "struct",
+   "tuple",
+   "list"
+  ],
+  "p1": "Подсчёт числа вхождений буквы в пароль (Python re.findall, C — цикл с ранним выходом при count > end, C++ std::count) и проверка lo <= count <= hi.",
+  "p2": "Проверка ровно одной из двух позиций (1-based, из диапазона) на равенство букве — XOR (^) в Python, != в C/C++.",
+  "twist": "new_algo",
+  "complexity": "O(n*L)",
+  "insight": "Формат 'lo-hi letter: password' разбирается sscanf / stringstream / regex; часть 2 сводится к XOR двух позиционных проверок.",
+  "langs": {
+   "py": "python/y2020/aoc_2020_02.py",
+   "c": "C/2020/aoc_2020_02.c",
+   "cpp": "C++/2020/aoc_2020_02.cpp"
+  },
+  "loc": {
+   "py": 35,
+   "c": 118,
+   "cpp": 73
+  },
+  "lang_diff": "Python: re.findall для подсчёта буквы, разбор split(' '), XOR (^) булевых значений в part 2; C: sscanf('%d-%d %c: ') + strchr/str_trim_trailing для пароля, ручной цикл подсчёта с ранним выходом (count > end), part 2 — сравнение (!=) двух проверок, структуры Record/Input; C++: разбор через stringstream (ss >> a >> tmp >> b >> letter >> tmp >> passwd) в vector<tuple>, std::count, ranges::transform + std::reduce, part 2 — оператор !=.",
+  "hard": 1,
+  "optimal": "n/a",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2020,
+  "day": 3,
+  "title": "Toboggan Trajectory",
+  "domain": "geometry",
+  "domain_secondary": [
+   "simulation"
+  ],
+  "input": "grid_chars",
+  "algos": [
+   "grid_walk",
+   "direction_vectors",
+   "reduce_accumulate"
+  ],
+  "ds": [
+   "matrix_2d",
+   "array",
+   "list"
+  ],
+  "p1": "Спуск по сетке со склоном (3,1): столбец по модулю ширины, подсчёт символов '#'.",
+  "p2": "Тот же обход для пяти склонов (1,1),(3,1),(5,1),(7,1),(1,2), произведение числа деревьев (uint64).",
+  "twist": "same_algo",
+  "complexity": "O(slopes*R)",
+  "insight": "Горизонтальный перенос — это модуль: col = (col + dx) % width; достаточно пройти по строкам с шагом dy.",
+  "langs": {
+   "py": "python/y2020/aoc_2020_03.py",
+   "c": "C/2020/aoc_2020_03.c",
+   "cpp": "C++/2020/aoc_2020_03.cpp"
+  },
+  "loc": {
+   "py": 51,
+   "c": 115,
+   "cpp": 83
+  },
+  "lang_diff": "Python: перенос столбца через col -= width (корректно только при dx < width), отдельный цикл для part 1 и метод find_matches для part 2; C: col = (col + dx) % columns, цикл продублирован в solve_part_1 и solve_part_2, сетка в char treemap[500][40], произведение uint64_t (timer_func_uint64), цикл pos_y <= rows читает лишнюю нулевую строку (безвредно); C++: одна параметризованная функция со списком склонов vector<pair<int,int>>, part 1 берёт первый элемент {3,1}, заголовок печатается вручную через std::format.",
+  "hard": 1,
+  "optimal": "n/a",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2020,
+  "day": 4,
+  "title": "Passport Processing",
+  "domain": "strings",
+  "domain_secondary": [
+   "logic"
+  ],
+  "input": "blocks",
+  "algos": [
+   "parse_split",
+   "parse_manual",
+   "string_ops"
+  ],
+  "ds": [
+   "hash_map",
+   "string_keys",
+   "struct",
+   "enum"
+  ],
+  "p1": "Паспорта (блоки, разделённые пустыми строками) валидны, если содержат все 7 обязательных полей (cid необязателен).",
+  "p2": "Цепочка валидаторов по каждому полю: длина и isnumeric/atoi, числовые диапазоны byr/iyr/eyr, hcl из '#' и hex-цифр, ecl из списка, hgt с единицей cm/in, pid из 9 цифр.",
+  "twist": "new_algo",
+  "complexity": "O(n*L)",
+  "insight": "Пустая строка разделяет паспорта; проверки выносятся в набор мелких функций-валидаторов, а диапазоны фиксированной длины можно сравнивать как строки (Python).",
+  "langs": {
+   "py": "python/y2020/aoc_2020_04.py",
+   "c": "C/2020/aoc_2020_04.c",
+   "cpp": "C++/2020/aoc_2020_04.cpp"
+  },
+  "loc": {
+   "py": 123,
+   "c": 197,
+   "cpp": 203
+  },
+  "lang_diff": "Python: паспорт = dict (split по ' ' и ':'), разбор блоков через while end := data.index('') с data.pop, проверка — список статических методов (check_byr, check_hcl, ...), числовые диапазоны сравниваются лексикографически как строки; C: паспорт хранится одной склеенной строкой char line[1000], обязательные поля ищутся strstr (is_valid), значения проверяются atoi + диапазон, strncmp/isdigit (is_valid_2), массив структур Passport; C++: строки склеиваются views::join_with(' ') (или transform-имитация под #ifdef), разбор views::split, dispatch через unordered_map<string, enum PP_CLASS> в switch с лямбда-валидаторами (std::stoi, ends_with, all_of), причём validate_pid проверяет лишь наличие одной цифры, а длины byr/iyr/eyr не проверяются.",
+  "hard": 2,
+  "optimal": "n/a",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2020,
+  "day": 5,
+  "title": "Binary Boarding",
+  "domain": "bits-encoding",
+  "domain_secondary": [],
+  "input": "lines",
+  "algos": [
+   "encoding",
+   "sort",
+   "zip_pairwise",
+   "hash_set_lookup"
+  ],
+  "ds": [
+   "array",
+   "list",
+   "hash_set"
+  ],
+  "p1": "Код места декодируется как двоичное число (F/L=0, B/R=1: str.translate + int(x, 2) или накопление битов 1 << (9-i)), ответ — максимальный id (после сортировки).",
+  "p2": "Поиск пропущенного id: Python — разность set(range(min, max+1)) и множества занятых, C/C++ — первый промежуток > 1 между соседями в отсортированном массиве.",
+  "twist": "same_algo",
+  "complexity": "O(n log n)",
+  "insight": "Код места — двоичное число, B/R = 1; после сортировки пропуск ищется разностью множеств или сканированием соседей.",
+  "langs": {
+   "py": "python/y2020/aoc_2020_05.py",
+   "c": "C/2020/aoc_2020_05.c",
+   "cpp": "C++/2020/aoc_2020_05.cpp"
+  },
+  "loc": {
+   "py": 24,
+   "c": 96,
+   "cpp": 76
+  },
+  "lang_diff": "Python: str.translate(str.maketrans('FBLR', '0101')) + int(x, 2), сортировка в clean_input, part 2 через разность множеств set(range(...)).difference(seats).pop(); C: ручное накопление битов seat_id += 1 << (9 - i) для 'B'/'R', статический массив seats[1000], qsort с компаратором, part 2 — поиск промежутка между соседями, solve-функции без аргументов (timer_func_int_void); C++: как C (std::uint16_t, 1 << (NPOS-1-i)), но std::ranges::sort и std::ranges::slide_view(data, 2) | filter | take(1) под #ifdef __cpp_lib_ranges_slide (иначе возвращает 0).",
+  "hard": 1,
+  "optimal": "n/a",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2020,
+  "day": 6,
+  "title": "Custom Customs",
+  "domain": "strings",
+  "domain_secondary": [
+   "bits-encoding"
+  ],
+  "input": "blocks",
+  "algos": [
+   "group_by",
+   "hash_set_lookup",
+   "bit_ops",
+   "reduce_accumulate"
+  ],
+  "ds": [
+   "hash_set",
+   "bitset",
+   "index_map",
+   "struct"
+  ],
+  "p1": "Для каждой группы — объединение множеств ответов всех людей (Python set.union, C — массив флагов values[30] по букве c - 'a'), сумма размеров.",
+  "p2": "Пересечение множеств по всем участникам группы (C — побитовое AND масок 1 << (c - 'a')), сумма размеров.",
+  "twist": "same_algo",
+  "complexity": "O(total_chars)",
+  "insight": "Кто-либо ответил = объединение, все ответили = пересечение; в C буквы кодируются битами (1 << (c - 'a')) и пересечение считается операцией &.",
+  "langs": {
+   "py": "python/y2020/aoc_2020_06.py",
+   "c": "C/2020/aoc_2020_06.c"
+  },
+  "loc": {
+   "py": 38,
+   "c": 166
+  },
+  "lang_diff": "Python: set на человека, union для part 1 и intersection для part 2 (q_set = persons[0].intersection(...)), группы разбирает Puzzle.parse_input_groups; C: part 1 — массив флагов unsigned short values[30] по букве с memset на группу, part 2 — битовая маска unsigned int на человека, побитовое AND по группе и count_bits; структуры Person/Group/Input, для Input используется calloc (2000 групп) и free в конце, memmove для копирования строк.",
+  "hard": 1,
+  "optimal": "n/a",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2020,
+  "day": 7,
+  "title": "Handy Haversacks",
+  "domain": "graphs",
+  "domain_secondary": [
+   "strings"
+  ],
+  "input": "lines",
+  "algos": [
+   "graph_build",
+   "dfs",
+   "recursion",
+   "parse_manual",
+   "parse_regex"
+  ],
+  "ds": [
+   "hash_map",
+   "string_keys",
+   "hash_set",
+   "aoc_lib"
+  ],
+  "p1": "Рекурсивный поиск цветов, которые могут содержать shiny gold: на каждом уровне полный проход по всем правилам и проверка вхождения цвета в содержимое (подстрока в Python, aoc_hash_table_contains в C), результат — размер множества.",
+  "p2": "Рекурсивный подсчёт вложенных мешков: 1 + сумма(count x подсчёт(цвет)) по содержимому, минус сам shiny gold.",
+  "twist": "new_algo",
+  "complexity": "O(V*E) без memo (p1), O(V+E) (p2)",
+  "insight": "Один словарь/хэш 'цвет -> {цвет: количество}' обслуживает обе части: обратный поиск родителей и прямой рекурсивный подсчёт с весами.",
+  "langs": {
+   "py": "python/y2020/aoc_2020_07.py",
+   "c": "C/2020/aoc_2020_07.c"
+  },
+  "loc": {
+   "py": 51,
+   "c": 133
+  },
+  "lang_diff": "Python part 1: разбор заменой строк ('bags' -> 'bag' -> ''), ключ/содержимое через split('contain') и ',', рекурсивный find_parent с подстрочным матчем (bag in content) и множеством, без memo; part 2: re.findall(r'(\\d+ )?(\\w+ \\w+) bags?') в dict-of-dict с числами и рекурсивный lookup_bags (умножение); C: одна хэш-таблица AocHashTable (AOC_STR) хэш-таблиц содержимого с количеством, упакованным в void* (макросы POINTER_TO_INT / INT_TO_POINTER), find_parent через AocHashIterator + aoc_hash_table_contains, count_bags — рекурсивное умножение; free-функции ключей/значений (free, destroy_func) ставятся при создании таблицы, для part 1 создаётся отдельная таблица-множество и уничтожается.",
+  "hard": 2,
+  "optimal": "suboptimal",
+  "better": "Построить обратные рёбра (цвет -> содержащие его цвета) и пройти BFS/DFS с множеством посещённых (O(V+E)) для части 1, для части 2 — мемоизированная рекурсия или DP в топологическом порядке вместо повторных полных проходов по всем правилам без memo.",
+  "perf": false
+ },
+ {
+  "year": 2020,
+  "day": 8,
+  "title": "Handheld Halting",
+  "domain": "simulation",
+  "domain_secondary": [
+   "search"
+  ],
+  "input": "instructions",
+  "algos": [
+   "vm_interpreter",
+   "brute_force",
+   "cycle_detection",
+   "parse_manual"
+  ],
+  "ds": [
+   "struct",
+   "array",
+   "index_map"
+  ],
+  "p1": "Исполнение программы (nop/acc/jmp через strncmp и atoi(line + 4)) с массивом visited до первого повторного адреса; ответ — аккумулятор.",
+  "p2": "Перебор: по очереди инвертировать каждый jmp <-> nop (memcpy трёх символов), исполнять заново с очисткой visited (memset), пока ip не выйдет за пределы программы.",
+  "twist": "new_algo",
+  "complexity": "O(n^2)",
+  "insight": "Пока ip не повторился — исполняем; для части 2 достаточно инвертировать по одному jmp/nop и переигрывать симуляцию.",
+  "langs": {
+   "c": "C/2020/aoc_2020_08.c"
+  },
+  "loc": {
+   "c": 143
+  },
+  "lang_diff": "",
+  "hard": 2,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2020,
+  "day": 9,
+  "title": "Encoding Error",
+  "domain": "search",
+  "domain_secondary": [
+   "math"
+  ],
+  "input": "numbers_list",
+  "algos": [
+   "sliding_window",
+   "brute_force",
+   "reduce_accumulate"
+  ],
+  "ds": [
+   "array",
+   "struct"
+  ],
+  "p1": "Для каждого числа после преамбулы из 25 (5 в тесте) — перебор всех пар внутри окна; первое число без пары сохраняется в input->to_part_2.",
+  "p2": "Перебор всех диапазонов [i..j] с вычислением суммы, min и max во вложенном цикле до совпадения суммы с ответом части 1 (без prefix sums); ответ min + max.",
+  "twist": "new_algo",
+  "complexity": "O(n*w^2) p1, O(n^3) p2 в худшем случае",
+  "insight": "Окно фиксированной ширины проверяется перебором пар; для части 2 сумма диапазона ищется перебором с тройной вложенностью (лучше было бы через prefix sums).",
+  "langs": {
+   "c": "C/2020/aoc_2020_09.c"
+  },
+  "loc": {
+   "c": 119
+  },
+  "lang_diff": "",
+  "hard": 2,
+  "optimal": "suboptimal",
+  "better": "Часть 2 — prefix sums или two pointers (все числа положительны): O(n) поиск непрерывного диапазона с заданной суммой вместо O(n^3) перебора с пересчётом суммы/min/max; в части 1 пару в окне из 25 искать через set: O(n*w).",
+  "perf": false
+ },
+ {
+  "year": 2020,
+  "day": 10,
+  "title": "Adapter Array",
+  "domain": "combinatorics",
+  "domain_secondary": [
+   "math"
+  ],
+  "input": "numbers_list",
+  "algos": [
+   "sort",
+   "zip_pairwise",
+   "count_freq",
+   "precompute_lookup",
+   "reduce_accumulate"
+  ],
+  "ds": [
+   "array",
+   "list",
+   "hash_map"
+  ],
+  "p1": "Сортировка с добавлением 0 и max+3, разности соседей через zip, произведение количества разностей 1 и 3.",
+  "p2": "Индексы разностей 3; длины серий единичных шагов между ними переводятся множителем {1:1, 2:2, 3:4, 4:7} (match/case в Python, switch в C) и перемножаются (functools.reduce(mul)).",
+  "twist": "new_algo",
+  "complexity": "O(n log n)",
+  "insight": "Разности отсортированных адаптеров бывают только 1 и 3; серия из k подряд идущих разностей 1 даёт 1,1,2,4,7 вариантов (числа трибоначчи), ответ — произведение по сериям.",
+  "langs": {
+   "py": "python/y2020/aoc_2020_10.py",
+   "c": "C/2020/aoc_2020_10.c"
+  },
+  "loc": {
+   "py": 45,
+   "c": 121
+  },
+  "lang_diff": "Python: сортировка и добавление 0/max+3 в clean_input, diffs через zip, счётчик defaultdict(int), множители через match/case-функцию fn и functools.reduce(mul); C: qsort (0 добавляется перед сортировкой, max+3 после), в part 1 два счётчика diff==1/3 только по внутренним разностям (шаг 0 -> первый учтён как +1), множитель через switch; структура решения идентична.",
+  "hard": 3,
+  "optimal": "yes",
+  "better": "Подход автора оптимален; более общий учебный вариант без захардкоженной таблицы множителей для серий <= 4 — DP по отсортированному списку: ways[i] = sum ways[j] по j с a[i] - a[j] <= 3.",
+  "perf": false
+ },
+ {
+  "year": 2020,
+  "day": 11,
+  "title": "Seating System",
+  "domain": "simulation",
+  "domain_secondary": [
+   "geometry"
+  ],
+  "input": "grid_chars",
+  "algos": [
+   "cellular_automaton",
+   "parallel_update",
+   "line_raycast",
+   "direction_vectors",
+   "fixed_point"
+  ],
+  "ds": [
+   "matrix_2d",
+   "array"
+  ],
+  "p1": "Клеточный автомат на двух буферах (memmove): пустое место с 0 занятых соседей становится занятым, занятое с 4 и более — пустым, до стабилизации по флагу changed; ответ — число занятых.",
+  "p2": "Тот же цикл, но соседи считаются по лучам в 8 направлениях до первого кресла (count_visible) и порог 5.",
+  "twist": "new_algo",
+  "complexity": "O(iters*R*C*8) p1, O(iters*R*C*8*max(R,C)) p2",
+  "insight": "Классический клеточный автомат с двойной буферизацией и флагом изменений; часть 2 меняет только подсчёт соседей (лучи до первого кресла) и порог.",
+  "langs": {
+   "c": "C/2020/aoc_2020_11.c"
+  },
+  "loc": {
+   "c": 220
+  },
+  "lang_diff": "",
+  "hard": 2,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2020,
+  "day": 12,
+  "title": "Rain Risk",
+  "domain": "geometry",
+  "domain_secondary": [
+   "simulation"
+  ],
+  "input": "instructions",
+  "algos": [
+   "direction_vectors",
+   "coordinate_transform",
+   "grid_walk",
+   "manhattan_distance",
+   "parse_manual"
+  ],
+  "ds": [
+   "struct",
+   "array"
+  ],
+  "p1": "Интерпретация команд: N/S/E/W сдвигают позицию, L/R поворачивают вектор направления (switch по углу, R как -angle), F двигает по направлению; ответ — манхэттенское расстояние abs(x) + abs(y).",
+  "p2": "Тот же switch, но N/S/E/W и повороты применяются к waypoint (10,1), а F перемещает корабль на value x waypoint.",
+  "twist": "stateful",
+  "complexity": "O(n)",
+  "insight": "Поворот на 90° — это перестановка (dx,dy) -> (-dy,dx); во второй части все команды, кроме F, двигают waypoint, а F двигает корабль на value x waypoint.",
+  "langs": {
+   "c": "C/2020/aoc_2020_12.c"
+  },
+  "loc": {
+   "c": 186
+  },
+  "lang_diff": "",
+  "hard": 2,
+  "optimal": "n/a",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2020,
+  "day": 13,
+  "title": "Shuttle Search",
+  "domain": "math",
+  "domain_secondary": [],
+  "input": "multi_section",
+  "algos": [
+   "math_crt",
+   "math_number_theory",
+   "parse_split"
+  ],
+  "ds": [
+   "struct",
+   "array"
+  ],
+  "p1": "Для каждого автобуса wait = id - timestamp % id, минимум произведения wait x id.",
+  "p2": "Инкрементальный перебор (сито) для системы сравнений timestamp + offset = 0 (mod id): шаг = произведение уже удовлетворённых id, каждое новое подходящее расписание умножает шаг; x пропускаются, offset = позиция в списке.",
+  "twist": "new_algo",
+  "complexity": "O(sum of id) итераций с растущим шагом",
+  "insight": "Сравнения по взаимно простым id решаются инкрементально: шаг равен произведению уже согласованных модулей, поэтому общее число итераций ограничено суммой id.",
+  "langs": {
+   "c": "C/2020/aoc_2020_13.c"
+  },
+  "loc": {
+   "c": 132
+  },
+  "lang_diff": "",
+  "hard": 3,
+  "optimal": "fine",
+  "better": "Для части 2 классика — CRT через расширенный алгоритм Евклида (попарное слияние сравнений t = -offset_i mod id_i), O(n*log M) независимо от величины id; авторский сит-метод с шагом = произведение уже согласованных id проще и на id < 1000 столь же мгновенен.",
+  "perf": false
+ },
+ {
+  "year": 2020,
+  "day": 14,
+  "title": "Docking Data",
+  "domain": "bits-encoding",
+  "domain_secondary": [
+   "simulation"
+  ],
+  "input": "instructions",
+  "algos": [
+   "bit_ops",
+   "bitmask_enum",
+   "vm_interpreter",
+   "parse_manual"
+  ],
+  "ds": [
+   "index_map",
+   "hash_map",
+   "aoc_lib",
+   "array",
+   "list"
+  ],
+  "p1": "Побитовое применение маски (0 — сброс, 1 — установка, X — без изменений) к значению и запись в массив регистров по адресу; сумма регистров до максимального адреса.",
+  "p2": "Декодирование адреса: 0 оставляет бит адреса, 1 ставит единицу, X удваивает список адресов (Vector_t), запись в AocHashTable с ключами-указателями (AOC_PTR, адрес -> значение) через aoc_hash_table_replace, сумма через aoc_hash_table_foreach.",
+  "twist": "new_algo",
+  "complexity": "O(n*36 + writes*2^X)",
+  "insight": "Маска — 36 бит; в части 2 каждый X удваивает число адресов (2^X адресов), а память адрес -> значение держится в хэш-таблице.",
+  "langs": {
+   "c": "C/2020/aoc_2020_14.c"
+  },
+  "loc": {
+   "c": 209
+  },
+  "lang_diff": "",
+  "hard": 3,
+  "perf": true,
+  "optimal": "yes",
+  "better": ""
+ },
+ {
+  "year": 2020,
+  "day": 15,
+  "title": "Rambunctious Recitation",
+  "domain": "simulation",
+  "domain_secondary": [
+   "data-structures"
+  ],
+  "input": "csv_numbers",
+  "algos": [
+   "simulate_steps",
+   "parse_split"
+  ],
+  "ds": [
+   "index_map",
+   "array",
+   "list"
+  ],
+  "p1": "Симуляция 2020 ходов с массивом numbers[value] = номер последнего хода (calloc), следующее число — разность ходов или 0.",
+  "p2": "Та же функция solver(input, 30000000) — массив на 30 млн элементов (calloc / vector), возвращается число на последнем ходу.",
+  "twist": "scale_up",
+  "complexity": "O(rounds)",
+  "insight": "Массив numbers[value] = последний ход даёт O(1) доступ к предыдущему вхождению; 30 млн ходов — линейная симуляция, а не поиск по истории.",
+  "langs": {
+   "c": "C/2020/aoc_2020_15.c",
+   "cpp": "C++/2020/aoc_2020_15.cpp"
+  },
+  "loc": {
+   "c": 101,
+   "cpp": 66
+  },
+  "lang_diff": "C: calloc(uint32_t, rounds) с 0 как 'не встречалось' (номера ходов начинаются с 1), free в конце, ввод через strtok по ','; C++: vector<int>(rounds, -1) с -1 как 'не встречалось', тот же цикл, но ввод захардкожен строкой (int main(void), нет чтения файла и --test) и остались отладочные печати (число пустых слотов, max элемент).",
+  "hard": 2,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2020,
+  "day": 16,
+  "title": "Ticket Translation",
+  "domain": "logic",
+  "domain_secondary": [
+   "strings",
+   "search"
+  ],
+  "input": "multi_section",
+  "algos": [
+   "constraint_propagation",
+   "bit_ops",
+   "parse_split",
+   "sort",
+   "reduce_accumulate"
+  ],
+  "ds": [
+   "bitset",
+   "hash_map",
+   "string_keys",
+   "struct",
+   "tuple"
+  ],
+  "p1": "Сумма значений nearby-билетов, не попадающих ни в один диапазон (error rate); валидные билеты сохраняются для части 2.",
+  "p2": "Для каждого поля — маска позиций (бит = позиция), где значения валидных билетов попадают в диапазон, AND по всем билетам; сортировка по значению маски и последовательное закрепление полей с единственным битом (бит снимается с остальных); произведение значений my_ticket для полей departure.",
+  "twist": "new_algo",
+  "complexity": "O(classes*tickets*fields) + O(classes^2)",
+  "insight": "Для каждого поля строится маска допустимых позиций по всем валидным билетам; затем исключение: поле с единственным битом закрепляется, а его бит снимается со всех остальных.",
+  "langs": {
+   "py": "python/y2020/aoc_2020_16.py",
+   "c": "C/2020/aoc_2020_16.c"
+  },
+  "loc": {
+   "py": 123,
+   "c": 304
+  },
+  "lang_diff": "C разделён на aoc_2020_16.c (решатели и хелперы), aoc_2020_16.h (структуры Range/Ticket/Mask/Class/Input и прототипы) и main_2020_16.c (чтение файла, разбор по типам строк, таймер), собирается вместе по CMakeLists.txt:16-17; алгоритм тот же: маска позиций на класс, AND по валидным билетам, qsort классов по значению маски (меньше битов — раньше), снятие бита только с последующих классов, позиция = class_count - 1 - bit_index; Python сортирует элементы dict по маске, снимает бит со всех элементов, позиция = 19 - bit_index (захардкожено 20 полей), часть 2 использует валидные билеты, сохранённые частью 1 (self.tickets = valid).",
+  "hard": 3,
+  "optimal": "fine",
+  "better": "Исключение надёжнее делать по числу кандидатов в цикле до полного разрешения (взять любое поле с единственным кандидатом и снять этот бит с остальных), а не одним проходом по возрастанию значения маски — такой порядок корректен не для любого входа (автору подошёл), хотя по сложности это то же O(C^2*T).",
+  "perf": false
+ },
+ {
+  "year": 2020,
+  "day": 17,
+  "title": "Conway Cubes",
+  "domain": "simulation",
+  "domain_secondary": [
+   "geometry"
+  ],
+  "input": "grid_chars",
+  "algos": [
+   "cellular_automaton",
+   "parallel_update",
+   "direction_vectors",
+   "coordinate_transform",
+   "simulate_steps"
+  ],
+  "ds": [
+   "array",
+   "hash_map",
+   "list",
+   "struct"
+  ],
+  "p1": "6 циклов 3D Conway: для каждой клетки рамки подсчёт 26 соседей, ключи активации/деактивации накапливаются в массивы и применяются после полного прохода; подсчёт активных по всему массиву.",
+  "p2": "То же в 4D (dw от -1 до 1, 80 соседей) с расширением границ на 1 каждый цикл; в C часть 2 работает на клоне исходного состояния.",
+  "twist": "stateful",
+  "complexity": "O(6*(n+12)^3*26) p1, O(6*(n+12)^4*80) p2",
+  "insight": "Ключ-индекс по (x,y,z,w) в плотном массиве (C) или бит-упакованный ключ (x<<24 | y<<16 | z<<8 | w) в unordered_map (C++); изменения применяются после полного прохода (параллельное обновление).",
+  "langs": {
+   "c": "C/2020/aoc_2020_17.c",
+   "cpp": "C++/2020/aoc_2020_17.cpp"
+  },
+  "loc": {
+   "c": 271,
+   "cpp": 153
+  },
+  "lang_diff": "C: плотный uint8_t grid[200000] с линейным ключом get_key(x,y,z,w) по рамке (вход +/-7, z: 15, w: 8), изменения собираются в массивы activate/deactivate (uint32 ключи) и применяются после прохода; часть 2 расширяет границы на 1 за цикл; main_2020_17.c клонирует struct Input (копия структуры + memmove) для части 2; C++: разреженная unordered_map<unsigned int, int> с бит-упакованным ключом (x<<24 | y<<16 | z<<8 | w, смещение ncycles+1), векторы activate/deactivate с clear() на цикл, поиск через map[key] (operator[] вставляет пустые записи), копия map для части 2, ввод читается по захардкоженному абсолютному пути /home/christian/...",
+  "hard": 3,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2021,
+  "day": 1,
+  "title": "Sonar Sweep",
+  "domain": "math",
+  "domain_secondary": [],
+  "input": "numbers_list",
+  "algos": [
+   "zip_pairwise",
+   "sliding_window"
+  ],
+  "ds": [
+   "list",
+   "array",
+   "aoc_lib"
+  ],
+  "p1": "Подсчёт пар соседних элементов (zip списка с самим собой со сдвигом 1), где правый больше левого.",
+  "p2": "Тот же подсчёт со сдвигом 3: сумма окна длины 3 растёт тогда и только тогда, когда data[i] > data[i-3], поэтому окно явно не суммируется.",
+  "twist": "same_algo",
+  "complexity": "O(n)",
+  "insight": "Сравнение сумм соседних окон длины k сводится к сравнению элементов на расстоянии k — общие k-1 элементов сокращаются.",
+  "langs": {
+   "py": "python/y2021/aoc_2021_01.py",
+   "c": "C/2021/aoc_2021_01.c",
+   "rs": "Rust/2021/day01/src/main.rs",
+   "cpp": "C++/2021/aoc_2021_01.cpp",
+   "php": "PHP/2021/01/aoc_2021_01.php"
+  },
+  "loc": {
+   "py": 20,
+   "c": 68,
+   "rs": 31,
+   "cpp": 60,
+   "php": 43
+  },
+  "lang_diff": "Алгоритм одинаковый (сравнение i и i-k): Python — zip(data, data[window:]) + генератор списка; Rust — iter().zip(&x[1..]) / &x[3..] + filter().count(); C++ — два const_iterator со смещением 1 и 3; C — atoi строк из aoc_array в каждой итерации; PHP — обычный for с индексами.",
+  "hard": 1,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2021,
+  "day": 2,
+  "title": "Dive!",
+  "domain": "simulation",
+  "domain_secondary": [
+   "math"
+  ],
+  "input": "tokens",
+  "algos": [
+   "reduce_accumulate",
+   "simulate_steps",
+   "parse_split"
+  ],
+  "ds": [
+   "hash_map",
+   "struct",
+   "aoc_lib"
+  ],
+  "p1": "Суммирование команд по типу (forward/down/up) и произведение forward * (down - up).",
+  "p2": "Симуляция с состоянием aim: down/up меняют aim, forward увеличивает позицию и depth += aim * x.",
+  "twist": "stateful",
+  "complexity": "O(n)",
+  "insight": "Часть 1 — агрегация по ключу команды; часть 2 — та же свёртка с дополнительной переменной состояния aim.",
+  "langs": {
+   "py": "python/y2021/aoc_2021_02.py",
+   "c": "C/2021/aoc_2021_02.c",
+   "rs": "Rust/2021/day02/src/main.rs"
+  },
+  "loc": {
+   "py": 31,
+   "c": 81,
+   "rs": 66
+  },
+  "lang_diff": "Python: dict со счётчиками команд (часть 1) и переменные aim/depth (часть 2); Rust: struct Commands, split_once(\" \") + parse + match по команде, инлайн-тесты #[cfg(test)] (26 строк тестов не входят в loc); C: sscanf(\"%s %d\") + strcmp.",
+  "hard": 1,
+  "optimal": "n/a",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2021,
+  "day": 3,
+  "title": "Binary Diagnostic",
+  "domain": "bits-encoding",
+  "domain_secondary": [
+   "strings"
+  ],
+  "input": "lines",
+  "algos": [
+   "bit_ops",
+   "count_freq",
+   "encoding"
+  ],
+  "ds": [
+   "list",
+   "index_map",
+   "aoc_lib"
+  ],
+  "p1": "Подсчёт единиц в каждой позиции, гамма = биты, где единиц не меньше половины, эпсилон = инверсия, ответ — произведение.",
+  "p2": "Пошаговая фильтрация списка (только Python): для каждой позиции от старшего бита пересчитывается критерий most/least common на оставшихся строках и остаются только строки с этим битом, пока не останется одна.",
+  "twist": "new_algo",
+  "complexity": "O(n * b)",
+  "insight": "Часть 1 — глобальный счётчик битов; часть 2 — поразрядное сужение множества кандидентов, критерий каждый раз считается заново на оставшихся строках.",
+  "langs": {
+   "py": "python/y2021/aoc_2021_03.py",
+   "c": "C/2021/aoc_2021_03.c",
+   "rs": "Rust/2021/day03/src/main.rs",
+   "cpp": "C++/2021/aoc_2021_03.cpp"
+  },
+  "loc": {
+   "py": 64,
+   "c": 157,
+   "rs": 42,
+   "cpp": 89
+  },
+  "lang_diff": "C: строки упакованы в uint32 битовые поля (clean_input), в части 1 досрочный выход из внутреннего цикла, как только единиц уже не меньше половины, эпсилон = gamma XOR маска; Rust (только часть 1, part 2 = Not implemented): from_str_radix + fold в вектор счётчиков по битам, эпсилон = !gamma & mask; C++ (только часть 1): C++23 ranges — fold_left с вектором-аккумулятором, views::reverse | views::enumerate с fallback на views::zip(iota), std::reduce; Python: строки и int(s, 2), часть 2 фильтрует списки.",
+  "hard": 2,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2021,
+  "day": 4,
+  "title": "Giant Squid",
+  "domain": "simulation",
+  "domain_secondary": [
+   "data-structures"
+  ],
+  "input": "multi_section",
+  "algos": [
+   "simulate_steps",
+   "parse_split",
+   "scoring_eval"
+  ],
+  "ds": [
+   "matrix_2d",
+   "struct",
+   "list",
+   "aoc_lib"
+  ],
+  "p1": "Отметка выпавших чисел значением -1 на досках 5x5, победитель — первая доска с суммой строки или столбца -5, ответ = сумма неотмеченных * число.",
+  "p2": "Та же симуляция, но выигравшие доски удаляются из списка и ответ считается по последней оставшейся доске (numpy: np.place + суммы по осям).",
+  "twist": "stateful",
+  "complexity": "O(numbers * boards * 25)",
+  "insight": "Пометку можно хранить прямо в клетке (-1): сумма строки/столбца -5 сигнализирует о бинго, а сумма неотмеченных = сумма доски + число отмеченных.",
+  "langs": {
+   "py": "python/y2021/aoc_2021_04.py",
+   "c": "C/2021/aoc_2021_04.c"
+  },
+  "loc": {
+   "py": 114,
+   "c": 172
+  },
+  "lang_diff": "Python: класс Board — часть 1 на списках с copy.deepcopy и суммами строк/столбцов, часть 2 на numpy (np.place, sum(axis=0/1)), выигравшие доски удаляются pop; C: struct Board с int[5][5], sscanf 5 чисел в строке, индексы победителей собираются в массив и удаляются aoc_array_remove_index; состояние досок между частями в C не сбрасывается (безопасно благодаря идемпотентной отметке -1 и накопительному hits).",
+  "hard": 2,
+  "optimal": "fine",
+  "better": "Для каждой доски заранее вычислить шаг победы как min по 12 линиям (5 строк, 5 столбцов) из максимумов индексов выпадения чисел линии — части 1 и 2 дают доски с min и max шагом, без пошаговой симуляции, deepcopy и numpy.",
+  "perf": false
+ },
+ {
+  "year": 2021,
+  "day": 5,
+  "title": "Hydrothermal Venture",
+  "domain": "geometry",
+  "domain_secondary": [
+   "data-structures"
+  ],
+  "input": "pairs",
+  "algos": [
+   "line_drawing",
+   "count_freq",
+   "parse_split"
+  ],
+  "ds": [
+   "matrix_2d",
+   "hash_map",
+   "struct",
+   "aoc_lib"
+  ],
+  "p1": "Поле np.zeros, для горизонтальных и вертикальных отрезков инкремент среза поля, ответ — число клеток > 1.",
+  "p2": "Добавлены диагонали 45°: пошаговая отметка range по x и y с шагом +/-1, то же поле numpy (в C — hash-таблица Point -> счётчик).",
+  "twist": "same_algo",
+  "complexity": "O(суммарная длина отрезков)",
+  "insight": "Достаточно счётчика на точку (плотный 2D-массив или hash по Point); диагонали 45° отмечаются синхронным шагом по x и y.",
+  "langs": {
+   "py": "python/y2021/aoc_2021_05.py",
+   "c": "C/2021/aoc_2021_05.c"
+  },
+  "loc": {
+   "py": 101,
+   "c": 124
+  },
+  "lang_diff": "Python: плотное поле np.zeros((ymax+1, xmax+1)), в части 1 инкремент срезов, в части 2 mark_line с range по x и y и try/except IndexError с exit(1); C: разреженная hash-таблица с ключами Point (AOC_POINT), счётчик упакован в указатель, Line из библиотеки с stepx/stepy, итог через aoc_hash_table_get_values_if (> 1).",
+  "hard": 2,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2021,
+  "day": 6,
+  "title": "Lanternfish",
+  "domain": "dp",
+  "domain_secondary": [
+   "simulation",
+   "math"
+  ],
+  "input": "csv_numbers",
+  "algos": [
+   "count_freq",
+   "dp_table",
+   "simulate_steps"
+  ],
+  "ds": [
+   "index_map",
+   "array"
+  ],
+  "p1": "Гистограмма рыб по таймеру (9 ячеек), 80 шагов рекуррентности с двумя вращающимися индексами tail/head без сдвига массива, сумма ячеек.",
+  "p2": "Та же функция с 256 шагами (uint64 в C) — O(days) вместо экспоненциального роста числа рыб.",
+  "twist": "scale_up",
+  "complexity": "O(n + days)",
+  "insight": "Рыбы с одинаковым таймером неразличимы: храним счётчики по 9 возрастам, а не список рыб; сдвиг массива заменён вращением двух индексов.",
+  "langs": {
+   "py": "python/y2021/aoc_2021_06.py",
+   "c": "C/2021/aoc_2021_06.c"
+  },
+  "loc": {
+   "py": 50,
+   "c": 84
+  },
+  "lang_diff": "Алгоритм одинаков (9 счётчиков, вращающиеся индексы tail/head); C — calloc uint64_t и 64-битная сумма; в Python остался неиспользуемый наивный класс LanternFish.",
+  "hard": 2,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2021,
+  "day": 7,
+  "title": "The Treachery of Whales",
+  "domain": "algebra",
+  "domain_secondary": [
+   "search"
+  ],
+  "input": "csv_numbers",
+  "algos": [
+   "brute_force",
+   "reduce_accumulate"
+  ],
+  "ds": [
+   "array",
+   "aoc_lib"
+  ],
+  "p1": "Перебор позиций из входных данных, для каждой сумма |x - pos| (numpy abs(data - pos)), минимум.",
+  "p2": "Перебор всех позиций 0..max, топливо — сумма арифметической прогрессии, вычисленная циклом sum(range(d+1)), минимум.",
+  "twist": "same_algo",
+  "complexity": "O(n * R^2) (R — диапазон позиций, из-за вложенного суммирования в части 2)",
+  "insight": "Автор перебирает все позиции; закрытая форма: для суммы |x-p| оптимум — медиана, для суммы треугольных чисел d(d+1)/2 — среднее (или соседнее целое).",
+  "langs": {
+   "py": "python/y2021/aoc_2021_07.py",
+   "c": "C/2021/aoc_2021_07.c"
+  },
+  "loc": {
+   "py": 41,
+   "c": 125
+  },
+  "lang_diff": "Одинаковый перебор: Python — numpy array и sum(abs(data - pos)), в части 1 позиции только из данных, в части 2 range(0, max+1); C — aoc_int_array, abs в цикле, часть 2 перебирает 0..max-1 (максимум исключён).",
+  "hard": 2,
+  "optimal": "suboptimal",
+  "better": "Часть 1 — медиана позиций (оптимум суммы |x - p|), часть 2 — среднее (проверить floor и ceil), топливо считать формулой d*(d+1)/2 за O(n) вместо вложенного цикла.",
+  "perf": false
+ },
+ {
+  "year": 2021,
+  "day": 8,
+  "title": "Seven Segment Search",
+  "domain": "logic",
+  "domain_secondary": [
+   "strings",
+   "bits-encoding"
+  ],
+  "input": "lines",
+  "algos": [
+   "hash_set_lookup",
+   "sort",
+   "bit_ops",
+   "scoring_eval"
+  ],
+  "ds": [
+   "hash_set",
+   "hash_map",
+   "bitset",
+   "array"
+  ],
+  "p1": "Подсчёт выходных шаблонов длины 2, 3, 4 или 7 (уникальные длины цифр 1, 7, 4, 8).",
+  "p2": "Дедукция: цифры 1, 4, 7, 8 определяются по длине, остальные — по мощности пересечения или разности с известными множествами (3: пересечение с 1 = 2, 2: с 4 = 2, 5 иначе; 9: разность с 4 = 2, 0: разность с 5 = 2, 6 иначе), затем дешифровка выходов по равенству множеств и суммирование 4-значных чисел.",
+  "twist": "new_algo",
+  "complexity": "O(lines * 10)",
+  "insight": "Представить шаблон как множество сегментов (или битовую маску): длина + мощность пересечения с 1 и 4 однозначно определяют каждую цифру.",
+  "langs": {
+   "py": "python/y2021/aoc_2021_08.py",
+   "c": "C/2021/aoc_2021_08.c"
+  },
+  "loc": {
+   "py": 70,
+   "c": 248
+  },
+  "lang_diff": "Python: множества букв, set.intersection/difference, словарь цифра -> множество; C: каждый шаблон — uint32 битмаска (1 << (c - 'a')), popcount через n & (n - 1), ручная токенизация strchr с заменой пробелов на нуль-байт, число собирается множителем 1000/100/10/1.",
+  "hard": 3,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2021,
+  "day": 9,
+  "title": "Smoke Basin",
+  "domain": "geometry",
+  "domain_secondary": [
+   "graphs"
+  ],
+  "input": "grid_digits",
+  "algos": [
+   "flood_fill",
+   "direction_vectors",
+   "sort",
+   "recursion"
+  ],
+  "ds": [
+   "matrix_2d",
+   "list",
+   "tuple"
+  ],
+  "p1": "DataFrame pandas с окантовкой (копия соседнего ряда/столбца с четырёх сторон), маска клеток, которые меньше всех четырёх сдвинутых через shift соседей, сумма (значение + 1).",
+  "p2": "Для каждой низкой точки рекурсивный DFS (find_basin) со списком посещённых, размер бассейна, произведение трёх наибольших.",
+  "twist": "new_algo",
+  "complexity": "O(R*C) (список visited даёт линейный поиск)",
+  "insight": "Локальный минимум ищется векторно через df - df.shift по 4 направлениям; бассейны — компоненты связности, ограниченные девятками, поэтому достаточно DFS от каждой низкой точки.",
+  "langs": {
+   "py": "python/y2021/aoc_2021_09.py"
+  },
+  "loc": {
+   "py": 144
+  },
+  "lang_diff": "",
+  "hard": 2,
+  "optimal": "overkill",
+  "better": "Часть 1 — numpy-массив, обёрнутый np.pad(…, 1, constant_values=10), и четыре векторных сравнения со сдвигами вместо окантовки в pandas дублированием рядов; часть 2 — итеративный BFS/DFS с множеством посещённых (или union-find), произведение трёх крупнейших компонент.",
+  "perf": false
+ },
+ {
+  "year": 2021,
+  "day": 10,
+  "title": "Syntax Scoring",
+  "domain": "strings",
+  "domain_secondary": [
+   "data-structures"
+  ],
+  "input": "lines",
+  "algos": [
+   "parse_manual",
+   "scoring_eval",
+   "sort",
+   "math_median_stats"
+  ],
+  "ds": [
+   "stack",
+   "hash_map",
+   "aoc_lib"
+  ],
+  "p1": "Один проход по строке со стеком открытых скобок: первая несовпавшая закрывающая скобка даёт штраф (3/57/1197/25137), сумма по строкам.",
+  "p2": "Для незавершённых строк остаток стека разворачивается, счёт = счёт*5 + вес закрывающей скобки (1..4), ответ — медиана отсортированных счётов.",
+  "twist": "stateful",
+  "complexity": "O(total length + n log n)",
+  "insight": "Обе части получаются из одного прохода со стеком: ошибка — первая несовпавшая закрывающая, автодополнение — оставшийся стек в обратном порядке.",
+  "langs": {
+   "py": "python/y2021/aoc_2021_10.py",
+   "c": "C/2021/aoc_2021_10.c"
+  },
+  "loc": {
+   "py": 77,
+   "c": 151
+  },
+  "lang_diff": "Python: list как стек, dict пар скобок и весов, медиана через sort и средний индекс; C: AocStack + AocHashTable(AOC_STR) (ключ-скобка создаётся strdup_printf на каждый символ), int64 массив сортируется aoc_int64_array_sort; в C solve_all запускает обе части через timer_func_bench со 100 повторами.",
+  "hard": 2,
+  "optimal": "yes",
+  "better": "",
+  "perf": true
+ },
+ {
+  "year": 2021,
+  "day": 11,
+  "title": "Dumbo Octopus",
+  "domain": "simulation",
+  "domain_secondary": [
+   "geometry"
+  ],
+  "input": "grid_digits",
+  "algos": [
+   "cellular_automaton",
+   "parallel_update",
+   "fixed_point",
+   "direction_vectors"
+  ],
+  "ds": [
+   "matrix_2d",
+   "list",
+   "tuple"
+  ],
+  "p1": "100 шагов: arr += 1, затем пока есть клетки > 9 все такие клетки вспыхивают (обнуляются) и повышают соседей, ещё не вспыхавших в этом шаге; счётчик вспышек.",
+  "p2": "Та же симуляция до шага, после которого весь массив равен 0 (код шага продублирован из части 1), ответ — номер шага.",
+  "twist": "same_algo",
+  "complexity": "O(steps * R * C)",
+  "insight": "Цикл while (arr > 9).any() с пакетной обработкой новых вспышек заменяет очередь: вспыхнувшие обнуляются и исключаются из повторной обработки списком flashed.",
+  "langs": {
+   "py": "python/y2021/aoc_2021_11.py"
+  },
+  "loc": {
+   "py": 113
+  },
+  "lang_diff": "",
+  "hard": 2,
+  "optimal": "fine",
+  "better": "Очередь вспыхнувших клеток (BFS-каскад): каждая клетка обрабатывается один раз за шаг — O(R·C) на шаг вместо повторных полных сканов и поиска в списке flashed; шаг вынести в одну функцию для обеих частей.",
+  "perf": false
+ },
+ {
+  "year": 2021,
+  "day": 12,
+  "title": "Passage Pathing",
+  "domain": "graphs",
+  "domain_secondary": [
+   "search"
+  ],
+  "input": "pairs",
+  "algos": [
+   "graph_build",
+   "dfs",
+   "brute_force"
+  ],
+  "ds": [
+   "hash_map",
+   "hash_set",
+   "deque",
+   "list",
+   "string_keys"
+  ],
+  "p1": "Словарь смежности (пещера -> множество) и перебор путей со стеком-деком: состояние (node, path, small_visited), маленькие пещеры не более одного раза, подсчёт путей до end.",
+  "p2": "Тот же перебор с флагом twice: одна маленькая пещера может быть посещена дважды (бит small_visited переносится в состоянии).",
+  "twist": "stateful",
+  "complexity": "O(число путей * длина пути)",
+  "insight": "Подсчёт путей DFS-ом с копированием пути в состоянии; для части 2 достаточно одного бита «маленькая пещера уже повторялась».",
+  "langs": {
+   "py": "python/y2021/aoc_2021_12.py"
+  },
+  "loc": {
+   "py": 51
+  },
+  "lang_diff": "",
+  "hard": 2,
+  "optimal": "suboptimal",
+  "better": "Подсчёт с мемоизацией по состоянию (узел, множество посещённых маленьких пещер, флаг повтора): число продолжений зависит только от этого состояния, поэтому общие суффиксы не перебираются повторно и копировать path не нужно.",
+  "perf": false
+ },
+ {
+  "year": 2021,
+  "day": 13,
+  "title": "Transparent Origami",
+  "domain": "geometry",
+  "domain_secondary": [
+   "simulation"
+  ],
+  "input": "multi_section",
+  "algos": [
+   "rotate_flip",
+   "parse_split",
+   "simulate_steps"
+  ],
+  "ds": [
+   "matrix_2d",
+   "list",
+   "tuple"
+  ],
+  "p1": "Бумага как список списков, один сгиб: половины складываются суммированием симметричных клеток, ответ — число ненулевых клеток.",
+  "p2": "Все сгибы подряд, затем печать сетки символами # (ответ читается с экрана).",
+  "twist": "same_algo",
+  "complexity": "O(folds * площадь бумаги)",
+  "insight": "Сгиб вдоль оси = отражение одной половины и наложение (сумма / логическое ИЛИ) на другую; координаты достаточно хранить в плотной сетке.",
+  "langs": {
+   "py": "python/y2021/aoc_2021_13.py"
+  },
+  "loc": {
+   "py": 90
+  },
+  "lang_diff": "",
+  "hard": 2,
+  "optimal": "fine",
+  "better": "Хранить точки как множество координат и на каждом сгибе отражать формулой x = 2p - x при x > p — O(точки) на сгиб вместо плотной сетки; сетка нужна только для печати ответа части 2.",
+  "perf": false
+ },
+ {
+  "year": 2021,
+  "day": 14,
+  "title": "Extended Polymerization",
+  "domain": "dp",
+  "domain_secondary": [
+   "strings",
+   "combinatorics"
+  ],
+  "input": "multi_section",
+  "algos": [
+   "grammar_expansion",
+   "count_freq",
+   "dp_table",
+   "string_ops"
+  ],
+  "ds": [
+   "hash_map",
+   "string_keys",
+   "list"
+  ],
+  "p1": "Наивное переписывание строки: 10 шагов вставки символов между парами, Counter символов, max - min.",
+  "p2": "Счётчики пар (OrderedDict) + счётчик символов: на каждом шаге пара AB переходит в пары AC и CB с тем же весом и добавляет C в счётчик, 40 шагов, max - min по счётчику символов.",
+  "twist": "scale_up",
+  "complexity": "O(steps * rules)",
+  "insight": "Строка растёт экспоненциально, но достаточно считать количество каждой пары букв: вставка C в AB переводит вес пары AB в пары AC и CB и добавляет C в счётчик символов.",
+  "langs": {
+   "py": "python/y2021/aoc_2021_14.py"
+  },
+  "loc": {
+   "py": 71
+  },
+  "lang_diff": "",
+  "hard": 2,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2021,
+  "day": 16,
+  "title": "Packet Decoder",
+  "domain": "bits-encoding",
+  "domain_secondary": [
+   "strings"
+  ],
+  "input": "lines",
+  "algos": [
+   "parse_manual",
+   "recursion",
+   "tree_traversal",
+   "encoding"
+  ],
+  "ds": [
+   "list",
+   "tuple"
+  ],
+  "p1": "Hex -> двоичная строка (bin(int(s, 16)) с дополнением нулями), рекурсивный разбор пакетов срезами: версия + тип, литерал пропускается группами по 5 бит, операторы по length-type (15-битная длина / 11-битное число пакетов), сумма версий.",
+  "p2": "Не реализована: solve_part_2 просто возвращает None (вычисление значений операторов отсутствует).",
+  "twist": "new_algo",
+  "complexity": "O(bits)",
+  "insight": "Битовый поток удобно держать строкой и возвращать остаток из рекурсии; для оператора с 15-битной длиной подпакеты читаются, пока остаток длиннее 4 бит.",
+  "langs": {
+   "py": "python/y2021/aoc_2021_16.py"
+  },
+  "loc": {
+   "py": 67
+  },
+  "lang_diff": "",
+  "hard": 3,
+  "optimal": "fine",
+  "better": "Рекурсивный разбор с передачей индекса позиции и возвратом нового индекса вместо нарезки остатка строки — O(bits) без копирований.",
+  "perf": false
+ },
+ {
+  "year": 2021,
+  "day": 17,
+  "title": "Trick Shot",
+  "domain": "math",
+  "domain_secondary": [
+   "search",
+   "geometry"
+  ],
+  "input": "lines",
+  "algos": [
+   "math_formula",
+   "brute_force",
+   "simulate_steps",
+   "math_quadratic"
+  ],
+  "ds": [
+   "list",
+   "tuple"
+  ],
+  "p1": "Формула: при ymin < 0 максимальная высота равна треугольному числу от |ymin| (sum(range(abs(ymin + 1) + 1))).",
+  "p2": "Перебор скоростей: x от минимального vx, достигающего ближней границы (ceil((-1 + sqrt(1 + 4*xmin)) / 2)), до xmax, y от ymin до |ymin|, с пошаговой симуляцией траектории (торможение по x, гравитация по y) и ранним выходом при попадании или промахе.",
+  "twist": "new_algo",
+  "complexity": "O(vx_range * vy_range * steps)",
+  "insight": "Симметрия: зонд с vy > 0 возвращается на y = 0 со скоростью -vy, поэтому максимальная высота зависит только от ymin; диапазон скоростей мал, поэтому полный перебор достаточен.",
+  "langs": {
+   "py": "python/y2021/aoc_2021_17.py"
+  },
+  "loc": {
+   "py": 66
+  },
+  "lang_diff": "",
+  "hard": 3,
+  "optimal": "fine",
+  "better": "Для каждого vy найти интервал шагов, когда y в целевом диапазоне (квадратное уравнение), для vx — когда x в диапазоне; пара скоростей годится, если интервалы пересекаются — без пошаговой симуляции.",
+  "perf": false
+ },
+ {
+  "year": 2021,
+  "day": 18,
+  "title": "Snailfish",
+  "domain": "data-structures",
+  "domain_secondary": [
+   "strings",
+   "math"
+  ],
+  "input": "nested_brackets",
+  "algos": [
+   "parse_manual",
+   "fixed_point",
+   "linked_list_sim",
+   "permutation_enum",
+   "tree_traversal"
+  ],
+  "ds": [
+   "list",
+   "tuple",
+   "struct",
+   "aoc_lib"
+  ],
+  "p1": "Число хранится плоским списком листьев (значение, глубина); сложение увеличивает глубину всех листьев, затем reduce: explode первой пары с глубиной >= 5 (значения уходят соседям, пара -> 0), иначе split первого значения >= 10; сумма всех чисел слева направо и magnitude свёрткой по уровням.",
+  "p2": "Перебор всех упорядоченных пар чисел (itertools.permutations / двойной цикл с обоими порядками в C), максимум magnitude суммы.",
+  "twist": "same_algo",
+  "complexity": "O(n^2 * n * reduce)",
+  "insight": "Вместо двоичного дерева — плоский список листьев с глубиной: explode/split — локальные операции вставки/удаления над соседями, а magnitude — свёртка снизу вверх по уровням.",
+  "langs": {
+   "py": "python/y2021/aoc_2021_18.py",
+   "c": "C/2021/aoc_2021_18.c"
+  },
+  "loc": {
+   "py": 123,
+   "c": 326
+  },
+  "lang_diff": "Python: список кортежей (num, depth) в классе SnailfishNumber (SnailFishNumber.py, 94 строки, входят в loc) с operator overload __add__, reduce сравнивает копию через __eq__, часть 2 через itertools.permutations; C: struct SFNumber с динамическим массивом SFVal, sf_number_insert/pop с realloc и сдвигом, изменение отслеживается по size, часть 2 — двойной цикл с обоими порядками (i,j) и (j,i).",
+  "hard": 4,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2022,
+  "day": 1,
+  "title": "Calorie Counting",
+  "domain": "math",
+  "domain_secondary": [],
+  "input": "blocks",
+  "algos": [
+   "reduce_accumulate",
+   "sort",
+   "parse_split"
+  ],
+  "ds": [
+   "list",
+   "array"
+  ],
+  "p1": "Разбить ввод на блоки по пустым строкам, просуммировать каждый блок и взять максимум (max(map(sum, groups))).",
+  "p2": "Взять три наибольшие суммы блоков и сложить их (полная сортировка по убыванию или частичная сортировка top-3).",
+  "twist": "same_algo",
+  "complexity": "O(n log n)",
+  "insight": "Группировка по пустой строке + sum/max; для top-3 достаточно частичной сортировки (partial_sort_copy) или кучи.",
+  "langs": {
+   "py": "python/y2022/aoc_2022_01.py",
+   "rs": "Rust/2022/day01/src/main.rs",
+   "c": "C/2022/aoc_2022_01.c",
+   "cpp": "C++/2022/aoc_2022_01.cpp"
+  },
+  "loc": {
+   "py": 23,
+   "rs": 65,
+   "c": 85,
+   "cpp": 61
+  },
+  "lang_diff": "py: max(map(sum, groups)), затем sort(reverse=True)[:3]; rs: итераторы map(sum).max(), sort_unstable + rev().take(3).sum(); c: суммы копятся в int32 AocArray, часть 1 сортирует его in-place компаратором sort_int_desc, часть 2 просто берёт первые 3 элемента уже отсортированного массива (зависимость между частями); cpp: C++23 ranges - views::lazy_split по пустой строке, views::common + std::reduce, ranges::max_element, partial_sort_copy top-3.",
+  "hard": 1,
+  "optimal": "n/a",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2022,
+  "day": 2,
+  "title": "Rock Paper Scissors",
+  "domain": "logic",
+  "domain_secondary": [],
+  "input": "tokens",
+  "algos": [
+   "precompute_lookup",
+   "scoring_eval",
+   "char_arith",
+   "parse_split"
+  ],
+  "ds": [
+   "array",
+   "hash_map",
+   "enum"
+  ],
+  "p1": "Для каждой строки очки = таблица исходов 3x3 (ничья 3, победа 6, индексы через row/col) + очки за фигуру (1/2/3), всё суммируется.",
+  "p2": "Второй столбец теперь требуемый исход (X=поражение, Y=ничья, Z=победа): обратная таблица 'opponent + исход -> фигура', очки = исход + фигура.",
+  "twist": "inverse",
+  "complexity": "O(n)",
+  "insight": "Обе части - таблицы 3x3: очки исхода и обратная таблица 'исход -> фигура'; индексы получаются вычитанием 'A'/'X' из букв.",
+  "langs": {
+   "py": "python/y2022/aoc_2022_02.py",
+   "rs": "Rust/2022/day02/src/main.rs",
+   "c": "C/2022/aoc_2022_02.c",
+   "cpp": "C++/2022/aoc_2022_02.cpp"
+  },
+  "loc": {
+   "py": 42,
+   "rs": 119,
+   "c": 103,
+   "cpp": 105
+  },
+  "lang_diff": "py: dict shape_points + матрица очков p[row][col], в part 2 словарь req_shape с ключами str(list) (repr списка как ключ); rs: enum Player {Rock(u8), Paper(u8), Scissors(u8)} + FromStr, обе таблицы - вложенные match с заранее выписанными исходами; c: индексы draw[0]-'A' / draw[2]-'X', таблица points[3][3], обратная таблица - функция get_requested(row, col) со switch; cpp: почти дословный порт python-версии (std::map, std::array, std::map<std::pair<char,char>,char>), в main вычисленный filename игнорируется и всегда читается input.txt.",
+  "hard": 1,
+  "optimal": "fine",
+  "better": "Вместо таблиц и словаря с ключами str(list) - модулярная арифметика: очки исхода = 3 * ((mine - opp) % 3) для части 1, нужная фигура = (opp + outcome) % 3 для части 2.",
+  "perf": false
+ },
+ {
+  "year": 2022,
+  "day": 3,
+  "title": "Rucksack Reorganization",
+  "domain": "strings",
+  "domain_secondary": [],
+  "input": "lines",
+  "algos": [
+   "hash_set_lookup",
+   "char_arith",
+   "parse_split",
+   "group_by"
+  ],
+  "ds": [
+   "hash_set",
+   "array",
+   "aoc_lib"
+  ],
+  "p1": "Разделить строку пополам, найти общий символ двух половинок (пересечение множеств), приоритет = позиция в алфавите (a-z = 1..26, A-Z = 27..52), просуммировать.",
+  "p2": "Группы по 3 строки: общий символ всех трёх (последовательное пересечение множеств), сумма приоритетов.",
+  "twist": "same_algo",
+  "complexity": "O(n*L)",
+  "insight": "Общий элемент = пересечение множеств символов; приоритет = ord(c) - ord('a') + 1 (+26 для заглавных).",
+  "langs": {
+   "py": "python/y2022/aoc_2022_03.py",
+   "rs": "Rust/2022/day03/src/main.rs",
+   "c": "C/2022/aoc_2022_03.c",
+   "cpp": "C++/2022/aoc_2022_03.cpp"
+  },
+  "loc": {
+   "py": 48,
+   "rs": 98,
+   "c": 155,
+   "cpp": 80
+  },
+  "lang_diff": "py: set(item1).intersection(set(item2)), группы по 3 собираются вручную через enumerate и (i+1) % 3; rs: вместо HashSet - флаговые массивы [u32; 52] на каждую часть, zip + position(|v| v > 1), группы через chunks(3), приоритет через диапазоны байтов b'a'..=b'z'; c: половины calloc/memcpy, пересечение эмулируется strchr + aoc_char_array_contains, в part 2 - str_join и удаление необщих элементов aoc_array_remove_index с k -= 1; cpp: std::set<char> + std::ranges::set_intersection, part 2 НЕ реализована (вызов закомментирован).",
+  "hard": 1,
+  "optimal": "n/a",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2022,
+  "day": 4,
+  "title": "Camp Cleanup",
+  "domain": "intervals",
+  "domain_secondary": [],
+  "input": "pairs",
+  "algos": [
+   "parse_split",
+   "reduce_accumulate"
+  ],
+  "ds": [
+   "tuple",
+   "struct",
+   "list",
+   "aoc_lib"
+  ],
+  "p1": "Каждая строка 'a-b,c-d' -> 4 числа; подсчёт пар, где один диапазон полностью содержит другой (сравнение концов).",
+  "p2": "Подсчёт пар с любым пересечением (начало одного <= конца другого и наоборот).",
+  "twist": "same_algo",
+  "complexity": "O(n)",
+  "insight": "Вложенность - a1 <= b1 && b2 <= a2 (или наоборот); пересечение - max(start1, start2) <= min(end1, end2).",
+  "langs": {
+   "py": "python/y2022/aoc_2022_04.py",
+   "rs": "Rust/2022/day04/src/main.rs",
+   "c": "C/2022/aoc_2022_04.c"
+  },
+  "loc": {
+   "py": 34,
+   "rs": 80,
+   "c": 91
+  },
+  "lang_diff": "py: map(int, pair.split('-')) -> кортеж из 4 чисел, распаковка в for; rs: split_once(',') / split_once('-') -> struct Assignment, подсчёт через iter().filter(..).count(); c: atoi + strchr pointer arithmetic, каждая пара - AOC_INT32 AocArray внутри AOC_PTR массива, предвыделенного на data->length * 2.",
+  "hard": 1,
+  "optimal": "n/a",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2022,
+  "day": 5,
+  "title": "Supply Stacks",
+  "domain": "data-structures",
+  "domain_secondary": [
+   "strings"
+  ],
+  "input": "multi_section",
+  "algos": [
+   "parse_fixed_width",
+   "parse_split",
+   "simulate_steps"
+  ],
+  "ds": [
+   "stack",
+   "list",
+   "deque"
+  ],
+  "p1": "Стопки ящиков как списки (колонки парсятся с шагом 4 символа снизу вверх), инструкции 'move n from a to b' выполняются по одному ящику (pop/push), ответ - верхние ящики всех стопок.",
+  "p2": "Та же симуляция, но n ящиков переносятся как блок с сохранением порядка (срез списка без [::-1] / временный VecDeque с push_front).",
+  "twist": "same_algo",
+  "complexity": "O(total moves)",
+  "insight": "Колонки читаются с шагом 4 символа (layer[1::4]) снизу вверх; в части 2 блок ящиков переносится без переворота.",
+  "langs": {
+   "py": "python/y2022/aoc_2022_05.py",
+   "rs": "Rust/2022/day05/src/main.rs"
+  },
+  "loc": {
+   "py": 62,
+   "rs": 171
+  },
+  "lang_diff": "py: Puzzle(stripped=False) чтобы сохранить пробелы и пустые строки, перенос блока - срезы stacks[from][-n:] и [::-1] для part 1, copy.deepcopy чтобы part 1 не портила состояние; rs: split_once по пустой строке, байтовые chunks(4) с проверкой b'[', Vec<Vec<BoxDef>> как стопки, в обеих частях по одному pop/push, part 2 - временный VecDeque с push_front/pop_front для сохранения порядка; свой enum AocError + Box<dyn Error>, get_mut().ok_or(StackIndexError).",
+  "hard": 1,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2022,
+  "day": 6,
+  "title": "Tuning Trouble",
+  "domain": "strings",
+  "domain_secondary": [],
+  "input": "lines",
+  "algos": [
+   "sliding_window",
+   "count_freq",
+   "hash_set_lookup"
+  ],
+  "ds": [
+   "hash_map",
+   "array"
+  ],
+  "p1": "Для каждой позиции i проверять окно из 4 символов на уникальность (Counter / попарные сравнения / strchr), ответ - i + 4 первого уникального окна.",
+  "p2": "То же самое с окном длины 14.",
+  "twist": "same_algo",
+  "complexity": "O(n*k)",
+  "insight": "k мало (4/14), поэтому достаточно проверки каждого окна на уникальность без скользящего счётчика.",
+  "langs": {
+   "py": "python/y2022/aoc_2022_06.py",
+   "rs": "Rust/2022/day06/src/main.rs",
+   "c": "C/2022/aoc_2022_06.c"
+  },
+  "loc": {
+   "py": 26,
+   "rs": 82,
+   "c": 67
+  },
+  "lang_diff": "py: Counter(window) строится заново для каждой позиции; rs: bytes.windows(size) + попарные сравнения find_unique (O(k^2), без аллокаций), Box<dyn Error>; c: calloc-буфер chunk, дубликаты ищутся strchr, strlen(string) в условии цикла пересчитывается на каждой итерации.",
+  "hard": 1,
+  "optimal": "fine",
+  "better": "Скользящий счётчик (Counter с добавлением/удалением крайних символов или массив последних позиций символов) даёт O(n) вместо пересчёта каждого окна; в C дополнительно вынести strlen из условия цикла.",
+  "perf": false
+ },
+ {
+  "year": 2022,
+  "day": 7,
+  "title": "No Space Left On Device",
+  "domain": "data-structures",
+  "domain_secondary": [
+   "strings",
+   "simulation"
+  ],
+  "input": "instructions",
+  "algos": [
+   "parse_split",
+   "precompute_lookup",
+   "reduce_accumulate"
+  ],
+  "ds": [
+   "hash_map",
+   "tuple",
+   "list"
+  ],
+  "p1": "Проиграть журнал команд cd/ls: текущий путь - стек, размер файла прибавляется каждой директории-префиксу пути в словаре; сумма размеров директорий <= 100000.",
+  "p2": "Найти минимальный размер директории >= 30000000 - (70000000 - размер корня) по тому же словарю размеров.",
+  "twist": "same_algo",
+  "complexity": "O(n*d)",
+  "insight": "Дерево каталогов строить не нужно: dict с ключом-путём (tuple / Vec<&str>), а размер файла прибавляется всем префиксам текущего пути.",
+  "langs": {
+   "py": "python/y2022/aoc_2022_07.py",
+   "rs": "Rust/2022/day07/src/main.rs",
+   "php": "PHP/2022/07/aoc_2022_07.php"
+  },
+  "loc": {
+   "py": 54,
+   "rs": 94,
+   "php": 28
+  },
+  "lang_diff": "py: dict с ключами-tuple полного пути, текущий путь - список-стек self.directories, 'dir'-строки создают запись, файловая система строится в __init__; rs: HashMap<Vec<&str>, usize>, для префиксов curdir[..sub].to_vec(), rsplit_once, let-chains (edition 2024), 'cd /' игнорируется (пустой Vec = корень), отдельный замер 'Prep time'; php: заглушка - обе части возвращают NULL, используются только Common\\get_data и Common\\timer.",
+  "hard": 2,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2022,
+  "day": 8,
+  "title": "Treetop Tree House",
+  "domain": "geometry",
+  "domain_secondary": [],
+  "input": "grid_digits",
+  "algos": [
+   "line_raycast",
+   "hash_set_lookup",
+   "reduce_accumulate"
+  ],
+  "ds": [
+   "matrix_2d",
+   "hash_set",
+   "hash_map"
+  ],
+  "p1": "Четыре прохода по сетке (слева/справа/сверху/снизу) с бегущим максимумом; видимые внутренние клетки собираются в set, объединяются, плюс периметр.",
+  "p2": "Для каждой внутренней клетки считать scenic score - произведение расстояний просмотра в 4 направлениях (идти до первого дерева >= высоты), взять максимум.",
+  "twist": "new_algo",
+  "complexity": "O(R*C*(R+C))",
+  "insight": "Видимость - бегущий максимум при обходе строки/столбца с каждого края; scenic score - число шагов до первого дерева не ниже в каждом из 4 направлений.",
+  "langs": {
+   "py": "python/y2022/aoc_2022_08.py",
+   "rs": "Rust/2022/day08/src/main.rs"
+  },
+  "loc": {
+   "py": 105,
+   "rs": 208
+  },
+  "lang_diff": "py: list[list[int]], четыре почти одинаковых метода look_from_* возвращают set, объединение через set.union; rs: struct Forest с HashMap<(usize, usize), u32> вместо 2D-массива, те же четыре функции + HashSet и ops::BitOr (bitor), метод viewing_distance с match-гардами для крайних клеток (мёртвый код - цикл идёт только по внутренним клеткам).",
+  "hard": 2,
+  "optimal": "fine",
+  "better": "Для части 2 - монотонный стек (previous greater element) по строкам и столбцам даёт O(R*C) вместо O(R*C*(R+C)); в Rust хранить сетку в Vec<Vec<u32>>, а не в HashMap.",
+  "perf": false
+ },
+ {
+  "year": 2022,
+  "day": 9,
+  "title": "Rope Bridge",
+  "domain": "simulation",
+  "domain_secondary": [
+   "geometry"
+  ],
+  "input": "instructions",
+  "algos": [
+   "simulate_steps",
+   "direction_vectors",
+   "grid_walk",
+   "hash_set_lookup"
+  ],
+  "ds": [
+   "point_set",
+   "list",
+   "tuple",
+   "enum"
+  ],
+  "p1": "Голова двигается по командам R/L/U/D, хвост после каждого шага подтягивается (по прямой или по диагонали), ответ - число уникальных позиций хвоста.",
+  "p2": "Та же симуляция для верёвки из 10 сегментов: правило подтягивания применяется последовательно к каждой паре соседей, считаются позиции последнего сегмента.",
+  "twist": "stateful",
+  "complexity": "O(moves*k)",
+  "insight": "Одно правило покрывает все случаи: если |dx| > 1 или |dy| > 1, хвост сдвигается на (sign(dx), sign(dy)); длина верёвки - просто параметр.",
+  "langs": {
+   "py": "python/y2022/aoc_2022_09.py",
+   "rs": "Rust/2022/day09/src/lib.rs"
+  },
+  "loc": {
+   "py": 87,
+   "rs": 130
+  },
+  "lang_diff": "py: OrderedDict как ordered set позиций хвоста, три явных случая подтягивания (in_column / in_row / диагональ через abs(dx)+abs(dy) > 2), отладочная печать print_rope/print_map; rs: struct Snake { segments: Vec<Coord>, tail_positions: HashSet<Coord> }, единое правило if dx.abs() > 1 || dy.abs() > 1 { += (dx.signum(), dy.signum()) }, enum Instruction + FromStr (направления Left/Right перепутаны местами - зеркальное отражение, ответ не меняется); логика в lib.rs, main.rs только вызывает day09::solve_part_*.",
+  "hard": 2,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2022,
+  "day": 10,
+  "title": "Cathode-Ray Tube",
+  "domain": "simulation",
+  "domain_secondary": [],
+  "input": "instructions",
+  "algos": [
+   "state_machine",
+   "simulate_steps",
+   "scoring_eval",
+   "string_ops"
+  ],
+  "ds": [
+   "list",
+   "array",
+   "enum"
+  ],
+  "p1": "Выполнить noop (1 такт) / addx (2 такта) с регистром X и суммировать cycle*X в тактах 20, 60, ..., 220.",
+  "p2": "Пиксель такта cycle рисуется, если (cycle % 40) попадает в спрайт [X-1, X+1]; вывести 6 строк по 40 символов (буквы на экране).",
+  "twist": "same_algo",
+  "complexity": "O(cycles)",
+  "insight": "addx занимает 2 такта, а X меняется после них: достаточно держать X неизменным в течение wait (1|2) тактов инструкции; номер пикселя = cycle mod 40.",
+  "langs": {
+   "py": "python/y2022/aoc_2022_10.py",
+   "rs": "Rust/2022/day10/src/lib.rs"
+  },
+  "loc": {
+   "py": 46,
+   "rs": 123
+  },
+  "lang_diff": "py: clean_input разворачивает addx в два элемента списка ['addx', v], такт = элемент списка, isinstance(instruction, int) как признак числа, part 2 печатает Unicode '░' и возвращает None; rs: struct Instruction { id: InstructionId, cycles } с явным циклом ожидания for _ in 0..wait, выборка по cycle % 40 == 20, CRT - фиксированный [u8; 240], результат String через str::from_utf8 (проверяемо тестом); логика в lib.rs.",
+  "hard": 2,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2022,
+  "day": 11,
+  "title": "Monkey in the Middle",
+  "domain": "simulation",
+  "domain_secondary": [
+   "math"
+  ],
+  "input": "blocks",
+  "algos": [
+   "simulate_steps",
+   "math_number_theory",
+   "parse_split",
+   "scoring_eval"
+  ],
+  "ds": [
+   "list",
+   "struct",
+   "queue"
+  ],
+  "p1": "20 раундов: каждая обезьяна по очереди inspect/throw предметы (items.pop(0)), worry level // 3, тест на делимость; ответ - произведение двух наибольших счётчиков inspected.",
+  "p2": "10 000 раундов без деления: worry level берётся по модулю произведения всех divisor'ов (поле lcm), иначе та же симуляция.",
+  "twist": "scale_up",
+  "complexity": "O(rounds*items)",
+  "insight": "Чтобы числа не росли, worry level берётся по модулю произведения (НОК) всех делителей тестов - результат теста на делимость не меняется.",
+  "langs": {
+   "py": "python/y2022/aoc_2022_11.py"
+  },
+  "loc": {
+   "py": 114
+  },
+  "lang_diff": "",
+  "hard": 3,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2022,
+  "day": 12,
+  "title": "Hill Climbing Algorithm",
+  "domain": "graphs",
+  "domain_secondary": [
+   "search"
+  ],
+  "input": "grid_chars",
+  "algos": [
+   "bfs",
+   "direction_vectors",
+   "char_arith",
+   "hash_set_lookup"
+  ],
+  "ds": [
+   "matrix_2d",
+   "queue",
+   "hash_set",
+   "deque",
+   "aoc_lib"
+  ],
+  "p1": "BFS от S до E по сетке высот (ord(c), шаг разрешён при подъёме <= 1) с parent-ссылками для восстановления пути, ответ - длина пути.",
+  "p2": "Multi-source BFS: в очередь кладутся все клетки высоты 'a', тот же поиск до E.",
+  "twist": "stateful",
+  "complexity": "O(R*C)",
+  "insight": "Часть 2 - просто multi-source BFS: положить в очередь все клетки 'a' (альтернатива - обратный BFS от E с обратным ограничением высоты).",
+  "langs": {
+   "py": "python/y2022/aoc_2022_12.py",
+   "c": "C/2022/aoc_2022_12.c"
+  },
+  "loc": {
+   "py": 134,
+   "c": 256
+  },
+  "lang_diff": "py: deque из Node с parent-ссылками, explored set, но проверка 'нет в очереди' - линейный any(node.state == state for node in queue) на каждого соседа; c: те же struct Trail/Node/Action с parent-ссылками, очередь - AocArrayPtr с aoc_array_pop_index(queue, 0), explored - AocSet(AOC_POINT), сетка - AocGrid (символы как void*), SIGINT-обработчик keep_running для прерывания долгого поиска; part 2 НЕ реализована (solve_part_2 возвращает NULL).",
+  "hard": 2,
+  "optimal": "suboptimal",
+  "better": "Помечать клетку посещённой при добавлении в очередь (set), проверять цель при добавлении и хранить расстояние в dict вместо Node с parent-ссылками - O(V) вместо линейного поиска по очереди; в C не использовать aoc_array_pop_index(queue, 0) как очередь.",
+  "perf": false
+ },
+ {
+  "year": 2022,
+  "day": 13,
+  "title": "Distress Signal",
+  "domain": "logic",
+  "domain_secondary": [
+   "strings"
+  ],
+  "input": "nested_brackets",
+  "algos": [
+   "sort",
+   "zip_pairwise",
+   "parse_tokens",
+   "brute_force"
+  ],
+  "ds": [
+   "list",
+   "tuple"
+  ],
+  "p1": "Пары пакетов (json.loads) сравниваются итеративным compare по правилам (int vs list -> обернуть в [int], конец списка = меньше) через рабочий список пар zip_longest; сумма индексов (1-based) правильных пар.",
+  "p2": "Добавить [[2]] и [[6]], отсортировать все пакеты через functools.cmp_to_key(compare, reverse=True) и перемножить позиции маркеров; альтернатива solve_part2_b - посчитать, сколько пакетов больше каждого маркера.",
+  "twist": "same_algo",
+  "complexity": "O(n log n * L)",
+  "insight": "Сравнение удобно делать итеративно со стеком пар (prepend), а для части 2 можно не сортировать, а посчитать число пакетов меньше каждого маркера.",
+  "langs": {
+   "py": "python/y2022/aoc_2022_13.py"
+  },
+  "loc": {
+   "py": 77
+  },
+  "lang_diff": "",
+  "hard": 3,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2022,
+  "day": 14,
+  "title": "Regolith Reservoir",
+  "domain": "simulation",
+  "domain_secondary": [
+   "geometry"
+  ],
+  "input": "pairs",
+  "algos": [
+   "line_drawing",
+   "simulate_steps",
+   "grid_walk",
+   "parse_split"
+  ],
+  "ds": [
+   "hash_map",
+   "point_set",
+   "tuple"
+  ],
+  "p1": "Стены из отрезков рисуются в defaultdict-сетке, песчинка падает из (500, 0) вниз / вниз-влево / вниз-вправо до упора; стоп, когда песчинка уходит ниже max_y.",
+  "p2": "Добавлен пол на уровне max_y + 1 (песчинка останавливается, достигнув его), симуляция идёт, пока клетка (500, 0) не заполнится.",
+  "twist": "same_algo",
+  "complexity": "O(grains*H) ~ O(H^3)",
+  "insight": "defaultdict(lambda: '.') - бесконечная сетка; пол в части 2 моделируется условием 'y == max_y + 1 -> остановиться'; часть 2 продолжает симуляцию на сетке, оставшейся от части 1.",
+  "langs": {
+   "py": "python/y2022/aoc_2022_14.py"
+  },
+  "loc": {
+   "py": 102
+  },
+  "lang_diff": "",
+  "hard": 2,
+  "optimal": "suboptimal",
+  "better": "Не ронять каждую песчинку из (500, 0): начинать от самой верхней занятой клетки столбца 500 или хранить путь предыдущей песчинки стеком и откатываться от её места остановки - убирает O(H) повторного падения на каждую песчинку.",
+  "perf": false
+ },
+ {
+  "year": 2022,
+  "day": 18,
+  "title": "Boiling Boulders",
+  "domain": "geometry",
+  "domain_secondary": [
+   "graphs"
+  ],
+  "input": "csv_numbers",
+  "algos": [
+   "direction_vectors",
+   "flood_fill",
+   "bfs"
+  ],
+  "ds": [
+   "hash_map",
+   "matrix_nd",
+   "tuple",
+   "list"
+  ],
+  "p1": "Для каждого куба посчитать соседей по 6 направлениям, не занятых кубом (словарь-сетка ограничивающего бокса +/- 1), сумма = площадь поверхности.",
+  "p2": "Flood fill (BFS списком с pop(0)) воздуха от угла бокса помечает внешние пустые клетки значением 2; площадь = число граней, соседствующих с '2'.",
+  "twist": "new_algo",
+  "complexity": "O(X*Y*Z)",
+  "insight": "Внешняя поверхность = грани, соседствующие с достижимым извне воздухом; воздух помечается flood fill от угла бокса, расширенного на 1.",
+  "langs": {
+   "py": "python/y2022/aoc_2022_18.py"
+  },
+  "loc": {
+   "py": 88
+  },
+  "lang_diff": "",
+  "hard": 3,
+  "optimal": "suboptimal",
+  "better": "Посещённые клетки держать в set (или помечать значением 2 прямо в dict-сетке при добавлении и не добавлять соседа дважды), очередь - deque вместо list.pop(0): O(V) вместо O(V^2) на списке visited.",
+  "perf": false
+ },
+ {
+  "year": 2022,
+  "day": 20,
+  "title": "Grove Positioning System",
+  "domain": "data-structures",
+  "domain_secondary": [],
+  "input": "numbers_list",
+  "algos": [
+   "linked_list_sim",
+   "simulate_steps",
+   "reduce_accumulate"
+  ],
+  "ds": [
+   "deque",
+   "list",
+   "tuple"
+  ],
+  "p1": "deque из пар (число, исходный индекс); для каждого числа в исходном порядке - rotate до первого места, popleft, rotate(-value), appendleft; ответ - сумма значений на позициях 1000/2000/3000 после нуля.",
+  "p2": "Все числа умножаются на 811589153, смешивание повторяется 10 раз, та же выборка.",
+  "twist": "scale_up",
+  "complexity": "O(rounds*n^2)",
+  "insight": "Пары (число, индекс) нужны из-за дубликатов; перемещение элемента на k позиций по кругу - rotate/popleft/rotate/appendleft в deque, O(n) на операцию (data.index).",
+  "langs": {
+   "py": "python/y2022/aoc_2022_20.py"
+  },
+  "loc": {
+   "py": 38
+  },
+  "lang_diff": "",
+  "hard": 3,
+  "optimal": "fine",
+  "better": "Асимптотически лучше - дерево порядка / Fenwick (O(n log n) за раунд) или двусвязный список с O(1) удалением, но при n = 5000 deque-вариант с rotate - самый короткий и достаточный.",
+  "perf": false
+ },
+ {
+  "year": 2022,
+  "day": 21,
+  "title": "Monkey Math",
+  "domain": "algebra",
+  "domain_secondary": [
+   "strings"
+  ],
+  "input": "pairs",
+  "algos": [
+   "math_polynomial",
+   "tree_traversal",
+   "recursion",
+   "parse_split"
+  ],
+  "ds": [
+   "hash_map",
+   "string_keys"
+  ],
+  "p1": "Рекурсивное вычисление обезьяны root по словарю name -> число | выражение, операторы из модуля operator.",
+  "p2": "Ветка root, содержащая humn, находится через исключение TypeError; она линейна по humn, поэтому два вычисления (humn = 0 и humn = значение другой ветки) + линейная интерполяция дают ответ.",
+  "twist": "inverse",
+  "complexity": "O(n)",
+  "insight": "Каждая обезьяна используется один раз, поэтому значение ветки - аффинная функция humn: двух вычислений достаточно для линейной интерполяции.",
+  "langs": {
+   "py": "python/y2022/aoc_2022_21.py"
+  },
+  "loc": {
+   "py": 75
+  },
+  "lang_diff": "",
+  "hard": 3,
+  "optimal": "yes",
+  "better": "Более общий учебный вариант - спускаться от root и инвертировать каждую операцию (или считать через Fraction вместо truediv): не полагается на аффинность ветки по humn и не теряет точность на больших числах.",
+  "perf": false
+ },
+ {
+  "year": 2022,
+  "day": 25,
+  "title": "Full of Hot Air",
+  "domain": "bits-encoding",
+  "domain_secondary": [
+   "math"
+  ],
+  "input": "lines",
+  "algos": [
+   "encoding",
+   "math_formula",
+   "reduce_accumulate"
+  ],
+  "ds": [
+   "hash_map",
+   "list"
+  ],
+  "p1": "Декодировать SNAFU-числа (цифры -2..2, основание 5), просуммировать и закодировать сумму обратно тремя способами (divmod с переносом, перебор разрядов через round, трюк n += 2).",
+  "p2": "Части 2 нет (последний день года); solve_all прогоняет три варианта encode части 1.",
+  "twist": "same_algo",
+  "complexity": "O(n*digits)",
+  "insight": "Сбалансированная base-5: остаток > 2 заменяется на остаток-5 с переносом +1; компактный трюк - if n > 2: n += 2 перед n //= 5.",
+  "langs": {
+   "py": "python/y2022/aoc_2022_25.py"
+  },
+  "loc": {
+   "py": 76
+  },
+  "lang_diff": "",
+  "hard": 2,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2023,
+  "day": 1,
+  "title": "Trebuchet?!",
+  "domain": "strings",
+  "domain_secondary": [],
+  "input": "lines",
+  "algos": [
+   "parse_manual",
+   "string_ops",
+   "char_arith"
+  ],
+  "ds": [
+   "list",
+   "array",
+   "hash_map"
+  ],
+  "p1": "Собрать все цифры строки (isdigit) и просуммировать по строкам first*10 + last.",
+  "p2": "Для 18 игл (слова one..nine и цифры 1..9) найти первое и последнее вхождение (find/rfind, strstr, min_element/max_element по позиции) и составить число из значений с минимальной и максимальной позицией.",
+  "twist": "same_algo",
+  "complexity": "O(n*k*L), k = 18 игл",
+  "insight": "Искать не цифры подряд, а минимум/максимум позиции среди всех игл сразу: перекрытия вида eightwo не мешают, потому что сравниваются позиции вхождений, а не последовательное чтение.",
+  "langs": {
+   "py": "python/y2023/aoc_2023_01.py",
+   "rs": "Rust/2023/day01/src/main.rs",
+   "c": "C/2023/aoc_2023_01.c",
+   "cpp": "C++/2023/aoc_2023_01.cpp"
+  },
+  "loc": {
+   "py": 31,
+   "rs": 98,
+   "c": 122,
+   "cpp": 100
+  },
+  "lang_diff": "Rust: DoubleEndedIterator — digits.next() и digits.nth_back(0) дают первую/последнюю цифру без второго прохода, иглы в HashMap<&str, i32>, выбор через min_by_key/max_by_key; C++: std::ranges::find_if над views::reverse для последней цифры и пайплайн needles | filter | transform + min_element/max_element по паре (позиция, значение), свёртка std::reduce; C: поиск вперёд/назад вручную (find_digit), своя rev_find_string (strstr со сдвигом стартовой позиции от конца), параллельные массивы needles[]/values[]; Python: list comprehension + sorted по (позиция, значение).",
+  "hard": 1,
+  "optimal": "n/a",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2023,
+  "day": 2,
+  "title": "Cube Conundrum",
+  "domain": "strings",
+  "domain_secondary": [
+   "math"
+  ],
+  "input": "lines",
+  "algos": [
+   "parse_regex",
+   "parse_manual",
+   "reduce_accumulate"
+  ],
+  "ds": [
+   "struct",
+   "array",
+   "list"
+  ],
+  "p1": "Для каждой игры найти максимум кубов каждого цвета и просуммировать номера игр, у которых max <= {12 red, 13 green, 14 blue}.",
+  "p2": "Для каждой игры перемножить максимумы по трём цветам (минимально возможный набор) и просуммировать.",
+  "twist": "same_algo",
+  "complexity": "O(n*L)",
+  "insight": "Наборы, разделённые ';', можно не различать: достаточно максимума по каждому цвету на игру, а часть 2 — просто произведение этих трёх максимумов.",
+  "langs": {
+   "py": "python/y2023/aoc_2023_02.py",
+   "c": "C/2023/aoc_2023_02.c",
+   "cpp": "C++/2023/aoc_2023_02.cpp"
+  },
+  "loc": {
+   "py": 39,
+   "c": 89,
+   "cpp": 116
+  },
+  "lang_diff": "Python: regex с lookahead \"\\d+(?=\\s<color>)\" + max; C: strstr(цвет), отступ на 4 символа назад к разделителю (strchr(' ')+1) и sscanf, лимиты в анонимном struct Bag; C++: замена ';' на ',' + views::split(\", \"), максимумы по цветам в std::array<int,3> (Cube), constexpr color_index, ranges::to<vector>, свёртка std::reduce.",
+  "hard": 1,
+  "optimal": "n/a",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2023,
+  "day": 3,
+  "title": "Gear Ratios",
+  "domain": "strings",
+  "domain_secondary": [
+   "geometry"
+  ],
+  "input": "grid_chars",
+  "algos": [
+   "grid_walk",
+   "direction_vectors",
+   "parse_manual"
+  ],
+  "ds": [
+   "matrix_2d",
+   "hash_map",
+   "struct",
+   "aoc_lib"
+  ],
+  "p1": "Пройти по строкам сетки, выделяя многозначные числа (num_start + флаг keep) и суммируя те, у которых в 8-соседях есть символ, отличный от цифры и '.'.",
+  "p2": "Для каждого '*' обойти окрестность 3x3, развернуть полное число из цифровой клетки (find_number влево/вправо) и перескочить через него (next_col), чтобы не посчитать дважды; если чисел ровно два — прибавить их произведение.",
+  "twist": "new_algo",
+  "complexity": "O(R*C)",
+  "insight": "Число и символ соседствуют <=> среди 8 соседей любой цифры числа есть символ; для шестерён идти от '*', а клетки уже прочитанного числа пропускать (col = next_col).",
+  "langs": {
+   "c": "C/2023/aoc_2023_03.c",
+   "cpp": "C++/2023/aoc_2023_03.cpp"
+  },
+  "loc": {
+   "c": 222,
+   "cpp": 230
+  },
+  "lang_diff": "C: char** сетка из strdup-строк, NUL-терминатор строки работает как стоп-символ (i <= max_x), границы через (int)-приведение unsigned, шестерёнки в AocArrayPtr из Point*; C++: класс Schematic с unordered_map<pair<int,int>, char, pair_hash> (кастомный хеш пары), operator[] вставляет '\\0' для несуществующих клеток (тот же эффект, что NUL), границы через contains(), построение через views::enumerate (fallback views::zip(iota)), вывод через std::format.",
+  "hard": 2,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2023,
+  "day": 4,
+  "title": "Scratchcards",
+  "domain": "strings",
+  "domain_secondary": [
+   "dp",
+   "math"
+  ],
+  "input": "lines",
+  "algos": [
+   "hash_set_lookup",
+   "parse_split",
+   "sort",
+   "brute_force"
+  ],
+  "ds": [
+   "hash_set",
+   "index_map",
+   "list",
+   "sorted_map",
+   "aoc_lib"
+  ],
+  "p1": "Для каждой карточки посчитать |выигрышные ∩ мои| и суммировать 2^(k-1) при k >= 1.",
+  "p2": "Идти по карточкам по порядку, храня число копий deck[i] (стартует с 1); каждая выигрышная позиция добавляет deck[i] копий следующей карточке; ответ — сумма deck.",
+  "twist": "new_algo",
+  "complexity": "O(n*(W+H)), C — O(n*W*H)",
+  "insight": "Копии не нужно материализовать: достаточно счётчика копий на карточку и одного прямого прохода, распространяющего счётчик на следующие k карточек.",
+  "langs": {
+   "py": "python/y2023/aoc_2023_04.py",
+   "rs": "Rust/2023/day04/src/main.rs",
+   "c": "C/2023/aoc_2023_04.c",
+   "cpp": "C++/2023/aoc_2023_04.cpp"
+  },
+  "loc": {
+   "py": 32,
+   "rs": 66,
+   "c": 127,
+   "cpp": 112
+  },
+  "lang_diff": "Python: set.intersection, счётчики в списке фиксированной длины; Rust: type Cards = HashSet<u32>, intersection().count(), 1 << (n-1), p2 не реализована (Err(\"Not yet implemented\")); C: обе части в одном проходе solver() — strtok по '|' и ' ', вложенный перебор чисел в двух AocArrayPtr, счётчики в calloc-массиве, ответ p2 пробрасывается через data->user_data; C++: оба вектора сортируются + ranges::set_intersection, счётчики в std::map<int,int>.",
+  "hard": 2,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2023,
+  "day": 5,
+  "title": "If You Give A Seed A Fertilizer",
+  "domain": "intervals",
+  "domain_secondary": [],
+  "input": "multi_section",
+  "algos": [
+   "interval_merge_split",
+   "parse_manual",
+   "brute_force",
+   "sort",
+   "zip_pairwise"
+  ],
+  "ds": [
+   "hash_map",
+   "list",
+   "tuple"
+  ],
+  "p1": "Для каждого семени пройти по 7 картам (линейный поиск диапазона, содержащего ключ, и сдвиг на dest-src) и вернуть минимум location.",
+  "p2": "Распространять интервалы семян через карты целиком: резать каждый интервал по границам исходных диапазонов карты (transform_source_range), каждый кусок сдвигать на константу (в промежутках — тождественно); минимум по началам итоговых интервалов.",
+  "twist": "scale_up",
+  "complexity": "O(n_maps * R * M log M) (R — число кусков интервалов, M — диапазонов в карте)",
+  "insight": "Каждая карта — кусочно-постоянный сдвиг, поэтому интервал достаточно разрезать по границам диапазонов источника и сдвинуть каждый кусок; промежутки отображаются тождественно; минимум = минимум начал кусков.",
+  "langs": {
+   "py": "python/y2023/aoc_2023_05.py"
+  },
+  "loc": {
+   "py": 254
+  },
+  "lang_diff": "",
+  "hard": 3,
+  "optimal": "fine",
+  "better": "Проще и быстрее держать каждую карту отсортированным списком (src_start, len, offset) и прогонять интервалы через список карт одним общим циклом: разрезать по ближайшей границе диапазона (bisect), сдвигать кусок на offset, а промежуток оставлять без изменений; тогда part 1 - тот же код для интервалов длины 1, и исчезают семь копипаст-стадий и неиспользуемые helpers.",
+  "perf": false
+ },
+ {
+  "year": 2023,
+  "day": 6,
+  "title": "Wait For It",
+  "domain": "algebra",
+  "domain_secondary": [
+   "math"
+  ],
+  "input": "tokens",
+  "algos": [
+   "math_quadratic",
+   "string_ops",
+   "reduce_accumulate"
+  ],
+  "ds": [
+   "hash_map",
+   "struct",
+   "aoc_lib"
+  ],
+  "p1": "Для каждой гонки решить квадратное уравнение -h^2 + T*h - D = 0 и взять число целых h строго между корнями (ceil(x2) - floor(x1) - 1); перемножить по гонкам.",
+  "p2": "Склеить все времена и дистанции в два больших числа и применить ту же формулу один раз.",
+  "twist": "same_algo",
+  "complexity": "O(1) на гонку",
+  "insight": "Число способов выиграть — количество целых между корнями параболы h*(T-h) > D, закрытая формула вместо перебора; склейка чисел делает часть 2 тем же кодом.",
+  "langs": {
+   "py": "python/y2023/aoc_2023_06.py",
+   "c": "C/2023/aoc_2023_06.c"
+  },
+  "loc": {
+   "py": 37,
+   "c": 111
+  },
+  "lang_diff": "Python: корни через lambda (self.f) с math.sqrt, склейка ''.join по ключам/значениям dict {time: distance}; C: своя quadratic() со sqrt, склейка через snprintf в буфер + atoi/atoll, гонки в AocArrayPtr из malloc-нутых DataPoint_t.",
+  "hard": 2,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2023,
+  "day": 7,
+  "title": "Camel Cards",
+  "domain": "games",
+  "domain_secondary": [
+   "strings"
+  ],
+  "input": "tokens",
+  "algos": [
+   "count_freq",
+   "sort",
+   "scoring_eval",
+   "parse_split"
+  ],
+  "ds": [
+   "hash_map",
+   "list",
+   "tuple"
+  ],
+  "p1": "Для каждой руки взять вектор частот карт (Counter, по убыванию) и отсортировать руки по составному ключу [частоты] + [сила каждой карты]; сумма bid * ранг.",
+  "p2": "J получает силу 1 и присоединяется к самой частой карте (fixJ переносит счётчик J к первому элементу, а если J сам первый — ко второму); сортировка та же.",
+  "twist": "same_algo",
+  "complexity": "O(n log n)",
+  "insight": "Сила руки — отсортированный по убыванию вектор частот; один sorted() с ключом [частоты, силы карт по порядку] даёт полный порядок; джокер всегда добавляется к самой частой не-J карте.",
+  "langs": {
+   "py": "python/y2023/aoc_2023_07.py"
+  },
+  "loc": {
+   "py": 65
+  },
+  "lang_diff": "",
+  "hard": 2,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2023,
+  "day": 8,
+  "title": "Haunted Wasteland",
+  "domain": "graphs",
+  "domain_secondary": [
+   "math"
+  ],
+  "input": "multi_section",
+  "algos": [
+   "math_number_theory",
+   "simulate_steps",
+   "graph_build",
+   "parse_fixed_width"
+  ],
+  "ds": [
+   "hash_map",
+   "sorted_map",
+   "string_keys"
+  ],
+  "p1": "Идти от AAA по сети (dict, разрезка фиксированных колонок) по циклическим инструкциям (itertools.cycle) до ZZZ, считая шаги.",
+  "p2": "Для каждого узла, заканчивающегося на 'A', дойти до первого узла с 'Z' и взять НОК длин путей (reduce(math.lcm) / accumulate(std::lcm)).",
+  "twist": "new_algo",
+  "complexity": "O(число шагов до первого Z)",
+  "insight": "Призраки ходят независимо и периодично, поэтому первый достигнутый 'Z' — период; ответ = НОК периодов, а не одновременная симуляция.",
+  "langs": {
+   "py": "python/y2023/aoc_2023_08.py",
+   "cpp": "C++/2023/aoc_2023_08.cpp"
+  },
+  "loc": {
+   "py": 69,
+   "cpp": 117
+  },
+  "lang_diff": "Python: itertools.cycle, dict-сеть, functools.reduce(math.lcm); C++: std::map<string, pair> сеть (substr), инструкции и сеть передаются в get_steps по значению и циклятся через ranges::rotate на каждом шаге (O(L) на шаг), НОК через std::accumulate + std::lcm<int64_t>; есть неиспользуемая собственная lcm().",
+  "hard": 2,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2023,
+  "day": 9,
+  "title": "Mirage Maintenance",
+  "domain": "algebra",
+  "domain_secondary": [
+   "math"
+  ],
+  "input": "tokens",
+  "algos": [
+   "math_polynomial",
+   "zip_pairwise",
+   "reduce_accumulate"
+  ],
+  "ds": [
+   "list",
+   "array"
+  ],
+  "p1": "Строить таблицу конечных разностей ([y - x for x, y in zip(r, r[1:])]) до нулевой строки и суммировать последние элементы строк — экстраполяция вправо.",
+  "p2": "Те же разности, но собрать первые элементы строк и свернуть справа налево: reduce(lambda a, b: b - a, reversed(...)) — экстраполяция влево.",
+  "twist": "inverse",
+  "complexity": "O(n * L^2)",
+  "insight": "Следующее значение = сумма последних элементов всех строк разностей; предыдущее = свёртка первых элементов справа налево (b - a).",
+  "langs": {
+   "py": "python/y2023/aoc_2023_09.py"
+  },
+  "loc": {
+   "py": 36
+  },
+  "lang_diff": "",
+  "hard": 2,
+  "optimal": "fine",
+  "better": "Таблица разностей - стандартный приём, но асимптотически быстрее (O(L) вместо O(L^2) на строку) экстраполяция многочлена по Лагранжу/Ньютону в точке n+1 для part 1 и в точке -1 для part 2; на коротких строках разницы нет.",
+  "perf": false
+ },
+ {
+  "year": 2023,
+  "day": 10,
+  "title": "Pipe Maze",
+  "domain": "graphs",
+  "domain_secondary": [
+   "geometry"
+  ],
+  "input": "grid_chars",
+  "algos": [
+   "grid_walk",
+   "direction_vectors",
+   "flood_fill",
+   "state_machine"
+  ],
+  "ds": [
+   "hash_map",
+   "point_set",
+   "hash_set",
+   "list"
+  ],
+  "p1": "Найти S, определить его трубу по двум связанным соседям (start_pos по вектору между ними) и пройти цикл с поворотами (match по символу: L/7 — поменять компоненты направления местами, J/F — то же с отрицанием); ответ len(loop) // 2.",
+  "p2": "Для каждого записанного шага (позиция, направление) затравить flood fill с обеих сторон трубы (поворот направления на ±90°), помечая области 'a'/'b'; область, касающаяся верхней/нижней границы — внешняя; посчитать клетки другой.",
+  "twist": "new_algo",
+  "complexity": "O(R*C)",
+  "insight": "Идя по циклу с направлением, клетки слева и справа от сегмента всегда принадлежат одной и той же области (внутренней или внешней); у углов записываются оба направления, чтобы затравить обе стороны.",
+  "langs": {
+   "py": "python/y2023/aoc_2023_10.py"
+  },
+  "loc": {
+   "py": 141
+  },
+  "lang_diff": "",
+  "hard": 3,
+  "optimal": "fine",
+  "better": "Проще после part 1 сделать flood fill по 4-соседям от всех граничных клеток вне цикла (они заведомо снаружи) и посчитать клетки, не входящие ни в цикл, ни во внешнюю область, - без раскраски обеих сторон каждого сегмента и без определения внешней области только по верхнему и нижнему рядам.",
+  "perf": false
+ },
+ {
+  "year": 2023,
+  "day": 11,
+  "title": "Cosmic Expansion",
+  "domain": "geometry",
+  "domain_secondary": [
+   "math"
+  ],
+  "input": "grid_chars",
+  "algos": [
+   "manhattan_distance",
+   "precompute_lookup",
+   "brute_force",
+   "grid_walk"
+  ],
+  "ds": [
+   "list",
+   "hash_set",
+   "tuple",
+   "point_set"
+  ],
+  "p1": "Собрать координаты галактик и множества пустых строк/столбцов; для каждой пары прибавить manhattan-расстояние + число пустых линий между ними (multiplier=2).",
+  "p2": "Тот же solver с multiplier=1_000_000 (10 для теста): к расстоянию добавлять extras * (multiplier - 1) за каждую пустую строку/столбец между парой.",
+  "twist": "scale_up",
+  "complexity": "O(G^2 * (R+C))",
+  "insight": "Не расширять сетку: хранить индексы пустых линий и добавлять (multiplier-1) за каждую пустую линию на отрезке между парой — один solver с параметром закрывает обе части.",
+  "langs": {
+   "py": "python/y2023/aoc_2023_11.py",
+   "cpp": "C++/2023/aoc_2023_11.cpp"
+  },
+  "loc": {
+   "py": 48,
+   "cpp": 134
+  },
+  "lang_diff": "Алгоритм идентичен. Python: itertools.combinations, set.difference для пустых линий, Helpers.minmax, множитель выбирается по имени файла (test_input.txt -> 10); C++: ручной двойной цикл по парам, std::minmax, uint64_t для расстояний, множитель 2/1000000.",
+  "hard": 2,
+  "optimal": "fine",
+  "better": "Проще и O(1) на пару - один раз сдвинуть координаты каждой галактики на число пустых строк/столбцов перед ней, умноженное на (multiplier-1) (prefix counts), и просуммировать обычные manhattan-расстояния по всем парам.",
+  "perf": false
+ },
+ {
+  "year": 2023,
+  "day": 12,
+  "title": "Hot Springs",
+  "domain": "combinatorics",
+  "domain_secondary": [
+   "search",
+   "strings"
+  ],
+  "input": "tokens",
+  "algos": [
+   "brute_force",
+   "string_ops",
+   "parse_split",
+   "zip_pairwise"
+  ],
+  "ds": [
+   "list",
+   "tuple"
+  ],
+  "p1": "Сгенерировать все расстановки блоков '#' (своя my_product — декартово произведение вставок точек с суммой <= m), дополнить точками справа (ljust) и посчитать строки, не конфликтующие с условием (zip посимвольно).",
+  "p2": "Не реализовано — возвращается строка \"NOT IMPLEMENTED\"; перебор не масштабируется на 5-кратный unfold.",
+  "twist": "scale_up",
+  "complexity": "O(C(m+k, k) * L) на строку — перебор всех расстановок",
+  "insight": "Свободные точки распределяются по k+1 промежуткам между блоками (m лишних точек); для part 2 нужен memo/DP по (позиция, номер блока) вместо генерации всех расстановок.",
+  "langs": {
+   "py": "python/y2023/aoc_2023_12.py"
+  },
+  "loc": {
+   "py": 64
+  },
+  "lang_diff": "",
+  "hard": 3,
+  "optimal": "suboptimal",
+  "better": "Учебное решение - DP с memo по (позиция в строке, индекс блока): ways(i, j) = поставить блок j в позиции i (если символы совместимы с '#'/'?' и после блока не стоит '#') + пропустить '.' в позиции i (если там не '#'); это O(L·k) на строку и без изменений работает для part 2 со строкой, повторённой 5 раз через '?'.",
+  "perf": false
+ },
+ {
+  "year": 2023,
+  "day": 13,
+  "title": "Point of Incidence",
+  "domain": "geometry",
+  "domain_secondary": [],
+  "input": "blocks",
+  "algos": [
+   "symmetry_reduction",
+   "zip_pairwise",
+   "brute_force"
+  ],
+  "ds": [
+   "hash_set",
+   "tuple",
+   "hash_map",
+   "list"
+  ],
+  "p1": "Для каждой сетки и каждой линии-кандидата (строки и столбцы) сравнить попарно равноудалённые линии как множества кортежей (index, char) через symmetric_difference; зеркало — все пары равны; сумма номеров столбцов + 100 * строк.",
+  "p2": "Тем же проходом запоминать (kind, check), где ровно одна пара линий отличается на |symmetric_difference| = 2 (один испорченный пиксель); part 2 просто суммирует накопленные candidates.",
+  "twist": "same_algo",
+  "complexity": "O(R^2*C + C^2*R)",
+  "insight": "Линия как множество (index, char): |symmetric_difference| == 0 — идеальное зеркало, == 2 — зеркало с одним испорченным пикселем (одна клетка даёт два различных кортежа); candidates собираются бесплатно при поиске part 1.",
+  "langs": {
+   "py": "python/y2023/aoc_2023_13.py"
+  },
+  "loc": {
+   "py": 58
+  },
+  "lang_diff": "",
+  "hard": 2,
+  "optimal": "fine",
+  "better": "Проще сравнивать готовые строки/столбцы (построить один раз) и суммировать число несовпадающих клеток по всем зеркальным парам: 0 несовпадений - зеркало part 1, ровно 1 - зеркало part 2; без пересоздания множеств кортежей на каждое сравнение и без передачи candidates из part 1 в part 2 через self.",
+  "perf": false
+ },
+ {
+  "year": 2024,
+  "day": 1,
+  "title": "Historian Hysteria",
+  "domain": "math",
+  "domain_secondary": [
+   "algebra"
+  ],
+  "input": "tokens",
+  "algos": [
+   "sort",
+   "zip_pairwise",
+   "count_freq",
+   "reduce_accumulate"
+  ],
+  "ds": [
+   "list",
+   "hash_map",
+   "array"
+  ],
+  "p1": "Отсортировать оба списка по отдельности и просуммировать abs(left[i] - right[i]) по zip.",
+  "p2": "Для каждого значения левого списка прибавить value * (число его вхождений в правый список): Counter (py), filter().count() (rs), счётчик серий дубликатов + линейный поиск (c), unordered_map частот (cpp).",
+  "twist": "new_algo",
+  "complexity": "O(n log n)",
+  "insight": "Сортировка списков по отдельности минимизирует сумму |a-b|; часть 2 — простая частотная таблица (Counter).",
+  "langs": {
+   "py": "python/y2024/aoc_2024_01.py",
+   "rs": "Rust/2024/src/aoc_2024_01.rs",
+   "c": "C/2024/aoc_2024_01.c",
+   "cpp": "C++/2024/aoc_2024_01.cpp"
+  },
+  "loc": {
+   "py": 32,
+   "rs": 42,
+   "c": 125,
+   "cpp": 81
+  },
+  "lang_diff": "py: Counter + zip(sorted, sorted); rs: sort + std::iter::zip, часть 2 — filter().count() по правому Vec (O(n^2)), каст usize->i32 для abs; c: массивы int[1001], qsort с компаратором, часть 2 считает серии дубликатов в уже отсортированном частью 1 массиве (зависимость от порядка запуска) и линейно ищет в arr2; cpp: ranges::sort, views::zip + transform + reduce, часть 2 — две unordered_map частот.",
+  "hard": 1,
+  "optimal": "fine",
+  "better": "Часть 2 в rs и c считается за O(n^2) (filter().count() и линейный поиск по arr2) — таблица частот (HashMap в rs, массив счётчиков в c), как уже сделано в py/cpp, даёт O(n).",
+  "perf": false
+ },
+ {
+  "year": 2024,
+  "day": 2,
+  "title": "Red-Nosed Reports",
+  "domain": "logic",
+  "domain_secondary": [
+   "search"
+  ],
+  "input": "tokens",
+  "algos": [
+   "zip_pairwise",
+   "brute_force",
+   "sort",
+   "parse_split"
+  ],
+  "ds": [
+   "list",
+   "array"
+  ],
+  "p1": "Для каждой строки построить разности соседей (zip(row, row[1:])) и проверить, что все одного знака и |d| в [1,3] (rs/cpp дополнительно is_sorted).",
+  "p2": "Если строка не прошла — перебрать удаление одного элемента (n вариантов) и применить ту же проверку; добавить 1 при первом успехе.",
+  "twist": "same_algo",
+  "complexity": "O(n * k^2) (k — длина строки)",
+  "insight": "Проверка 'монотонно и шаги 1..3' уже написана — достаточно n раз удалить по одному элементу и перепроверить.",
+  "langs": {
+   "py": "python/y2024/aoc_2024_02.py",
+   "rs": "Rust/2024/src/aoc_2024_02.rs",
+   "c": "C/2024/aoc_2024_02.c",
+   "cpp": "C++/2024/aoc_2024_02.cpp"
+  },
+  "loc": {
+   "py": 45,
+   "rs": 55,
+   "c": 128,
+   "cpp": 87
+  },
+  "lang_diff": "py: список разностей zip(row[:-1], row[1:]) + all(); rs: zip(&item[1..]) + abs_diff, is_sorted() на клоне и reverse-клоне, часть 2 — any(|i| values.remove(i)); c: фиксированный data[1000][30] с длиной в [0], флаг направления, часть 2 копирует строку без одного уровня в checkline; cpp: views::zip(vec, vec | drop(1)), ranges::is_sorted(vec) / is_sorted(vec | reverse), часть 2 — any_of(views::iota) с erase.",
+  "hard": 1,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2024,
+  "day": 3,
+  "title": "Mull It Over",
+  "domain": "strings",
+  "domain_secondary": [],
+  "input": "lines",
+  "algos": [
+   "parse_regex",
+   "state_machine",
+   "reduce_accumulate"
+  ],
+  "ds": [
+   "list",
+   "array"
+  ],
+  "p1": "re.findall по шаблону mul(число,число) с двумя группами цифр для каждой строки, суммировать произведения.",
+  "p2": "Одним regex (mul | do() | don't()) пройтись по совпадениям в порядке следования с флагом enabled и учитывать mul только пока enabled.",
+  "twist": "stateful",
+  "complexity": "O(n)",
+  "insight": "Один regex с альтернативой mul|do|don't сохраняет порядок инструкций; остаётся флаг enabled, который живёт между строками.",
+  "langs": {
+   "py": "python/y2024/aoc_2024_03.py",
+   "rs": "Rust/2024/src/aoc_2024_03.rs",
+   "c": "C/2024/aoc_2024_03.c"
+  },
+  "loc": {
+   "py": 36,
+   "rs": 36,
+   "c": 97
+  },
+  "lang_diff": "py: re.findall дважды, часть 2 — regex с альтернативой и разбор кортежей групп; rs: regex crate, captures_iter по всему входу, один solve(input, part2: bool), do/don't по starts_with; c: pcre2posix regcomp/regexec в цикле со сдвигом offset, ручной обход групп matches[] и sscanf('mul(%d,%d)'), один solver с полем part; cpp: файл-заглушка (solve_part_* возвращают 0), не решён.",
+  "hard": 1,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2024,
+  "day": 4,
+  "title": "Ceres Search",
+  "domain": "strings",
+  "domain_secondary": [
+   "geometry"
+  ],
+  "input": "grid_chars",
+  "algos": [
+   "grid_walk",
+   "direction_vectors",
+   "line_raycast",
+   "precompute_lookup",
+   "char_arith"
+  ],
+  "ds": [
+   "matrix_2d",
+   "list",
+   "array"
+  ],
+  "p1": "Для каждой 'X' пройти 3 шага по каждому из 8 направлений (dr, dc) и проверить M, A, S.",
+  "p2": "Для каждой 'A' не на границе проверить 4 варианта M/S по двум диагоналям: таблица паттернов (c/cpp) или abs_diff кодов углов == 6 (rs).",
+  "twist": "new_algo",
+  "complexity": "O(R*C)",
+  "insight": "Часть 2 ищется по центральной 'A' и 4 поворотам пары диагоналей; коды 'M' и 'S' отличаются на 6, поэтому достаточно abs_diff == 6 на обеих диагоналях.",
+  "langs": {
+   "rs": "Rust/2024/src/aoc_2024_04.rs",
+   "c": "C/2024/aoc_2024_04.c",
+   "cpp": "C++/2024/aoc_2024_04.cpp"
+  },
+  "loc": {
+   "rs": 82,
+   "c": 128,
+   "cpp": 87
+  },
+  "lang_diff": "rs: Vec<String> + chars().nth() (линейный доступ), i64-проверка конечной клетки луча, часть 2 — abs_diff кодов углов == 6; c: char** (malloc/calloc по строкам), in_grid(), часть 2 — таблица pattern[4][5]; cpp: vector<string>, views::zip(iota, ...) для индексов, subrange для внутренних клеток, std::array<std::string,4> паттернов.",
+  "hard": 1,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2024,
+  "day": 5,
+  "title": "Print Queue",
+  "domain": "graphs",
+  "domain_secondary": [
+   "logic"
+  ],
+  "input": "multi_section",
+  "algos": [
+   "graph_build",
+   "sort",
+   "hash_set_lookup",
+   "count_freq",
+   "topological_sort"
+  ],
+  "ds": [
+   "hash_map",
+   "hash_set",
+   "index_map",
+   "array",
+   "list"
+  ],
+  "p1": "Построить map node -> последователи; update корректен, если ни для одного элемента его последователи не встречаются раньше него; сложить средние элементы корректных.",
+  "p2": "Для некорректных update посчитать каждому значению число его последователей внутри update и упорядочить по этому числу (sorted reverse в py, placement по индексу в c/cpp); взять средний элемент.",
+  "twist": "new_algo",
+  "complexity": "O(U * k^2) (k — длина update)",
+  "insight": "Число последователей значения внутри update — готовый ранг позиции; сортировка (или placement) по нему даёт топологический порядок без построения полного графа.",
+  "langs": {
+   "py": "python/y2024/aoc_2024_05.py",
+   "c": "C/2024/aoc_2024_05.c",
+   "cpp": "C++/2024/aoc_2024_05.cpp"
+  },
+  "loc": {
+   "py": 67,
+   "c": 156,
+   "cpp": 138
+  },
+  "lang_diff": "py: defaultdict(set), проверка через set-пересечение set(update) & links[value], sorted(..., reverse=True); c: прямая индексация table[100][100] (строка = страница, список последователей до 0), updates[200][100] с длиной в [0], reorder — placement return_update[count+1]; cpp: unordered_map<int, vector<int>>, views::split('|')/split(',') + stoi, тот же counting placement.",
+  "hard": 2,
+  "optimal": "yes",
+  "better": "Сортировка по числу последователей работает только при единственном допустимом порядке (гарантия задачи); общий учебный вариант — топологическая сортировка Kahn с той же сложностью O(k^2).",
+  "perf": false
+ },
+ {
+  "year": 2024,
+  "day": 6,
+  "title": "Guard Gallivant",
+  "domain": "simulation",
+  "domain_secondary": [
+   "search"
+  ],
+  "input": "grid_chars",
+  "algos": [
+   "grid_walk",
+   "simulate_steps",
+   "brute_force",
+   "cycle_detection",
+   "direction_vectors"
+  ],
+  "ds": [
+   "matrix_2d",
+   "point_set",
+   "hash_set",
+   "array",
+   "struct"
+  ],
+  "p1": "Симуляция охранника: шаг по направлению, поворот на 90 градусов вправо при '#', стоп при выходе за карту; посчитать посещённые клетки ('X' в c, unordered_set в cpp).",
+  "p2": "Для каждой клетки пути из части 1 поставить препятствие и повторить симуляцию; цикл — повтор состояния (позиция, направление): матрица direction[r][c] в c, unordered_set<pair<Position, Direction>> в cpp.",
+  "twist": "new_algo",
+  "complexity": "O(V * R * C) (V — клетки пути)",
+  "insight": "Препятствие имеет смысл ставить только на клетках пути из части 1; зацикливание — повтор пары (позиция, направление), а не только позиции.",
+  "langs": {
+   "c": "C/2024/aoc_2024_06.c",
+   "cpp": "C++/2024/aoc_2024_06.cpp"
+  },
+  "loc": {
+   "c": 191,
+   "cpp": 211
+  },
+  "lang_diff": "c: struct map с матрицами data[150][150] ('X'-метки) и direction[150][150] для детекции цикла, поворот матрицей вращения int[2][2], tracemap копируется memmove на каждый кандидат, кандидаты — клетки 'X' после части 1; cpp: шаблонный Position<int> : std::pair с operator+, специализации std::hash (first<<32|second, xor для пары), направления std::array из 4 с ranges::rotate, unordered_set<Position> и unordered_set<pair<Position, Direction>>; часть 2 использует visited, заполненную частью 1.",
+  "hard": 2,
+  "optimal": "fine",
+  "better": "Быстрее: идти по пути из части 1 и для каждой клетки впереди моделировать поворот вместо шага с кэшем результатов по состоянию (клетка, направление) — O(R*C) вместо полной симуляции на каждого кандидата.",
+  "perf": false
+ },
+ {
+  "year": 2024,
+  "day": 7,
+  "title": "Bridge Repair",
+  "domain": "search",
+  "domain_secondary": [
+   "combinatorics",
+   "math"
+  ],
+  "input": "tokens",
+  "algos": [
+   "brute_force",
+   "reduce_accumulate",
+   "math_formula",
+   "branch_and_bound",
+   "parse_split"
+  ],
+  "ds": [
+   "list",
+   "tuple"
+  ],
+  "p1": "Для каждого уравнения перебрать все комбинации операторов + и * (itertools.product / индекс в системе счисления k) с левым свёртыванием; суммировать target решённых.",
+  "p2": "Добавить третий оператор — конкатенацию a*10^digits(b)+b — и повторить перебор (py: сначала без конкатенации, затем с ней; cpp: solver с массивом из 3 std::function).",
+  "twist": "same_algo",
+  "complexity": "O(E * k^m) (k = 2..3 оператора, m — число операндов минус 1)",
+  "insight": "Все операторы монотонны: частичный результат > target позволяет оборвать перебор; конкатенация — a*10^(число цифр b) + b.",
+  "langs": {
+   "py": "python/y2024/aoc_2024_07.py",
+   "cpp": "C++/2024/aoc_2024_07.cpp"
+  },
+  "loc": {
+   "py": 52,
+   "cpp": 110
+  },
+  "lang_diff": "py: itertools.product над списком функций operator.add/operator.mul + concatenate через log10, ранний break при res > answer; cpp: std::array<std::function>, перебор индексом в системе счисления k (std::exchange(index, index / k) % k) внутри fold_left, transform_reduce, без раннего отсечения, конкатенация через pow(10, floor(log10(b))+1).",
+  "hard": 2,
+  "perf": true,
+  "optimal": "fine",
+  "better": "Вместо полного itertools.product — DFS с общим префиксом и отсечением res > target (или обратный разбор от ответа: делить, вычитать, отрезать цифры) — та же асимптотика, но кратно меньше перебора."
+ },
+ {
+  "year": 2024,
+  "day": 8,
+  "title": "Resonant Collinearity",
+  "domain": "geometry",
+  "domain_secondary": [],
+  "input": "grid_chars",
+  "algos": [
+   "direction_vectors",
+   "permutation_enum",
+   "group_by",
+   "line_raycast",
+   "hash_set_lookup"
+  ],
+  "ds": [
+   "hash_map",
+   "point_set",
+   "list",
+   "tuple"
+  ],
+  "p1": "Сгруппировать антенны по частоте, для каждой пары взять вектор d = p1 - p2 и добавить антиузлы p1 + d и p2 - d в set.",
+  "p2": "Для каждой пары идти от p1 в направлении +d и от p2 в направлении -d до выхода за границы, добавляя все точки (и сами антенны) в set.",
+  "twist": "same_algo",
+  "complexity": "O(P * (R+C)) (P — число пар антенн)",
+  "insight": "Антиузлы — точки p1 + k*(p1-p2) на прямой через пару; часть 1 — k = +-1, часть 2 — все k, включая k = 0 (сами антенны).",
+  "langs": {
+   "py": "python/y2024/aoc_2024_08.py",
+   "cpp": "C++/2024/aoc_2024_08.cpp"
+  },
+  "loc": {
+   "py": 68,
+   "cpp": 173
+  },
+  "lang_diff": "py: defaultdict(list) по символу, itertools.combinations(r=2), set кортежей; cpp: собственная Itertools::combinations (массив индексов + iota_view), unordered_map<char, vector<pair>>, unordered_set<pair<int,int>> со специализацией std::hash (first<<32|second); в обоих combinations вызывается дважды (offsets и pairs).",
+  "hard": 2,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2024,
+  "day": 9,
+  "title": "Disk Fragmenter",
+  "domain": "data-structures",
+  "domain_secondary": [
+   "intervals",
+   "simulation"
+  ],
+  "input": "fixed_width",
+  "algos": [
+   "linked_list_sim",
+   "sparse_compression",
+   "parse_manual",
+   "zip_pairwise",
+   "reduce_accumulate"
+  ],
+  "ds": [
+   "deque",
+   "list",
+   "tuple"
+  ],
+  "p1": "Карта диска -> список (id, (file, free)) по чётным/нечётным цифрам; deque: брать слева, заполнять free блоками с правого конца (pop_back/push_back, частичное заполнение), затем checksum = sum(pos*id).",
+  "p2": "Идти по файлам справа налево, искать первый слева free-промежуток достаточной длины, вставлять файл сразу после него (list insert/pop, правка длин free), затем checksum.",
+  "twist": "new_algo",
+  "complexity": "O(n^2)",
+  "insight": "Диск хранится как список (файл, свободно)-промежутков, а не поблочно; часть 1 — deque с двух концов, часть 2 — проход справа налево с поиском первого подходящего free слева.",
+  "langs": {
+   "py": "python/y2024/aoc_2024_09.py",
+   "cpp": "C++/2024/aoc_2024_09.cpp"
+  },
+  "loc": {
+   "py": 92,
+   "cpp": 164
+  },
+  "lang_diff": "Практически идентичны: py — deque + zip_longest(input[::2], input[1::2]), list.insert/pop в части 2; cpp — std::deque<Item>, views::stride(2) / drop(1)|stride(2) для цифр, views::enumerate для id, vector::erase/insert в части 2, проверка instructions.size() % 2 вместо zip_longest.",
+  "hard": 2,
+  "optimal": "fine",
+  "better": "Для больших входов — хранить свободные промежутки в отсортированном по позиции списке (или в списках по размерам) и искать первый подходящий за O(log n) вместо линейного поиска с insert/erase за O(n).",
+  "perf": false
+ },
+ {
+  "year": 2024,
+  "day": 10,
+  "title": "Hoof It",
+  "domain": "graphs",
+  "domain_secondary": [],
+  "input": "grid_digits",
+  "algos": [
+   "dfs",
+   "direction_vectors",
+   "grid_walk",
+   "hash_set_lookup"
+  ],
+  "ds": [
+   "matrix_2d",
+   "point_set",
+   "deque",
+   "tuple",
+   "struct"
+  ],
+  "p1": "Из каждого '0' DFS (стек) по клеткам с высотой +1; с множеством посещённых — посчитать достигнутые '9'.",
+  "p2": "Тот же DFS без множества посещённых — считать все различные маршруты до '9'.",
+  "twist": "stateful",
+  "complexity": "O(T * 3^9) (T — число trailhead)",
+  "insight": "Высота строго растёт на 1, поэтому циклов нет и путь короче 9 шагов: часть 1 — достижимость (set), часть 2 — подсчёт путей без дедупликации; дедупликация по очереди в BFS теряет часть путей (комментарий автора).",
+  "langs": {
+   "py": "python/y2024/aoc_2024_10.py",
+   "cpp": "C++/2024/aoc_2024_10.cpp"
+  },
+  "loc": {
+   "py": 103,
+   "cpp": 179
+  },
+  "lang_diff": "py: классы Node/Trail, deque как стек (pop/append = DFS), visited только для part 1; cpp: struct Trail с unordered_set целей, deque с pop_front/emplace_front (тоже LIFO), enum SolutionType {Distinct, NotDistinct}, none_of-проверка очереди сравнивает node.state вместо state (фактически no-op), views::enumerate + transform для цифр.",
+  "hard": 2,
+  "optimal": "fine",
+  "better": "Учебно — один проход DP от '9' вниз (rating клетки = сумма rating соседей с высотой +1) даёт O(R*C) сразу для всех trailhead вместо DFS из каждого '0'.",
+  "perf": false
+ },
+ {
+  "year": 2024,
+  "day": 11,
+  "title": "Plutonian Pebbles",
+  "domain": "dp",
+  "domain_secondary": [
+   "math"
+  ],
+  "input": "tokens",
+  "algos": [
+   "dp_memo",
+   "recursion",
+   "parse_split"
+  ],
+  "ds": [
+   "hash_map",
+   "list",
+   "tuple"
+  ],
+  "p1": "Рекурсивная dp(stone, times) с memo-словарём lookup[(stone, times)] -> число камней через times миганий (правила: 0 -> 1, чётное число цифр -> split через divmod, иначе *2024); 25 миганий.",
+  "p2": "Та же dp с times = 75 (произвольная точность в py, uint64_t в cpp).",
+  "twist": "scale_up",
+  "complexity": "O(75 * K) (K — число различных значений камней)",
+  "insight": "Считать не список камней, а число камней после t миганий для одного камня с memo по (stone, times) — состояний мало, экспоненциальный рост не нужен.",
+  "langs": {
+   "py": "python/y2024/aoc_2024_11.py",
+   "cpp": "C++/2024/aoc_2024_11.cpp"
+  },
+  "loc": {
+   "py": 48,
+   "cpp": 124
+  },
+  "lang_diff": "Практически идентичны (класс/struct StoneBlinker с lookup): py — dict[(stone, times)], math.log10/divmod, произвольная точность; cpp — unordered_map<pair<uint64_t,uint64_t>, uint64_t> со специализацией std::hash (xor), своя divmod, floor(log10)/pow (double) для числа цифр.",
+  "hard": 2,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2024,
+  "day": 12,
+  "title": "Garden Groups",
+  "domain": "graphs",
+  "domain_secondary": [
+   "geometry"
+  ],
+  "input": "grid_chars",
+  "algos": [
+   "flood_fill",
+   "direction_vectors",
+   "group_by",
+   "reduce_accumulate"
+  ],
+  "ds": [
+   "struct",
+   "array",
+   "index_map",
+   "matrix_2d",
+   "stack"
+  ],
+  "p1": "Итеративный flood fill стеком по клеткам одного растения -> регионы; периметр региона — для каждой клетки перебором 4 соседей линейным поиском проверить принадлежность региону; сумма area * perimeter.",
+  "p2": "Не реализована: в файле есть только solve_part_1 (вызов части 2 в main отсутствует).",
+  "twist": "new_algo",
+  "complexity": "O(A^2) на регион (A — площадь региона)",
+  "insight": "Регионы — компоненты связности одноцветных клеток (flood fill); периметр = число сторон клеток, у которых сосед другого растения или край.",
+  "langs": {
+   "c": "C/2024/aoc_2024_12.c"
+  },
+  "loc": {
+   "c": 256
+  },
+  "lang_diff": "",
+  "hard": 3,
+  "optimal": "suboptimal",
+  "better": "Периметр и flood fill считать за O(A) прямой проверкой 4 соседей по карте (в коде — линейные поиски по региону, O(A^2)); часть 2 учебно решается подсчётом углов региона: выпуклый угол — оба ортогональных соседа чужие, вогнутый — оба свои, а диагональный чужой, и число сторон равно числу углов.",
+  "perf": false
+ },
+ {
+  "year": 2024,
+  "day": 13,
+  "title": "Claw Contraption",
+  "domain": "algebra",
+  "domain_secondary": [
+   "math"
+  ],
+  "input": "blocks",
+  "algos": [
+   "math_linear_system",
+   "parse_regex",
+   "math_matrix"
+  ],
+  "ds": [
+   "list",
+   "array",
+   "deque",
+   "matrix_2d"
+  ],
+  "p1": "Каждая машина — система 2x2: a*(x0,y0) + b*(x1,y1) = (Cx, Cy); решение по Крамеру через divmod с отбрасыванием по остатку (py solver_b, c, cpp), либо numpy.linalg.inv с eps-проверкой целости (py solver_a); стоимость 3a + b.",
+  "p2": "То же с C += 10^13: точное целочисленное решение (int64/uint64 в c/cpp); в py вызываются оба решателя (numpy-версия при таком сдвиге точность не выдерживает — поэтому и появился solver_b).",
+  "twist": "scale_up",
+  "complexity": "O(n)",
+  "insight": "Решение 2x2 системы по Крамеру в целых числах: a = (d*Cx - b*Cy)/(a*d - b*c), b = (-c*Cx + a*Cy)/(a*d - b*c); при delta = 10^13 нужна точная целочисленная арифметика.",
+  "langs": {
+   "py": "python/y2024/aoc_2024_13.py",
+   "c": "C/2024/aoc_2024_13.c",
+   "cpp": "C++/2024/aoc_2024_13.cpp"
+  },
+  "loc": {
+   "py": 71,
+   "c": 106,
+   "cpp": 117
+  },
+  "lang_diff": "py: два решателя (solver_a — numpy.linalg.inv + eps-проверка, solver_b — Крамер через divmod с отбрасыванием по остатку), solve_part_1/2 вызывают оба (solve_part_2b помечен timer(part=1)); c: параметры long[6*400], int64_t, sscanf(strchr(line, ':'), ...), результат возвращается строкой (calloc + snprintf PRIu64) через timer_func_new_str; cpp: разбор через views::split(std::string{}) на блоки, фильтр isdigit || ',', stoi, шаблонный divmod.",
+  "hard": 2,
+  "optimal": "yes",
+  "better": "В py достаточно одного целочисленного решателя по Крамеру — numpy-ветка с eps-проверкой избыточна и теряет точность при delta = 10^13.",
+  "perf": false
+ },
+ {
+  "year": 2024,
+  "day": 14,
+  "title": "Restroom Redoubt",
+  "domain": "simulation",
+  "domain_secondary": [
+   "math"
+  ],
+  "input": "pairs",
+  "algos": [
+   "simulate_steps",
+   "math_formula",
+   "scoring_eval",
+   "count_freq",
+   "parse_split"
+  ],
+  "ds": [
+   "struct",
+   "matrix_2d",
+   "hash_set",
+   "list",
+   "array"
+  ],
+  "p1": "Позиция через 100 шагов = (p + 100*v) mod (W, H) с нормализацией отрицательных; посчитать роботов в 4 квадрантах (без средних линий) и перемножить — safety factor.",
+  "p2": "Шагать по 1, пока какие-либо два робота занимают одну клетку; вернуть номер шага, когда все позиции уникальны (эвристика 'ёлочки'), напечатать карту.",
+  "twist": "new_algo",
+  "complexity": "O(S * N) (S — шагов до уникальных позиций, N — роботов)",
+  "insight": "Позиция после k шагов считается по модулю без пошаговой симуляции; для части 2 автор использует эвристику 'никакие два робота не совпадают' как признак картинки.",
+  "langs": {
+   "py": "python/y2024/aoc_2024_14.py",
+   "c": "C/2024/aoc_2024_14.c",
+   "cpp": "C++/2024/aoc_2024_14.cpp"
+  },
+  "loc": {
+   "py": 120,
+   "c": 193,
+   "cpp": 137
+  },
+  "lang_diff": "py: dataclass Robot со свойством quadrant, плоский список счётчиков unique_positions, Counter + functools.reduce(mul), размер 101x103 или 11x7 по max(self.data), печать прогресса каждые 100 шагов; c: struct Bathroom с counter-матрицей room[101*103] (декремент/инкремент при движении), 4 квадранта развёрнуты вручную, копия room2 до части 1, размер 11x7 по флагу --test; cpp: Robot = pair<Point, Point>, пределы выводятся из max координат (get_limits), нормализация (max + x%max)%max, count_if по массиву диапазонов квадрантов, unordered_set<Point> для проверки уникальности.",
+  "hard": 2,
+  "optimal": "fine",
+  "better": "Учебный подход для части 2: x-координаты повторяются с периодом W, y — с периодом H; найти шаг наибольшего сгущения по каждой оси за O((W+H)*N) и объединить по CRT (t = tx mod W, t = ty mod H) вместо пошаговой симуляции до уникальных позиций.",
+  "perf": false
+ },
+ {
+  "year": 2024,
+  "day": 15,
+  "title": "Warehouse Woes",
+  "domain": "simulation",
+  "domain_secondary": [
+   "geometry"
+  ],
+  "input": "multi_section",
+  "algos": [
+   "simulate_steps",
+   "grid_walk",
+   "line_raycast",
+   "coordinate_transform",
+   "scoring_eval"
+  ],
+  "ds": [
+   "matrix_2d",
+   "list",
+   "tuple"
+  ],
+  "p1": "Каждый ход: если впереди 'O' — дойти по направлению до первой не-'O' клетки; если это не '#', протащить цепочку swap-ами от свободной клетки к роботу; робот меняется местами с '.'; GPS-сумма 100*row + col по 'O'.",
+  "p2": "Не завершена: карта расширена (#->##, .->.., O->[], @->@.) и скопирован push части 1, но check_gap пуст и функция возвращает 0.",
+  "twist": "new_algo",
+  "complexity": "O(M * L) (M — ходов, L — длина цепочки)",
+  "insight": "Часть 1: цепочку не нужно двигать целиком — достаточно найти свободную клетку за ней и протащить swap-ами; часть 2 требует учитывать пары [] при вертикальном толкании (в коде не доведено).",
+  "langs": {
+   "cpp": "C++/2024/aoc_2024_15.cpp"
+  },
+  "loc": {
+   "cpp": 220
+  },
+  "lang_diff": "",
+  "hard": 3,
+  "optimal": "yes",
+  "better": "Часть 1 оптимальна; для части 2 учебно считать бокс парой [, ] и при толкании собирать BFS/DFS-ом все боксы, которые придётся сдвинуть (по вертикали набор расщепляется на два столбца), отменять ход при стене и сдвигать собранные боксы на один шаг от дальнего к ближнему.",
+  "perf": false
+ },
+ {
+  "year": 2025,
+  "day": 1,
+  "title": "Secret Entrance",
+  "domain": "simulation",
+  "domain_secondary": [
+   "math"
+  ],
+  "input": "instructions",
+  "algos": [
+   "simulate_steps",
+   "math_formula",
+   "parse_manual",
+   "reduce_accumulate"
+  ],
+  "ds": [
+   "enum",
+   "struct",
+   "array",
+   "list"
+  ],
+  "p1": "Симуляция диска из 100 позиций (старт 50): L/R сдвигают значение, оно приводится по модулю 100 (rem_euclid), считается число остановок ровно на 0.",
+  "p2": "Та же симуляция, но считаются и пролёты через 0: |amount|/100 полных оборотов, +1 при завороте (нормализованное значение оказалось «по другую сторону» от старого) и +1 при остановке на 0; уход из 0 не считается.",
+  "twist": "stateful",
+  "complexity": "O(n)",
+  "insight": "Каждый шаг — арифметика по модулю 100: число прохождений нуля складывается из частного amount/100 и факта заворота нормализованного значения относительно старого.",
+  "langs": {
+   "rs": "Rust/2025/day01/src/part1.rs",
+   "c": "C/2025/aoc_2025_01.c",
+   "cpp": "C++/2025/aoc_2025_01.cpp"
+  },
+  "loc": {
+   "rs": 116,
+   "c": 126,
+   "cpp": 111
+  },
+  "lang_diff": "Rust: enum Instruction + FromStr, rem_euclid, отдельная проверка остановки на 0; C: фиксированный массив struct Instruction[5000], разбор в main через line[0] и sscanf, формула abs(delta)/100 + (value==0 || value+delta%100 вне [0,100]) — уход из 0 считается на следующем шаге, а точная остановка на 0 в том же шаге не проверяется; C++: vector<pair<char,int>>, std::ranges::fold_left и std::accumulate с лямбдой, накапливающей пару (count, position), нормализация ((p%100)+100)%100.",
+  "hard": 1,
+  "optimal": "fine",
+  "better": "Держать позицию диска без приведения по модулю и считать прохождения нуля целочисленной формулой: для хода из p в q прибавлять число кратных 100 в пройденном полуинтервале без точки старта (q.div_euclid(100) - p.div_euclid(100) вправо, (p-1).div_euclid(100) - (q-1).div_euclid(100) влево) — короче и надёжнее, чем проверка заворота, которая в коде автора даёт лишнюю единицу для ходов, кратных 100.",
+  "perf": false
+ },
+ {
+  "year": 2025,
+  "day": 2,
+  "title": "Gift Shop",
+  "domain": "math",
+  "domain_secondary": [
+   "strings"
+  ],
+  "input": "pairs",
+  "algos": [
+   "brute_force",
+   "math_number_theory",
+   "precompute_lookup",
+   "parse_split"
+  ],
+  "ds": [
+   "list",
+   "tuple"
+  ],
+  "p1": "Перебор всех чисел в диапазонах a-b; число подходит, если его разрядность чётна и оно делится на 10^(d/2)+1 (11, 101, 1001, 10001, 100001) — признак вида abab…; сумма таких чисел.",
+  "p2": "Тот же перебор, но match по числу разрядов перечисляет делители для любого повторяющегося блока длины >= 2 (11, 111, 101, 1111, 10101, 1001, 10001, 1010101, …, 1111111111).",
+  "twist": "same_algo",
+  "complexity": "O(суммарной длины диапазонов)",
+  "insight": "Число из k повторений m-значного блока делится на 1 + 10^m + 10^(2m) + … + 10^((k-1)m): повтор проверяется остатком от деления на табличные делители, без строковых операций.",
+  "langs": {
+   "rs": "Rust/2025/day02/src/part2.rs"
+  },
+  "loc": {
+   "rs": 114
+  },
+  "lang_diff": "",
+  "hard": 2,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2025,
+  "day": 3,
+  "title": "Lobby",
+  "domain": "strings",
+  "domain_secondary": [
+   "search"
+  ],
+  "input": "grid_digits",
+  "algos": [
+   "greedy",
+   "string_ops",
+   "char_arith",
+   "reduce_accumulate"
+  ],
+  "ds": [
+   "list",
+   "array"
+  ],
+  "p1": "В каждой строке цифр: максимум в префиксе без последнего символа (.rev() + max_by_key даёт самое левое вхождение), затем максимум в суффиксе после него; двухзначное число a*10+b, сумма по строкам.",
+  "p2": "Жадно 12 раз: в оставшемся срезе берётся максимальная цифра, оставляя хвост достаточной длины (срез укорачивается с каждой итерацией), позиция максимума обрезает срез слева; сумма по строкам.",
+  "twist": "same_algo",
+  "complexity": "O(12 * L) на строку",
+  "insight": "Наибольшее число набирается жадно: каждая следующая цифра — максимум в префиксе, из которого ещё можно набрать оставшиеся; итератор .rev() перед max_by_key выбирает самое левое вхождение максимума.",
+  "langs": {
+   "rs": "Rust/2025/day03/src/part2.rs"
+  },
+  "loc": {
+   "rs": 93
+  },
+  "lang_diff": "",
+  "hard": 2,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2025,
+  "day": 4,
+  "title": "Printing Department",
+  "domain": "simulation",
+  "domain_secondary": [
+   "geometry"
+  ],
+  "input": "grid_chars",
+  "algos": [
+   "fixed_point",
+   "direction_vectors",
+   "parse_split"
+  ],
+  "ds": [
+   "point_set",
+   "struct",
+   "list"
+  ],
+  "p1": "Разреженная сетка HashSet<(row, col)> из '@'; количество клеток, у которых меньше 4 соседей из 8 (обход offsets -1..=1 x -1..=1 через contains).",
+  "p2": "Повторять раунды: собрать все клетки с < 4 соседями, удалить их одновременно, пока за раунд ничего не удалено; ответ — всего удалено.",
+  "twist": "same_algo",
+  "complexity": "O(n * rounds)",
+  "insight": "Разреженное множество координат вместо матрицы: соседство проверяется 9 lookup'ами в HashSet, а каскад — это fixed point одновременного удаления.",
+  "langs": {
+   "rs": "Rust/2025/day04/src/part2.rs"
+  },
+  "loc": {
+   "rs": 130
+  },
+  "lang_diff": "",
+  "hard": 2,
+  "optimal": "suboptimal",
+  "better": "В part 2 хранить число соседей каждой клетки и удалять волнами через очередь: при удалении клетки уменьшать счётчики её 8 соседей и добавлять в очередь тех, у кого стало < 4 — O(n) вместо пересчёта всех клеток в каждом раунде (O(n·R)); плотная сетка со счётчиками вместо HashSet<(i32,i32)> и быстрее, и проще.",
+  "perf": false
+ },
+ {
+  "year": 2025,
+  "day": 5,
+  "title": "Cafeteria",
+  "domain": "intervals",
+  "domain_secondary": [],
+  "input": "blocks",
+  "algos": [
+   "interval_merge_split",
+   "parse_split",
+   "reduce_accumulate"
+  ],
+  "ds": [
+   "deque",
+   "struct",
+   "list"
+  ],
+  "p1": "Два блока (диапазоны a-b и список чисел); число считается свежим, если попадает хотя бы в один диапазон — линейный проход с filter/count.",
+  "p2": "Вычитание интервалов: VecDeque как очередь работ; из каждого диапазона вычитаются уже принятые непересекающиеся (обрезка с одной стороны или split на две части), остатки возвращаются в очередь; ответ — сумма длин непересекающихся остатков.",
+  "twist": "new_algo",
+  "complexity": "O(n^2) в худшем случае",
+  "insight": "Площадь объединения диапазонов = сумма длин после того, как из каждого нового диапазона вычтены все ранее принятые; остатки обрабатываются как новые задачи.",
+  "langs": {
+   "rs": "Rust/2025/day05/src/part2.rs"
+  },
+  "loc": {
+   "rs": 151
+  },
+  "lang_diff": "",
+  "hard": 2,
+  "optimal": "suboptimal",
+  "better": "Отсортировать диапазоны по левой границе и слить за один проход — O(n log n), сумму длин брать по слитым; в part 1 искать диапазон бинарным поиском по отсортированному списку вместо линейного перебора для каждого числа.",
+  "perf": false
+ },
+ {
+  "year": 2025,
+  "day": 6,
+  "title": "Trash Compactor",
+  "domain": "strings",
+  "domain_secondary": [
+   "math"
+  ],
+  "input": "fixed_width",
+  "algos": [
+   "parse_fixed_width",
+   "reduce_accumulate",
+   "string_ops",
+   "parse_split"
+  ],
+  "ds": [
+   "enum",
+   "matrix_2d",
+   "list"
+  ],
+  "p1": "Последняя строка — операторы, остальные — операнды; для каждого столбца fold с оператором (единица операции зашита в вариант enum: Multiply(1), Add(0)); сумма по столбцам. На HEAD в ветке Add стоит acc * v (опечатка), тест ожидает значение с суммой.",
+  "p2": "Все строки переворачиваются (числа выравниваются влево), столбцы нарезаются посимвольно и режутся по полностью пробельному столбцу (slice split по предикату), каждая ячейка trim/parse (unwrap_or(0)) и сворачивается оператором.",
+  "twist": "same_algo",
+  "complexity": "O(R * C)",
+  "insight": "Разворот строк превращает выровненные вправо числа в выровненные влево: группы операндов разделяются цельнопробельными столбцами, и разбор сводится к split по предикату.",
+  "langs": {
+   "rs": "Rust/2025/day06/src/part2.rs"
+  },
+  "loc": {
+   "rs": 142
+  },
+  "lang_diff": "",
+  "hard": 2,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2025,
+  "day": 7,
+  "title": "Laboratories",
+  "domain": "graphs",
+  "domain_secondary": [
+   "dp"
+  ],
+  "input": "grid_chars",
+  "algos": [
+   "flood_fill",
+   "dp_table",
+   "parse_split"
+  ],
+  "ds": [
+   "hash_map",
+   "hash_set",
+   "deque",
+   "struct"
+  ],
+  "p1": "Обход от клетки под 'S' по сетке '.'/'^' (VecDeque с pop_back и visited HashSet); каждый посещённый '^' увеличивает счётчик и ставит в очередь соседей слева/справа, '.' помечается '|'.",
+  "p2": "DP по строкам: HashMap<столбец, число лучей>; '.' переносит счётчик дальше, '^' делит его между соседними столбцами; ответ — сумма счётчиков после последней строки.",
+  "twist": "new_algo",
+  "complexity": "O(R * C)",
+  "insight": "Число путей экспоненциально, но счётчики лучей складываются в узлах — достаточно одной HashMap<столбец -> количество> на строку.",
+  "langs": {
+   "rs": "Rust/2025/day07/src/part2.rs"
+  },
+  "loc": {
+   "rs": 185
+  },
+  "lang_diff": "",
+  "hard": 3,
+  "optimal": "yes",
+  "better": "",
+  "perf": false
+ },
+ {
+  "year": 2025,
+  "day": 8,
+  "title": "Playground",
+  "domain": "geometry",
+  "domain_secondary": [
+   "graphs"
+  ],
+  "input": "csv_numbers",
+  "algos": [
+   "brute_force",
+   "heap_priority_queue",
+   "greedy"
+  ],
+  "ds": [
+   "heap",
+   "hash_set",
+   "list",
+   "struct"
+  ],
+  "p1": "Все пары боксов (combinations(2)) с квадратом евклидова расстояния кладутся в BinaryHeap с инвертированным Ord (min-heap); берётся 1000 ближайших пар и объединяются в цепи (Vec<HashSet<JunctionBox>> с ручным слиянием); ответ — произведение размеров трёх крупнейших цепей.",
+  "p2": "Тот же процесс до исчерпания кучи; запоминается последнее соединение, увеличившее существующую цепь (а не слившее две), ответ — произведение x-координат его боксов.",
+  "twist": "same_algo",
+  "complexity": "O(n^2 log n)",
+  "insight": "Ближайшие 1000 связей — обрезанная кластеризация в духе Краскала: сортировка пар по расстоянию через BinaryHeap с перевёрнутым Ord, компоненты — множества с ручным объединением.",
+  "langs": {
+   "rs": "Rust/2025/day08/src/part1.rs"
+  },
+  "loc": {
+   "rs": 306
+  },
+  "lang_diff": "",
+  "hard": 3,
+  "optimal": "fine",
+  "better": "Вместо ручного слияния Vec<HashSet<JunctionBox>> — union-find (Краскал): find/union почти за O(1), а для part 1 хватит кучи из 1000 наименьших расстояний или сортировки массива пар (d, i, j) вместо кучи из всех n^2 структур Connection с самописными Ord/PartialOrd — та же асимптотика, меньше кода и памяти.",
+  "perf": false
+ },
+ {
+  "year": 2025,
+  "day": 9,
+  "title": "Movie Theater",
+  "domain": "geometry",
+  "domain_secondary": [
+   "search"
+  ],
+  "input": "csv_numbers",
+  "algos": [
+   "brute_force",
+   "sort",
+   "zip_pairwise"
+  ],
+  "ds": [
+   "struct",
+   "list",
+   "tuple"
+  ],
+  "p1": "Для всех пар точек (combinations(2)) площадь прямоугольника со сторонами вдоль осей, включающими обе точки: (dx+1)*(dy+1); максимум.",
+  "p2": "Контур полигона — прямоугольники между соседними красными клетками (первая точка дублируется в конец, tuple_windows); все пары точек сортируются по площади по убыванию, первый прямоугольник, не пересекающийся ни с одним граничным, — ответ.",
+  "twist": "scale_up",
+  "complexity": "O(n^2 log n + n^3) в худшем случае",
+  "insight": "Границы полигона достаточно проверять как n «тощих» прямоугольников между соседними точками контура; перебор по убыванию площади с ранним выходом находит ответ почти сразу.",
+  "langs": {
+   "rs": "Rust/2025/day09/src/part2.rs"
+  },
+  "loc": {
+   "rs": 133
+  },
+  "lang_diff": "",
+  "hard": 3,
+  "optimal": "fine",
+  "better": "Проверку «внутри прямоугольника нет красных клеток» делать за O(1) по 2D prefix-sum массива красных клеток вместо перебора n граничных отрезков для каждого кандидата (part2.rs:71); перебор пар по убыванию площади с ранним выходом оставить.",
+  "perf": false
+ },
+ {
+  "year": 2025,
+  "day": 10,
+  "title": "Factory",
+  "domain": "algebra",
+  "domain_secondary": [
+   "search",
+   "bits-encoding"
+  ],
+  "input": "multi_section",
+  "algos": [
+   "bfs",
+   "math_linear_system",
+   "bit_ops",
+   "parse_manual"
+  ],
+  "ds": [
+   "hash_map",
+   "enum",
+   "struct",
+   "bitset"
+  ],
+  "p1": "BFS по состояниям ламп: старт — все выключены, каждое нажатие кнопки (клонирование Vec<State> и toggle по индексам) порождает соседа; visited — HashMap<Lights, usize>, цель проверяется при порождении.",
+  "p2": "Каждая машина заново разбирается в битовые маски u16 (лампы: '#' & 1 == 1, '.' & 1 == 0; кнопка — маска переключаемых ламп через try_fold); решается задача целочисленного ЛП (microlp): минимизировать сумму нажатий при ограничениях «сумма нажатий содержащих лампу кнопок = joltage».",
+  "twist": "scale_up",
+  "complexity": "O(2^L * B) для BFS (L ламп, B кнопок); part 2 — ILP-солвер",
+  "insight": "Кнопки — векторы над целыми числами: для каждой лампы сумма нажатий содержащих её кнопок должна равняться joltage; это система линейных уравнений с неотрицательными целыми переменными, которую решает ILP-солвер.",
+  "langs": {
+   "rs": "Rust/2025/day10/src/part2.rs"
+  },
+  "loc": {
+   "rs": 366
+  },
+  "lang_diff": "",
+  "hard": 4,
+  "optimal": "fine",
+  "better": "В part 1 хранить состояния ламп битовыми масками (как уже сделано в part 2) с плоским массивом посещённых состояний размера 2^L вместо клонирования Vec<State> и HashMap по структуре; для part 2 ILP — адекватный выбор, альтернатива без внешнего солвера — Гауссово исключение и минимизация суммы нажатий по свободным переменным.",
+  "perf": false
+ },
+ {
+  "year": 2025,
+  "day": 11,
+  "title": "Reactor",
+  "domain": "graphs",
+  "domain_secondary": [
+   "dp"
+  ],
+  "input": "pairs",
+  "algos": [
+   "graph_build",
+   "dfs",
+   "recursion",
+   "count_freq",
+   "graph_contraction"
+  ],
+  "ds": [
+   "hash_map",
+   "list",
+   "enum",
+   "struct",
+   "string_keys"
+  ],
+  "p1": "HashMap<String, Vec<String>> — списки смежности; обход стеком (Vec::pop) от «you», каждый выход в «out» увеличивает счётчик путей.",
+  "p2": "Граф строится с enum NodeId (именованные вершины svr/you/dac/fft/out + Other(ix)) и прямой адресацией в Vec<Node>; ориентиры — особые узлы + узлы степени > 5; для каждого ориентира перебором считается число путей до остальных ориентиров, затем рекурсивный обход сжатого графа с двумя флагами (fft, dac) перемножает счётчики.",
+  "twist": "scale_up",
+  "complexity": "перебор путей между ориентирами (без memo); финальный DFS по сжатому графу O(|ориентиров|^2)",
+  "insight": "Путей астрономически много, но обязательные узлы (fft, dac) и узлы высокой степени делят граф на маленькие куски: достаточно посчитать пути между ориентирами и перемножать счётчики на сжатом графе.",
+  "langs": {
+   "rs": "Rust/2025/day11/src/part2.rs"
+  },
+  "loc": {
+   "rs": 282
+  },
+  "lang_diff": "",
+  "hard": 4,
+  "optimal": "suboptimal",
+  "better": "Считать пути динамическим программированием за O(V+E), а не перечислять их: dp[v][mask] — число путей от старта до v с учётом посещённых обязательных узлов (2 бита fft/dac), ответ dp[out][11]; для part 1 то же dp без маски, сжатие графа до ориентиров при этом не нужно.",
+  "perf": false
+ },
+ {
+  "year": 2025,
+  "day": 12,
+  "title": "Christmas Tree Farm",
+  "domain": "geometry",
+  "domain_secondary": [
+   "search"
+  ],
+  "input": "blocks",
+  "algos": [
+   "rotate_flip",
+   "parse_split",
+   "reduce_accumulate",
+   "math_formula"
+  ],
+  "ds": [
+   "array",
+   "hash_set",
+   "struct",
+   "enum"
+  ],
+  "p1": "Шесть пакетов 3x3 ('#'/'.') и список регионов «WxH: n0 … n5»; регион подходит, если его площадь >= 9 * сумма количеств; количество подходящих.",
+  "p2": "Не реализована на HEAD: solve_part возвращает Err(NotImplementedError), вызов в main закомментирован; заготовка — HashSet из 8 симметрий 3x3 (flip/rotate) для каждого пакета.",
+  "twist": "new_algo",
+  "complexity": "O(regions) для part 1; part 2 не реализована",
+  "insight": "Нижняя оценка площади (каждый пакет занимает ровно 9 клеток, суммарно 9 * сумма количеств) — необходимое условие, которого в part 1 достаточно.",
+  "langs": {
+   "rs": "Rust/2025/day12/src/part1.rs"
+  },
+  "loc": {
+   "rs": 283
+  },
+  "lang_diff": "",
+  "hard": 4,
+  "optimal": "n/a",
+  "better": "Part 2 не реализована; учебный подход — backtracking в стиле exact cover: найти первую пустую клетку региона и перебрать все ориентации (8 симметрий, уже заготовлены в Package::variations) каждого ещё доступного пакета, закрывающие её, с мемоизацией по (маска занятости, оставшиеся количества) и отсечением по площади из part 1.",
+  "perf": false
+ }
+]

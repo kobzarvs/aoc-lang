@@ -1,0 +1,80 @@
+[
+  {
+    "year": 2017,
+    "day": 1,
+    "title": "Inverse Captcha",
+    "domain": "math",
+    "domain_secondary": ["strings"],
+    "input": "lines",
+    "algos": ["zip_pairwise", "string_ops", "char_arith", "reduce_accumulate"],
+    "ds": ["list", "aoc_lib"],
+    "p1": "Сумма цифр, равных следующей по кругу: строка сравнивается zip-ом со своей циклически сдвинутой на 1 копией (C: индекс (i+step) % n, C++: std::ranges::rotate), совпавшие цифры суммируются.",
+    "p2": "Тот же solver со сдвигом на n/2 (len(data) // 2).",
+    "twist": "same_algo",
+    "complexity": "O(n)",
+    "insight": "Обе части — одна функция с параметром сдвига (1 и n/2); циклический сдвиг делается срезом строки, skip+chain или модульным индексом.",
+    "langs": {
+      "py": "python/y2017/aoc_2017_01.py",
+      "c": "C/2017/aoc_2017_01.c",
+      "rs": "Rust/2017/day01/src/main.rs",
+      "cpp": "C++/2017/aoc_2017_01.cpp"
+    },
+    "loc": {"py": 20, "c": 64, "rs": 43, "cpp": 78},
+    "lang_diff": "Python: zip(data, data[step:] + data[:step]) прямо на строках; Rust: iter().skip(skip).chain(iter().take(skip)).zip(input) без копии, парсинг через split('') + parse; C: массив int32 из aoc_lib (str[i] - '0') и индекс (i + step) % length; C++: копия вектора + std::ranges::rotate + std::views::zip + std::reduce.",
+    "hard": 1,
+    "optimal": "n/a",
+    "better": ""
+  },
+  {
+    "year": 2017,
+    "day": 2,
+    "title": "Corruption Checksum",
+    "domain": "math",
+    "domain_secondary": [],
+    "input": "tokens",
+    "algos": ["brute_force", "permutation_enum", "reduce_accumulate", "parse_split"],
+    "ds": ["list", "aoc_lib"],
+    "p1": "Сумма по строкам разности max - min.",
+    "p2": "Для каждой строки перебор упорядоченных пар чисел (itertools.permutations(2) / вложенный цикл / views::cartesian_product); если одно число делится на другое, прибавляется частное.",
+    "twist": "new_algo",
+    "complexity": "O(n * k^2)",
+    "insight": "В каждой строке ровно одна пара делится нацело, а k мало — достаточно перебрать все пары.",
+    "langs": {
+      "py": "python/y2017/aoc_2017_02.py",
+      "c": "C/2017/aoc_2017_02.c",
+      "rs": "Rust/2017/day02/src/main.rs",
+      "cpp": "C++/2017/aoc_2017_02.cpp"
+    },
+    "loc": {"py": 24, "c": 90, "rs": 52, "cpp": 89},
+    "lang_diff": "Python и Rust: itertools permutations(line, 2); C++: views::cartesian_product(line, line) с фильтром num2 != num1 и ranges::minmax_element для части 1; C: вложенный цикл по aoc_int32-массивам из aoc_lib (aoc_ptr_array строк), min/max в одном проходе с приведением к unsigned.",
+    "hard": 1,
+    "optimal": "n/a",
+    "better": ""
+  },
+  {
+    "year": 2017,
+    "day": 3,
+    "title": "Spiral Memory",
+    "domain": "geometry",
+    "domain_secondary": ["simulation"],
+    "input": "numbers_list",
+    "algos": ["grid_walk", "direction_vectors", "manhattan_distance", "simulate_steps"],
+    "ds": ["hash_map", "tuple", "struct", "array"],
+    "p1": "Пошаговый обход спирали от 1 до target (правило поворота из 4 случаев по знакам и модулям x, y), ответ — манхэттенское расстояние от (0,0).",
+    "p2": "Тот же обход, но значение каждой ячейки — сумма значений 8 соседей (dict / HashMap / aoc::Grid, в C — линейный поиск по массиву ранее записанных точек); ответ — первое значение > target.",
+    "twist": "stateful",
+    "complexity": "O(n) (C: O(n^2))",
+    "insight": "Формула не нужна: правило поворота по знакам и модулям x, y даёт координаты шаг за шагом, а словарь координата -> значение делает сумму соседей тривиальной.",
+    "langs": {
+      "py": "python/y2017/aoc_2017_03.py",
+      "c": "C/2017/aoc_2017_03.c",
+      "rs": "Rust/2017/day03/src/main.rs",
+      "cpp": "C++/2017/aoc_2017_03.cpp"
+    },
+    "loc": {"py": 67, "c": 132, "rs": 83, "cpp": 114},
+    "lang_diff": "Python: класс Spiral с dict {(x,y): value}, смещения соседей через itertools.product; Rust: struct Pos (derive Hash) + HashMap<Pos,u32>, (-1..=1).cartesian_product(-1..=1), loop с break val; C: calloc-массив GridPoint и поиск каждого соседа линейным проходом по всем ранее записанным точкам (O(n^2)); C++: класс Spiral поверх aoc::Grid (unordered_map<pair>) с deltas() и std::reduce.",
+    "hard": 2,
+    "optimal": "fine",
+    "better": "Для части 1 есть O(1)-формула по номеру кольца (r = ceil((sqrt(n)-1)/2), расстояние = r + |смещение внутри стороны от её середины|), но пошаговый обход мгновенен и всё равно нужен для части 2; в C соседей стоит искать по хэш-таблице или массиву, а не линейным сканированием всех записанных точек (O(n^2))."
+  }
+]

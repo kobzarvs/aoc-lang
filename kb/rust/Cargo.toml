@@ -1,0 +1,7 @@
+[package]
+name = "aoc-kb"
+version = "0.1.0"
+edition = "2024"
+description = "Проверенные шаблоны алгоритмов для базы знаний kb/"
+
+[dependencies]

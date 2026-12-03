@@ -1,0 +1,721 @@
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { chromium, expect, test } from '@playwright/test';
+
+async function auditTypography(page: import('@playwright/test').Page, label: string) {
+  const report = await page.evaluate(() => {
+    const bodySize = Number.parseFloat(getComputedStyle(document.body).fontSize);
+    const violations: Array<{ tag: string; cls: string; text: string; size: number }> = [];
+
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT);
+    let node = walker.nextNode() as HTMLElement | null;
+    while (node) {
+      const style = getComputedStyle(node);
+      const rect = node.getBoundingClientRect();
+      const visible =
+        style.display !== 'none' &&
+        style.visibility !== 'hidden' &&
+        Number.parseFloat(style.opacity || '1') > 0 &&
+        rect.width > 0 &&
+        rect.height > 0;
+
+      if (visible) {
+        const hasDirectText = Array.from(node.childNodes).some(
+          (n) => n.nodeType === 3 && (n.textContent?.trim().length ?? 0) > 0,
+        );
+        const isInput =
+          node.tagName === 'INPUT' || node.tagName === 'TEXTAREA' || node.tagName === 'SELECT';
+        if (hasDirectText || isInput) {
+          const size = Number.parseFloat(style.fontSize);
+          if (Number.isFinite(size) && size < 11.99) {
+            violations.push({
+              tag: node.tagName,
+              cls: node.className.toString().slice(0, 60),
+              text: (node.textContent ?? '').trim().slice(0, 40),
+              size,
+            });
+          }
+        }
+      }
+      node = walker.nextNode() as HTMLElement | null;
+    }
+
+    return { bodySize, violations };
+  });
+
+  expect(report.bodySize, `${label}: body font-size must be 16px`).toBe(16);
+  expect(report.violations, `${label}: found elements below 12px`).toEqual([]);
+}
+
+function parseRgb(cssColor: string): [number, number, number] {
+  const match = cssColor.match(
+    /rgba?\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)/,
+  );
+  if (!match) {
+    throw new Error(`Unexpected CSS color format: ${cssColor}`);
+  }
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function relativeLuminance([r, g, b]: [number, number, number]): number {
+  const chan = [r, g, b].map((v) => {
+    const s = v / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  });
+  return 0.2126 * chan[0]! + 0.7152 * chan[1]! + 0.0722 * chan[2]!;
+}
+
+function contrastRatio(fg: string, bg: string): number {
+  const l1 = relativeLuminance(parseRgb(fg));
+  const l2 = relativeLuminance(parseRgb(bg));
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+async function auditWhiteTextContrast(
+  page: import('@playwright/test').Page,
+  selector: string,
+  label: string,
+  opts: { checkRest: boolean } = { checkRest: true },
+) {
+  const loc = page.locator(selector).first();
+  await expect(loc, `${label}: button must be visible`).toBeVisible();
+
+  const readStyle = async () => {
+    const styles = await loc.evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return { color: cs.color, bg: cs.backgroundColor };
+    });
+    return {
+      ...styles,
+      contrast: contrastRatio(styles.color, styles.bg),
+    };
+  };
+
+  if (opts.checkRest) {
+    await expect
+      .poll(
+        async () => {
+          const s = await readStyle();
+          return s.color === 'rgb(255, 255, 255)' && s.contrast >= 4.5;
+        },
+        { message: `${label} (rest): expected white text with >= 4.5:1 contrast` },
+      )
+      .toBe(true);
+  }
+
+  await loc.hover();
+  await expect
+    .poll(
+      async () => {
+        const s = await readStyle();
+        return s.color === 'rgb(255, 255, 255)' && s.contrast >= 4.5;
+      },
+      { message: `${label} (hover): expected white text with >= 4.5:1 contrast` },
+    )
+    .toBe(true);
+  await page.mouse.move(0, 0);
+}
+
+test.describe('AoC Studio E2E, Live WASM Worker & Typography Audit', () => {
+  test('full 2026/day/3 workflow: lore collapse, advisor template insert, live WASM 4/4 PASS, personal input & answer fill', async ({
+    page,
+  }) => {
+    const consoleErrors: string[] = [];
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('pageerror', (err) => consoleErrors.push(err.message));
+
+    await page.setViewportSize({ width: 1280, height: 680 });
+    await page.goto('/harness.html?scenario=2026-day3');
+
+    await expect(page.getByTestId('wasm-status')).toContainText('WASM готов');
+    await expect(page.getByTestId('day-badge')).toContainText('2026 · День 3');
+    await expect(page.getByTestId('lore-group').first()).toBeVisible();
+    await expect(page.getByTestId('algo-card-sparse-vec-comb').first()).toBeVisible();
+
+    // Hover a purified rule block to trigger AoC page DOM highlight without duplicating EN quote
+    const ruleBlock = page.locator('[data-testid="layout-wide"] [data-block-id="p1-b2"]');
+    await ruleBlock.hover();
+    const highlighted = await page.evaluate(() =>
+      (window as unknown as { __AOC_STUDIO_HARNESS__: { getLastHighlightedBlockId: () => string | null } })
+        .__AOC_STUDIO_HARNESS__.getLastHighlightedBlockId(),
+    );
+    expect(highlighted).toBe('p1-b2');
+    await expect(page.locator('.en-quote')).toHaveCount(0);
+    await expect(
+      page.locator('[data-testid="layout-wide"] [data-testid="brief-pane"]'),
+    ).not.toContainText('EN оригинал');
+
+    // Insert verified `tpl-sparse-vec2d` template from Advisor card
+    await page
+      .locator('[data-testid="layout-wide"] [data-testid="insert-template-tpl-sparse-vec2d"]')
+      .click();
+    await expect(page.getByTestId('studio-toast')).toContainText('Шаблон');
+
+    // Run all 4 extracted examples in real aoclang-wasm Web Worker
+    await page.locator('[data-testid="layout-wide"] [data-testid="run-examples-btn"]').click();
+    await expect(
+      page.locator('[data-testid="layout-wide"] [data-testid="test-summary-pill"]'),
+    ).toContainText('4/4 PASS');
+
+    for (const id of ['p1-ex1', 'p1-ex2', 'p1-ex3', 'p1-ex4']) {
+      await expect(
+        page.locator(`[data-testid="layout-wide"] [data-testid="test-status-${id}"]`),
+      ).toHaveText('PASS');
+    }
+
+    // Run on personal input, push answer to AoC page field, and test Submit button next to Copy
+    await page.locator('[data-testid="layout-wide"] [data-testid="run-personal-btn"]').click();
+    await expect(
+      page.locator('[data-testid="layout-wide"] [data-testid="personal-part1"]'),
+    ).toBeVisible();
+    await expect(
+      page.locator('[data-testid="layout-wide"] [data-testid="copy-answer-p1"]'),
+    ).toBeVisible();
+    await expect(
+      page.locator('[data-testid="layout-wide"] [data-testid="submit-answer-p1"]'),
+    ).toBeVisible();
+    await auditWhiteTextContrast(
+      page,
+      '[data-testid="layout-wide"] [data-testid="submit-answer-p1"]',
+      'submit-answer-p1',
+    );
+    await page.locator('[data-testid="layout-wide"] [data-testid="fill-answer-p1"]').click();
+
+    const filled = await page.evaluate(() =>
+      (
+        window as unknown as {
+          __AOC_STUDIO_HARNESS__: {
+            getLastFilledAnswer: () => { part: number; value: string } | null;
+          };
+        }
+      ).__AOC_STUDIO_HARNESS__.getLastFilledAnswer(),
+    );
+    expect(filled?.part).toBe(1);
+    expect(Number(filled?.value)).toBeGreaterThan(0);
+
+    // Submit never-submitted answer -> records submission & hides Submit button for that value
+    await page.locator('[data-testid="layout-wide"] [data-testid="submit-answer-p1"]').click();
+    await expect(
+      page.locator('[data-testid="layout-wide"] [data-testid="submit-answer-p1"]'),
+    ).toHaveCount(0);
+    await expect(
+      page.locator('[data-testid="layout-wide"] [data-testid="submitted-badge-p1"]'),
+    ).toContainText('Принято');
+
+    const submitted = await page.evaluate(() =>
+      (
+        window as unknown as {
+          __AOC_STUDIO_HARNESS__: {
+            getLastSubmittedAnswer: () => { part: number; value: string } | null;
+          };
+        }
+      ).__AOC_STUDIO_HARNESS__.getLastSubmittedAnswer(),
+    );
+    expect(submitted).toEqual(filled);
+
+    // Check generated.rs tab (CodeMirror 6 virtualizes viewport, so assert top generated symbols)
+    await page.locator('[data-testid="layout-wide"] [data-testid="tab-rust"]').click();
+    await expect(
+      page.locator('[data-testid="layout-wide"] [data-testid="playground-pane"]'),
+    ).toContainText('fn aoc_part1');
+
+    // Test VS Code collapsible left sidebar sections
+    const briefPane = page.locator('[data-testid="layout-wide"] [data-testid="brief-pane"]');
+    const advisorPane = page.locator('[data-testid="layout-wide"] [data-testid="algo-advisor"]');
+    const initialBriefBox = await briefPane.boundingBox();
+    await page.locator('[data-testid="layout-wide"] [data-testid="toggle-section-advisor"]').click();
+    await expect(
+      page.locator('[data-testid="layout-wide"] [data-testid="algo-card-sparse-vec-comb"]'),
+    ).toHaveCount(0);
+    const expandedBriefBox = await briefPane.boundingBox();
+    expect(expandedBriefBox!.height).toBeGreaterThan(initialBriefBox!.height + 100);
+
+    await page.locator('[data-testid="layout-wide"] [data-testid="toggle-section-advisor"]').click();
+    await page.locator('[data-testid="layout-wide"] [data-testid="toggle-section-brief"]').click();
+    await expect(
+      page.locator('[data-testid="layout-wide"] [data-testid="brief-body"]'),
+    ).toHaveCount(0);
+    const expandedAdvisorBox = await advisorPane.boundingBox();
+    expect(expandedAdvisorBox!.height).toBeGreaterThan(380);
+    await page.locator('[data-testid="layout-wide"] [data-testid="toggle-section-brief"]').click();
+
+    // Test Full-Window Editor maximize button (hides left and right sidebars)
+    const centerPane = page.getByTestId('split-pane-center');
+    const normalCenterBox = await centerPane.boundingBox();
+    await page.locator('[data-testid="layout-wide"] [data-testid="toggle-editor-expand-btn"]').click();
+    await expect(page.getByTestId('split-pane-left')).toBeHidden();
+    await expect(page.getByTestId('split-pane-right')).toBeHidden();
+    const expandedCenterBox = await centerPane.boundingBox();
+    expect(expandedCenterBox!.width).toBeGreaterThan(1200);
+    expect(expandedCenterBox!.width).toBeGreaterThan(normalCenterBox!.width + 400);
+    await page.locator('[data-testid="layout-wide"] [data-testid="toggle-editor-expand-btn"]').click();
+    await expect(page.getByTestId('split-pane-left')).toBeVisible();
+    await expect(page.getByTestId('split-pane-right')).toBeVisible();
+
+    // Switch days via the stylized DaySelector dropdown (only Days 1..3 unlocked for 2026)
+    await page.getByTestId('day-trigger').click();
+    await expect(page.getByTestId('day-dropdown-menu')).toBeVisible();
+    await expect(page.getByTestId('day-available-count')).toHaveText('3/12');
+    await expect(page.getByTestId('day-option-1')).toBeVisible();
+    await expect(page.getByTestId('day-option-2')).toBeVisible();
+    await expect(page.getByTestId('day-option-3')).toBeVisible();
+    await expect(page.getByTestId('day-option-4')).toHaveCount(0);
+
+    await page.getByTestId('day-option-1').click();
+    await expect(page.getByTestId('day-dropdown-menu')).toHaveCount(0);
+    await expect(page.getByTestId('day-badge')).toContainText('2026 · День 1');
+    await expect(page.getByTestId('stars-badge')).toContainText('Решено');
+
+    const navigatedToDay1 = await page.evaluate(() =>
+      (
+        window as unknown as {
+          __AOC_STUDIO_HARNESS__: {
+            getLastNavigatedTarget: () => { year: number; day: number | null; url: string } | null;
+          };
+        }
+      ).__AOC_STUDIO_HARNESS__.getLastNavigatedTarget(),
+    );
+    expect(navigatedToDay1).toEqual({
+      year: 2026,
+      day: 1,
+      url: 'https://adventofcode.com/2026/day/1',
+    });
+
+    // Switch year via the stylized YearSelector dropdown (2015..2026)
+    await page.getByTestId('year-trigger').click();
+    await expect(page.getByTestId('year-dropdown-menu')).toBeVisible();
+    await expect(page.getByTestId('year-available-count')).toHaveText('12');
+    await page.getByTestId('year-option-2025').click();
+    await expect(page.getByTestId('year-dropdown-menu')).toHaveCount(0);
+    await expect(page.getByTestId('year-trigger')).toContainText('2025');
+    await expect(page.getByTestId('day-trigger')).toContainText('Выбрать день');
+    const navigatedToYear2025 = await page.evaluate(() =>
+      (
+        window as unknown as {
+          __AOC_STUDIO_HARNESS__: {
+            getLastNavigatedTarget: () => { year: number; day: number | null; url: string } | null;
+          };
+        }
+      ).__AOC_STUDIO_HARNESS__.getLastNavigatedTarget(),
+    );
+    expect(navigatedToYear2025).toEqual({
+      year: 2025,
+      day: null,
+      url: 'https://adventofcode.com/2025',
+    });
+
+    // Switch scenarios (`2023-day6` 1* and `2025-day12` Final Day)
+    await page.getByTestId('scenario-select').selectOption('2023-day6');
+    await expect(page.getByTestId('stars-badge')).toContainText('Часть 2 открыта');
+    await page.getByTestId('day-trigger').click();
+    await expect(page.getByTestId('day-available-count')).toHaveText('25/25');
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('day-dropdown-menu')).toHaveCount(0);
+
+    await page.getByTestId('scenario-select').selectOption('2025-day12');
+    await expect(page.getByTestId('stars-badge')).toContainText('Решено');
+
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test('kills runaway infinite loop via Stop button and recovers WASM Worker immediately', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 680 });
+    await page.goto('/harness.html?scenario=2026-day3');
+    await expect(page.getByTestId('wasm-status')).toContainText('WASM готов');
+
+    const editorContent = page.locator(
+      '[data-testid="layout-wide"] [data-testid="code-editor"] .cm-content',
+    );
+    await editorContent.click();
+    await page.keyboard.press(process.platform === 'darwin' ? 'Meta+A' : 'Control+A');
+    await page.keyboard.insertText('part1:\n    x = 0\n    while true:\n        x += 1\n    print(x)\n');
+
+    await page.locator('[data-testid="layout-wide"] [data-testid="run-personal-btn"]').click();
+    const killBtn = page.locator('[data-testid="layout-wide"] [data-testid="kill-run-btn"]');
+    // Either user kills it before 100M step limit or step limit catches it; click kill as soon as visible
+    if (await killBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
+      await killBtn.click();
+    }
+
+    await expect(
+      page.locator('[data-testid="layout-wide"] [data-testid="run-examples-btn"]'),
+    ).toBeVisible();
+
+    // Immediately run a clean valid program to verify warm worker respawn succeeded
+    await editorContent.click();
+    await page.keyboard.press(process.platform === 'darwin' ? 'Meta+A' : 'Control+A');
+    await page.keyboard.insertText('part1:\n    print(777)\n');
+    await page.locator('[data-testid="layout-wide"] [data-testid="run-personal-btn"]').click();
+    await expect(
+      page.locator('[data-testid="layout-wide"] [data-testid="personal-part1"]'),
+    ).toContainText('777');
+  });
+
+  test('enforces >= 12px minimum font size and 16px body across dark/light themes and wide/narrow DevTools layouts', async ({
+    page,
+  }) => {
+    const consoleErrors: string[] = [];
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('pageerror', (err) => consoleErrors.push(err.message));
+
+    // 1. Wide (bottom-docked DevTools) — initial host theme
+    await page.setViewportSize({ width: 1280, height: 460 });
+    await page.goto('/harness.html?scenario=2026-day3');
+    await expect(page.getByTestId('wasm-status')).toContainText('WASM готов');
+    await expect(page.getByTestId('layout-wide')).toBeVisible();
+    const initialTheme = (await page.locator('html').getAttribute('data-theme')) ?? 'dark';
+    const oppositeTheme = initialTheme === 'dark' ? 'light' : 'dark';
+    await auditTypography(page, `wide-${initialTheme}`);
+    await page.getByTestId('year-trigger').click();
+    await expect(page.getByTestId('year-dropdown-menu')).toBeVisible();
+    await auditTypography(page, `wide-${initialTheme}-year-dropdown-open`);
+    await page.keyboard.press('Escape');
+    await page.getByTestId('day-trigger').click();
+    await expect(page.getByTestId('day-dropdown-menu')).toBeVisible();
+    await auditTypography(page, `wide-${initialTheme}-day-dropdown-open`);
+    await page.keyboard.press('Escape');
+    await auditWhiteTextContrast(
+      page,
+      '[data-testid="layout-wide"] .btn-primary',
+      `wide-${initialTheme}-btn-primary`,
+    );
+    await auditWhiteTextContrast(
+      page,
+      '[data-testid="layout-wide"] .btn-insert',
+      `wide-${initialTheme}-btn-insert`,
+    );
+    await auditWhiteTextContrast(
+      page,
+      '[data-testid="layout-wide"] .btn-gold',
+      `wide-${initialTheme}-btn-gold`,
+      { checkRest: false },
+    );
+    await expect(
+      page.locator('[data-testid="layout-wide"] .btn-insert').first(),
+    ).not.toContainText('tpl-');
+
+    // 2. Wide — toggled opposite theme
+    await page.getByTestId('theme-toggle-btn').click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', oppositeTheme);
+    await auditTypography(page, `wide-${oppositeTheme}`);
+    await page.getByTestId('year-trigger').click();
+    await expect(page.getByTestId('year-dropdown-menu')).toBeVisible();
+    await auditTypography(page, `wide-${oppositeTheme}-year-dropdown-open`);
+    await page.keyboard.press('Escape');
+    await page.getByTestId('day-trigger').click();
+    await expect(page.getByTestId('day-dropdown-menu')).toBeVisible();
+    await auditTypography(page, `wide-${oppositeTheme}-day-dropdown-open`);
+    await page.keyboard.press('Escape');
+    await auditWhiteTextContrast(
+      page,
+      '[data-testid="layout-wide"] .btn-primary',
+      `wide-${oppositeTheme}-btn-primary`,
+    );
+    await auditWhiteTextContrast(
+      page,
+      '[data-testid="layout-wide"] .btn-insert',
+      `wide-${oppositeTheme}-btn-insert`,
+    );
+    await auditWhiteTextContrast(
+      page,
+      '[data-testid="layout-wide"] .btn-gold',
+      `wide-${oppositeTheme}-btn-gold`,
+      { checkRest: false },
+    );
+
+    // 3. Narrow (right-docked DevTools) — opposite theme across all 3 tabs
+    await page.setViewportSize({ width: 500, height: 900 });
+    await expect(page.getByTestId('layout-narrow')).toBeVisible();
+    await auditTypography(page, `narrow-${oppositeTheme}-brief`);
+    await page.getByTestId('day-trigger').click();
+    await expect(page.getByTestId('day-dropdown-menu')).toBeVisible();
+    const dropdownBox = await page.getByTestId('day-dropdown-menu').boundingBox();
+    expect(dropdownBox).not.toBeNull();
+    expect(dropdownBox!.x).toBeGreaterThanOrEqual(0);
+    expect(dropdownBox!.x + dropdownBox!.width).toBeLessThanOrEqual(500);
+    await auditTypography(page, `narrow-${oppositeTheme}-day-dropdown-open`);
+    await page.keyboard.press('Escape');
+    await auditWhiteTextContrast(
+      page,
+      '[data-testid="layout-narrow"] .bar-primary',
+      `narrow-${oppositeTheme}-bar-primary`,
+    );
+    await auditWhiteTextContrast(
+      page,
+      '[data-testid="layout-narrow"] .bar-gold',
+      `narrow-${oppositeTheme}-bar-gold`,
+      { checkRest: false },
+    );
+    await page.getByTestId('narrow-tab-code').click();
+    await auditTypography(page, `narrow-${oppositeTheme}-code`);
+    await page.getByTestId('narrow-tab-tests').click();
+    await auditTypography(page, `narrow-${oppositeTheme}-tests`);
+
+    // 4. Narrow — back to initial theme
+    await page.getByTestId('theme-toggle-btn').click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', initialTheme);
+    await auditTypography(page, `narrow-${initialTheme}-tests`);
+    await auditWhiteTextContrast(
+      page,
+      '[data-testid="layout-narrow"] .bar-primary',
+      `narrow-${initialTheme}-bar-primary`,
+    );
+
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test('unpacked Chrome MV3 extension loads cleanly and activates ONLY on adventofcode.com', async () => {
+    const extDir = fileURLToPath(new URL('../../.output/chrome-mv3', import.meta.url));
+    expect(existsSync(resolve(extDir, 'manifest.json')), 'Run wxt build before E2E').toBe(true);
+
+    const userDataDir = mkdtempSync(resolve(tmpdir(), 'aoc-studio-mv3-'));
+    const context = await chromium.launchPersistentContext(userDataDir, {
+      channel: 'chromium',
+      headless: true,
+      args: [
+        '--headless=new',
+        `--disable-extensions-except=${extDir}`,
+        `--load-extension=${extDir}`,
+      ],
+    });
+
+    try {
+      let [serviceWorker] = context.serviceWorkers();
+      if (!serviceWorker) {
+        serviceWorker = await context.waitForEvent('serviceworker', { timeout: 10_000 });
+      }
+      expect(serviceWorker.url()).toContain('background.js');
+
+      const extId = new URL(serviceWorker.url()).host;
+
+      // Verify `panel.html` boots WASM Worker cleanly under real MV3 `'wasm-unsafe-eval'` CSP
+      const panelPage = await context.newPage();
+      const panelErrors: string[] = [];
+      panelPage.on('pageerror', (err) => panelErrors.push(err.message));
+      await panelPage.goto(`chrome-extension://${extId}/panel.html`, {
+        waitUntil: 'domcontentloaded',
+      });
+      await expect(panelPage.getByTestId('wasm-status')).toContainText('WASM готов');
+      expect(panelErrors).toEqual([]);
+      await panelPage.close();
+
+      const page = await context.newPage();
+      await page.route('https://adventofcode.com/events', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/html',
+          body: `<!doctype html><html><body><main>
+            <div class="eventlist-event"><a href="/">[2026]</a> <span class="star-count"> 3*</span></div>
+            <div class="eventlist-event"><a href="/2025">[2025]</a> <span class="star-count">24*</span></div>
+            <div class="eventlist-event"><a href="/2024">[2024]</a> <span class="star-count">50*</span></div>
+          </main></body></html>`,
+        });
+      });
+      await page.route('https://adventofcode.com/2025', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/html',
+          body: `<!doctype html><html><body>
+            <header><h1 class="title-event"><a href="/2025">2025</a></h1></header>
+            <main><pre class="calendar">
+              <a aria-label="Day 1, two stars" href="/2025/day/1" class="calendar-day1 calendar-verycomplete">1 **</a>
+            </pre></main>
+          </body></html>`,
+        });
+      });
+      await page.route('https://adventofcode.com/2026', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/html',
+          body: `<!doctype html><html><body>
+            <header><h1 class="title-event"><a href="/2026">2026</a></h1></header>
+            <main><pre class="calendar">
+              <a aria-label="Day 1, two stars" href="/2026/day/1" class="calendar-day1 calendar-verycomplete">1 **</a>
+              <a aria-label="Day 2, one star" href="/2026/day/2" class="calendar-day2 calendar-complete">2 *</a>
+              <a aria-label="Day 3" href="/2026/day/3" class="calendar-day3">3</a>
+              <span aria-label="Day 4" class="calendar-day4">4</span>
+            </pre></main>
+          </body></html>`,
+        });
+      });
+      let submittedPostBody = '';
+      await page.route('https://adventofcode.com/2026/day/3/answer', async (route) => {
+        submittedPostBody = route.request().postData() ?? '';
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/html',
+          body: `<!doctype html><html><body><main><article>
+            <p>That's not the right answer; your answer is too high. <a href="/2026/day/3">[Return to Day 3]</a></p>
+          </article></main></body></html>`,
+        });
+      });
+      await page.route('https://adventofcode.com/2026/day/3', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/html',
+          body: `<!doctype html><html><body>
+            <header><h1 class="title-event"><a href="/2026">2026</a></h1></header>
+            <main>
+              <article class="day-desc"><h2>--- Day 3: Test ---</h2><p>Find the total.</p></article>
+              <form method="post" action="3/answer">
+                <input type="hidden" name="level" value="1" />
+                <p>Answer: <input type="text" name="answer" /> <input type="submit" value="[Submit]" /></p>
+              </form>
+            </main>
+          </body></html>`,
+        });
+      });
+      await page.route('https://adventofcode.com/2026/day/1', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/html',
+          body: `<!doctype html><html><body>
+            <header><h1 class="title-event"><a href="/2026">2026</a></h1></header>
+            <main><article class="day-desc"><h2>--- Day 1: Dusty Shed ---</h2><p>Multiply the three values.</p></article></main>
+          </body></html>`,
+        });
+      });
+
+      await page.goto('https://adventofcode.com/2026/day/3', { waitUntil: 'domcontentloaded' });
+      await expect(page.locator('html')).toHaveAttribute('data-aoc-studio-active', 'true');
+      await expect(page.locator('[data-aoc-block-id="p1-b0"]')).toBeVisible();
+
+      // Verify real MV3 background + content script calendar fetch, year fetch, answer submit & tab navigation
+      const aocTabId = await serviceWorker.evaluate(async () => {
+        const tabs = await chrome.tabs.query({ url: 'https://adventofcode.com/*' });
+        return tabs[0]?.id ?? -1;
+      });
+      expect(aocTabId).toBeGreaterThanOrEqual(0);
+
+      const extHelperPage = await context.newPage();
+      await extHelperPage.goto(`chrome-extension://${extId}/panel.html`, {
+        waitUntil: 'domcontentloaded',
+      });
+
+      const fetchedYears = await extHelperPage.evaluate(async (tabId) => {
+        return chrome.runtime.sendMessage({
+          type: 'PANEL_RELAY',
+          tabId,
+          payload: { type: 'AOC_FETCH_AVAILABLE_YEARS' },
+        });
+      }, aocTabId);
+      expect(fetchedYears).toEqual({
+        ok: true,
+        data: {
+          hasEventsList: true,
+          years: [
+            { year: 2026, maxDays: 12, maxStars: 24, stars: 3 },
+            { year: 2025, maxDays: 12, maxStars: 24, stars: 24 },
+            { year: 2024, maxDays: 25, maxStars: 50, stars: 50 },
+          ],
+        },
+      });
+
+      const fetchedCalendar = await extHelperPage.evaluate(async (tabId) => {
+        return chrome.runtime.sendMessage({
+          type: 'PANEL_RELAY',
+          tabId,
+          payload: { type: 'AOC_FETCH_AVAILABLE_DAYS', year: 2026 },
+        });
+      }, aocTabId);
+      expect(fetchedCalendar).toEqual({
+        ok: true,
+        data: {
+          hasCalendar: true,
+          days: [
+            { day: 1, stars: 2 },
+            { day: 2, stars: 1 },
+            { day: 3, stars: 0 },
+          ],
+        },
+      });
+
+      // Real POST answer submission through MV3 content script
+      const submitRes = await extHelperPage.evaluate(async (tabId) => {
+        return chrome.runtime.sendMessage({
+          type: 'PANEL_RELAY',
+          tabId,
+          payload: { type: 'AOC_SUBMIT_ANSWER', part: 1, value: '999' },
+        });
+      }, aocTabId);
+      expect(submittedPostBody).toBe('level=1&answer=999');
+      expect(submitRes).toEqual({
+        ok: true,
+        data: {
+          ok: true,
+          verdict: 'too-high',
+          message: "That's not the right answer; your answer is too high.",
+        },
+      });
+
+      // Invalid day (> 12 in 2026) must be rejected cleanly
+      const invalidNav = await extHelperPage.evaluate(async (tabId) => {
+        return chrome.runtime.sendMessage({
+          type: 'PANEL_NAVIGATE_DAY',
+          tabId,
+          year: 2026,
+          day: 13,
+        });
+      }, aocTabId);
+      expect(invalidNav.ok).toBe(false);
+
+      // Valid day navigation changes the actual adventofcode.com tab URL & DOM
+      const validNav = await extHelperPage.evaluate(async (tabId) => {
+        return chrome.runtime.sendMessage({
+          type: 'PANEL_NAVIGATE_DAY',
+          tabId,
+          year: 2026,
+          day: 1,
+        });
+      }, aocTabId);
+      expect(validNav).toEqual({
+        ok: true,
+        data: { url: 'https://adventofcode.com/2026/day/1' },
+      });
+
+      await expect(page).toHaveURL('https://adventofcode.com/2026/day/1');
+      await expect(page.locator('h2')).toContainText('Day 1: Dusty Shed');
+      await expect(page.locator('html')).toHaveAttribute('data-aoc-studio-active', 'true');
+      await expect(page.locator('[data-aoc-block-id="p1-b0"]')).toBeVisible();
+
+      // Valid year navigation changes the actual adventofcode.com tab URL to /2025
+      const yearNav = await extHelperPage.evaluate(async (tabId) => {
+        return chrome.runtime.sendMessage({
+          type: 'PANEL_NAVIGATE_YEAR',
+          tabId,
+          year: 2025,
+        });
+      }, aocTabId);
+      expect(yearNav).toEqual({
+        ok: true,
+        data: { url: 'https://adventofcode.com/2025' },
+      });
+      await expect(page).toHaveURL('https://adventofcode.com/2025');
+      await expect(page.locator('html')).toHaveAttribute('data-aoc-studio-active', 'true');
+      await extHelperPage.close();
+
+      // Verify zero content-script injection on non-AoC sites
+      await page.route('https://example.com/', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/html',
+          body: '<!doctype html><html><body><h1>Example</h1></body></html>',
+        });
+      });
+      await page.goto('https://example.com/', { waitUntil: 'domcontentloaded' });
+      const activeOnExample = await page.locator('html').getAttribute('data-aoc-studio-active');
+      expect(activeOnExample).toBeNull();
+    } finally {
+      await context.close();
+      rmSync(userDataDir, { recursive: true, force: true });
+    }
+  });
+});

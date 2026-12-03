@@ -1,0 +1,110 @@
+import type { BuiltinDoc } from '../domain/schemas';
+
+export const AOCLANG_BUILTINS: BuiltinDoc[] = [
+  // Input & Parsing
+  { name: 'input', kind: 'fn', signature: 'input([year], [file]) -> Str', summaryRu: 'Читает вход дня (в WASM автоматически подставляется активный тест или ваш input.txt).' },
+  { name: 'lines', kind: 'method', signature: 'str.lines() -> List<Str>', summaryRu: 'Разбивает текст на список строк без переводов строк.' },
+  { name: 'blocks', kind: 'method', signature: 'str.blocks() -> List<List<Str>>', summaryRu: 'Разбивает вход на абзацы по пустой строке (\\n\\n).' },
+  { name: 'nums', kind: 'method', signature: 'str.nums() -> List<Int>', summaryRu: 'Извлекает все целые числа со знаком из строки или всего текста.' },
+  { name: 'words', kind: 'method', signature: 'str.words() -> List<Str>', summaryRu: 'Разбивает строку по пробельным символам.' },
+  { name: 'split', kind: 'method', signature: 'str.split(sep) -> List<Str>', summaryRu: 'Делит строку по разделителю sep.' },
+  { name: 'parse', kind: 'fn', signature: 'parse("tpl {int} {word}", (a, b))', summaryRu: 'Шаблонный разбор строки в ветке match case или вызове s.parse(...).' },
+  { name: 'scan', kind: 'method', signature: 'str.scan("tpl {int}") -> List<...>', summaryRu: 'Находит все совпадения шаблона в строке.' },
+  { name: 'matches', kind: 'method', signature: 'str.matches("tpl") -> Bool', summaryRu: 'Проверяет, соответствует ли строка шаблону.' },
+  { name: 'starts', kind: 'method', signature: 'str.starts(prefix) -> Bool', summaryRu: 'Проверяет префикс строки.' },
+  { name: 'ends', kind: 'method', signature: 'str.ends(suffix) -> Bool', summaryRu: 'Проверяет суффикс строки.' },
+  { name: 'code', kind: 'method', signature: 'ch.code() -> Int', summaryRu: 'Unicode-код символа (удобно для g[p].code() - "0".code()).' },
+
+  // Grid & Directions
+  { name: 'Grid', kind: 'fn', signature: 'Grid(text) -> Grid', summaryRu: 'Создаёт 2D-сетку символов; доступ g[x, y] или g[pos], размеры g.w и g.h.' },
+  { name: 'find_all', kind: 'method', signature: 'g.find_all(ch) -> List<(Int, Int)>', summaryRu: 'Все координаты клеток сетки со значением ch.' },
+  { name: 'only', kind: 'method', signature: 'g.only(ch) -> (Int, Int)', summaryRu: 'Единственная клетка с символом ch (падает при отсутствии/дубле).' },
+  { name: 'neighbors', kind: 'method', signature: 'g.neighbors(pos) -> List<(Int, Int)>', summaryRu: '4 ортогональных соседа внутри границ сетки.' },
+  { name: 'neighbors8', kind: 'method', signature: 'g.neighbors8(pos) -> List<(Int, Int)>', summaryRu: '8 соседей (включая диагонали) внутри сетки.' },
+  { name: 'regions', kind: 'method', signature: 'g.regions() -> List<(Char, Set<(Int, Int)>)>', summaryRu: 'Разбивает сетку на связные 4-компоненты одинаковых символов.' },
+  { name: 'bfs_multi', kind: 'method', signature: 'g.bfs_multi(starts, passable=...) -> Dict<(Int, Int), Int>', summaryRu: 'Мультистартовый BFS от нескольких начальных клеток.' },
+  { name: 'show', kind: 'method', signature: 'g.show() -> Str', summaryRu: 'Превращает сетку обратно в многострочную ASCII-строку.' },
+  { name: 'DIRS4', kind: 'const', signature: 'List<(Int, Int)>', summaryRu: '4 ортогональных вектора направления: NORTH, EAST, SOUTH, WEST.' },
+  { name: 'DIRS8', kind: 'const', signature: 'List<(Int, Int)>', summaryRu: '8 векторов направления (включая диагонали).' },
+  { name: 'NORTH', kind: 'const', signature: '(Int, Int) = (0, -1)', summaryRu: 'Вектор шага вверх (y - 1).' },
+  { name: 'EAST', kind: 'const', signature: '(Int, Int) = (1, 0)', summaryRu: 'Вектор шага вправо (x + 1).' },
+  { name: 'SOUTH', kind: 'const', signature: '(Int, Int) = (0, 1)', summaryRu: 'Вектор шага вниз (y + 1).' },
+  { name: 'WEST', kind: 'const', signature: '(Int, Int) = (-1, 0)', summaryRu: 'Вектор шага влево (x - 1).' },
+  { name: 'turn_left', kind: 'fn', signature: 'turn_left(dir) -> (Int, Int)', summaryRu: 'Поворот 2D-вектора на 90° против часовой стрелки.' },
+  { name: 'turn_right', kind: 'fn', signature: 'turn_right(dir) -> (Int, Int)', summaryRu: 'Поворот 2D-вектора на 90° по часовой стрелке.' },
+  { name: 'manhattan', kind: 'fn', signature: 'manhattan(a, b) -> Int', summaryRu: 'Манхэттенское расстояние |ax - bx| + |ay - by|.' },
+
+  // Graphs & Search
+  { name: 'graph', kind: 'fn', signature: 'graph(edges) -> Dict<T, List<T>>', summaryRu: 'Строит неориентированный граф списков смежности.' },
+  { name: 'digraph', kind: 'fn', signature: 'digraph(edges) -> Dict<T, List<T>>', summaryRu: 'Строит ориентированный граф списков смежности.' },
+  { name: 'wdigraph', kind: 'fn', signature: 'wdigraph(edges) -> Dict<T, List<(T, Int)>>', summaryRu: 'Строит взвешенный ориентированный граф из троек (u, v, w).' },
+  { name: 'bfs', kind: 'fn', signature: 'bfs(start, next_fn) -> Dict<T, Int>', summaryRu: 'Обход в ширину: возвращает словарь расстояний до всех достижимых узлов.' },
+  { name: 'path', kind: 'fn', signature: 'path(start, goal, next_fn) -> List<T>?', summaryRu: 'Кратчайший невзвешенный путь (или null, если недостижим).' },
+  { name: 'dijkstra_path', kind: 'fn', signature: 'dijkstra_path(start, goal_or_pred, next_fn) -> (Int, List<T>)?', summaryRu: 'Дейкстра: минимальная стоимость и один из кратчайших путей (или null).' },
+  { name: 'dijkstra_best', kind: 'fn', signature: 'dijkstra_best(start, goal_or_pred, next_fn) -> (Int, Set<T>)?', summaryRu: 'Дейкстра: минимальная стоимость и множество вершин на ВСЕХ оптимальных путях.' },
+  { name: 'astar', kind: 'fn', signature: 'astar(start, goal, next_fn, h_fn) -> (Int, List<T>)?', summaryRu: 'Эвристический поиск A* с допустимой оценкой h_fn(state).' },
+  { name: 'toposort', kind: 'fn', signature: 'toposort(nodes, adj) -> List<T>?', summaryRu: 'Топологическая сортировка DAG (возвращает null при наличии цикла).' },
+  { name: 'count_paths', kind: 'fn', signature: 'count_paths(start, goal, next_fn) -> Int', summaryRu: 'Мгновенный подсчёт всех путей в DAG с мемоизацией за O(V + E).' },
+  { name: 'max_clique', kind: 'fn', signature: 'max_clique(adj) -> List<T>', summaryRu: 'Поиск максимальной клики графа алгоритмом Брона–Кербоша.' },
+
+  // Intervals, Simulation & Math
+  { name: 'merge_intervals', kind: 'fn', signature: 'merge_intervals(ivs) -> List<(Int, Int)>', summaryRu: 'Объединяет пересекающиеся и стыкующиеся полуоткрытые интервалы [lo, hi).' },
+  { name: 'subtract_intervals', kind: 'fn', signature: 'subtract_intervals(a, b) -> List<(Int, Int)>', summaryRu: 'Вычитает интервалы b из набора интервалов a.' },
+  { name: 'covered_len', kind: 'fn', signature: 'covered_len(ivs) -> Int', summaryRu: 'Суммарная длина объединённых полуоткрытых интервалов.' },
+  { name: 'bsearch', kind: 'fn', signature: 'bsearch(lo, hi, pred) -> Int', summaryRu: 'Наименьшее целое x ∈ [lo, hi), для которого pred(x) == true.' },
+  { name: 'cycle', kind: 'fn', signature: 'cycle(seed, step_fn) -> (Int, Int)', summaryRu: 'Находит (mu, period) — длину входа и период цикла для прыжка на 10⁹ шагов.' },
+  { name: 'fixpoint', kind: 'fn', signature: 'fixpoint(seed, step_fn) -> (T, Int)', summaryRu: 'Повторяет step_fn до стабилизации; возвращает (итог, число_шагов).' },
+  { name: 'repeat', kind: 'fn', signature: 'repeat(val, n) | repeat(seed, fn, n)', summaryRu: 'Повторяет значение n раз в список либо применяет функцию n раз.' },
+  { name: 'crt', kind: 'fn', signature: 'crt(r1, m1, r2, m2) -> (Int, Int)?', summaryRu: 'Китайская теорема об остатках: объединяет два сравнения (или null).' },
+  { name: 'gcd', kind: 'fn', signature: 'gcd(a, b) -> Int', summaryRu: 'Наибольший общий делитель.' },
+  { name: 'lcm', kind: 'fn', signature: 'lcm(a, b) -> Int', summaryRu: 'Наименьшее общее кратное.' },
+  { name: 'shoelace2', kind: 'fn', signature: 'shoelace2(poly) -> Int', summaryRu: 'Удвоенная точная площадь многоугольника (2A) по вершинам (x, y).' },
+  { name: 'extrapolate', kind: 'fn', signature: 'extrapolate(seq, idx) -> Float', summaryRu: 'Полиномиальная экстраполяция последовательности в точку idx.' },
+  { name: 'solve', kind: 'fn', signature: 'solve(matrix, rhs) -> List<Float>?', summaryRu: 'Решение системы линейных уравнений A·x = b (float64; проверяйте при >= 10¹³).' },
+
+  // Sequences, Frequencies & Combinatorics
+  { name: 'most_common', kind: 'fn', signature: 'most_common(xs, [k]) -> List<(T, Int)>', summaryRu: 'Самые частые элементы списка с их количествами.' },
+  { name: 'least_common', kind: 'fn', signature: 'least_common(xs, [k]) -> List<(T, Int)>', summaryRu: 'Самые редкие элементы списка с их количествами.' },
+  { name: 'rotate_to!', kind: 'method', signature: 'list.rotate_to!(val) -> Int', summaryRu: 'Циклически вращает список до элемента val, возвращая число шагов.' },
+  { name: 'pairs', kind: 'fn', signature: 'pairs(xs) -> List<(T, T)>', summaryRu: 'Соседние скользящие пары (xs[i], xs[i+1]).' },
+  { name: 'triples', kind: 'fn', signature: 'triples(xs) -> List<(T, T, T)>', summaryRu: 'Соседние скользящие тройки.' },
+  { name: 'windows', kind: 'fn', signature: 'windows(xs, k) -> List<List<T>>', summaryRu: 'Все скользящие окна длины k.' },
+  { name: 'all_pairs', kind: 'fn', signature: 'all_pairs(xs) -> List<(T, T)>', summaryRu: 'Все неупорядоченные пары (xs[i], xs[j]) при i < j.' },
+  { name: 'combinations', kind: 'fn', signature: 'combinations(xs, k) -> List<List<T>>', summaryRu: 'Все сочетания по k элементов без повторений.' },
+  { name: 'subsets', kind: 'fn', signature: 'subsets(xs) -> List<List<T>>', summaryRu: 'Все 2^n подмножеств списка.' },
+  { name: 'sorted', kind: 'fn', signature: 'sorted(xs, [key=...], [reverse=true], [first=k])', summaryRu: 'Возвращает отсортированную копию списка.' },
+  { name: 'unique', kind: 'fn', signature: 'unique(xs) -> List<T>', summaryRu: 'Уникальные элементы с сохранением порядка.' },
+  { name: 'count', kind: 'fn', signature: 'count(cond for x in xs) -> Int', summaryRu: 'Подсчитывает число истинных элементов.' },
+  { name: 'sum', kind: 'fn', signature: 'sum(xs) -> Int | Float', summaryRu: 'Сумма элементов последовательности.' },
+  { name: 'prod', kind: 'fn', signature: 'prod(xs) -> Int | Float', summaryRu: 'Произведение элементов последовательности.' },
+  { name: 'print', kind: 'fn', signature: 'print(args...)', summaryRu: 'Печатает результат текущей части (последняя строка используется как ответ).' },
+  { name: 'assert', kind: 'keyword', signature: 'assert expr', summaryRu: 'Останавливает выполнение с подробным показом значений при ложном условии.' },
+  { name: 'fail', kind: 'fn', signature: 'fail(msg)', summaryRu: 'Немедленно останавливает выполнение с пользовательским сообщением.' },
+
+  // Productivity Snippets
+  {
+    name: 'match-parse',
+    kind: 'snippet',
+    signature: 'Сниппет разбора строк match + parse',
+    summaryRu: 'Вставляет цикл разбора входных строк по шаблонам {int}/{word}.',
+    snippet: `for line in input().lines():\n    match line:\n        case parse("{word} {int}", (op, val)):\n            pass\n        case "" => pass`,
+  },
+  {
+    name: 'grid-bfs',
+    kind: 'snippet',
+    signature: 'Сниппет BFS по Grid',
+    summaryRu: 'Создаёт сетку Grid и запускает поиск кратчайшего пути.',
+    snippet: `g = Grid(input())\nstart = g.only("S")\ngoal = g.only("E")\nroute = g.path(start, goal, passable=(_, b) => b != "#")\nprint(len(route!) - 1 if route != null else -1)`,
+  },
+  {
+    name: 'memo-dp',
+    kind: 'snippet',
+    signature: 'Сниппет рекурсивного ДП с memo = {}',
+    summaryRu: 'Шаблон функции с мемоизацией через переданный словарь memo.',
+    snippet: `fn dp(state, memo):\n    if state in memo:\n        return memo[state]\n    ans = 0\n    memo[state] = ans\n    return ans`,
+  },
+];
+
+export const BUILTIN_BY_NAME: ReadonlyMap<string, BuiltinDoc> = new Map(
+  AOCLANG_BUILTINS.map((doc) => [doc.name, doc]),
+);

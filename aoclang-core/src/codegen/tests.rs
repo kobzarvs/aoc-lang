@@ -1033,3 +1033,27 @@ fn an_endless_loop_skips_unreachable_statements() {
     );
     assert!(!code.contains("unknown"), "{code}");
 }
+
+#[test]
+fn header_comment_strips_control_characters_and_types_empty_literals() {
+    let code = crate::compile(
+        "day01\nfn injected() {}\r\t",
+        "part1:\n    print(\",\".join([]), len([]), len({}), len(set()))\n",
+    )
+    .expect("компилируется");
+    let first_line = code.lines().next().expect("первая строка есть");
+    assert_eq!(
+        first_line,
+        "// aoclang: блок «day01fn injected() {}», сгенерировано макросом aoc!"
+    );
+    assert!(code.contains("Vec::<String>::new()"), "{code}");
+    assert!(code.contains("Vec::<()>::new()"), "{code}");
+    assert!(
+        code.contains("std::collections::BTreeMap::<(), ()>::new()"),
+        "{code}"
+    );
+    assert!(
+        code.contains("std::collections::BTreeSet::<()>::new()"),
+        "{code}"
+    );
+}

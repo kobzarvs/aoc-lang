@@ -15,6 +15,7 @@ pub fn analyze(
     program: &Program,
     functions: &HashMap<(Scope, String), FnInfo>,
     mutated: &HashSet<(Scope, String)>,
+    names: &HashMap<usize, String>,
 ) -> HashMap<(Scope, String), Vec<ParamMode>> {
     // ключ функции — её параметры
     let mut signatures: Vec<(Scope, Scope, Vec<String>)> = Vec::new();
@@ -56,7 +57,8 @@ pub fn analyze(
     for (owner, scope, params) in &signatures {
         let body = body_of(program, scope);
         let caller = fn_key(scope);
-        walk_statements(body, &mut |expr| {
+        let mut bound = Vec::new();
+        walk_statements_scoped(body, &mut bound, &mut |expr, bound| {
             let ExprKind::Call { func, args } = &expr.kind else {
                 return;
             };
@@ -77,7 +79,9 @@ pub fn analyze(
                 return;
             }
             for (position, arg) in args.iter().enumerate() {
-                if let Some(name) = place_root(&arg.value)
+                if let Some((root_expr, name)) = place_root_expr(&arg.value)
+                    && !names.get(&root_expr.id).is_some_and(|n| n.contains('#'))
+                    && !bound.iter().any(|ps| ps.iter().any(|p| p == name))
                     && let Some(index) = params.iter().position(|p| p == name)
                 {
                     edges.push((caller.clone(), index, target.clone(), position));
@@ -638,6 +642,139 @@ pub(crate) fn propagate_access<'a, K: Clone + Eq + std::hash::Hash + 'a>(
     }
 }
 
+fn is_mutating_method(name: &str) -> bool {
+    matches!(
+        name,
+        "append"
+            | "extend"
+            | "pop"
+            | "insert"
+            | "remove"
+            | "sort"
+            | "sorted!"
+            | "reverse"
+            | "rotate!"
+            | "roll!"
+            | "rotate_to!"
+            | "roll_to!"
+            | "update"
+            | "add"
+            | "discard"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_inline_callback_mutations(
+    containers: &[&Expr],
+    args: &[Arg],
+    outer_bound: &[&[String]],
+    scope: &Scope,
+    caller_fn_scope: Option<&Scope>,
+    common: &BTreeSet<String>,
+    functions: &HashMap<(Scope, String), FnInfo>,
+    modes: &HashMap<(Scope, String), Vec<ParamMode>>,
+    trans_muts: &HashMap<(Scope, String), BTreeSet<String>>,
+    vars: &HashMap<(Scope, String), Type>,
+    names: &HashMap<usize, String>,
+    stored_lambdas: &HashSet<usize>,
+    errors: &mut Vec<CompileError>,
+) {
+    let outer_depth = outer_bound.len();
+    for container_expr in containers {
+        let Some((container_root, root_name)) = place_root_expr(container_expr) else {
+            continue;
+        };
+        let container_is_common = is_common_root(
+            container_expr,
+            common,
+            vars,
+            names,
+            caller_fn_scope,
+            outer_bound,
+        )
+        .is_some();
+        for arg in args {
+            let lam_expr = &arg.value;
+            let ExprKind::Lambda {
+                params: lam_params,
+                body: lam_body,
+            } = &lam_expr.kind
+            else {
+                continue;
+            };
+            if stored_lambdas.contains(&lam_expr.id) {
+                continue;
+            }
+            let mut inner_bound = outer_bound.to_vec();
+            inner_bound.push(lam_params.as_slice());
+            let mut mutated = false;
+            walk_expr_scoped(lam_body, &mut inner_bound, &mut |sub, inner_bound| {
+                if mutated {
+                    return;
+                }
+                let same_var = |target: &Expr| -> bool {
+                    let Some((target_root, target_name)) = place_root_expr(target) else {
+                        return false;
+                    };
+                    target_name == root_name
+                        && names.get(&target_root.id) == names.get(&container_root.id)
+                        && !inner_bound[outer_depth..]
+                            .iter()
+                            .any(|ps| ps.iter().any(|p| p == target_name))
+                };
+                match &sub.kind {
+                    ExprKind::Method { recv, name, .. } if is_mutating_method(name) => {
+                        if same_var(recv) {
+                            mutated = true;
+                        }
+                    }
+                    ExprKind::Call {
+                        func,
+                        args: sub_args,
+                    } => {
+                        let ExprKind::Name(callee) = &func.kind else {
+                            return;
+                        };
+                        if let Some(key) = resolve_callee(scope, callee, functions) {
+                            if let Some(param_modes) = modes.get(&key)
+                                && param_modes.len() == sub_args.len()
+                            {
+                                for (sub_arg, mode) in sub_args.iter().zip(param_modes) {
+                                    if *mode == ParamMode::Mutate && same_var(&sub_arg.value) {
+                                        mutated = true;
+                                        return;
+                                    }
+                                }
+                            }
+                            if container_is_common
+                                && trans_muts.get(&key).is_some_and(|s| s.contains(root_name))
+                            {
+                                mutated = true;
+                            }
+                        } else if matches!(
+                            callee.as_str(),
+                            "rotate!" | "roll!" | "rotate_to!" | "roll_to!" | "sorted!"
+                        ) && let Some(first_pos) = sub_args.iter().find(|a| a.name.is_none())
+                            && same_var(&first_pos.value)
+                        {
+                            mutated = true;
+                        }
+                    }
+                    _ => {}
+                }
+            });
+            if mutated {
+                errors.push(CompileError::new(
+                    lam_expr.line,
+                    format!(
+                        "нельзя изменять контейнер «{root_name}» внутри переданной ему стрелочной функции"
+                    ),
+                ));
+            }
+        }
+    }
+}
+
 /// Один контейнер в двух аргументах вызова, которые функция читает или меняет по ссылке,
 /// либо общий контейнер, переданный параметром функции, которая сама обращается к нему
 /// (при изменении хотя бы с одной стороны): обе ссылки на него Rust не пропустит.
@@ -653,6 +790,7 @@ pub fn aliasing_errors(
     mutated_where: &HashMap<Scope, BTreeSet<String>>,
     lambda_roots: &HashMap<Scope, Scope>,
     constants: &BTreeSet<String>,
+    stored_lambdas: &HashSet<usize>,
 ) -> Vec<CompileError> {
     let common: BTreeSet<String> = vars
         .keys()
@@ -675,6 +813,30 @@ pub fn aliasing_errors(
         let mut check = |body: &[Stmt], scope: &Scope, caller_fn_scope: Option<&Scope>| {
             let mut bound = Vec::new();
             walk_statements_scoped(body, &mut bound, &mut |expr, bound| {
+                if let ExprKind::Method { recv, name, args } = &expr.kind {
+                    let mut borrowed: Vec<&Expr> = vec![recv];
+                    if name == "bfs_multi"
+                        && let Some(starts) = args.iter().find(|a| a.name.is_none())
+                    {
+                        borrowed.push(&starts.value);
+                    }
+                    check_inline_callback_mutations(
+                        &borrowed,
+                        args,
+                        bound,
+                        scope,
+                        caller_fn_scope,
+                        &common,
+                        functions,
+                        modes,
+                        &trans_muts,
+                        vars,
+                        names,
+                        stored_lambdas,
+                        &mut errors,
+                    );
+                    return;
+                }
                 let ExprKind::Call { func, args } = &expr.kind else {
                     return;
                 };
@@ -682,6 +844,34 @@ pub fn aliasing_errors(
                     return;
                 };
                 let Some(key) = resolve_callee(scope, callee, functions) else {
+                    if matches!(
+                        callee.as_str(),
+                        "sorted"
+                            | "sorted!"
+                            | "min"
+                            | "max"
+                            | "count"
+                            | "group_by"
+                            | "bfs_multi"
+                            | "components"
+                    ) && let Some(first_pos) = args.iter().find(|a| a.name.is_none())
+                    {
+                        check_inline_callback_mutations(
+                            &[&first_pos.value],
+                            args,
+                            bound,
+                            scope,
+                            caller_fn_scope,
+                            &common,
+                            functions,
+                            modes,
+                            &trans_muts,
+                            vars,
+                            names,
+                            stored_lambdas,
+                            &mut errors,
+                        );
+                    }
                     return;
                 };
                 let Some(param_modes) = modes.get(&key) else {
@@ -693,6 +883,18 @@ pub fn aliasing_errors(
                 for (arg, mode) in args.iter().zip(param_modes) {
                     if *mode == ParamMode::Mutate && default_read(&arg.value) {
                         errors.push(CompileError::new(arg.value.line, DEFAULT_READ_ONLY));
+                    }
+                    if *mode == ParamMode::Mutate
+                        && let Some((root_expr, root_name)) = place_root_expr(&arg.value)
+                        && !names.get(&root_expr.id).is_some_and(|n| n.contains('#'))
+                        && bound.iter().any(|ps| ps.iter().any(|p| p == root_name))
+                    {
+                        errors.push(CompileError::new(
+                            arg.value.line,
+                            format!(
+                                "параметр «{root_name}» стрелочной функции нельзя передавать в «{callee}», которая меняет аргумент — используйте обычную функцию fn"
+                            ),
+                        ));
                     }
                     if *mode == ParamMode::Mutate
                         && let Some(c) = is_common_root(

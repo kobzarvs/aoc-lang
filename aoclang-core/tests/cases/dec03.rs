@@ -108,8 +108,46 @@ part1:
     ),
 ];
 
-pub const BROKEN: &[Broken] = &[Broken {
-    name: "distinct_const_declarations",
-    source: "const:\n    while true:\n        X = 5\n        break\n    X = 6\npart1:\n    print(X)\n",
-    messages: &["строка 5: константа «X» уже определена"],
-}];
+pub const BROKEN: &[Broken] = &[
+    Broken {
+        name: "distinct_const_declarations",
+        source: "const:\n    while true:\n        X = 5\n        break\n    X = 6\npart1:\n    print(X)\n",
+        messages: &["строка 5: константа «X» уже определена"],
+    },
+    Broken {
+        name: "empty_rotate_needs_element_type",
+        source: "part1:\n    print(rotate([], 1))\n",
+        messages: &["строка 2: не удалось вывести тип элемента списка в rotate"],
+    },
+    Broken {
+        name: "empty_abs_needs_element_type",
+        source: "part1:\n    print(abs([]))\n",
+        messages: &["строка 2: не удалось вывести тип элемента списка в abs"],
+    },
+    Broken {
+        name: "empty_flatten_needs_element_type",
+        source: "part1:\n    print(flatten([]))\n",
+        messages: &["строка 2: не удалось вывести тип элемента списка в flatten"],
+    },
+    Broken {
+        name: "lambda_param_direct_mutation_rejected",
+        source: "part1:\n    f = (ys, v) => ys.append(v)\n    xs = [1]\n    f(xs, 2)\n",
+        messages: &[
+            "строка 2: параметр «ys» стрелочной функции нельзя изменять на месте — используйте обычную функцию fn",
+        ],
+    },
+    Broken {
+        name: "lambda_param_indirect_mutation_rejected",
+        source: "part1:\n    fn push(a, v):\n        a.append(v)\n    f = (ys, v) => push(ys, v)\n    xs = [1]\n    f(xs, 2)\n",
+        messages: &[
+            "строка 4: параметр «ys» стрелочной функции нельзя передавать в «push», которая меняет аргумент — используйте обычную функцию fn",
+        ],
+    },
+    Broken {
+        name: "inline_callback_mutating_borrowed_receiver_rejected",
+        source: "part1:\n    xs = [1, 2]\n    print(xs.filter(x => xs.pop() > 0))\n",
+        messages: &[
+            "строка 3: нельзя изменять контейнер «xs» внутри переданной ему стрелочной функции",
+        ],
+    },
+];

@@ -475,6 +475,10 @@ impl<'a> Gen<'a> {
             Type::List(item) => Some(item.as_ref()),
             _ => None,
         };
+        if items.is_empty() {
+            let elem_ty = elem.map_or_else(|| "()".to_string(), rust_type);
+            return Code::owned(format!("Vec::<{elem_ty}>::new()"), ty);
+        }
         let (pre, parts, deferred_effect) = self.values_as(items, elem);
         Code {
             pre,
@@ -490,6 +494,13 @@ impl<'a> Gen<'a> {
             Type::Set(item) => Some(item.as_ref()),
             _ => None,
         };
+        if items.is_empty() {
+            let elem_ty = elem.map_or_else(|| "()".to_string(), rust_type);
+            return Code::owned(
+                format!("std::collections::BTreeSet::<{elem_ty}>::new()"),
+                ty,
+            );
+        }
         let (pre, parts, deferred_effect) = self.values_as(items, elem);
         Code {
             pre,
@@ -505,6 +516,14 @@ impl<'a> Gen<'a> {
             Type::Dict(k, v) => (Some(k.as_ref()), Some(v.as_ref())),
             _ => (None, None),
         };
+        if pairs.is_empty() {
+            let kt = key_ty.map_or_else(|| "()".to_string(), rust_type);
+            let vt = val_ty.map_or_else(|| "()".to_string(), rust_type);
+            return Code::owned(
+                format!("std::collections::BTreeMap::<{kt}, {vt}>::new()"),
+                ty,
+            );
+        }
         let mut raw = Vec::with_capacity(pairs.len() * 2);
         for (k, v) in pairs {
             raw.push(self.expr_as(k, key_ty));
@@ -2166,7 +2185,11 @@ impl<'a> Gen<'a> {
             "repeat" => format!("aoclang::seq::repeat({}, {})", refer(0), value(1)),
             "set" => {
                 if codes.is_empty() {
-                    "std::collections::BTreeSet::new()".to_string()
+                    let elem_ty = match &ty {
+                        Type::Set(item) => rust_type(item),
+                        _ => "()".to_string(),
+                    };
+                    format!("std::collections::BTreeSet::<{elem_ty}>::new()")
                 } else {
                     format!("aoclang::seq::to_set({})", refer(0))
                 }

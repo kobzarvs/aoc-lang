@@ -743,8 +743,9 @@ impl<'a> Gen<'a> {
 
     fn module(&mut self, name: &str) {
         let program = self.program;
+        let safe_name: String = name.chars().filter(|c| !c.is_control()).collect();
         self.line(&format!(
-            "// aoclang: блок «{name}», сгенерировано макросом aoc!"
+            "// aoclang: блок «{safe_name}», сгенерировано макросом aoc!"
         ));
         self.line(&format!("const AOC_NAME: &str = {name:?};"));
         // константы из секции const — хранятся один раз в Arc и не клонируются между частями

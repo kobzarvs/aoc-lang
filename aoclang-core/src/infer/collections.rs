@@ -484,6 +484,15 @@ impl<'a> Infer<'a> {
                         );
                         return;
                     }
+                    if super::is_lambda(&owner) && !internal.contains('#') {
+                        self.error(
+                            expr.line,
+                            format!(
+                                "параметр «{name}» стрелочной функции нельзя изменять на месте — используйте обычную функцию fn"
+                            ),
+                        );
+                        return;
+                    }
                     let is_common = owner == Scope::Common;
                     self.mutated.insert((owner, internal.clone()));
                     if is_common {
@@ -2147,6 +2156,7 @@ impl<'a> Infer<'a> {
                 Type::Int
             }
             (Type::List(item), "sort") => {
+                self.need_element(line, item, name);
                 if self.arity(line, name, args, 0..=0, &["key", "reverse"]) {
                     self.sort_options(scope, args, item, state);
                 }
@@ -2154,6 +2164,7 @@ impl<'a> Infer<'a> {
                 Type::Unit
             }
             (Type::List(item), "sorted" | "sorted!") => {
+                self.need_element(line, item, name);
                 if self.arity(line, name, args, 0..=0, &["key", "reverse", "first"]) {
                     self.sort_options(scope, args, item, state);
                     if let Some(first_arg) =
@@ -2170,12 +2181,14 @@ impl<'a> Infer<'a> {
                     list((**item).clone())
                 }
             }
-            (Type::List(_), "reverse") => {
+            (Type::List(item), "reverse") => {
+                self.need_element(line, item, name);
                 self.arity(line, name, args, 0..=0, &[]);
                 self.mark_mutated(scope, recv);
                 Type::Unit
             }
             (Type::List(item), "rotate" | "roll" | "rotate!" | "roll!") => {
+                self.need_element(line, item, name);
                 if self.arity(line, name, args, 1..=1, &["dir"]) {
                     let (arg_expr, ty) = self.arg(scope, args, 0, state);
                     self.expect_int(arg_expr.line, &arg_expr, &ty);
@@ -2316,6 +2329,7 @@ impl<'a> Infer<'a> {
                 Type::Error
             }
             (Type::List(item), "windows" | "chunks") => {
+                self.need_element(line, item, name);
                 if self.arity(line, name, args, 1..=1, &[]) {
                     let (arg_expr, ty) = self.arg(scope, args, 0, state);
                     self.expect_int(arg_expr.line, &arg_expr, &ty);
@@ -2323,6 +2337,7 @@ impl<'a> Infer<'a> {
                 list(list((**item).clone()))
             }
             (Type::List(item), "take" | "drop") => {
+                self.need_element(line, item, name);
                 if self.arity(line, name, args, 1..=1, &[]) {
                     let (arg_expr, ty) = self.arg(scope, args, 0, state);
                     self.expect_int(arg_expr.line, &arg_expr, &ty);
@@ -2330,6 +2345,7 @@ impl<'a> Infer<'a> {
                 list((**item).clone())
             }
             (Type::List(item), "enumerate") => {
+                self.need_element(line, item, name);
                 self.arity(line, name, args, 0..=0, &[]);
                 list(Type::Tuple(vec![Type::Int, (**item).clone()]))
             }
@@ -2421,6 +2437,7 @@ impl<'a> Infer<'a> {
                 Type::Tuple(vec![list((**item).clone()), list((**item).clone())])
             }
             (Type::List(item), "rle") => {
+                self.need_element(line, item, name);
                 self.arity(line, name, args, 0..=0, &[]);
                 list(Type::Tuple(vec![(**item).clone(), Type::Int]))
             }
@@ -2461,6 +2478,7 @@ impl<'a> Infer<'a> {
                 Type::Int
             }
             (Type::List(item), "to_set") => {
+                self.need_element(line, item, name);
                 self.arity(line, name, args, 0..=0, &[]);
                 self.key_sites.push((line, (**item).clone()));
                 Type::Set(item.clone())
@@ -2717,7 +2735,7 @@ impl<'a> Infer<'a> {
                 if !self.numeric_element(expr.line, &item) {
                     return Type::Error;
                 }
-                let _ = &arg_expr;
+                self.need_element(expr.line, &item, name);
                 list(element)
             }
             other => self.error(
@@ -2835,7 +2853,10 @@ impl<'a> Infer<'a> {
                     Type::Error
                 } else {
                     match self.resolved_fresh(line, &ty, Some(&arg.value)) {
-                        Type::List(item) => list(*item),
+                        Type::List(item) => {
+                            self.need_element(line, &item, name);
+                            list(*item)
+                        }
                         Type::Str => Type::Str,
                         Type::Var(_) => self.silent(),
                         other => self.error(
@@ -2865,6 +2886,7 @@ impl<'a> Infer<'a> {
                         }
                         match resolved {
                             Type::List(item) => {
+                                self.need_element(line, &item, name);
                                 if name.ends_with('!') {
                                     Type::Unit
                                 } else {
@@ -3001,6 +3023,7 @@ impl<'a> Infer<'a> {
                     // список строк -> список столбцов того же типа; список списков -> список
                     let inner = self.table.fresh();
                     self.unify(line, &list(inner.clone()), &item);
+                    self.need_element(line, &inner, name);
                     if name == "transpose" {
                         list(list(inner))
                     } else {
@@ -3123,6 +3146,7 @@ impl<'a> Infer<'a> {
                     let first_ty = self.resolved_fresh(line, &first_ty, Some(&first));
                     if name == "components" {
                         self.unify(first.line, &first_ty, &list(node.clone()));
+                        self.need_element(line, &node, name);
                     } else {
                         self.unify(first.line, &node, &first_ty);
                     }
@@ -3336,6 +3360,7 @@ impl<'a> Infer<'a> {
                             &adj_ty,
                             &Type::Dict(Box::new(v.clone()), Box::new(list(v.clone()))),
                         );
+                        self.need_element(line, &v, name);
                         self.key_sites.push((line, v.clone()));
                         list(v)
                     }
@@ -3737,6 +3762,7 @@ impl<'a> Infer<'a> {
                         &edges_ty,
                         &Type::Dict(Box::new(node.clone()), Box::new(list(node.clone()))),
                     );
+                    self.need_element(line, &node, name);
                     self.key_sites.push((line, node.clone()));
                     Type::Opt(Box::new(list(node)))
                 }
@@ -3787,6 +3813,7 @@ impl<'a> Infer<'a> {
                     self.unify(a.line, &a_ty, &list(row.clone()));
                     self.unify(a.line, &row, &list(item.clone()));
                     self.unify(b.line, &b_ty, &list(item.clone()));
+                    self.need_element(line, &item, name);
                     if self.numeric_element(line, &item) {
                         Type::Opt(Box::new(list(Type::Float)))
                     } else {
@@ -3803,6 +3830,7 @@ impl<'a> Infer<'a> {
                     let _ = &x;
                     let item = self.table.fresh();
                     self.unify(ys.line, &ys_ty, &list(item.clone()));
+                    self.need_element(line, &item, name);
                     let ok = self.numeric_element(line, &item) & self.numeric_element(line, &x_ty);
                     if ok { Type::Float } else { Type::Error }
                 }

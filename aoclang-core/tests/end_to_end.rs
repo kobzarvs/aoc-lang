@@ -126,3 +126,58 @@ fn a_malformed_call_is_explained() {
         "вывод:\n{text}"
     );
 }
+
+fn run_program(name: &str, program: &str) -> (bool, String, String) {
+    let dir = std::env::temp_dir().join(format!("aoclang-end-to-end-{name}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).expect("временный каталог создан");
+    let manifest = format!(
+        "[package]\nname = \"probe-{name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n\n[dependencies]\naoclang = {{ path = {:?} }}\n",
+        lang_dir().join("aoclang")
+    );
+    std::fs::write(dir.join("Cargo.toml"), manifest).expect("манифест записан");
+    std::fs::write(dir.join("src/main.rs"), program).expect("программа записана");
+    let output = Command::new(env!("CARGO"))
+        .current_dir(&dir)
+        .env("CARGO_TARGET_DIR", lang_dir().join("target/e2e"))
+        .args(["run", "--quiet", "--offline"])
+        .output()
+        .expect("cargo запущен");
+    let _ = std::fs::remove_dir_all(&dir);
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+const EMPTY_CONTAINERS: &str = r##"use aoclang::aoc;
+
+aoc! { empty_containers r#"
+    part1:
+        print(",".join([]) == "")
+        print([].nums())
+        print(len([]), len({}), len(set()))
+        print([], {}, set())
+        print({}.keys(), {}.values(), {}.items(), {}.most_common())
+        if []:
+            print("bad")
+        else:
+            print("ok", [] == [], set() | set(), [] ++ [])
+        f = _ => [ys.pop() for ys in [[42]]][0]
+        print(f(0))
+"# }
+"##;
+
+#[test]
+fn empty_container_literals_compile_and_run() {
+    let (ok, stdout, stderr) = run_program("empty-containers", EMPTY_CONTAINERS);
+    assert!(
+        ok,
+        "пустые литералы контейнеров должны собираться и выполняться:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        stdout,
+        "true\n[]\n0 0 0\n[] {} {}\n[] [] [] []\nok [] {} []\n42\n"
+    );
+}

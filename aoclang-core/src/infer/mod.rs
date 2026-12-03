@@ -1014,7 +1014,7 @@ impl<'a> Infer<'a> {
         }
         // способ передачи параметров зависит от всех функций сразу — считается отдельно
         let param_modes = if errors.is_empty() {
-            crate::params::analyze(program, &functions, &self.mutated)
+            crate::params::analyze(program, &functions, &self.mutated, &self.names)
         } else {
             HashMap::new()
         };
@@ -1040,6 +1040,7 @@ impl<'a> Infer<'a> {
                 &self.mutated_where,
                 &self.lambda_roots,
                 &self.constants,
+                &self.stored_lambdas,
             );
         }
         let loop_elements = self
@@ -3025,11 +3026,15 @@ impl<'a> Infer<'a> {
                 let ty = one(self);
                 match args.first() {
                     // список: модуль каждого элемента
-                    Some(arg) if matches!(self.resolved(&ty, Some(&arg.value)), Type::List(item) if self.numeric_element(arg.value.line, &item)) => {
-                        ty
-                    }
-                    Some(arg) if !self.numeric(&arg.value, &ty) => Type::Error,
-                    _ => ty,
+                    Some(arg) => match self.resolved(&ty, Some(&arg.value)) {
+                        Type::List(item) if self.numeric_element(arg.value.line, &item) => {
+                            self.need_element(expr.line, &item, fname);
+                            ty
+                        }
+                        _ if !self.numeric(&arg.value, &ty) => Type::Error,
+                        _ => ty,
+                    },
+                    None => ty,
                 }
             }
             "min" | "max" => {

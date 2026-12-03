@@ -1940,3 +1940,78 @@ fn review_builtin_call_shapes_and_element_types() {
             .any(|(_, msg)| msg.contains("пара координат"))
     );
 }
+
+#[test]
+fn empty_list_siblings_and_lambda_mutation_checks() {
+    for expr in [
+        "reversed([])",
+        "rotate([], 1)",
+        "roll([], 1)",
+        "transpose([])",
+        "flatten([])",
+        "abs([])",
+        "sign([])",
+        "sqrt([])",
+        "floor([])",
+        "ceil([])",
+        "round([])",
+        "solve([], [])",
+        "extrapolate([], 1)",
+        "max_clique({})",
+        "toposort([], {})",
+        "[].sorted()",
+        "[].windows(2)",
+        "[].chunks(2)",
+        "[].take(1)",
+        "[].drop(1)",
+        "[].enumerate()",
+        "[].rle()",
+        "[].rotate(1)",
+        "[].roll(1)",
+        "[].to_set()",
+    ] {
+        assert!(
+            messages(&format!("part1:\n    print({expr})\n"))
+                .iter()
+                .any(|(_, msg)| msg.contains("тип элемента списка")),
+            "{expr}"
+        );
+    }
+
+    // прямое и косвенное изменение параметра стрелочной функции запрещено
+    assert!(
+        messages("part1:\n    f = (ys, v) => ys.append(v)\n    xs = [1]\n    f(xs, 2)\n")
+            .iter()
+            .any(|(_, msg)| msg.contains("параметр «ys» стрелочной функции нельзя изменять на месте"))
+    );
+    assert!(
+        messages("part1:\n    f = ys => rotate!(ys, 1)\n    xs = [1]\n    f(xs)\n")
+            .iter()
+            .any(|(_, msg)| msg.contains("параметр «ys» стрелочной функции нельзя изменять на месте"))
+    );
+    assert!(
+        messages(
+            "part1:\n    fn push(a, v):\n        a.append(v)\n    f = (ys, v) => push(ys, v)\n    xs = [1]\n    f(xs, 2)\n"
+        )
+        .iter()
+        .any(|(_, msg)| msg.contains("параметр «ys» стрелочной функции нельзя передавать в «push»"))
+    );
+
+    // изменение контейнера внутри переданной ему же стрелочной функции запрещено
+    assert!(
+        messages("part1:\n    xs = [1, 2]\n    print(xs.filter(x => xs.pop() > 0))\n")
+            .iter()
+            .any(|(_, msg)| msg.contains("нельзя изменять контейнер «xs» внутри переданной ему стрелочной функции"))
+    );
+    assert!(
+        messages("part1:\n    xs = [1, 2]\n    print(sorted(xs, key=x => xs.pop()))\n")
+            .iter()
+            .any(|(_, msg)| msg.contains("нельзя изменять контейнер «xs» внутри переданной ему стрелочной функции"))
+    );
+
+    // затенённое локальное имя включения внутри лямбды — собственная копия и разрешено
+    assert!(
+        analyze_src("part1:\n    xs = [1, 2]\n    print(xs.map(x => [xs.pop() for xs in [[x]]][0]))\n")
+            .is_ok()
+    );
+}

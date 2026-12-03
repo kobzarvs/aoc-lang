@@ -1,0 +1,172 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "aoclang (Rust macro injection)",
+  "scopeName": "aoclang.injection",
+  "injectionSelector": "L:source.rust -comment -string",
+  "patterns": [
+    {
+      "include": "#aoc-macro"
+    }
+  ],
+  "repository": {
+    "aoc-macro": {
+      "name": "meta.embedded.block.aoclang",
+      "begin": "\\b(aoc!)\\s*(\\{)",
+      "beginCaptures": {
+        "1": {
+          "name": "entity.name.function.macro.rust"
+        },
+        "2": {
+          "name": "punctuation.brackets.curly.rust"
+        }
+      },
+      "end": "\\}",
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.brackets.curly.rust"
+        }
+      },
+      "patterns": [
+        {
+          "include": "#aoc-body"
+        }
+      ]
+    },
+    "aoc-braces": {
+      "begin": "\\{",
+      "beginCaptures": {
+        "0": {
+          "name": "punctuation.brackets.curly.rust"
+        }
+      },
+      "end": "\\}",
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.brackets.curly.rust"
+        }
+      },
+      "patterns": [
+        {
+          "include": "#aoc-body"
+        }
+      ]
+    },
+    "aoc-body": {
+      "patterns": [
+        {
+          "include": "source.rust#block-comments"
+        },
+        {
+          "include": "source.rust#comments"
+        },
+        {
+          "include": "source.rust#strings"
+        },
+        {
+          "include": "#aoc-braces"
+        },
+        {
+          "include": "#aoc-fn"
+        },
+        {
+          "include": "#aoc-sections"
+        },
+        {
+          "include": "#aoc-keywords"
+        },
+        {
+          "include": "source.rust#constants"
+        },
+        {
+          "include": "#aoc-operators"
+        },
+        {
+          "include": "#aoc-call"
+        },
+        {
+          "include": "#aoc-types"
+        },
+        {
+          "include": "source.rust#punctuation"
+        },
+        {
+          "include": "#aoc-variables"
+        }
+      ]
+    },
+    "aoc-fn": {
+      "match": "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
+      "captures": {
+        "1": {
+          "name": "keyword.other.fn.aoclang storage.type.function.aoclang"
+        },
+        "2": {
+          "name": "entity.name.function.aoclang"
+        }
+      }
+    },
+    "aoc-sections": {
+      "match": "^\\s*(const|common|part1|part2)(?=\\s*:)",
+      "captures": {
+        "1": {
+          "name": "keyword.other.section.aoclang storage.type.aoclang"
+        }
+      }
+    },
+    "aoc-keywords": {
+      "patterns": [
+        {
+          "comment": "control flow keywords",
+          "name": "keyword.control.flow.aoclang",
+          "match": "(?<!\\.)\\b(if|elif|else|match|case|while|for|return|break|continue|pass|assert)\\b"
+        },
+        {
+          "comment": "word operators",
+          "name": "keyword.other.logical.aoclang",
+          "match": "(?<!\\.)\\b(in|and|or|not)\\b"
+        },
+        {
+          "comment": "null literal",
+          "name": "constant.language.null.aoclang",
+          "match": "(?<!\\.)\\bnull\\b"
+        }
+      ]
+    },
+    "aoc-operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.arrow.fat.aoclang",
+          "match": "=>"
+        },
+        {
+          "name": "keyword.operator.range.aoclang",
+          "match": "\\.\\.=?"
+        },
+        {
+          "name": "keyword.operator.aoclang",
+          "match": "(\\?\\?|\\+\\+|--|\\*\\*|==|!=|<=|>=|\\+=|-=|\\*=|/=|%=|<<|>>|[+\\-*/%<>=&|^!:])"
+        },
+        {
+          "name": "punctuation.accessor.aoclang",
+          "match": "\\."
+        }
+      ]
+    },
+    "aoc-call": {
+      "match": "\\b([a-z_][A-Za-z0-9_]*!?)(?=\\s*\\()",
+      "captures": {
+        "1": {
+          "name": "entity.name.function.aoclang"
+        }
+      }
+    },
+    "aoc-types": {
+      "name": "entity.name.type.aoclang",
+      "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+    },
+    "aoc-variables": {
+      "name": "variable.other.aoclang",
+      "match": "\\b[a-z_][A-Za-z0-9_]*\\b"
+    }
+  }
+}

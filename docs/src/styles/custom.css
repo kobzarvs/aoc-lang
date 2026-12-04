@@ -260,33 +260,81 @@ main h1#_top {
   box-shadow: var(--aoc-shadow-card) !important;
 }
 
-/* Scientific tables */
-.sl-markdown-content table {
-  width: 100%;
-  border-collapse: collapse;
+/* Scientific tables — prevent mid-word wrapping of identifiers/formulas
+   and scroll wide tables inside their own frame without page overflow */
+.sl-markdown-content table:not(:where(.not-content *)) {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+  scrollbar-color: var(--aoc-border-strong) transparent;
+  border-collapse: separate;
+  border-spacing: 0;
   background: var(--aoc-card);
   border: 1px solid var(--aoc-border);
+  border-radius: 4px;
   font-size: 0.9375rem;
+  line-height: 1.5;
 }
 
-.sl-markdown-content th {
+.sl-markdown-content th:not(:where(.not-content *)) {
   font-family: var(--sl-font);
   font-weight: 600;
   font-size: 0.875rem;
-  text-align: left;
+  line-height: 1.35;
+  color: var(--aoc-ink);
   background: var(--aoc-card-alt);
   border-bottom: 2px solid var(--aoc-border-strong);
-  padding: 0.65rem 0.85rem;
+  padding: 0.6rem 0.7rem;
+  vertical-align: bottom;
+  overflow-wrap: normal;
+  word-break: normal;
 }
 
-.sl-markdown-content td {
+.sl-markdown-content th:not([align]):not(:where(.not-content *)) {
+  text-align: start;
+}
+
+.sl-markdown-content td:not(:where(.not-content *)) {
   border-bottom: 1px solid var(--aoc-border);
-  padding: 0.6rem 0.85rem;
+  padding: 0.55rem 0.7rem;
   vertical-align: top;
+  overflow-wrap: normal;
+  word-break: normal;
 }
 
-.sl-markdown-content tr:last-child td {
+.sl-markdown-content tbody tr:last-child td:not(:where(.not-content *)) {
   border-bottom: none;
+}
+
+.sl-markdown-content tbody tr:hover td:not(:where(.not-content *)) {
+  background: var(--aoc-card-alt);
+}
+
+/* Override Starlight reset's `code { overflow-wrap: anywhere }` inside tables
+   so function/method/type names never split mid-word across lines */
+.sl-markdown-content table :is(th, td) code:not(:where(.not-content *)) {
+  font-size: max(0.75rem, 0.85em);
+  overflow-wrap: normal;
+  word-break: normal;
+  margin-block: 0;
+  padding: 0.08em 0.34em;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+
+/* Keep column-1 identifiers/calls and header code tokens on a single line */
+.sl-markdown-content table :is(th, td:first-child) code:not(:where(.not-content *)) {
+  white-space: nowrap;
+}
+
+/* Keep inline KaTeX formulas intact inside table headers and cells */
+.sl-markdown-content table :is(th, td) .katex {
+  white-space: nowrap;
+  font-size: max(0.75rem, 0.98em);
 }
 
 /* Starlight Asides refined */
@@ -312,7 +360,7 @@ main h1#_top {
 
 /* KaTeX math readability */
 .katex {
-  font-size: 1.05em;
+  font-size: max(0.75rem, 1.05em);
 }
 
 .katex-display {

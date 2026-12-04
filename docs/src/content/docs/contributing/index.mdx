@@ -19,8 +19,8 @@ import { Steps, Aside, Tabs, TabItem } from '@astrojs/starlight/components';
 | **Контент MDX** | `docs/src/content/docs/**/*.mdx` | Страницы в Markdown с поддержкой Astro-компонентов и интерактивных виджетов |
 | **Подсветка синтаксиса** | `docs/src/grammars/aoclang.tmLanguage.json` | TextMate-грамматика Shiki / Expressive Code для блоков ```` ```aoclang ```` и ```` ```aoc ```` |
 | **Поиск Pagefind** | Генерируется при `npm run build` | Мгновенный клиентский полнотекстовый поиск с поддержкой русского языка |
-| **Интерактивные виджеты** | `docs/src/components/*.astro` | `Playground`, `TryInPlayground`, `IdeLauncher`, `FigureCard`, `GraphVisualizer`, `OctaveMaskVisualizer`, `IntervalVisualizer`, `AlgoSelector` |
-| **Пресеты Playground** | `docs/src/data/presets.ts` | Каталог проверенных runnable-примеров (`PLAYGROUND_PRESETS`) |
+| **Интерактивные виджеты** | `docs/src/components/*.astro` | `Playground`, `IdeWorkbench`, `TryInPlayground`, `IdeLauncher`, `FigureCard`, `GraphVisualizer`, `OctaveMaskVisualizer`, `IntervalVisualizer`, `CellularAutomatonVisualizer`, `AlgoSelector` |
+| **Пресеты Playground** | `docs/src/data/presets.json` и `presets.ts` | Каталог проверенных runnable-примеров (`PLAYGROUND_PRESETS`) |
 | **WASM-движок** | `aoclang-wasm/` → `docs/public/wasm/` | Компилятор `aoclang-core` + безопасный вычислитель в WebAssembly |
 | **CI/CD деплой** | `.github/workflows/docs.yml` | Автоматическая сборка WASM и публикация на GitHub Pages |
 
@@ -119,7 +119,7 @@ part1:
 
 ## Рецепт 3: добавить новый пресет в Playground
 
-Пресеты хранятся в массиве `PLAYGROUND_PRESETS` файла `docs/src/data/presets.ts`. Каждый элемент соответствует интерфейсу `PlaygroundPreset`:
+Пресеты хранятся в JSON-массиве файла `docs/src/data/presets.json` и типизированно экспортируются как `PLAYGROUND_PRESETS` из `docs/src/data/presets.ts`. Каждый элемент соответствует интерфейсу `PlaygroundPreset`:
 
 ```ts
 export interface PlaygroundPreset {
@@ -131,10 +131,12 @@ export interface PlaygroundPreset {
   hint: string;                            // подсказка, что попробовать изменить
   code: string;                            // валидный код aoclang (проверьте в Playground!)
   input: string;                           // тестовый input.txt
+  initialPart1?: string;                   // необязательный предвычисленный вывод part1
+  initialPart2?: string;                   // необязательный предвычисленный вывод part2
 }
 ```
 
-После добавления объекта в `PLAYGROUND_PRESETS` вы сможете ссылаться на него с любой страницы документации:
+После добавления объекта в `docs/src/data/presets.json` вы сможете ссылаться на него с любой страницы документации:
 
 ```mdx
 <TryInPlayground preset="algo-flow" label="Открыть пример в Playground" />

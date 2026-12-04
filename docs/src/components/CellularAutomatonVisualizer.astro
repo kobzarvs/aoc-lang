@@ -15,7 +15,7 @@ const widgetId = `aoc-ca-viz-${Math.random().toString(36).slice(2, 8)}`;
         class="aoc-ca-tab is-active"
         data-mode="part1"
       >
-        Part 1 · 8 соседей (≥ 4)
+        Часть 1 · 8 соседей
       </button>
       <button
         id={`${widgetId}-tab-part2`}
@@ -27,7 +27,7 @@ const widgetId = `aoc-ca-viz-${Math.random().toString(36).slice(2, 8)}`;
         class="aoc-ca-tab"
         data-mode="part2"
       >
-        Part 2 · Лучи DIRS8 (≥ 5)
+        Часть 2 · 8 лучей сквозь пол
       </button>
       <button
         id={`${widgetId}-tab-inplace`}
@@ -39,7 +39,7 @@ const widgetId = `aoc-ca-viz-${Math.random().toString(36).slice(2, 8)}`;
         class="aoc-ca-tab aoc-ca-tab--warn"
         data-mode="inplace"
       >
-        Антипаттерн · «На месте»
+        Ошибка · «На месте»
       </button>
     </div>
 
@@ -61,11 +61,6 @@ const widgetId = `aoc-ca-viz-${Math.random().toString(36).slice(2, 8)}`;
     aria-labelledby={`${widgetId}-tab-part1`}
     data-role="panel"
   >
-    <div class="aoc-ca-brief" data-role="mode-brief">
-      <div class="aoc-ca-brief-title" data-role="mode-brief-title"></div>
-      <p class="aoc-ca-brief-body" data-role="mode-brief-body"></p>
-    </div>
-
     <div class="aoc-ca-toolbar">
       <div class="aoc-ca-brushes" role="group" aria-label="Режим клика по клетке">
         <span class="aoc-ca-tool-label">Клик:</span>
@@ -73,10 +68,10 @@ const widgetId = `aoc-ca-viz-${Math.random().toString(36).slice(2, 8)}`;
           Осмотр
         </button>
         <button type="button" class="aoc-ca-brush" data-brush="L">
-          Свободно <code>L</code>
+          Пустое кресло <code>L</code>
         </button>
         <button type="button" class="aoc-ca-brush" data-brush="#">
-          Занято <code>#</code>
+          Занятое кресло <code>#</code>
         </button>
         <button type="button" class="aoc-ca-brush" data-brush=".">
           Пол <code>.</code>
@@ -88,12 +83,12 @@ const widgetId = `aoc-ca-viz-${Math.random().toString(36).slice(2, 8)}`;
           Раунд: <strong data-stat="round">0 / 5</strong>
         </span>
         <span class="aoc-ca-metric">
-          Занято <code>#</code>: <strong data-stat="occ">0</strong>
+          Занято кресел: <strong data-stat="occ">0</strong>
         </span>
         <span class="aoc-ca-metric">
-          Изменено <code>Δ</code>: <strong data-stat="delta">—</strong>
+          Изменилось клеток: <strong data-stat="delta">—</strong>
         </span>
-        <span class="aoc-ca-status-badge" data-stat="badge">Старт</span>
+        <span class="aoc-ca-status-badge" data-stat="badge">Начало</span>
       </div>
     </div>
 
@@ -109,18 +104,18 @@ const widgetId = `aoc-ca-viz-${Math.random().toString(36).slice(2, 8)}`;
 
           <div class="aoc-ca-legend-block">
             <div class="aoc-ca-legend">
-              <span class="aoc-ca-leg"><i class="sw sw-empty"></i>Свободное кресло <span class="aoc-ca-sym">L</span></span>
+              <span class="aoc-ca-leg"><i class="sw sw-empty"></i>Пустое кресло <span class="aoc-ca-sym">L</span></span>
               <span class="aoc-ca-leg"><i class="sw sw-occ"></i>Занятое кресло <span class="aoc-ca-sym">#</span></span>
               <span class="aoc-ca-leg"><i class="sw sw-floor"></i>Пол (проход) <span class="aoc-ca-sym">.</span></span>
-              <span class="aoc-ca-leg"><i class="sw sw-born"></i>Сели <span class="aoc-ca-sym">L→#</span></span>
-              <span class="aoc-ca-leg"><i class="sw sw-left"></i>Ушли <span class="aoc-ca-sym">#→L</span></span>
+              <span class="aoc-ca-leg"><i class="sw sw-born"></i>Только что сели</span>
+              <span class="aoc-ca-leg"><i class="sw sw-left"></i>Только что ушли</span>
             </div>
             <div class="aoc-ca-legend aoc-ca-legend--rings">
               <span class="aoc-ca-leg"><i class="sw sw-ring-insp"></i>Выбранная клетка</span>
               <span class="aoc-ca-leg"><i class="sw sw-ring-occ"></i>Занятый сосед</span>
               <span class="aoc-ca-leg"><i class="sw sw-ring-other"></i>Проверенный сосед</span>
-              <span class="aoc-ca-leg"><i class="sw sw-ray"></i>Луч сквозь пол (Part 2)</span>
-              <span class="aoc-ca-leg"><i class="sw sw-ring-stale"></i>Перезаписан («На месте»)</span>
+              <span class="aoc-ca-leg"><i class="sw sw-ray"></i>Луч сквозь пол (Часть 2)</span>
+              <span class="aoc-ca-leg"><i class="sw sw-ring-stale"></i>Уже перезаписан («На месте»)</span>
             </div>
           </div>
         </div>
@@ -151,6 +146,13 @@ const widgetId = `aoc-ca-viz-${Math.random().toString(36).slice(2, 8)}`;
           </div>
         </div>
       </div>
+    </div>
+
+    <div class="aoc-ca-brief" data-role="mode-brief">
+      <div class="aoc-ca-brief-title" data-role="mode-brief-title"></div>
+      <p class="aoc-ca-brief-lead" data-role="mode-brief-lead"></p>
+      <ul class="aoc-ca-brief-list" data-role="mode-brief-list"></ul>
+      <p class="aoc-ca-brief-goal" data-role="mode-brief-goal"></p>
     </div>
 
     <div class="aoc-ca-code-strip">
@@ -213,18 +215,39 @@ const widgetId = `aoc-ca-viz-${Math.random().toString(36).slice(2, 8)}`;
     'L.LLLLL.LL',
   ];
 
-  const MODE_BRIEFS: Record<Mode, { title: string; body: string }> = {
+  const MODE_BRIEFS: Record<
+    Mode,
+    { title: string; lead: string; rules: string[]; goal: string }
+  > = {
     part1: {
-      title: 'Part 1 · Зал ожидания 10×10: 8 ближайших соседей (порог ≥ 4)',
-      body: 'Символы на карте: L — свободное кресло, # — занятое кресло, . — пол (проход, никогда не меняется). На каждом раунде все клетки обновляются одновременно: L → #, если среди 8 соседних клеток вокруг нет ни одного #; # → L, если заняты ≥ 4 соседей. Цель — дождаться равновесия (Δ = 0) и посчитать число занятых кресел #.',
+      title: 'Часть 1 · Рассадка пассажиров в зале ожидания (8 ближайших соседей)',
+      lead: 'На схеме зал ожидания 10×10 видом сверху: L — пустое кресло, # — занятое кресло, . — пустой пол (сюда садиться нельзя). В каждом раунде все пассажиры решают одновременно:',
+      rules: [
+        'Если вокруг пустого кресла (среди 8 ближайших клеток) никто не сидит — на него садится пассажир, то есть L → #.',
+        'Как только вокруг занятого кресла оказывается занято больше 3 соседних мест (4 и более) — становится тесно, пассажир уходит и кресло освобождается, то есть # → L.',
+        'Пол (.) и остальные кресла не меняются.',
+      ],
+      goal: 'Раунды повторяются, пока люди не перестанут пересаживаться. Нужно посчитать, сколько кресел останутся занятыми (на этой карте — 37 за 5 раундов).',
     },
     part2: {
-      title: 'Part 2 · Зал ожидания 10×10: видимость по 8 лучам сквозь пол (порог ≥ 5)',
-      body: 'Те же символы (L — свободно, # — занято, . — пол), но теперь пассажир смотрит в 8 направлениях сквозь пустой пол . (бежевые клетки при наведении) до первого встретившегося кресла L или #. Правила: L → # при 0 видимых занятых кресел; # → L при ≥ 5 видимых занятых кресел.',
+      title: 'Часть 2 · Пассажиры смотрят по 8 лучам сквозь пустой пол',
+      lead: 'Карта и обозначения те же (L — пустое кресло, # — занятое, . — пол), но теперь пассажир смотрит дальше — в 8 сторон (как ферзь в шахматах) сквозь пустой пол до первого встретившегося кресла:',
+      rules: [
+        'Если ни в одном из 8 направлений не видно занятого кресла — на пустое место садится пассажир (L → #).',
+        'Как только по 8 направлениям видно больше 4 занятых кресел (5 и более) — пассажир уходит и кресло освобождается (# → L).',
+        'Клетки пола (.) прозрачны для взгляда (при наведении подсвечиваются бежевым), а сами никогда не меняются.',
+      ],
+      goal: 'Раунды повторяются до полного затишья. На этой карте останется 26 занятых кресел за 6 раундов.',
     },
     inplace: {
-      title: 'Антипаттерн · Ошибка обновления «на месте» (без копии out = cur)',
-      body: 'Те же правила Part 1 (8 соседей, порог ≥ 4), но новые значения пишутся прямо в исходную сетку cur при обходе слева направо, сверху вниз. Верхне-левые соседи (красная рамка) уже перезаписаны в ЭТОМ же раунде — синхронность ломается, и автомат ошибочно замирает на 23 креслах за 1 раунд вместо 37 за 5 раундов.',
+      title: 'Ошибка обновления «на месте»: почему нельзя менять карту прямо во время обхода',
+      lead: 'Правила те же, что в Части 1 (пассажир уходит, если рядом занято больше 3 мест), но здесь допущена частая ошибка — вместо новой копии карты программа сразу перезаписывает исходную:',
+      rules: [
+        'Цикл обходит карту построчно слева направо и сверху вниз, меняя клетки прямо по ходу дела.',
+        'Когда проверка доходит до очередного кресла, его верхние и левые соседи (выделены красной рамкой) уже перезаписаны в этом же раунде — хотя должны учитываться по состоянию прошлого раунда.',
+        'Из-за этого рассадка ломается: вместо правильных 37 кресел за 5 раундов карта замирает уже после 1-го раунда на неверном ответе 23.',
+      ],
+      goal: 'Чтобы избежать этой ошибки, в aoclang достаточно одной строки out = cur — она создаёт независимую копию сетки для записи нового раунда.',
     },
   };
 
@@ -477,7 +500,9 @@ for x, y in cur:
     const inspectHint = root.querySelector<HTMLElement>('[data-role="inspect-hint"]')!;
     const modeBriefEl = root.querySelector<HTMLElement>('[data-role="mode-brief"]')!;
     const modeBriefTitle = root.querySelector<HTMLElement>('[data-role="mode-brief-title"]')!;
-    const modeBriefBody = root.querySelector<HTMLElement>('[data-role="mode-brief-body"]')!;
+    const modeBriefLead = root.querySelector<HTMLElement>('[data-role="mode-brief-lead"]')!;
+    const modeBriefList = root.querySelector<HTMLElement>('[data-role="mode-brief-list"]')!;
+    const modeBriefGoal = root.querySelector<HTMLElement>('[data-role="mode-brief-goal"]')!;
     const codeCaption = root.querySelector<HTMLElement>('[data-role="code-caption"]')!;
     const codeSnippet = root.querySelector<HTMLElement>('[data-role="code-snippet"]')!;
 
@@ -539,7 +564,14 @@ for x, y in cur:
     function updateCode() {
       const brief = MODE_BRIEFS[mode];
       modeBriefTitle.textContent = brief.title;
-      modeBriefBody.textContent = brief.body;
+      modeBriefLead.textContent = brief.lead;
+      modeBriefList.innerHTML = '';
+      brief.rules.forEach((ruleText) => {
+        const li = document.createElement('li');
+        li.textContent = ruleText;
+        modeBriefList.appendChild(li);
+      });
+      modeBriefGoal.textContent = brief.goal;
       modeBriefEl.classList.toggle('is-warn', mode === 'inplace');
 
       const snippet = CODE_SNIPPETS[mode];
@@ -717,66 +749,64 @@ for x, y in cur:
       const [x, y] = xy(insp);
       const ch = frame.cells[insp];
       const cellLabel =
-        ch === '.' ? '. (пол)' : ch === 'L' ? 'L (свободно)' : '# (занято)';
-      inspectCoord.textContent = `(x=${x}, y=${y}) · ${cellLabel}`;
+        ch === '.' ? 'пол (.)' : ch === 'L' ? 'пустое кресло (L)' : 'занятое кресло (#)';
+      inspectCoord.textContent = `столбец ${x}, строка ${y} · ${cellLabel}`;
 
       if (ch === '.') {
         inspectText.textContent =
-          'Клетка пола "." — это пустой проход без кресла. Пассажир сюда не садится: цикл пропускает её через continue, и она никогда не меняется.';
+          'Это клетка пола (.) — пустой проход без кресла. Пассажир сюда не садится, поэтому клетка всегда остаётся неизменной.';
         inspectHint.textContent =
           mode === 'part2'
-            ? 'В Part 2 лучи взгляда свободно проходят сквозь клетки пола "." до первого встретившегося кресла L или #.'
-            : 'В Part 1 клетка пола "." просто не считается занятым креслом и отделяет группы кресел друг от друга.';
+            ? 'В Части 2 взгляд пассажира свободно проходит сквозь такие клетки пола до первого встречного кресла.'
+            : 'В Части 1 пол просто разделяет группы кресел и не считается занятым местом.';
         return;
       }
 
       const limit = mode === 'part2' ? 5 : 4;
       const { neighbors, occ } = getNeighborhood(frame.cells, insp, mode);
       const nbKind =
-        mode === 'part2' ? 'первых видимых кресел по 8 лучам' : 'соседних клеток вокруг';
+        mode === 'part2'
+          ? 'первых видимых кресел по 8 направлениям'
+          : 'ближайших соседних клеток';
 
       if (mode === 'inplace') {
         const earlierCount = neighbors.filter((n) => {
           const [nx, ny] = xy(n);
           return ny < y || (ny === y && nx < x);
         }).length;
-        const kindWord = ch === 'L' ? 'свободное кресло L' : 'занятое кресло #';
-        inspectText.textContent = `Выбрано ${kindWord}; занятых соседей (#) в этом кадре: ${occ}. При обходе «на месте» ${earlierCount} соседа выше/левее (красная рамка) уже были перезаписаны раньше в этом же раунде — проверка видит «будущее» поколение вместо прошлого.`;
+        const kindWord = ch === 'L' ? 'пустое кресло (L)' : 'занятое кресло (#)';
+        inspectText.textContent = `Выбрано ${kindWord}, рядом занято кресел: ${occ}. В режиме «на месте» ${earlierCount} соседа выше и левее (в красной рамке) уже перезаписаны раньше в этом же раунде — проверка видит изменённые данные вместо снимка прошлого раунда.`;
         inspectHint.textContent =
-          'Поэтому цикл for x, y in cur: без копии out = cur нарушает синхронность и сбивает ответ.';
+          'Из-за этого рассадка сбивается. В правильном решении сначала делают независимую копию out = cur.';
         return;
       }
 
-      let decision = '';
       if (ch === 'L') {
         if (occ === 0) {
-          decision = 'занятых 0 → на следующем шаге сядет пассажир (L → #)';
+          inspectText.textContent = `Это пустое кресло (L). Проверено ${neighbors.length} ${nbKind} — среди них нет ни одного занятого кресла. На следующем шаге сюда сядет пассажир.`;
         } else {
-          decision = `занятых ${occ} > 0 → кресло останется свободным (L)`;
+          inspectText.textContent = `Это пустое кресло (L). Среди ${neighbors.length} ${nbKind} уже занято ${occ} (в оранжевой рамке). Раз рядом не пусто, на следующем шаге сюда никто не сядет.`;
         }
       } else {
         if (occ >= limit) {
-          decision = `занятых ${occ} ≥ ${limit} (тесно) → на следующем шаге пассажир уйдёт (# → L)`;
+          inspectText.textContent = `Это занятое кресло (#). Среди ${neighbors.length} ${nbKind} занято ${occ} (в оранжевой рамке) — это ${limit} или больше, слишком тесно. На следующем шаге пассажир уйдёт и кресло освободится.`;
         } else {
-          decision = `занятых ${occ} < ${limit} → кресло останется занятым (#)`;
+          inspectText.textContent = `Это занятое кресло (#). Среди ${neighbors.length} ${nbKind} занято только ${occ} (меньше ${limit}) — пассажиру комфортно, на следующем шаге он останется сидеть.`;
         }
       }
 
-      const kindPrefix = ch === 'L' ? 'Свободное кресло L' : 'Занятое кресло #';
-      inspectText.textContent = `${kindPrefix}. Проверено ${neighbors.length} ${nbKind}, занятых (#, оранжевая рамка): ${occ}. Итог: ${decision}.`;
-
       if (frame.isConfirm) {
         inspectHint.textContent =
-          'В неподвижной точке ни одно правило уже не меняет состояние кресел (Δ = 0).';
+          'Достигнуто равновесие: ни один пассажир больше не пересаживается, карта перестала меняться.';
       } else if (frame.diff[insp] === 'born') {
-        inspectHint.textContent = 'В этом раунде кресло только что перешло L → #.';
+        inspectHint.textContent = 'В этом раунде на это кресло только что сел пассажир.';
       } else if (frame.diff[insp] === 'vacated') {
-        inspectHint.textContent = 'В этом раунде кресло только что перешло # → L.';
+        inspectHint.textContent = 'В этом раунде пассажир только что встал и освободил это кресло.';
       } else {
         inspectHint.textContent =
           brush === 'inspect'
-            ? 'Совет: выберите кисть сверху, чтобы изменить схему зала и проверить новую сходимость.'
-            : 'Клик по сетке меняет стартовую расстановку (t = 0) и мгновенно пересчитывает fixpoint.';
+            ? 'Совет: выберите кисть сверху, чтобы изменить схему зала и посмотреть, как изменится итог.'
+            : 'Клик по сетке меняет стартовую схему зала и сразу пересчитывает всю рассадку.';
       }
     }
 
@@ -803,19 +833,19 @@ for x, y in cur:
       if (frame.isConfirm && sim.status === 'fixpoint') {
         if (mode === 'inplace') {
           statBadge.classList.add('is-warn');
-          statBadge.textContent = `Ложный fixpoint · rounds = ${totalRounds}`;
+          statBadge.textContent = `Ошибка · ложная остановка (${totalRounds} р.)`;
         } else {
           statBadge.classList.add('is-done');
-          statBadge.textContent = `✓ fixpoint · rounds = ${totalRounds}`;
+          statBadge.textContent = `✓ Равновесие (${totalRounds} р.)`;
         }
       } else if (sim.status === 'cycle' && frameIdx === sim.frames.length - 1) {
         statBadge.classList.add('is-warn');
-        statBadge.textContent = `Цикл μ=${sim.cycleMu}, λ=${sim.cyclePeriod} (не fixpoint)`;
+        statBadge.textContent = `Повторяется цикл (период ${sim.cyclePeriod})`;
       } else if (frameIdx === 0) {
-        statBadge.textContent = 'Исходная сетка g';
+        statBadge.textContent = 'Начало (зал пуст)';
       } else {
         statBadge.classList.add('is-active');
-        statBadge.textContent = `Раунд ${frame.round} · step #${frame.round}`;
+        statBadge.textContent = `Раунд ${frame.round}`;
       }
 
       prevBtn.disabled = frameIdx <= 0;
@@ -831,10 +861,10 @@ for x, y in cur:
         if (i === frameIdx) pill.classList.add('is-active');
         if (f.isConfirm) pill.classList.add('is-confirm');
 
-        pill.textContent = f.isConfirm ? '✓ Δ=0' : `t=${f.round}`;
+        pill.textContent = f.isConfirm ? '✓ Стоп' : f.round === 0 ? 'Старт' : `Раунд ${f.round}`;
         pill.title = f.isConfirm
-          ? `Проверочный вызов step #${f.round + 1}: 0 изменений → fixpoint (${f.occ} занято)`
-          : `Раунд ${f.round}: занято ${f.occ}, изменено ${f.changed}`;
+          ? `Проверочный шаг: 0 изменений — рассадка стабилизировалась (${f.occ} занято)`
+          : `Раунд ${f.round}: занято ${f.occ}, изменилось клеток: ${f.changed}`;
         pill.addEventListener('click', () => {
           stopPlay();
           frameIdx = i;
@@ -928,11 +958,11 @@ for x, y in cur:
       // Compact inline legend in top area
       parts.push(`<rect x="${padL + 2}" y="4" width="10" height="3" rx="1.5" fill="#2f5a2e" />`);
       parts.push(
-        `<text x="${padL + 16}" y="11" font-family="IBM Plex Sans, sans-serif" font-size="12" font-weight="600" fill="#2f5a2e">Занято #</text>`
+        `<text x="${padL + 16}" y="11" font-family="IBM Plex Sans, sans-serif" font-size="12" font-weight="600" fill="#2f5a2e">Занято кресел</text>`
       );
-      parts.push(`<rect x="${padL + 96}" y="4" width="10" height="3" rx="1.5" fill="#c96f08" />`);
+      parts.push(`<rect x="${padL + 116}" y="4" width="10" height="3" rx="1.5" fill="#c96f08" />`);
       parts.push(
-        `<text x="${padL + 110}" y="11" font-family="IBM Plex Sans, sans-serif" font-size="12" font-weight="600" fill="#c96f08">Изменено Δ</text>`
+        `<text x="${padL + 130}" y="11" font-family="IBM Plex Sans, sans-serif" font-size="12" font-weight="600" fill="#c96f08">Изменилось клеток</text>`
       );
 
       chartEl.innerHTML = parts.join('');
@@ -1160,9 +1190,9 @@ for x, y in cur:
   }
 
   .aoc-ca-brief {
-    padding: 0.7rem 1rem;
+    padding: 0.8rem 1rem;
     background: var(--aoc-emerald-soft);
-    border-bottom: 1px solid var(--aoc-border);
+    border-top: 1px solid var(--aoc-border);
     border-left: 4px solid var(--aoc-emerald);
   }
 
@@ -1172,17 +1202,37 @@ for x, y in cur:
   }
 
   .aoc-ca-brief-title {
-    font-size: 0.875rem;
+    font-size: 0.9375rem;
     font-weight: 700;
     color: var(--aoc-ink);
-    margin-bottom: 0.25rem;
+    margin-bottom: 0.35rem;
   }
 
-  .aoc-ca-brief-body {
-    margin: 0;
-    font-size: 0.8125rem;
+  .aoc-ca-brief-lead {
+    margin: 0 0 0.45rem;
+    font-size: 0.875rem;
     line-height: 1.5;
     color: var(--aoc-ink);
+  }
+
+  .aoc-ca-brief-list {
+    margin: 0 0 0.45rem;
+    padding-left: 1.2rem;
+    font-size: 0.875rem;
+    line-height: 1.5;
+    color: var(--aoc-ink);
+  }
+
+  .aoc-ca-brief-list :global(li) {
+    margin: 0.2rem 0;
+  }
+
+  .aoc-ca-brief-goal {
+    margin: 0;
+    font-size: 0.8125rem;
+    line-height: 1.45;
+    color: var(--aoc-muted);
+    font-weight: 500;
   }
 
   .aoc-ca-toolbar {

@@ -51,8 +51,6 @@ const widgetId = `aoc-graph-viz-${Math.random().toString(36).slice(2, 8)}`;
   </div>
 
   <div id={`${widgetId}-panel`} role="tabpanel" aria-labelledby={`${widgetId}-tab-bfs`} data-role="algo-panel">
-    <div class="aoc-gv-brief" data-role="algo-brief"></div>
-
     <div class="aoc-gv-brush-bar">
       <div class="aoc-gv-brushes">
         <span class="aoc-gv-brush-label">Кисть (клик по клетке):</span>
@@ -80,6 +78,8 @@ const widgetId = `aoc-graph-viz-${Math.random().toString(36).slice(2, 8)}`;
         <span class="aoc-gv-leg"><i class="sw sw-path"></i>Найденный маршрут</span>
       </div>
     </div>
+
+    <div class="aoc-gv-brief" data-role="algo-brief"></div>
 
     <div class="aoc-gv-code-strip">
       <div class="aoc-gv-code-label" data-role="code-caption">
@@ -539,7 +539,7 @@ const widgetId = `aoc-graph-viz-${Math.random().toString(36).slice(2, 8)}`;
   .aoc-gv-brief {
     padding: 0.65rem 1rem;
     background: var(--aoc-emerald-soft);
-    border-bottom: 1px solid var(--aoc-border);
+    border-top: 1px solid var(--aoc-border);
     border-left: 4px solid var(--aoc-emerald);
     font-size: 0.8125rem;
     line-height: 1.5;

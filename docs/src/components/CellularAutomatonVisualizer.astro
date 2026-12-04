@@ -1,0 +1,1515 @@
+---
+const widgetId = `aoc-ca-viz-${Math.random().toString(36).slice(2, 8)}`;
+---
+
+<div id={widgetId} class="aoc-ca not-content" data-ca-visualizer>
+  <div class="aoc-ca-header">
+    <div class="aoc-ca-tabs" role="tablist" aria-label="Режим клеточного автомата">
+      <button
+        id={`${widgetId}-tab-part1`}
+        type="button"
+        role="tab"
+        aria-selected="true"
+        aria-controls={`${widgetId}-panel`}
+        tabindex="0"
+        class="aoc-ca-tab is-active"
+        data-mode="part1"
+      >
+        Part 1 · 8 соседей (≥ 4)
+      </button>
+      <button
+        id={`${widgetId}-tab-part2`}
+        type="button"
+        role="tab"
+        aria-selected="false"
+        aria-controls={`${widgetId}-panel`}
+        tabindex="-1"
+        class="aoc-ca-tab"
+        data-mode="part2"
+      >
+        Part 2 · Лучи DIRS8 (≥ 5)
+      </button>
+      <button
+        id={`${widgetId}-tab-inplace`}
+        type="button"
+        role="tab"
+        aria-selected="false"
+        aria-controls={`${widgetId}-panel`}
+        tabindex="-1"
+        class="aoc-ca-tab aoc-ca-tab--warn"
+        data-mode="inplace"
+      >
+        Антипаттерн · «На месте»
+      </button>
+    </div>
+
+    <div class="aoc-ca-controls">
+      <button type="button" class="aoc-ca-btn aoc-ca-btn--primary" data-action="play">
+        ▶ Анимация
+      </button>
+      <button type="button" class="aoc-ca-btn" data-action="prev" aria-label="Предыдущий раунд">
+        ←
+      </button>
+      <button type="button" class="aoc-ca-btn" data-action="next">Шаг →</button>
+      <button type="button" class="aoc-ca-btn" data-action="reset">Сброс</button>
+    </div>
+  </div>
+
+  <div
+    id={`${widgetId}-panel`}
+    role="tabpanel"
+    aria-labelledby={`${widgetId}-tab-part1`}
+    data-role="panel"
+  >
+    <div class="aoc-ca-toolbar">
+      <div class="aoc-ca-brushes" role="group" aria-label="Режим клика по клетке">
+        <span class="aoc-ca-tool-label">Клик:</span>
+        <button type="button" class="aoc-ca-brush is-active" data-brush="inspect">
+          Осмотр
+        </button>
+        <button type="button" class="aoc-ca-brush" data-brush="L">
+          Кресло <code>L</code>
+        </button>
+        <button type="button" class="aoc-ca-brush" data-brush=".">
+          Пол <code>.</code>
+        </button>
+        <button type="button" class="aoc-ca-brush" data-brush="#">
+          Занято <code>#</code>
+        </button>
+      </div>
+
+      <div class="aoc-ca-telemetry">
+        <span class="aoc-ca-metric">
+          Раунд: <strong data-stat="round">0 / 5</strong>
+        </span>
+        <span class="aoc-ca-metric">
+          Занято <code>#</code>: <strong data-stat="occ">0</strong>
+        </span>
+        <span class="aoc-ca-metric">
+          Изменено <code>Δ</code>: <strong data-stat="delta">—</strong>
+        </span>
+        <span class="aoc-ca-status-badge" data-stat="badge">Старт</span>
+      </div>
+    </div>
+
+    <div class="aoc-ca-plate">
+      <div class="aoc-ca-stage">
+        <div class="aoc-ca-grid-col">
+          <div
+            class="aoc-ca-grid"
+            data-role="grid"
+            role="grid"
+            aria-label="Сетка зала ожидания 10 на 10"
+          ></div>
+
+          <div class="aoc-ca-legend">
+            <span class="aoc-ca-leg"><i class="sw sw-empty"></i>Кресло <span class="aoc-ca-sym">L</span></span>
+            <span class="aoc-ca-leg"><i class="sw sw-occ"></i>Занято <span class="aoc-ca-sym">#</span></span>
+            <span class="aoc-ca-leg"><i class="sw sw-born"></i>Сели <span class="aoc-ca-sym">L→#</span></span>
+            <span class="aoc-ca-leg"><i class="sw sw-left"></i>Ушли <span class="aoc-ca-sym">#→L</span></span>
+            <span class="aoc-ca-leg"><i class="sw sw-floor"></i>Пол <span class="aoc-ca-sym">.</span></span>
+          </div>
+        </div>
+
+        <div class="aoc-ca-side">
+          <div class="aoc-ca-card">
+            <div class="aoc-ca-card-head">
+              <span class="aoc-ca-card-title">Сходимость к неподвижной точке</span>
+              <span class="aoc-ca-card-sub" data-role="chart-summary"></span>
+            </div>
+            <svg
+              class="aoc-ca-chart"
+              viewBox="0 0 320 148"
+              role="img"
+              aria-label="График числа занятых кресел и изменённых клеток по раундам"
+              data-role="chart"
+            ></svg>
+            <div class="aoc-ca-timeline" data-role="timeline" aria-label="Выбор раунда"></div>
+          </div>
+
+          <div class="aoc-ca-card aoc-ca-inspector" data-role="inspector">
+            <div class="aoc-ca-card-head">
+              <span class="aoc-ca-card-title">Инспектор клетки</span>
+              <span class="aoc-ca-card-sub" data-role="inspect-coord">(0, 0)</span>
+            </div>
+            <p class="aoc-ca-inspect-body" data-role="inspect-text"></p>
+            <div class="aoc-ca-inspect-hint" data-role="inspect-hint"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="aoc-ca-code-strip">
+      <div class="aoc-ca-code-label" data-role="code-caption"></div>
+      <pre class="aoc-ca-code"><code data-role="code-snippet"></code></pre>
+    </div>
+  </div>
+</div>
+
+<script>
+  type Cell = '.' | 'L' | '#';
+  type Mode = 'part1' | 'part2' | 'inplace';
+  type Brush = 'inspect' | Cell;
+
+  interface Frame {
+    round: number;
+    isConfirm: boolean;
+    cells: Cell[];
+    occ: number;
+    changed: number;
+    born: number;
+    vacated: number;
+    diff: Array<'none' | 'born' | 'vacated'>;
+  }
+
+  interface Simulation {
+    frames: Frame[];
+    status: 'fixpoint' | 'cycle' | 'limit';
+    roundsToStable: number;
+    cycleMu: number;
+    cyclePeriod: number;
+  }
+
+  const W = 10;
+  const H = 10;
+  const MAX_ROUNDS = 36;
+  const DIRS8: ReadonlyArray<[number, number]> = [
+    [-1, -1],
+    [0, -1],
+    [1, -1],
+    [-1, 0],
+    [1, 0],
+    [-1, 1],
+    [0, 1],
+    [1, 1],
+  ];
+
+  const DEFAULT_ROWS = [
+    'L.LL.LL.LL',
+    'LLLLLLL.LL',
+    'L.L.L..L..',
+    'LLLL.LL.LL',
+    'L.LL.LL.LL',
+    'L.LLLLL.LL',
+    '..L.L.....',
+    'LLLLLLLLLL',
+    'L.LLLLLL.L',
+    'L.LLLLL.LL',
+  ];
+
+  const CODE_SNIPPETS: Record<Mode, { caption: string; code: string }> = {
+    part1: {
+      caption: 'Part 1 (aoclang) — синхронный шаг с независимой копией out = cur и 8 соседями:',
+      code: `out = cur
+for x, y in cur:
+    c = cur[x, y]
+    if c == ".": continue
+    occ = count(cur[q] == "#" for q in cur.neighbors((x, y), diag=true))
+    if c == "L" and occ == 0: out[x, y] = "#"
+    elif c == "#" and occ >= 4: out[x, y] = "L"`,
+    },
+    part2: {
+      caption: 'Part 2 (aoclang) — 8 лучей видимости через DIRS8 (пол "." прозрачен, порог ≥ 5):',
+      code: `fn sees_occ(cur, pos, d):
+    p = pos + d
+    while p in cur:
+        if cur[p] != ".": return cur[p] == "#"
+        p = p + d
+    return false
+// occ = count(sees_occ(cur, (x, y), d) for d in DIRS8)   // порог >= 5`,
+    },
+    inplace: {
+      caption: 'Антипаттерн — обновление «на месте» (без копии out = cur): верхние/левые клетки портят соседей:',
+      code: `// ❌ Если менять cur прямо внутри обхода for x, y in cur:
+// (0, 0) станет "#" сразу → (0, 1) увидит его в ЭТОМ же раунде и останется "L".
+// В результате вместо 37 кресел за 5 раундов автомат «застынет» на 23 за 1 раунд!`,
+    },
+  };
+
+  function defaultCells(): Cell[] {
+    const out: Cell[] = [];
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        out.push(DEFAULT_ROWS[y][x] as Cell);
+      }
+    }
+    return out;
+  }
+
+  function idx(x: number, y: number): number {
+    return y * W + x;
+  }
+
+  function xy(i: number): [number, number] {
+    return [i % W, Math.floor(i / W)];
+  }
+
+  function inBounds(x: number, y: number): boolean {
+    return x >= 0 && x < W && y >= 0 && y < H;
+  }
+
+  function gridKey(cells: Cell[]): string {
+    return cells.join('');
+  }
+
+  function countOccupied(cells: Cell[]): number {
+    let n = 0;
+    for (let i = 0; i < cells.length; i++) {
+      if (cells[i] === '#') n++;
+    }
+    return n;
+  }
+
+  function getNeighborhood(
+    cells: Cell[],
+    cellIdx: number,
+    mode: Mode
+  ): { neighbors: number[]; rayFloors: number[]; occ: number } {
+    const [x, y] = xy(cellIdx);
+    const neighbors: number[] = [];
+    const rayFloors: number[] = [];
+    let occ = 0;
+
+    if (mode === 'part2') {
+      for (const [dx, dy] of DIRS8) {
+        let nx = x + dx;
+        let ny = y + dy;
+        while (inBounds(nx, ny)) {
+          const ni = idx(nx, ny);
+          if (cells[ni] !== '.') {
+            neighbors.push(ni);
+            if (cells[ni] === '#') occ++;
+            break;
+          }
+          rayFloors.push(ni);
+          nx += dx;
+          ny += dy;
+        }
+      }
+    } else {
+      for (const [dx, dy] of DIRS8) {
+        const nx = x + dx;
+        const ny = y + dy;
+        if (inBounds(nx, ny)) {
+          const ni = idx(nx, ny);
+          neighbors.push(ni);
+          if (cells[ni] === '#') occ++;
+        }
+      }
+    }
+
+    return { neighbors, rayFloors, occ };
+  }
+
+  function stepGrid(cur: Cell[], mode: Mode): Cell[] {
+    const out = cur.slice();
+    const limit = mode === 'part2' ? 5 : 4;
+
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const i = idx(x, y);
+        const src = mode === 'inplace' ? out : cur;
+        const c = src[i];
+        if (c === '.') continue;
+        const { occ } = getNeighborhood(src, i, mode);
+        if (c === 'L' && occ === 0) {
+          out[i] = '#';
+        } else if (c === '#' && occ >= limit) {
+          out[i] = 'L';
+        }
+      }
+    }
+    return out;
+  }
+
+  function buildSimulation(initial: Cell[], mode: Mode): Simulation {
+    const start = initial.slice();
+    const frames: Frame[] = [
+      {
+        round: 0,
+        isConfirm: false,
+        cells: start,
+        occ: countOccupied(start),
+        changed: 0,
+        born: 0,
+        vacated: 0,
+        diff: new Array(W * H).fill('none'),
+      },
+    ];
+
+    const seen = new Map<string, number>();
+    seen.set(gridKey(start), 0);
+
+    let cur = start;
+    for (let step = 1; step <= MAX_ROUNDS; step++) {
+      const next = stepGrid(cur, mode);
+      const diff: Array<'none' | 'born' | 'vacated'> = new Array(W * H).fill('none');
+      let changed = 0;
+      let born = 0;
+      let vacated = 0;
+
+      for (let i = 0; i < W * H; i++) {
+        if (next[i] !== cur[i]) {
+          changed++;
+          if (next[i] === '#') {
+            born++;
+            diff[i] = 'born';
+          } else if (next[i] === 'L') {
+            vacated++;
+            diff[i] = 'vacated';
+          }
+        }
+      }
+
+      if (changed === 0) {
+        frames.push({
+          round: step - 1,
+          isConfirm: true,
+          cells: cur.slice(),
+          occ: countOccupied(cur),
+          changed: 0,
+          born: 0,
+          vacated: 0,
+          diff,
+        });
+        return {
+          frames,
+          status: 'fixpoint',
+          roundsToStable: step - 1,
+          cycleMu: step - 1,
+          cyclePeriod: 1,
+        };
+      }
+
+      frames.push({
+        round: step,
+        isConfirm: false,
+        cells: next,
+        occ: countOccupied(next),
+        changed,
+        born,
+        vacated,
+        diff,
+      });
+
+      const key = gridKey(next);
+      if (seen.has(key)) {
+        const mu = seen.get(key)!;
+        return {
+          frames,
+          status: 'cycle',
+          roundsToStable: step,
+          cycleMu: mu,
+          cyclePeriod: step - mu,
+        };
+      }
+      seen.set(key, step);
+      cur = next;
+    }
+
+    return {
+      frames,
+      status: 'limit',
+      roundsToStable: MAX_ROUNDS,
+      cycleMu: 0,
+      cyclePeriod: 0,
+    };
+  }
+
+  function initCellularAutomaton(root: HTMLElement) {
+    if (root.dataset.initialized === '1') return;
+    root.dataset.initialized = '1';
+
+    const panelEl = root.querySelector<HTMLElement>('[data-role="panel"]')!;
+    const modeBtns = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-mode]'));
+    const brushBtns = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-brush]'));
+    const playBtn = root.querySelector<HTMLButtonElement>('[data-action="play"]')!;
+    const prevBtn = root.querySelector<HTMLButtonElement>('[data-action="prev"]')!;
+    const nextBtn = root.querySelector<HTMLButtonElement>('[data-action="next"]')!;
+    const resetBtn = root.querySelector<HTMLButtonElement>('[data-action="reset"]')!;
+
+    const statRound = root.querySelector<HTMLElement>('[data-stat="round"]')!;
+    const statOcc = root.querySelector<HTMLElement>('[data-stat="occ"]')!;
+    const statDelta = root.querySelector<HTMLElement>('[data-stat="delta"]')!;
+    const statBadge = root.querySelector<HTMLElement>('[data-stat="badge"]')!;
+
+    const gridEl = root.querySelector<HTMLElement>('[data-role="grid"]')!;
+    const chartEl = root.querySelector<SVGSVGElement>('[data-role="chart"]')!;
+    const chartSummary = root.querySelector<HTMLElement>('[data-role="chart-summary"]')!;
+    const timelineEl = root.querySelector<HTMLElement>('[data-role="timeline"]')!;
+    const inspectCoord = root.querySelector<HTMLElement>('[data-role="inspect-coord"]')!;
+    const inspectText = root.querySelector<HTMLElement>('[data-role="inspect-text"]')!;
+    const inspectHint = root.querySelector<HTMLElement>('[data-role="inspect-hint"]')!;
+    const codeCaption = root.querySelector<HTMLElement>('[data-role="code-caption"]')!;
+    const codeSnippet = root.querySelector<HTMLElement>('[data-role="code-snippet"]')!;
+
+    let baseCells: Cell[] = defaultCells();
+    let mode: Mode = 'part1';
+    let brush: Brush = 'inspect';
+    let sim: Simulation = buildSimulation(baseCells, mode);
+    let frameIdx = 0;
+    let hoveredIdx: number | null = null;
+    let pinnedIdx: number | null = 2; // (2, 0) — интересное кресло у края
+    let timer: number | null = null;
+    let autoPlayed = false;
+
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    function activeInspectIdx(): number | null {
+      return hoveredIdx !== null ? hoveredIdx : pinnedIdx;
+    }
+
+    function stopPlay() {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+      playBtn.textContent = '▶ Анимация';
+      playBtn.setAttribute('aria-pressed', 'false');
+    }
+
+    function startPlay(fromStart = false) {
+      stopPlay();
+      if (fromStart || frameIdx >= sim.frames.length - 1) {
+        frameIdx = 0;
+        renderAll();
+      }
+      playBtn.textContent = '⏸ Пауза';
+      playBtn.setAttribute('aria-pressed', 'true');
+      timer = window.setInterval(() => {
+        if (frameIdx < sim.frames.length - 1) {
+          frameIdx += 1;
+          renderAll();
+          if (frameIdx >= sim.frames.length - 1) {
+            stopPlay();
+          }
+        } else {
+          stopPlay();
+        }
+      }, 780);
+    }
+
+    function rebuild(jumpTo: 'start' | 'end' = 'start') {
+      sim = buildSimulation(baseCells, mode);
+      frameIdx = jumpTo === 'end' ? sim.frames.length - 1 : 0;
+      renderAll();
+    }
+
+    function updateCode() {
+      const snippet = CODE_SNIPPETS[mode];
+      codeCaption.textContent = snippet.caption;
+      codeSnippet.textContent = snippet.code;
+    }
+
+    const cellButtons: HTMLButtonElement[] = [];
+
+    function buildGridOnce() {
+      gridEl.innerHTML = '';
+      for (let i = 0; i < W * H; i++) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'aoc-ca-cell';
+        btn.dataset.idx = String(i);
+
+        btn.addEventListener('mouseenter', () => {
+          hoveredIdx = i;
+          renderGridHighlightsAndInspector();
+        });
+        btn.addEventListener('focus', () => {
+          hoveredIdx = i;
+          renderGridHighlightsAndInspector();
+        });
+        btn.addEventListener('click', () => {
+          if (brush === 'inspect') {
+            pinnedIdx = pinnedIdx === i ? null : i;
+            hoveredIdx = i;
+            renderGridHighlightsAndInspector();
+          } else {
+            stopPlay();
+            // Редактируем исходную сетку (t = 0) и пересчитываем сходимость
+            baseCells[i] = brush;
+            pinnedIdx = i;
+            rebuild('end');
+          }
+        });
+
+        cellButtons.push(btn);
+        gridEl.appendChild(btn);
+      }
+    }
+
+    function renderGrid() {
+      const frame = sim.frames[frameIdx];
+      const insp = activeInspectIdx();
+      const nbSet = new Set<number>();
+      const raySet = new Set<number>();
+      const earlierSet = new Set<number>();
+
+      if (insp !== null && frame.cells[insp] !== '.') {
+        const { neighbors, rayFloors } = getNeighborhood(frame.cells, insp, mode);
+        const [ix, iy] = xy(insp);
+        neighbors.forEach((n) => {
+          nbSet.add(n);
+          if (mode === 'inplace') {
+            const [nx, ny] = xy(n);
+            if (ny < iy || (ny === iy && nx < ix)) {
+              earlierSet.add(n);
+            }
+          }
+        });
+        rayFloors.forEach((r) => raySet.add(r));
+      }
+
+      // Сбрасываем pop-классы одним проходом и делаем не более одного reflow на весь кадр
+      let needsReflow = false;
+      if (!prefersReducedMotion && !frame.isConfirm) {
+        for (let i = 0; i < W * H; i++) {
+          const btn = cellButtons[i];
+          if (
+            (btn.classList.contains('is-born') || btn.classList.contains('is-vacated')) &&
+            frame.diff[i] !== 'none'
+          ) {
+            btn.classList.remove('is-born', 'is-vacated');
+            needsReflow = true;
+          }
+        }
+        if (needsReflow) {
+          void gridEl.offsetWidth;
+        }
+      }
+
+      for (let i = 0; i < W * H; i++) {
+        const ch = frame.cells[i];
+        const [x, y] = xy(i);
+        const btn = cellButtons[i];
+
+        const classes = ['aoc-ca-cell'];
+        if (ch === '.') {
+          classes.push('is-floor');
+          btn.textContent = '·';
+        } else if (ch === 'L') {
+          classes.push('is-empty');
+          btn.textContent = 'L';
+        } else {
+          classes.push('is-occ');
+          btn.textContent = '#';
+        }
+
+        if (!frame.isConfirm) {
+          if (frame.diff[i] === 'born') classes.push('is-born');
+          else if (frame.diff[i] === 'vacated') classes.push('is-vacated');
+        }
+
+        if (insp === i) {
+          classes.push('is-inspected');
+        } else if (earlierSet.has(i)) {
+          classes.push('is-nb-stale');
+        } else if (nbSet.has(i)) {
+          classes.push(ch === '#' ? 'is-nb-occ' : 'is-nb-other');
+        } else if (raySet.has(i)) {
+          classes.push('is-ray-floor');
+        }
+
+        btn.className = classes.join(' ');
+
+        const stateName = ch === '.' ? 'пол' : ch === 'L' ? 'свободно' : 'занято';
+        btn.setAttribute('aria-label', `Клетка (${x}, ${y}): ${stateName}`);
+      }
+    }
+
+    function renderGridHighlightsAndInspector() {
+      const frame = sim.frames[frameIdx];
+      const insp = activeInspectIdx();
+      const nbSet = new Set<number>();
+      const raySet = new Set<number>();
+      const earlierSet = new Set<number>();
+
+      if (insp !== null && frame.cells[insp] !== '.') {
+        const { neighbors, rayFloors } = getNeighborhood(frame.cells, insp, mode);
+        const [ix, iy] = xy(insp);
+        neighbors.forEach((n) => {
+          nbSet.add(n);
+          if (mode === 'inplace') {
+            const [nx, ny] = xy(n);
+            if (ny < iy || (ny === iy && nx < ix)) {
+              earlierSet.add(n);
+            }
+          }
+        });
+        rayFloors.forEach((r) => raySet.add(r));
+      }
+
+      cellButtons.forEach((btn, i) => {
+        const ch = frame.cells[i];
+        btn.classList.toggle('is-inspected', insp === i);
+        btn.classList.toggle('is-nb-stale', insp !== i && earlierSet.has(i));
+        btn.classList.toggle(
+          'is-nb-occ',
+          insp !== i && !earlierSet.has(i) && nbSet.has(i) && ch === '#'
+        );
+        btn.classList.toggle(
+          'is-nb-other',
+          insp !== i && !earlierSet.has(i) && nbSet.has(i) && ch !== '#'
+        );
+        btn.classList.toggle('is-ray-floor', insp !== i && raySet.has(i));
+      });
+
+      renderInspector();
+    }
+
+    function renderInspector() {
+      const frame = sim.frames[frameIdx];
+      const insp = activeInspectIdx();
+      if (insp === null) {
+        inspectCoord.textContent = 'Наведите на клетку';
+        inspectText.textContent =
+          'Наведите курсор или кликните по любому креслу, чтобы подсветить его соседей (или 8 лучей в Part 2) и увидеть правило перехода.';
+        inspectHint.textContent = '';
+        return;
+      }
+
+      const [x, y] = xy(insp);
+      const ch = frame.cells[insp];
+      inspectCoord.textContent = `(${x}, ${y}) · "${ch}"`;
+
+      if (ch === '.') {
+        inspectText.textContent =
+          'Клетка пола ".": в каждом раунде пропускается через continue и никогда не меняется.';
+        inspectHint.textContent =
+          mode === 'part2'
+            ? 'В Part 2 лучи видимости проходят сквозь "." до первого кресла L или #.'
+            : 'Пол отделяет кластеры кресел друг от друга.';
+        return;
+      }
+
+      const limit = mode === 'part2' ? 5 : 4;
+      const { neighbors, occ } = getNeighborhood(frame.cells, insp, mode);
+      const nbKind = mode === 'part2' ? 'видимых кресел по 8 лучам' : 'соседних клеток';
+
+      if (mode === 'inplace') {
+        const earlierCount = neighbors.filter((n) => {
+          const [nx, ny] = xy(n);
+          return ny < y || (ny === y && nx < x);
+        }).length;
+        inspectText.textContent = `Сейчас "${ch}", занятых соседей в этом кадре: ${occ}. При обновлении «на месте» ${earlierCount} верхне-левых соседа (красная рамка) уже перезаписаны в текущем проходе — правило синхронности нарушено.`;
+        inspectHint.textContent =
+          'Поэтому цикл for x, y in cur: без out = cur смешивает два поколения в одной сетке.';
+        return;
+      }
+
+      let decision = '';
+      if (ch === 'L') {
+        if (occ === 0) {
+          decision = 'occ == 0 → на следующем шаге займётся (#)';
+        } else {
+          decision = `occ = ${occ} > 0 → останется свободным (L)`;
+        }
+      } else {
+        if (occ >= limit) {
+          decision = `occ = ${occ} ≥ ${limit} → на следующем шаге освободится (L)`;
+        } else {
+          decision = `occ = ${occ} < ${limit} → останется занятым (#)`;
+        }
+      }
+
+      inspectText.textContent = `Проверено ${neighbors.length} ${nbKind}, занятых: ${occ}. Итог: ${decision}.`;
+
+      if (frame.isConfirm) {
+        inspectHint.textContent =
+          'В неподвижной точке ни одно правило уже не меняет состояние кресел (Δ = 0).';
+      } else if (frame.diff[insp] === 'born') {
+        inspectHint.textContent = 'В этом раунде кресло только что перешло L → #.';
+      } else if (frame.diff[insp] === 'vacated') {
+        inspectHint.textContent = 'В этом раунде кресло только что перешло # → L.';
+      } else {
+        inspectHint.textContent =
+          brush === 'inspect'
+            ? 'Совет: выберите кисть сверху, чтобы изменить схему зала и проверить новую сходимость.'
+            : 'Клик по сетке меняет стартовую расстановку (t = 0) и мгновенно пересчитывает fixpoint.';
+      }
+    }
+
+    function renderTelemetry() {
+      const frame = sim.frames[frameIdx];
+      const totalRounds = sim.roundsToStable;
+
+      if (frame.isConfirm) {
+        statRound.textContent = `${totalRounds} / ${totalRounds}`;
+      } else {
+        statRound.textContent = `${frame.round} / ${totalRounds}`;
+      }
+
+      statOcc.textContent = String(frame.occ);
+      if (frameIdx === 0) {
+        statDelta.textContent = '—';
+      } else if (frame.isConfirm) {
+        statDelta.textContent = '0';
+      } else {
+        statDelta.textContent = `${frame.changed} (+${frame.born} / −${frame.vacated})`;
+      }
+
+      statBadge.classList.remove('is-active', 'is-done', 'is-warn');
+      if (frame.isConfirm && sim.status === 'fixpoint') {
+        if (mode === 'inplace') {
+          statBadge.classList.add('is-warn');
+          statBadge.textContent = `Ложный fixpoint · rounds = ${totalRounds}`;
+        } else {
+          statBadge.classList.add('is-done');
+          statBadge.textContent = `✓ fixpoint · rounds = ${totalRounds}`;
+        }
+      } else if (sim.status === 'cycle' && frameIdx === sim.frames.length - 1) {
+        statBadge.classList.add('is-warn');
+        statBadge.textContent = `Цикл μ=${sim.cycleMu}, λ=${sim.cyclePeriod} (не fixpoint)`;
+      } else if (frameIdx === 0) {
+        statBadge.textContent = 'Исходная сетка g';
+      } else {
+        statBadge.classList.add('is-active');
+        statBadge.textContent = `Раунд ${frame.round} · step #${frame.round}`;
+      }
+
+      prevBtn.disabled = frameIdx <= 0;
+      nextBtn.disabled = frameIdx >= sim.frames.length - 1;
+    }
+
+    function renderTimeline() {
+      timelineEl.innerHTML = '';
+      sim.frames.forEach((f, i) => {
+        const pill = document.createElement('button');
+        pill.type = 'button';
+        pill.className = 'aoc-ca-t-pill';
+        if (i === frameIdx) pill.classList.add('is-active');
+        if (f.isConfirm) pill.classList.add('is-confirm');
+
+        pill.textContent = f.isConfirm ? '✓ Δ=0' : `t=${f.round}`;
+        pill.title = f.isConfirm
+          ? `Проверочный вызов step #${f.round + 1}: 0 изменений → fixpoint (${f.occ} занято)`
+          : `Раунд ${f.round}: занято ${f.occ}, изменено ${f.changed}`;
+        pill.addEventListener('click', () => {
+          stopPlay();
+          frameIdx = i;
+          renderAll();
+        });
+        timelineEl.appendChild(pill);
+      });
+    }
+
+    function renderChart() {
+      const frames = sim.frames;
+      const n = frames.length;
+      const maxVal = Math.max(10, ...frames.map((f) => Math.max(f.occ, f.changed)));
+      const yMax = Math.ceil(maxVal / 10) * 10;
+
+      const padL = 34;
+      const padR = 14;
+      const padT = 20;
+      const padB = 28;
+      const plotW = 320 - padL - padR;
+      const plotH = 148 - padT - padB;
+
+      const sx = (i: number) => (n <= 1 ? padL + plotW / 2 : padL + (i / (n - 1)) * plotW);
+      const sy = (v: number) => padT + plotH - (v / yMax) * plotH;
+
+      const parts: string[] = [];
+      parts.push(`<rect x="0" y="0" width="320" height="148" fill="#fbf9f3" rx="4" />`);
+
+      // Horizontal reference lines (0, mid, top)
+      const ticks = [0, Math.round(yMax / 2), yMax];
+      ticks.forEach((tv) => {
+        const y = sy(tv);
+        parts.push(
+          `<line x1="${padL}" y1="${y}" x2="${320 - padR}" y2="${y}" stroke="#e3e4d5" stroke-width="1" />`
+        );
+        parts.push(
+          `<text x="${padL - 5}" y="${y + 4}" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="12" fill="#53584b">${tv}</text>`
+        );
+      });
+
+      // Vertical marker for current frame
+      const curX = sx(frameIdx);
+      parts.push(
+        `<line x1="${curX}" y1="${padT - 4}" x2="${curX}" y2="${padT + plotH}" stroke="#2f5a2e" stroke-width="1.5" stroke-dasharray="3 3" />`
+      );
+
+      // Occupied # polyline
+      const occPts = frames.map((f, i) => `${sx(i).toFixed(1)},${sy(f.occ).toFixed(1)}`).join(' ');
+      parts.push(
+        `<polyline fill="none" stroke="#2f5a2e" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" points="${occPts}" />`
+      );
+
+      // Changed Δ polyline (starts from frame 1 where step has happened)
+      if (n > 1) {
+        const deltaPts = frames
+          .slice(1)
+          .map((f, k) => `${sx(k + 1).toFixed(1)},${sy(f.changed).toFixed(1)}`)
+          .join(' ');
+        parts.push(
+          `<polyline fill="none" stroke="#c96f08" stroke-width="2" stroke-dasharray="4 3" stroke-linejoin="round" points="${deltaPts}" />`
+        );
+      }
+
+      // Dots and x-axis labels
+      frames.forEach((f, i) => {
+        const cx = sx(i);
+        const cyOcc = sy(f.occ);
+        const isCur = i === frameIdx;
+
+        parts.push(
+          `<circle cx="${cx}" cy="${cyOcc}" r="${isCur ? 5 : 3.2}" fill="${isCur ? '#2f5a2e' : '#fbf9f3'}" stroke="#2f5a2e" stroke-width="2" />`
+        );
+
+        if (i > 0) {
+          const cyDel = sy(f.changed);
+          parts.push(
+            `<circle cx="${cx}" cy="${cyDel}" r="${isCur ? 4.4 : 2.8}" fill="${isCur ? '#c96f08' : '#fbf9f3'}" stroke="#c96f08" stroke-width="1.8" />`
+          );
+        }
+
+        // Keep x labels uncluttered when custom map takes many rounds
+        const stepLabel = n <= 9 || i === 0 || i === n - 1 || i % Math.ceil(n / 7) === 0;
+        if (stepLabel) {
+          const lbl = f.isConfirm ? '✓' : String(f.round);
+          parts.push(
+            `<text x="${cx}" y="140" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="12" font-weight="${isCur ? '700' : '500'}" fill="${isCur ? '#1f241c' : '#53584b'}">${lbl}</text>`
+          );
+        }
+      });
+
+      // Compact inline legend in top area
+      parts.push(`<rect x="${padL + 2}" y="4" width="10" height="3" rx="1.5" fill="#2f5a2e" />`);
+      parts.push(
+        `<text x="${padL + 16}" y="11" font-family="IBM Plex Sans, sans-serif" font-size="12" font-weight="600" fill="#2f5a2e">Занято #</text>`
+      );
+      parts.push(`<rect x="${padL + 96}" y="4" width="10" height="3" rx="1.5" fill="#c96f08" />`);
+      parts.push(
+        `<text x="${padL + 110}" y="11" font-family="IBM Plex Sans, sans-serif" font-size="12" font-weight="600" fill="#c96f08">Изменено Δ</text>`
+      );
+
+      chartEl.innerHTML = parts.join('');
+
+      const last = frames[n - 1];
+      if (sim.status === 'fixpoint') {
+        chartSummary.textContent = `${last.occ} кресел · ${sim.roundsToStable} р. (${sim.roundsToStable + 1} вызов. step)`;
+      } else if (sim.status === 'cycle') {
+        chartSummary.textContent = `цикл λ = ${sim.cyclePeriod} с раунда ${sim.cycleMu}`;
+      } else {
+        chartSummary.textContent = `лимит ${MAX_ROUNDS} раундов`;
+      }
+    }
+
+    function renderAll() {
+      renderGrid();
+      renderInspector();
+      renderTelemetry();
+      renderTimeline();
+      renderChart();
+    }
+
+    function selectMode(btn: HTMLButtonElement, focusTab = false) {
+      stopPlay();
+      mode = (btn.dataset.mode as Mode) || 'part1';
+      modeBtns.forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle('is-active', active);
+        b.setAttribute('aria-selected', active ? 'true' : 'false');
+        b.tabIndex = active ? 0 : -1;
+      });
+      if (btn.id) {
+        panelEl.setAttribute('aria-labelledby', btn.id);
+      }
+      if (focusTab) btn.focus();
+      updateCode();
+      rebuild(prefersReducedMotion ? 'end' : 'start');
+      if (!prefersReducedMotion) {
+        startPlay(true);
+      }
+    }
+
+    modeBtns.forEach((btn, i) => {
+      btn.addEventListener('click', () => selectMode(btn));
+      btn.addEventListener('keydown', (e) => {
+        let next = -1;
+        if (e.key === 'ArrowRight') next = (i + 1) % modeBtns.length;
+        else if (e.key === 'ArrowLeft') next = (i - 1 + modeBtns.length) % modeBtns.length;
+        else if (e.key === 'Home') next = 0;
+        else if (e.key === 'End') next = modeBtns.length - 1;
+        if (next >= 0 && modeBtns[next]) {
+          e.preventDefault();
+          selectMode(modeBtns[next], true);
+        }
+      });
+    });
+
+    brushBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        brush = (btn.dataset.brush as Brush) || 'inspect';
+        brushBtns.forEach((x) => x.classList.toggle('is-active', x === btn));
+        renderInspector();
+      });
+    });
+
+    playBtn.addEventListener('click', () => {
+      if (timer !== null) {
+        stopPlay();
+      } else {
+        startPlay(frameIdx >= sim.frames.length - 1);
+      }
+    });
+
+    prevBtn.addEventListener('click', () => {
+      stopPlay();
+      if (frameIdx > 0) {
+        frameIdx -= 1;
+        renderAll();
+      }
+    });
+
+    nextBtn.addEventListener('click', () => {
+      stopPlay();
+      if (frameIdx < sim.frames.length - 1) {
+        frameIdx += 1;
+        renderAll();
+      }
+    });
+
+    resetBtn.addEventListener('click', () => {
+      stopPlay();
+      baseCells = defaultCells();
+      pinnedIdx = 2;
+      hoveredIdx = null;
+      rebuild('start');
+    });
+
+    gridEl.addEventListener('mouseleave', () => {
+      hoveredIdx = null;
+      renderGridHighlightsAndInspector();
+    });
+
+    buildGridOnce();
+    updateCode();
+    frameIdx = prefersReducedMotion ? sim.frames.length - 1 : 0;
+    renderAll();
+
+    // Однократный мягкий автозапуск, когда виджет впервые попадает в область просмотра
+    if (!prefersReducedMotion && typeof IntersectionObserver !== 'undefined') {
+      const obs = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (entry.isIntersecting && !autoPlayed) {
+              autoPlayed = true;
+              obs.disconnect();
+              startPlay(true);
+            }
+          }
+        },
+        { threshold: 0.35 }
+      );
+      obs.observe(root);
+    }
+  }
+
+  document.querySelectorAll<HTMLElement>('[data-ca-visualizer]').forEach(initCellularAutomaton);
+</script>
+
+<style>
+  .aoc-ca {
+    margin: 1.5rem 0;
+    background: var(--aoc-card);
+    border: 1px solid var(--aoc-border-strong);
+    border-radius: 6px;
+    box-shadow: var(--aoc-shadow-offset);
+    overflow: hidden;
+  }
+
+  .aoc-ca-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.65rem;
+    padding: 0.75rem 1rem;
+    background: var(--aoc-card-alt);
+    border-bottom: 1px solid var(--aoc-border);
+  }
+
+  .aoc-ca-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+  }
+
+  .aoc-ca-tab {
+    font-family: var(--sl-font-mono);
+    font-size: 0.8125rem;
+    font-weight: 600;
+    padding: 0.4rem 0.72rem;
+    background: var(--aoc-card);
+    color: var(--aoc-ink);
+    border: 1px solid var(--aoc-border-strong);
+    border-radius: 4px;
+    cursor: pointer;
+    transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  }
+
+  .aoc-ca-tab:focus-visible,
+  .aoc-ca-btn:focus-visible,
+  .aoc-ca-brush:focus-visible {
+    outline: 2px solid var(--aoc-emerald);
+    outline-offset: 2px;
+  }
+
+  .aoc-ca-tab.is-active {
+    background: var(--aoc-emerald);
+    color: #f6f9f0;
+    border-color: var(--aoc-emerald-deep);
+  }
+
+  :root[data-theme='dark'] .aoc-ca-tab.is-active {
+    background: var(--aoc-chartreuse);
+    color: #131813;
+  }
+
+  .aoc-ca-tab--warn.is-active {
+    background: var(--aoc-danger);
+    color: #fffaf9;
+    border-color: var(--aoc-danger);
+  }
+
+  :root[data-theme='dark'] .aoc-ca-tab--warn.is-active {
+    background: var(--aoc-danger);
+    color: #1c0b0b;
+  }
+
+  .aoc-ca-controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+  }
+
+  .aoc-ca-btn {
+    font-family: var(--sl-font);
+    font-size: 0.875rem;
+    font-weight: 600;
+    padding: 0.38rem 0.78rem;
+    border-radius: 4px;
+    border: 1px solid var(--aoc-border-strong);
+    background: var(--aoc-card);
+    color: var(--aoc-ink);
+    cursor: pointer;
+  }
+
+  .aoc-ca-btn:disabled {
+    opacity: 0.48;
+    cursor: not-allowed;
+  }
+
+  .aoc-ca-btn--primary {
+    background: var(--aoc-terminal-bg);
+    color: var(--aoc-chartreuse);
+    border-color: var(--aoc-terminal-border);
+  }
+
+  .aoc-ca-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.65rem 1rem;
+    padding: 0.65rem 1rem;
+    border-bottom: 1px solid var(--aoc-border);
+    background: var(--aoc-card);
+    font-size: 0.875rem;
+  }
+
+  .aoc-ca-brushes {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.38rem;
+  }
+
+  .aoc-ca-tool-label {
+    font-size: 0.8125rem;
+    color: var(--aoc-muted);
+    font-weight: 500;
+  }
+
+  .aoc-ca-brush {
+    font-family: var(--sl-font);
+    font-size: 0.8125rem;
+    font-weight: 500;
+    padding: 0.26rem 0.58rem;
+    border-radius: 4px;
+    border: 1px solid var(--aoc-border);
+    background: var(--aoc-card-alt);
+    color: var(--aoc-ink);
+    cursor: pointer;
+  }
+
+  .aoc-ca-brush.is-active {
+    border-color: var(--aoc-gold);
+    background: var(--aoc-gold-soft);
+    font-weight: 600;
+  }
+
+  .aoc-ca-telemetry {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.55rem 0.9rem;
+    font-size: 0.8125rem;
+    color: var(--aoc-muted);
+  }
+
+  .aoc-ca-metric strong {
+    font-family: var(--sl-font-mono);
+    color: var(--aoc-ink);
+  }
+
+  .aoc-ca-status-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.18rem 0.55rem;
+    border-radius: 999px;
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    font-weight: 600;
+    background: var(--aoc-card-alt);
+    border: 1px solid var(--aoc-border-strong);
+    color: var(--aoc-ink);
+  }
+
+  .aoc-ca-status-badge.is-active {
+    background: var(--aoc-gold-soft);
+    border-color: var(--aoc-gold);
+    color: var(--aoc-gold);
+  }
+
+  .aoc-ca-status-badge.is-done {
+    background: var(--aoc-emerald);
+    border-color: var(--aoc-emerald-deep);
+    color: #f6f9f0;
+  }
+
+  :root[data-theme='dark'] .aoc-ca-status-badge.is-done {
+    background: var(--aoc-chartreuse);
+    color: #131813;
+  }
+
+  .aoc-ca-status-badge.is-warn {
+    background: var(--aoc-danger-soft);
+    border-color: var(--aoc-danger);
+    color: var(--aoc-danger);
+  }
+
+  /* Warm editorial scientific plate (high contrast in both light & dark themes) */
+  .aoc-ca-plate {
+    padding: 1rem;
+    background: #f5f2e9;
+    color: #1f241c;
+  }
+
+  .aoc-ca-stage {
+    display: grid;
+    grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+    gap: 1rem;
+    align-items: start;
+  }
+
+  @media (max-width: 780px) {
+    .aoc-ca-stage {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .aoc-ca-grid-col {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+  }
+
+  .aoc-ca-grid {
+    display: grid;
+    grid-template-columns: repeat(10, minmax(0, 1fr));
+    gap: 4px;
+    width: 100%;
+    max-width: 24.5rem;
+    margin-inline: auto;
+  }
+
+  @keyframes caPopBorn {
+    0% {
+      transform: scale(0.84);
+      box-shadow: 0 0 0 0 rgba(47, 90, 46, 0.55);
+    }
+    60% {
+      transform: scale(1.07);
+      box-shadow: 0 0 0 4px rgba(140, 198, 63, 0.25);
+    }
+    100% {
+      transform: scale(1);
+      box-shadow: 0 0 0 0 rgba(47, 90, 46, 0);
+    }
+  }
+
+  @keyframes caPopVacated {
+    0% {
+      transform: scale(0.88);
+    }
+    60% {
+      transform: scale(1.05);
+    }
+    100% {
+      transform: scale(1);
+    }
+  }
+
+  .aoc-ca-grid :global(.aoc-ca-cell) {
+    aspect-ratio: 1 / 1;
+    min-height: 30px;
+    border-radius: 4px;
+    border: 1.5px solid #c9ccb9;
+    background: #fbf9f3;
+    color: #1f241c;
+    font-family: var(--sl-font-mono);
+    font-size: 0.875rem;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    cursor: pointer;
+    transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease,
+      transform 0.14s ease, box-shadow 0.18s ease;
+  }
+
+  .aoc-ca-grid :global(.aoc-ca-cell:hover) {
+    transform: scale(1.06);
+    z-index: 2;
+  }
+
+  .aoc-ca-grid :global(.aoc-ca-cell.is-floor) {
+    background: #ebe7da;
+    border-color: #dadacb;
+    color: #7c8272;
+    font-weight: 600;
+  }
+
+  .aoc-ca-grid :global(.aoc-ca-cell.is-empty) {
+    background: #fbf9f3;
+    border-color: #b5b8a4;
+    color: #353c30;
+  }
+
+  .aoc-ca-grid :global(.aoc-ca-cell.is-occ) {
+    background: #2f5a2e;
+    border-color: #1c3a1b;
+    color: #f6f9f0;
+  }
+
+  .aoc-ca-grid :global(.aoc-ca-cell.is-born) {
+    background: #3d7536;
+    border-color: #1d3c1c;
+    color: #e8ff9c;
+    box-shadow: inset 0 0 0 1.5px rgba(218, 250, 123, 0.7);
+    animation: caPopBorn 0.34s ease-out;
+  }
+
+  .aoc-ca-grid :global(.aoc-ca-cell.is-vacated) {
+    background: #faeed9;
+    border-color: #c96f08;
+    color: #9a5204;
+    box-shadow: inset 0 0 0 1px rgba(201, 111, 8, 0.35);
+    animation: caPopVacated 0.3s ease-out;
+  }
+
+  .aoc-ca-grid :global(.aoc-ca-cell.is-inspected) {
+    outline: 2.5px solid #1f241c;
+    outline-offset: 1px;
+    z-index: 3;
+  }
+
+  .aoc-ca-grid :global(.aoc-ca-cell.is-nb-occ) {
+    box-shadow: 0 0 0 2px #d97706, inset 0 0 0 1px #fff7e6;
+    z-index: 2;
+  }
+
+  .aoc-ca-grid :global(.aoc-ca-cell.is-nb-other) {
+    box-shadow: 0 0 0 2px #2f5a2e;
+    z-index: 2;
+  }
+
+  .aoc-ca-grid :global(.aoc-ca-cell.is-nb-stale) {
+    box-shadow: 0 0 0 2px #b42318;
+    z-index: 2;
+  }
+
+  .aoc-ca-grid :global(.aoc-ca-cell.is-ray-floor) {
+    background: #f4e6c8;
+    border-color: #d6a44e;
+    color: #9a5204;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .aoc-ca-grid :global(.aoc-ca-cell),
+    .aoc-ca-grid :global(.aoc-ca-cell.is-born),
+    .aoc-ca-grid :global(.aoc-ca-cell.is-vacated) {
+      animation: none !important;
+      transition: none !important;
+    }
+  }
+
+  .aoc-ca-legend {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 0.45rem 0.85rem;
+    font-size: 0.75rem;
+    color: #464c3f;
+  }
+
+  .aoc-ca-leg {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+  }
+
+  .aoc-ca-sym {
+    font-family: var(--sl-font-mono);
+    font-variant-ligatures: none;
+    font-feature-settings: "liga" 0, "calt" 0;
+    color: #1f241c;
+    background: #e9e5d6;
+    border: 1px solid #cfd0c0;
+    border-radius: 3px;
+    padding: 0 0.28rem;
+    font-size: 0.75rem;
+    font-weight: 600;
+  }
+
+  .sw {
+    width: 13px;
+    height: 13px;
+    border-radius: 3px;
+    display: inline-block;
+    border: 1.5px solid #aeb29c;
+  }
+  .sw-empty { background: #fbf9f3; border-color: #b5b8a4; }
+  .sw-occ { background: #2f5a2e; border-color: #1c3a1b; }
+  .sw-born { background: #3d7536; border-color: #1d3c1c; box-shadow: inset 0 0 0 1.5px #dafa7b; }
+  .sw-left { background: #faeed9; border-color: #c96f08; }
+  .sw-floor { background: #ebe7da; border-color: #dadacb; }
+
+  .aoc-ca-side {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+  }
+
+  .aoc-ca-card {
+    background: #fbf9f3;
+    border: 1px solid #cfd0c0;
+    border-radius: 5px;
+    padding: 0.7rem 0.8rem;
+    color: #1f241c;
+  }
+
+  .aoc-ca-card-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.35rem 0.6rem;
+    margin-bottom: 0.45rem;
+  }
+
+  .aoc-ca-card-title {
+    font-size: 0.8125rem;
+    font-weight: 700;
+    color: #1f241c;
+  }
+
+  .aoc-ca-card-sub {
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: #2f5a2e;
+  }
+
+  .aoc-ca-chart {
+    display: block;
+    width: 100%;
+    height: auto;
+    border: 1px solid #e2e3d4;
+    border-radius: 4px;
+    margin-bottom: 0.55rem;
+  }
+
+  .aoc-ca-timeline {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3rem;
+  }
+
+  .aoc-ca-timeline :global(.aoc-ca-t-pill) {
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    font-weight: 600;
+    padding: 0.22rem 0.48rem;
+    border-radius: 4px;
+    border: 1px solid #c4c6b4;
+    background: #f5f2e9;
+    color: #353c30;
+    cursor: pointer;
+  }
+
+  .aoc-ca-timeline :global(.aoc-ca-t-pill.is-confirm) {
+    border-color: #2f5a2e;
+    color: #2f5a2e;
+  }
+
+  .aoc-ca-timeline :global(.aoc-ca-t-pill.is-active) {
+    background: #2f5a2e;
+    border-color: #1c3a1b;
+    color: #f6f9f0;
+  }
+
+  .aoc-ca-inspect-body {
+    margin: 0 0 0.4rem;
+    font-size: 0.8125rem;
+    line-height: 1.5;
+    color: #1f241c;
+  }
+
+  .aoc-ca-inspect-hint {
+    font-size: 0.75rem;
+    line-height: 1.45;
+    color: #53584b;
+  }
+
+  .aoc-ca-code-strip {
+    padding: 0.85rem 1rem;
+    background: var(--aoc-terminal-bg);
+    color: var(--aoc-terminal-text);
+    border-top: 1px solid var(--aoc-terminal-border);
+  }
+
+  .aoc-ca-code-label {
+    font-size: 0.8125rem;
+    color: var(--aoc-terminal-muted);
+    margin-bottom: 0.45rem;
+  }
+
+  .aoc-ca-code {
+    margin: 0;
+    font-family: var(--sl-font-mono);
+    font-variant-ligatures: none;
+    font-feature-settings: "liga" 0, "calt" 0;
+    font-size: 0.875rem;
+    line-height: 1.55;
+    color: var(--aoc-chartreuse);
+    overflow-x: auto;
+  }
+</style>

@@ -140,11 +140,12 @@ import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
 | `subtract_intervals` | `subtract_intervals(from, what)` → `List<(Int, Int)>` | $O((n + m)\log(n + m))$ | Вычитает набор интервалов `what` из `from`; результат отсортирован и не пересекается |
 | `covered_len` | `covered_len(ivs)` → `Int` | $O(n \log n)$ | Суммарная длина объединения интервалов |
 | `bsearch` | `bsearch(lo, hi, pred)` → `Int` | $O(\log(\text{hi}-\text{lo}) \cdot T_{\text{pred}})$ | Первый индекс в `[lo, hi)` с `pred(x) == true`, либо `hi` (при `lo >= hi` — `lo`) |
-| `windows` | `windows(xs, k)` / `xs.windows(k)` → `List<List<T>>` | $O(n \cdot k)$ | Все смежные перекрывающиеся окна длины `k` |
-| `chunks` | `chunks(xs, k)` / `xs.chunks(k)` → `List<List<T>>` | $O(n)$ | Непересекающиеся блоки длины `k` (последний может быть короче) |
-| `pairs`, `triples` | `pairs(xs)`, `triples(xs)` → `List<(T, T)>` / `List<(T, T, T)>` | $O(n)$ | Соседние пары `(xs[i], xs[i+1])` и тройки |
-| `cumsum` | `cumsum(xs)` → `List<Int>` | $O(n)$ | Префиксные суммы $[x_0, x_0 + x_1, \dots]$ |
-| `diff` | `diff(xs)` → `List<Int>` | $O(n)$ | Первые разности $[x_1 - x_0, x_2 - x_1, \dots]$ |
+| `windows` | `windows(xs, k)` / `xs.windows(k)` → `List<List<T>>` | $O(n \cdot k)$ | Все смежные перекрывающиеся окна длины `k` (`k <= 0` — остановка; `k > n` → `[]`) |
+| `chunks` | `chunks(xs, k)` / `xs.chunks(k)` → `List<List<T>>` | $O(n)$ | Непересекающиеся блоки длины `k` (последний может быть короче; `k <= 0` — остановка) |
+| `pairs` | `pairs(xs)` → `List<(T, T)>` | $O(n)$ | Соседние пары `(xs[i], xs[i+1])` (`[]` при `len(xs) < 2`) |
+| `triples` | `triples(xs)` → `List<(T, T, T)>` | $O(n)$ | Соседние тройки `(xs[i], xs[i+1], xs[i+2])` (`[]` при `len(xs) < 3`) |
+| `cumsum` | `cumsum(xs)` → `List<Int>` / `List<Float>` | $O(n)$ | Префиксные суммы $[x_0, x_0 + x_1, \dots]$ для списков `Int` и `Float` |
+| `diff` | `diff(xs)` → `List<Int>` / `List<Float>` | $O(n)$ | Первые разности $[x_1 - x_0, x_2 - x_1, \dots]$ для списков `Int` и `Float` (`[]` при `len(xs) < 2`) |
 | `rle` | `rle(xs)` / `xs.rle()` → `List<(T, Int)>` | $O(n)$ | Сжатие подряд идущих равных элементов в пары `(элемент, длина_серии)` |
 
 ---
@@ -326,7 +327,7 @@ part2:
 1. **Поиск *максимального* `x`, где условие ещё истинно.** `bsearch` ищет первый `true` (`F F | T T`). Если у вас профиль `T T | F F` и нужно найти **последний `true`**, инвертируйте предикат: `ans = bsearch(lo, hi, x => not ok(x)) - 1`.
 2. **Все значения `false` в `bsearch`.** Если `pred(x)` ложен на всём `[lo, hi)`, `bsearch` вернёт `hi` (верхнюю границу, не входящую в диапазон). Всегда проверяйте `ans < hi`, если существование решения не гарантировано.
 3. **Немонотонность предиката.** Бинарный поиск выдаст бессмысленный индекс, если `pred(x)` может переходить `true → false → true`. Например, при поиске пика унимодальной функции сравнивайте производную `f(x) > f(x + 1)` (это уже монотонный предикат!).
-4. **Переполнение в `covered_len`.** Суммирование длин `hi - lo` выполняется в 64-битных целых `i64`: не передавайте фиктивные «бесконечные» границы вроде `(-10^18, 10^18)` в `covered_len` — ограничивайте область интереса через `subtract_intervals`.
+4. **Переполнение в `covered_len`.** Суммирование длин `hi - lo` выполняется в 64-битных целых `i64`: не передавайте фиктивные «бесконечные» границы вроде $(-5 \times 10^{18}, 5 \times 10^{18})$ в `covered_len` — ограничивайте область интереса через `subtract_intervals`.
 
 ---
 

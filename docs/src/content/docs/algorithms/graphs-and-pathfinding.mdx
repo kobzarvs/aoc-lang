@@ -58,10 +58,10 @@ import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
 
 | Конструктор | Вход | Результат | Особенности |
 |---|---|---|---|
-| `graph(edges)` | `List<(T, T)>` | `Dict<T, List<T>>` | Неориентированный; убирает дубликаты рёбер, сохраняя порядок |
-| `digraph(edges)` | `List<(T, T)>` | `Dict<T, List<T>>` | Ориентированный; вершины-стоки **гарантированно** присутствуют с `[]` |
-| `wgraph(edges)` | `List<(T, T, Int)>` | `Dict<T, List<(T, Int)>>` | Неориентированный взвешенный; параллельные рёбра сохраняются |
-| `wdigraph(edges)` | `List<(T, T, Int)>` | `Dict<T, List<(T, Int)>>` | Ориентированный взвешенный; стоки присутствуют с `[]` |
+| `graph` | `List<(T, T)>` | `Dict<T, List<T>>` | Неориентированный; убирает дубликаты рёбер, сохраняя порядок |
+| `digraph` | `List<(T, T)>` | `Dict<T, List<T>>` | Ориентированный; убирает дубликаты рёбер; вершины-стоки **гарантированно** присутствуют с `[]` |
+| `wgraph` | `List<(T, T, Int)>` | `Dict<T, List<(T, Int)>>` | Неориентированный взвешенный; параллельные рёбра сохраняются |
+| `wdigraph` | `List<(T, T, Int)>` | `Dict<T, List<(T, Int)>>` | Ориентированный взвешенный; параллельные рёбра сохраняются; стоки присутствуют с `[]` |
 
 ```aoclang snippet
 // Пример: взвешенный ориентированный граф
@@ -116,13 +116,13 @@ part1:
 | `dfs` | `dfs(start, nb)` → `List<T>` | $O((V + E)\log V)$ | Достижимость и порядок обхода в глубину (итеративно, без переполнения стека) |
 | `path` | `path(start, goal, nb)` → `Opt<List<T>>` | $O((V + E)\log V)$ | Один кратчайший невзвешенный путь; `goal` — вершина или `v => Bool` |
 | `dijkstra` | `dijkstra(start, nb)` → `Dict<T, Int>` | $O((V + E)\log V)$ | Минимальные стоимости до всех достижимых вершин ($w \ge 0$) |
-| `dijkstra_path` | `dijkstra_path(start, goal, nb)` → `Opt<(Int, List<T>)>` | $O((V + E)\log V)$ | Минимальная стоимость + один оптимальный маршрут ($w \ge 0$) |
-| `dijkstra_best` | `dijkstra_best(start, goal, nb)` → `Opt<(Int, Set<T>)>` | $O((V + E)\log V)$ | Стоимость + **множество всех вершин**, лежащих на всех оптимальных путях |
-| `astar` | `astar(start, goal, nb, h)` → `Opt<(Int, List<T>)>` | Зависит от $h(v)$ | Быстрый поиск взвешенного пути с допустимой эвристикой $h: T \to \text{Int}$ |
+| `dijkstra_path` | `dijkstra_path(start, goal, nb)` → `Opt<(Int, List<T>)>` | $O((V + E)\log V)$ | Минимальная стоимость + один оптимальный маршрут ($w \ge 0$); `goal` — вершина или `v => Bool` |
+| `dijkstra_best` | `dijkstra_best(start, goal, nb)` → `Opt<(Int, Set<T>)>` | $O((V + E)\log V)$ | Стоимость + **множество всех вершин**, лежащих на всех оптимальных путях; `goal` — вершина или `v => Bool` |
+| `astar` | `astar(start, goal, nb, h)` → `Opt<(Int, List<T>)>` | Зависит от $h(v)$ | Быстрый взвешенный поиск с допустимой эвристикой $h: T \to \text{Int}$; `goal` — вершина или `v => Bool` |
 | `components` | `components(nodes, nb)` → `List<List<T>>` | $O((V + E)\log V)$ | Разбиение графа на связные компоненты |
 | `toposort` | `toposort(nodes, edges)` → `Opt<List<T>>` | $O((V + E)\log V)$ | Порядок зависимостей (алгоритм Кана, лексикографически минимальный) или `null` при цикле |
-| `count_paths` | `count_paths(start, goal, nb)` → `Int` | $O((V + E)\log V)$ | Точное число всех путей в DAG (итеративный DFS с мемоизацией; цикл останавливает) |
-| `max_clique` | `max_clique(adj)` → `List<T>` | Экспоненц. (Брон — Кербош с опорной вершиной) | Наибольший полный подграф (отсортированный список вершин) |
+| `count_paths` | `count_paths(start, goal, nb)` → `Int` | $O((V + E)\log V)$ | Точное число всех путей в DAG до вершины `goal` (цикл или переполнение `i64` останавливают) |
+| `max_clique` | `max_clique(adj)` → `List<T>` | $O(3^{n/3})$ | Наибольший полный подграф (Брон — Кербош с опорной вершиной; отсортированный список вершин) |
 
 ---
 

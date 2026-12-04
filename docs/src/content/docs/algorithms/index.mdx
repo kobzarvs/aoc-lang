@@ -160,14 +160,14 @@ import { Card, CardGrid, Aside, Badge } from '@astrojs/starlight/components';
 | Карта символов, ходьба, повороты на 90° | `Grid`, `DIRS4`/`DIRS8`, `turn_left`/`turn_right` | $O(W \cdot H)$ | [Сетки 2D](./grids-and-directions/) |
 | Кратчайший путь при равных шагах | `g.path`, `g.bfs`, `g.bfs_multi`, `bfs`, `path` | $O((V + E)\log V)$ | [Сетки](./grids-and-directions/) / [Графы](./graphs-and-pathfinding/) |
 | Связные острова, области, заливка | `g.regions(diag=)`, `components(nodes, nb)` | $O((V + E)\log V)$ | [Сетки](./grids-and-directions/) / [Графы](./graphs-and-pathfinding/) |
-| Кратчайший путь со стоимостью шагов / поворотов | `g.dijkstra`, `dijkstra_path`, `dijkstra_best` | $O((V + E)\log V)$ | [Графы](./graphs-and-pathfinding/) |
+| Кратчайший путь со стоимостью шагов / поворотов | `g.dijkstra`, `dijkstra_path`, `dijkstra_best` | $O((V + E)\log V)$ | [Сетки](./grids-and-directions/) / [Графы](./graphs-and-pathfinding/) |
 | Большая карта, известна оценка до цели | `astar(start, goal, nb, h)` | Зависит от $h(v)$ | [Графы](./graphs-and-pathfinding/) |
 | Порядок выполнения зависимостей | `toposort(nodes, edges)` | $O((V + E)\log V)$ | [Графы](./graphs-and-pathfinding/) |
 | Сколько всех путей в DAG (без циклов) | `count_paths(start, goal, nb)` | $O((V + E)\log V)$ | [Графы](./graphs-and-pathfinding/) |
-| Максимальная группа «каждый с каждым» | `max_clique(adj)` | Брон — Кербош | [Графы](./graphs-and-pathfinding/) |
+| Максимальная группа «каждый с каждым» | `max_clique(adj)` | $O(3^{n/3})$ (Брон — Кербош) | [Графы](./graphs-and-pathfinding/) |
 | Покрытие/объединение миллиардных диапазонов | `merge_intervals`, `subtract_intervals`, `covered_len` | $O(n \log n)$ | [Интервалы](./intervals-and-search/) |
 | Минимальное $x$, при котором условие выполнено | `bsearch(lo, hi, pred)` | $O(\log(\text{hi}-\text{lo}) \cdot T_{\text{pred}})$ | [Интервалы](./intervals-and-search/) |
-| Серии, окна, разности, префиксные суммы | `windows`, `chunks`, `diff`, `cumsum`, `rle` | $O(n)$ | [Интервалы](./intervals-and-search/) |
+| Серии, окна, разности, префиксные суммы | `windows`, `chunks`, `diff`, `cumsum`, `rle` | $O(n)$ / $O(n \cdot k)$ | [Интервалы](./intervals-and-search/) |
 | «Повторяйте, пока ничего не меняется» | `fixpoint(state, step)` | $O(k \cdot T_{\text{step}})$ | [Симуляция](./simulation-and-cycles/) |
 | «Что будет после $10^9$ шагов?» | `cycle(state, step)` + `repeat(state, step, k)` | $O((\mu + \lambda)\log(\mu + \lambda))$ | [Симуляция](./simulation-and-cycles/) |
 | Синхронизация периодов и сравнений по модулю | `lcm(xs)`, `crt(r1, m1, r2, m2)` | $O(n \log M)$ | [Математика](./math-and-geometry/) |
@@ -186,7 +186,7 @@ import { Card, CardGrid, Aside, Badge } from '@astrojs/starlight/components';
 | Размер входа $n$ | Допустимая асимптотика | Рабочие стратегии в `aoclang` |
 |---|---|---|
 | $n \le 10$ | $O(n!)$, $O(2^n)$ | `permutations`, `choices`, полный перебор с бэктрекингом |
-| $n \le 20$ | $O(2^n \cdot n)$ | ДП по битовой маске, `subsets` (при $n \le 18$ из-за лимита 64 МиБ) |
+| $n \le 20$ | $O(2^n \cdot n)$ | ДП по битовой маске, `subsets` (при $n \le 19$ для `Int` из-за лимита 64 МиБ) |
 | $n \le 1\,000$ | $O(n^2)$, $O(n^2 \log n)$ | `all_pairs`, квадратичное ДП, плотные обходы |
 | $n \le 100\,000$ | $O(n \log n)$ | `sorted`, `merge_intervals`, `dijkstra`, `toposort`, `bsearch` |
 | $n \le 10\,000\,000$ | $O(n)$ | один проход, векторные маски, `cumsum`, `diff`, `count_by` |

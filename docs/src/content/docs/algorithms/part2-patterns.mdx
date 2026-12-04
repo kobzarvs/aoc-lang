@@ -114,7 +114,7 @@ import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
 | **1. Повтор состояний без кэша** | 2020/07, 2021/12, 2023/12, 2025/11 | Перечисление всех путей / рекурсия без кэша $O(2^n)$ | `count_paths(start, goal, nb)` или словарь-кэш `memo[state]` | $O(2^n) \to O((V + E)\log V)$ |
 | **2. Список как `set` или очередь** | 2022/12, 2022/18, 2024/12 | `if p not in visited_list:` и `q.pop(0)` — $O(V^2)$ | `set()`, `g.bfs`, `g.bfs_multi`, `g.regions` | $O(V^2) \to O(V \log V)$ |
 | **3. Пересчёт всего каждый раунд** | 2020/09, 2022/14, 2025/04, 2025/05 | Проверка каждой точки по диапазонам или повторные сканы $O(n^2)$ / $O(n^3)$ | `merge_intervals`, `bsearch`, `cumsum`, волновая очередь | $O(n^2) \to O(n \log n)$ |
-| **4. Перебор вместо формулы** | 2021/07, 2023/06, 2023/18, 2024/13 | Цикл по всем позициям $0..\max(x)$ или заливка сетки | `median(xs)`, `mean(xs)`, `shoelace2`, `solve`, `crt` | $O(M \cdot n) \to O(n \log n)$ или $O(n)$ |
+| **4. Перебор вместо формулы** | 2021/07, 2023/06, 2023/18, 2024/13 | Цикл по всем позициям $0 \ldots \max(x)$ или заливка сетки | `median(xs)`, `mean(xs)`, `shoelace2`, `solve`, `crt` | $O(M \cdot n) \to O(n \log n)$ или $O(n)$ |
 
 ---
 
@@ -122,7 +122,7 @@ import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
 
 ### Кейс 1. Перебор вместо медианы и формулы (AoC 2021/07 — The Treachery of Whales)
 
-Сумма $\sum |x_i - p|$ математически минимизируется **медианой** `median(xs)`, а сумма треугольных чисел $\sum \frac{d(d+1)}{2}$ — в окрестности **среднего** `mean(xs)` (достаточно проверить `floor(m)` и `ceil(m)`):
+Сумма $\sum \lvert x_i - p \rvert$ математически минимизируется **медианой** `median(xs)`, а сумма треугольных чисел $\sum \frac{d_i(d_i+1)}{2}$ (где $d_i = \lvert x_i - p \rvert$) — в окрестности **среднего** `mean(xs)` (достаточно проверить `floor(avg)` и `ceil(avg)`):
 
 <Tabs>
   <TabItem label="Наивно: O(max(x) · n)">
@@ -145,8 +145,8 @@ common:
         return d * (d + 1) / 2
 
 part1:
-    // Оптимум суммы |x - p| — медиана (в aoclang median возвращает Float, округляем)
-    m = round(median(xs))
+    // Оптимум суммы |x - p| — медиана (для List<Int> median возвращает Int)
+    m = median(xs)
     print(sum(abs(x - m) for x in xs))
 
 part2:

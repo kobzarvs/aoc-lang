@@ -214,6 +214,28 @@ impl<'a> Parser<'a> {
         self.nested(Self::block_inner)
     }
 
+    /// Тело составного оператора после `:`: либо блок с отступом на следующей строке,
+    /// либо один простой оператор на той же строке (`if cond: continue`).
+    fn suite(&mut self) -> PResult<Vec<Stmt>> {
+        if self.at(&Tok::Newline) {
+            self.bump();
+            self.block()
+        } else {
+            self.nested(|p| {
+                let stmt_id = p.next_stmt_id;
+                p.next_stmt_id += 1;
+                let stmt_line = p.peek().line;
+                let kind = p.simple_stmt()?;
+                p.expect_newline()?;
+                Ok(vec![Stmt {
+                    id: stmt_id,
+                    line: stmt_line,
+                    kind,
+                }])
+            })
+        }
+    }
+
     fn block_inner(&mut self) -> PResult<Vec<Stmt>> {
         if !self.at(&Tok::Indent) {
             return self.expected("блок с отступом");
@@ -247,8 +269,7 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let cond = self.expression()?;
                 self.expect_punct(":")?;
-                self.expect_newline()?;
-                let body = self.block()?;
+                let body = self.suite()?;
                 Some(StmtKind::While { cond, body })
             }
             Tok::Kw("for") => {
@@ -257,8 +278,7 @@ impl<'a> Parser<'a> {
                 self.expect_kw("in")?;
                 let iter = self.coalesce()?;
                 self.expect_punct(":")?;
-                self.expect_newline()?;
-                let body = self.block()?;
+                let body = self.suite()?;
                 Some(StmtKind::For {
                     pattern,
                     iter,
@@ -284,8 +304,7 @@ impl<'a> Parser<'a> {
         let mut arms = Vec::new();
         let mut cond = self.expression()?;
         self.expect_punct(":")?;
-        self.expect_newline()?;
-        let mut body = self.block()?;
+        let mut body = self.suite()?;
         arms.push((cond, body));
         let mut otherwise = None;
         loop {
@@ -297,8 +316,7 @@ impl<'a> Parser<'a> {
                     self.bump();
                 } else {
                     self.expect_punct(":")?;
-                    self.expect_newline()?;
-                    otherwise = Some(self.block()?);
+                    otherwise = Some(self.suite()?);
                     break;
                 }
             } else {
@@ -306,8 +324,7 @@ impl<'a> Parser<'a> {
             }
             cond = self.expression()?;
             self.expect_punct(":")?;
-            self.expect_newline()?;
-            body = self.block()?;
+            body = self.suite()?;
             arms.push((cond, body));
         }
         Ok(StmtKind::If { arms, otherwise })
@@ -384,21 +401,7 @@ impl<'a> Parser<'a> {
             } else {
                 self.expect_punct("=>")?;
             }
-            let body = if self.at(&Tok::Newline) {
-                self.bump();
-                self.block()?
-            } else {
-                let stmt_id = self.next_stmt_id;
-                self.next_stmt_id += 1;
-                let stmt_line = self.peek().line;
-                let kind = self.simple_stmt()?;
-                self.expect_newline()?;
-                vec![Stmt {
-                    id: stmt_id,
-                    line: stmt_line,
-                    kind,
-                }]
-            };
+            let body = self.suite()?;
             arms.push(MatchStmtArm {
                 line,
                 pat,
@@ -713,42 +716,88 @@ impl<'a> Parser<'a> {
         }
         self.expect_punct(")")?;
         self.expect_punct(":")?;
-        self.expect_newline()?;
-        let body = self.block()?;
+        let body = self.suite()?;
         Ok(StmtKind::FnDef { name, params, body })
     }
 
+    fn optional_postfix_if(&mut self) -> PResult<Option<Expr>> {
+        if self.at_kw("if") {
+            self.bump();
+            Ok(Some(self.coalesce()?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn wrap_postfix_if(&mut self, line: u32, kind: StmtKind, cond: Option<Expr>) -> StmtKind {
+        match cond {
+            Some(cond) => {
+                let inner_id = self.next_stmt_id;
+                self.next_stmt_id += 1;
+                StmtKind::If {
+                    arms: vec![(
+                        cond,
+                        vec![Stmt {
+                            id: inner_id,
+                            line,
+                            kind,
+                        }],
+                    )],
+                    otherwise: None,
+                }
+            }
+            None => kind,
+        }
+    }
+
     fn simple_stmt(&mut self) -> PResult<StmtKind> {
+        let line = self.peek().line;
         if self.at_kw("return") {
             self.bump();
-            return Ok(StmtKind::Return(if self.at(&Tok::Newline) {
-                None
-            } else {
-                Some(self.statement_expr()?)
-            }));
+            if self.at(&Tok::Newline) {
+                return Ok(StmtKind::Return(None));
+            }
+            if self.at_kw("if") {
+                self.bump();
+                let cond = self.coalesce()?;
+                return Ok(self.wrap_postfix_if(line, StmtKind::Return(None), Some(cond)));
+            }
+            let (expr, guard) = self.statement_expr_or_postfix_if()?;
+            return Ok(self.wrap_postfix_if(line, StmtKind::Return(Some(expr)), guard));
         }
         if self.at_kw("break") {
             self.bump();
-            return Ok(StmtKind::Break);
+            let guard = self.optional_postfix_if()?;
+            return Ok(self.wrap_postfix_if(line, StmtKind::Break, guard));
         }
         if self.at_kw("continue") {
             self.bump();
-            return Ok(StmtKind::Continue);
+            let guard = self.optional_postfix_if()?;
+            return Ok(self.wrap_postfix_if(line, StmtKind::Continue, guard));
         }
         if self.at_kw("pass") {
             self.bump();
-            return Ok(StmtKind::Pass);
+            let guard = self.optional_postfix_if()?;
+            return Ok(self.wrap_postfix_if(line, StmtKind::Pass, guard));
         }
         if self.at_kw("assert") {
             self.bump();
-            return Ok(StmtKind::Assert(self.expression()?));
+            let (expr, guard) = self.expr_or_postfix_if()?;
+            return Ok(self.wrap_postfix_if(line, StmtKind::Assert(expr), guard));
         }
-        let first = self.statement_expr()?;
+        let (first, guard) = self.statement_expr_or_postfix_if()?;
+        if guard.is_some() {
+            return Ok(self.wrap_postfix_if(line, StmtKind::Expr(first), guard));
+        }
         if self.at_punct("=") {
             self.bump();
-            let value = self.statement_expr()?;
+            let (value, guard) = self.statement_expr_or_postfix_if()?;
             let targets = self.assign_targets(first)?;
-            return Ok(StmtKind::Assign { targets, value });
+            return Ok(self.wrap_postfix_if(
+                line,
+                StmtKind::Assign { targets, value },
+                guard,
+            ));
         }
         let op = match &self.peek().tok {
             Tok::Punct("+=") => Some(BinOp::Add),
@@ -760,7 +809,7 @@ impl<'a> Parser<'a> {
         };
         if let Some(op) = op {
             self.bump();
-            let value = self.expression()?;
+            let (value, guard) = self.expr_or_postfix_if()?;
             if matches!(&first.kind, ExprKind::Name(n) if n == "_") {
                 return Err(CompileError::new(
                     first.line,
@@ -770,13 +819,78 @@ impl<'a> Parser<'a> {
             if !matches!(&first.kind, ExprKind::IndexDefault { .. }) {
                 self.check_target(&first)?;
             }
-            return Ok(StmtKind::AugAssign {
-                target: first,
-                op,
-                value,
-            });
+            return Ok(self.wrap_postfix_if(
+                line,
+                StmtKind::AugAssign {
+                    target: first,
+                    op,
+                    value,
+                },
+                guard,
+            ));
         }
         Ok(StmtKind::Expr(first))
+    }
+
+    /// Выражение в простом операторе: если в самом конце строки стоит `if cond` без `else`,
+    /// это постфиксное условие оператора; при наличии `else` — тернарное выражение.
+    fn expr_or_postfix_if(&mut self) -> PResult<(Expr, Option<Expr>)> {
+        self.nested(Self::expr_or_postfix_if_inner)
+    }
+
+    fn expr_or_postfix_if_inner(&mut self) -> PResult<(Expr, Option<Expr>)> {
+        if let Some(lambda) = self.try_lambda()? {
+            return Ok((lambda, None));
+        }
+        let first = self.coalesce()?;
+        if self.at_kw("if") {
+            self.bump();
+            let cond = self.coalesce()?;
+            if self.at_kw("else") {
+                self.bump();
+                let otherwise = self.expression()?;
+                let line = first.line;
+                let col = first.col;
+                let ternary = self.mk(
+                    line,
+                    col,
+                    ExprKind::IfExp {
+                        cond: Box::new(cond),
+                        then: Box::new(first),
+                        otherwise: Box::new(otherwise),
+                    },
+                )?;
+                return Ok((ternary, None));
+            }
+            if self.at(&Tok::Newline) {
+                return Ok((first, Some(cond)));
+            }
+            return self.expected("«else»");
+        }
+        Ok((first, None))
+    }
+
+    /// Выражение в простом операторе: `x, y = …` — кортеж без скобок; допускает постфиксный `if cond`
+    /// в самом конце строки.
+    fn statement_expr_or_postfix_if(&mut self) -> PResult<(Expr, Option<Expr>)> {
+        let (first, guard) = self.expr_or_postfix_if()?;
+        if guard.is_some() || !self.at_punct(",") {
+            return Ok((first, guard));
+        }
+        let mut parts = vec![first];
+        let mut final_guard = None;
+        while self.eat_punct(",") {
+            let (part, g) = self.expr_or_postfix_if()?;
+            parts.push(part);
+            if g.is_some() {
+                final_guard = g;
+                break;
+            }
+        }
+        let line = parts[0].line;
+        let col = parts[0].col;
+        let tuple = self.mk(line, col, ExprKind::Tuple(parts))?;
+        Ok((tuple, final_guard))
     }
 
     /// Выражение в простом операторе: `x, y = …` — это кортеж, даже без скобок.
@@ -2521,6 +2635,135 @@ mod tests {
         assert!(err("[a, ..1]").contains("после «..»"));
         assert!(err("1.5..2.5").contains("только целые"));
         assert!(err("1..2.5").contains("только целые"));
+    }
+
+    #[test]
+    fn inline_suites_and_postfix_if() {
+        fn collect_ids(stmts: &[Stmt], out: &mut Vec<usize>) {
+            for stmt in stmts {
+                out.push(stmt.id);
+                match &stmt.kind {
+                    StmtKind::If { arms, otherwise } => {
+                        for (_, body) in arms {
+                            collect_ids(body, out);
+                        }
+                        if let Some(body) = otherwise {
+                            collect_ids(body, out);
+                        }
+                    }
+                    StmtKind::Match { arms, .. } => {
+                        for arm in arms {
+                            collect_ids(&arm.body, out);
+                        }
+                    }
+                    StmtKind::While { body, .. }
+                    | StmtKind::For { body, .. }
+                    | StmtKind::FnDef { body, .. } => collect_ids(body, out),
+                    _ => {}
+                }
+            }
+        }
+
+        let program = parse_src(
+            concat!(
+                "common:\n",
+                "    fn sq(x): return x * x\n",
+                "    fn clamp(x):\n",
+                "        return 0 if x < 0\n",
+                "        return 10 if x > 10\n",
+                "        return x if x != 5 else 6\n",
+                "    fn pair_opt(x):\n",
+                "        return x, x + 1 if x > 0\n",
+                "        return 0, 0 if x == 0 else -1\n",
+                "part1:\n",
+                "    total = 0\n",
+                "    for x in 0..10:\n",
+                "        if x == 1: continue\n",
+                "        elif x == 2:\n",
+                "            pass\n",
+                "        else if x == 3: pass\n",
+                "        else: total += x\n",
+                "        continue if x == 4\n",
+                "        break if x == 8\n",
+                "        pass if x == 5\n",
+                "        total += 1 if x > 5\n",
+                "        total += 1 if x > 5 else 2\n",
+                "        assert x >= 0 if x != 0\n",
+                "        print(x) if x == 7\n",
+                "    while total > 0: total -= 1\n",
+                "    for x in 0..3: total += x if x > 0\n",
+                "    best = 0\n",
+                "    best = total if total > best\n",
+                "    best = total if total > best else 1\n",
+                "    a, b = 1, 2\n",
+                "    a, b = 3, 4 if best > 0\n",
+                "    a, b = 5, 6 if best > 0 else 7\n",
+                "    return if best < 0\n",
+            ),
+        )
+        .expect("однострочники и постфиксный if должны разбираться");
+
+        // У всех операторов, включая развёрнутые из постфиксного if, уникальные последовательные id
+        let mut ids = Vec::new();
+        for section in &program.sections {
+            collect_ids(&section.body, &mut ids);
+        }
+        assert_eq!(ids, (0..ids.len()).collect::<Vec<_>>());
+
+        // Проверим различение `return x if c` и `return x if c else y`
+        let common = program.section(SectionKind::Common).unwrap();
+        let StmtKind::FnDef { body, .. } = &common.body[1].kind else {
+            panic!("ожидалась функция clamp");
+        };
+        assert!(matches!(
+            &body[0].kind,
+            StmtKind::If { arms, otherwise: None }
+                if arms.len() == 1 && matches!(&arms[0].1[0].kind, StmtKind::Return(Some(_)))
+        ));
+        assert!(matches!(
+            &body[2].kind,
+            StmtKind::Return(Some(Expr { kind: ExprKind::IfExp { .. }, .. }))
+        ));
+
+        // Проверим `return x, y if c` vs `return 0, 0 if c else -1`
+        let StmtKind::FnDef { body, .. } = &common.body[2].kind else {
+            panic!("ожидалась функция pair_opt");
+        };
+        assert!(matches!(
+            &body[0].kind,
+            StmtKind::If { arms, otherwise: None }
+                if arms.len() == 1
+                    && matches!(
+                        &arms[0].1[0].kind,
+                        StmtKind::Return(Some(Expr { kind: ExprKind::Tuple(parts), .. })) if parts.len() == 2
+                    )
+        ));
+        assert!(matches!(
+            &body[1].kind,
+            StmtKind::Return(Some(Expr { kind: ExprKind::Tuple(parts), .. }))
+                if parts.len() == 2 && matches!(parts[1].kind, ExprKind::IfExp { .. })
+        ));
+
+        // Невалидные формы должны отвергаться
+        for bad in [
+            "part1:\n    if true: continue;\n",
+            "part1:\n    if true: if false: pass\n",
+            "part1:\n    if true: pass\n        print(1)\n",
+            "part1:\n    break if a if b\n",
+            "part1:\n    continue if a:\n",
+            "part1:\n    break if a else 1\n",
+            "part1:\n    return if a else 1\n",
+            "part1:\n    x = a if c1 else b if c2\n",
+            "part1:\n    return a if c, b\n",
+            "part1:\n    a if c = 1\n",
+            "part1:\n    print(1 if ok)\n",
+            "part1:\n    xs = [1 if ok]\n",
+        ] {
+            assert!(
+                parse_src(bad).is_err(),
+                "ожидалась ошибка разбора для:\n{bad}"
+            );
+        }
     }
 }
 

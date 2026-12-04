@@ -213,6 +213,101 @@ part1:
 "#,
         "2 0 [[4], [5, 3]]\n",
     ),
+    Program::new(
+        "inline_suites_and_postfix_if",
+        r#"common:
+    fn sq(x): return x * x
+    fn safe_div(a, b):
+        return 0 if b == 0
+        return a / b
+    fn classify(x):
+        if x < 0: return -1
+        elif x == 0: return 0
+        else if x == 1:
+            return 1
+        else: return 2
+    fn first_positive_pair(xs):
+        for x in xs:
+            return x, sq(x) if x > 0
+        return null
+    fn inc_if_present(v):
+        return if v == null
+        v.append(99)
+    fn pick(a, b, flag):
+        return (10 if a else 20) if flag
+        return 30 if b else 40
+part1:
+    kept = []
+    for i in 0..8:
+        if i == 1: continue
+        continue if i == 3
+        pass if i == 2
+        break if i == 6
+        kept.append(i) if i != 4
+    print(kept)
+
+    total = 0
+    for x in [-2, 0, 1, 5]: total += x if x > 0
+    print(total)
+
+    n = 4
+    while n > 0: n -= 1
+    print(n)
+
+    best = 0
+    for x in [3, 9, 2, 11, 5]:
+        best = x if x > best
+    print(best)
+
+    m = {}
+    for k in [1, 2, 3]:
+        m[k, default=0] += 10 if k % 2 == 1
+    print(m)
+
+    assert 10 / 0 == 0 if false
+    print(safe_div(10, 0), safe_div(10, 2))
+    print(classify(-5), classify(0), classify(1), classify(9))
+    print(first_positive_pair([-3, 0, 4, 5]))
+    print(first_positive_pair([-1, 0]))
+    print(pick(true, false, true), pick(false, true, false), pick(false, false, false))
+
+    box = [1]
+    inc_if_present(box)
+    inc_if_present(null)
+    print(box)
+
+    // сужение null через постфиксный continue / break / return
+    g = Grid("abc")
+    xs = []
+    for ch in ["Z", "b", "Y", "a"]:
+        p = g.find(ch)
+        continue if p == null
+        xs.append(p)
+    print(xs)
+
+    ys = []
+    for ch in ["a", "c", "Z", "b"]:
+        p = g.find(ch)
+        break if p == null
+        ys.append(p)
+    print(ys)
+
+    maybe = g.find("b")
+    return if maybe == null
+    print(maybe)
+    print("early") if false
+    print("done") if true
+    return if true
+    print("unreachable")
+"#,
+        "[0, 2, 5]\n6\n0\n11\n{1: 10, 3: 10}\n0 5\n-1 0 1 2\n(4, 16)\nnull\n10 30 40\n[1, 99]\n[(1, 0), (0, 0)]\n[(0, 0), (2, 0)]\n(1, 0)\ndone\n",
+    ),
+    Program::new(
+        "postfix_if_assert_stops",
+        "part1:\n    x = 2\n    assert x > 5 if x == 2\n",
+        "",
+    )
+    .stops_with("строка 3: assert не выполнено: 2 > 5"),
 ];
 
 pub const BROKEN: &[Broken] = &[
@@ -265,5 +360,25 @@ part1:
     print(f(null), f(5))
 "#,
         messages: &["строка 3: значение может оказаться null"],
+    },
+    Broken {
+        name: "inline_if_semicolon_rejected",
+        source: "part1:\n    for i in 0..3:\n        if i == 1: continue;\n",
+        messages: &["строка 3: ожидался конец строки"],
+    },
+    Broken {
+        name: "postfix_if_break_outside_loop",
+        source: "part1:\n    break if true\n",
+        messages: &["строка 2: «break» может стоять только внутри цикла"],
+    },
+    Broken {
+        name: "postfix_if_const_not_always_defined",
+        source: "const:\n    X = 1 if true\npart1:\n    print(X)\n",
+        messages: &["строка 4: переменная «X» может быть не задана в этом месте"],
+    },
+    Broken {
+        name: "postfix_if_assign_not_defined_in_all_branches",
+        source: "part1:\n    flag = true\n    x = 1 if flag\n    print(x)\n",
+        messages: &["строка 4: переменная «x» может быть не задана в этом месте"],
     },
 ];

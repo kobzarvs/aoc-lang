@@ -153,6 +153,7 @@ export function useStudioState() {
   let toastTimer: number | undefined;
   let navResetTimer: number | undefined;
   let snapshotSeq = 0;
+  let lintSeq = 0;
   let suppressCodeWatch = false;
   let pendingCodeSave: { key: string; code: string } | null = null;
   let unsubscribeSnapshot: (() => void) | null = null;
@@ -392,6 +393,7 @@ export function useStudioState() {
 
     snapshot.value = snap;
     pageError.value = null;
+    liveSymbols.value = [];
     runResults.value = {};
     inspectedCaseId.value = null;
     exampleOutputCollapsed.value = false;
@@ -536,11 +538,15 @@ export function useStudioState() {
 
   async function triggerLintNow(): Promise<void> {
     if (!wasmReady.value) return;
+    const seq = ++lintSeq;
     try {
       const res = await wasmRunner.lint(blockName.value, code.value);
+      if (seq !== lintSeq) return;
       lintOk.value = res.ok;
       diagnostics.value = res.diagnostics;
-      liveSymbols.value = res.symbols;
+      if (res.ok || res.symbols.length > 0) {
+        liveSymbols.value = res.symbols;
+      }
     } catch {
       // Ignore superseded/cancelled lint
     }

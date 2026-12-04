@@ -395,22 +395,53 @@ fn scope_label(scope: &infer::Scope) -> String {
     }
 }
 
+fn type_specificity(t: &aoclang_core::types::Type) -> usize {
+    use aoclang_core::types::Type;
+    match t {
+        Type::Var(_) | Type::Error | Type::Null => 0,
+        Type::List(x) | Type::Set(x) | Type::Opt(x) => 1 + type_specificity(x),
+        Type::Dict(k, v) => 1 + type_specificity(k) + type_specificity(v),
+        Type::Tuple(xs) => 1 + xs.iter().map(type_specificity).sum::<usize>(),
+        Type::Func(ps, r) => 1 + ps.iter().map(type_specificity).sum::<usize>() + type_specificity(r),
+        _ => 2,
+    }
+}
+
 fn collect_symbols(analysis: &infer::Analysis) -> Vec<SymbolInfo> {
+    use std::collections::HashMap;
+
     let mut symbols = Vec::new();
+    // Deduplicate shadowed loop/match bindings (`cur#1` -> `cur`) per `(scope, base_name)`,
+    // preferring direct bindings over shadowed ones, and more concrete types over generic ones.
+    let mut best_vars: HashMap<(String, String), (bool, usize, SymbolInfo)> = HashMap::new();
 
     for ((scope, name), ty) in &analysis.vars {
-        if name.contains('#') || name == "_" {
+        if matches!(scope, infer::Scope::Fn { name: fn_name, .. } if fn_name.starts_with('λ')) {
+            continue;
+        }
+        let (base_name, is_shadowed) = match name.split_once('#') {
+            Some((prefix, _)) => (prefix, true),
+            None => (name.as_str(), false),
+        };
+        if base_name.is_empty()
+            || base_name == "_"
+            || base_name.starts_with("__")
+            || base_name.starts_with('λ')
+        {
             continue;
         }
         let resolved = analysis.table.resolve(ty);
-        let is_const = matches!(scope, infer::Scope::Common) && analysis.constants.contains(name);
-        symbols.push(SymbolInfo {
-            name: name.clone(),
-            scope: if is_const {
-                "const".to_string()
-            } else {
-                scope_label(scope)
-            },
+        let is_const =
+            !is_shadowed && matches!(scope, infer::Scope::Common) && analysis.constants.contains(name);
+        let scope_str = if is_const {
+            "const".to_string()
+        } else {
+            scope_label(scope)
+        };
+        let specificity = type_specificity(&resolved);
+        let info = SymbolInfo {
+            name: base_name.to_string(),
+            scope: scope_str.clone(),
             kind: if is_const {
                 "const".to_string()
             } else {
@@ -418,10 +449,28 @@ fn collect_symbols(analysis: &infer::Analysis) -> Vec<SymbolInfo> {
             },
             detail: short_type(&resolved),
             ru_type: aoclang_core::types::name(&resolved),
-        });
+        };
+        let key = (scope_str, base_name.to_string());
+        let replace = match best_vars.get(&key) {
+            None => true,
+            Some((prev_shadowed, prev_spec, _)) => {
+                (!is_shadowed && *prev_shadowed)
+                    || (is_shadowed == *prev_shadowed && specificity > *prev_spec)
+            }
+        };
+        if replace {
+            best_vars.insert(key, (is_shadowed, specificity, info));
+        }
     }
 
+    symbols.extend(best_vars.into_values().map(|(_, _, info)| info));
+
     for ((scope, name), info) in &analysis.functions {
+        if name.starts_with('λ')
+            || matches!(scope, infer::Scope::Fn { name: fn_name, .. } if fn_name.starts_with('λ'))
+        {
+            continue;
+        }
         let params_short = info
             .params
             .iter()
@@ -456,6 +505,98 @@ fn collect_symbols(analysis: &infer::Analysis) -> Vec<SymbolInfo> {
         (&a.scope, &a.kind, &a.name).cmp(&(&b.scope, &b.kind, &b.name))
     });
     symbols
+}
+
+fn strip_line_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_str = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if in_str {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
+fn indent_width(line: &str) -> usize {
+    line.bytes().take_while(|&b| b == b' ' || b == b'\t').count()
+}
+
+fn try_replace_statement_with_pass(lines: &[&str], idx: usize) -> Option<String> {
+    let line = *lines.get(idx)?;
+    let code_part = strip_line_comment(line).trim_end();
+    let trimmed = code_part.trim_start();
+    if trimmed.is_empty() || trimmed.ends_with(':') {
+        return None;
+    }
+    let cur_indent = indent_width(line);
+    // Do not replace a header line whose following non-empty line is indented deeper.
+    for next in &lines[idx + 1..] {
+        let next_trimmed = strip_line_comment(next).trim();
+        if !next_trimmed.is_empty() {
+            if indent_width(next) > cur_indent {
+                return None;
+            }
+            break;
+        }
+    }
+    let indent_prefix = &line[..cur_indent];
+    let mut patched: Vec<String> = lines.iter().map(|l| (*l).to_string()).collect();
+    patched[idx] = format!("{indent_prefix}pass");
+    Some(patched.join("\n"))
+}
+
+fn recover_symbols_for_lint(name: &str, source: &str, diagnostics: &[Diagnostic]) -> Vec<SymbolInfo> {
+    let (block_name, body, line_offset) = extract_playground_source(name, source);
+    let lines: Vec<&str> = body.lines().collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+
+    let mut candidate_indices: Vec<usize> = Vec::new();
+    if let Some(first) = diagnostics.first()
+        && let Some(body_line) = first.line.checked_sub(line_offset)
+        && body_line >= 1
+    {
+        let idx = (body_line - 1) as usize;
+        if idx < lines.len() {
+            candidate_indices.push(idx);
+        }
+        if idx > 0 && idx - 1 < lines.len() {
+            let prev_trimmed = strip_line_comment(lines[idx - 1]).trim();
+            if prev_trimmed.ends_with('.') {
+                candidate_indices.push(idx - 1);
+            }
+        }
+    }
+
+    for idx in candidate_indices {
+        if let Some(patched) = try_replace_statement_with_pass(&lines, idx)
+            && let Ok((_, _, _, analysis)) = analyze_pipeline(&block_name, &patched)
+        {
+            return collect_symbols(&analysis);
+        }
+    }
+
+    Vec::new()
 }
 
 fn analyze_pipeline(
@@ -500,12 +641,15 @@ pub fn lint_program_result(name: &str, source: &str) -> LintResult {
             diagnostics: Vec::new(),
             symbols: collect_symbols(&analysis),
         },
-        Err((block_name, diagnostics)) => LintResult {
-            ok: false,
-            block_name,
-            diagnostics,
-            symbols: Vec::new(),
-        },
+        Err((block_name, diagnostics)) => {
+            let symbols = recover_symbols_for_lint(name, source, &diagnostics);
+            LintResult {
+                ok: false,
+                block_name,
+                diagnostics,
+                symbols,
+            }
+        }
     }
 }
 
@@ -1215,5 +1359,76 @@ part2:
         assert!(c2.ok);
         assert_eq!(c2.part1.unwrap().output, "60\n");
         assert_eq!(c2.part2.unwrap().output, "2\n");
+    }
+
+    #[test]
+    fn lint_recovers_symbols_including_loop_vars_on_incomplete_dot_member() {
+        let code = r##"
+// AoC 2026 · Day 3
+common:
+    g = Grid(input(2026))
+
+part1:
+    pts = g.find_all("#")
+    squares = []
+
+    for cur in pts:
+        for corner in pts:
+            continue if cur == corner
+            delta = corner - cur
+            if delta[0] == delta[1]:
+                squares.
+            print(cur, corner, delta)
+
+part2:
+    pass
+"##;
+        let lint = lint_program_result("day03", code);
+        assert!(!lint.ok);
+        assert_eq!(lint.diagnostics.len(), 1);
+        assert_eq!(lint.diagnostics[0].stage.as_deref(), Some("parse"));
+        assert!(
+            lint.symbols
+                .iter()
+                .any(|s| s.name == "g" && s.scope == "common" && s.detail == "Grid"),
+            "missing g: {:?}",
+            lint.symbols
+        );
+        assert!(
+            lint.symbols
+                .iter()
+                .any(|s| s.name == "pts" && s.scope == "part1" && s.detail == "List<(Int, Int)>"),
+            "missing pts: {:?}",
+            lint.symbols
+        );
+        assert!(
+            lint.symbols
+                .iter()
+                .any(|s| s.name == "squares" && s.scope == "part1" && s.detail == "List<?>"),
+            "missing squares: {:?}",
+            lint.symbols
+        );
+        assert!(
+            lint.symbols
+                .iter()
+                .any(|s| s.name == "cur" && s.scope == "part1" && s.detail == "(Int, Int)"),
+            "missing loop var cur: {:?}",
+            lint.symbols
+        );
+        assert!(
+            lint.symbols
+                .iter()
+                .any(|s| s.name == "delta" && s.scope == "part1" && s.detail == "(Int, Int)"),
+            "missing delta: {:?}",
+            lint.symbols
+        );
+        // Internal lambda scopes or `#` suffixes must never leak into editor symbols
+        assert!(
+            lint.symbols
+                .iter()
+                .all(|s| !s.name.contains('#') && !s.scope.contains('λ')),
+            "leaked internal symbols: {:?}",
+            lint.symbols
+        );
     }
 }

@@ -87,14 +87,33 @@ function baseEditorTheme(isDark: boolean): Extension {
         padding: '4px 8px',
         fontSize: 'max(0.75rem, 0.875rem)',
       },
+      '.cm-tooltip-autocomplete > ul > completion-section': {
+        padding: '4px 8px',
+        fontSize: 'max(0.75rem, 0.75rem)',
+        fontWeight: '600',
+        color: 'var(--accent-gold)',
+        borderBottom: '1px solid var(--border-subtle)',
+        opacity: '1',
+      },
       '.cm-tooltip-autocomplete > ul > li[aria-selected]': {
         backgroundColor: 'var(--accent-emerald-soft)',
         color: 'var(--text-primary)',
+      },
+      '.cm-completionIcon': {
+        fontSize: 'max(0.75rem, 0.9em)',
+        opacity: '0.85',
       },
       '.cm-completionDetail': {
         color: 'var(--text-muted)',
         fontSize: 'max(0.75rem, 0.75rem)',
         marginLeft: '8px',
+      },
+      '.cm-tooltip.cm-completionInfo': {
+        padding: '6px 10px',
+        fontFamily: 'var(--font-sans)',
+        fontSize: 'max(0.75rem, 0.8125rem)',
+        lineHeight: '1.45',
+        color: 'var(--text-secondary)',
       },
       '.cm-diagnostic': {
         padding: '6px 10px',

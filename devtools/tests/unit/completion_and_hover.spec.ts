@@ -1,0 +1,350 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { CompletionContext } from '@codemirror/autocomplete';
+import { EditorState } from '@codemirror/state';
+import { EditorView } from '@codemirror/view';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { initSync, lint_program } from '@/adapters/wasm-pkg/aoclang_wasm';
+import { LintResultSchema, type WasmSymbolInfo } from '@/core/domain/schemas';
+import { aoclangCompletionSource } from '@/editor/aoclangCompletion';
+import { resolveHoverInfo } from '@/editor/aoclangHover';
+
+function completeAt(
+  codeWithCaret: string,
+  symbols: WasmSymbolInfo[] = [],
+  explicit = false,
+) {
+  const pos = codeWithCaret.indexOf('|');
+  if (pos < 0) throw new Error('Test fixture must contain a | caret marker');
+  const doc = codeWithCaret.slice(0, pos) + codeWithCaret.slice(pos + 1);
+  const state = EditorState.create({ doc });
+  const ctx = new CompletionContext(state, pos, explicit);
+  return aoclangCompletionSource(ctx, () => symbols);
+}
+
+function optionLabels(res: ReturnType<typeof completeAt>): string[] {
+  return res ? res.options.map((o) => o.label) : [];
+}
+
+describe('Context-aware aoc-lang completion, hover & WASM symbol recovery', () => {
+  beforeAll(() => {
+    const wasmPath = resolve(__dirname, '../../public/wasm/aoclang_wasm_bg.wasm');
+    const wasmBytes = readFileSync(wasmPath);
+    initSync({ module: wasmBytes });
+  });
+
+  const SCREENSHOT_CODE = [
+    '// AoC 2026 · Day 3',
+    'common:',
+    '    g = Grid(input(2026))',
+    '',
+    'part1:',
+    '    pts = g.find_all("#")',
+    '    squares = []',
+    '',
+    '    for cur in pts:',
+    '        for corner in pts:',
+    '            continue if cur == corner',
+    '            delta = corner - cur',
+    '            if delta[0] == delta[1]:',
+    '                squares.|',
+    '            print(cur, corner, delta)',
+    '',
+    'part2:',
+    '    pass',
+  ].join('\n');
+
+  it('recovers full symbols (including loop vars) from real WASM lint_program on incomplete `squares.`', () => {
+    const rawCode = SCREENSHOT_CODE.replace('|', '');
+    const lint = LintResultSchema.parse(JSON.parse(lint_program('day03', rawCode)));
+
+    expect(lint.ok).toBe(false);
+    expect(lint.diagnostics.length).toBeGreaterThan(0);
+    expect(lint.symbols).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: 'g', scope: 'common', detail: 'Grid' }),
+        expect.objectContaining({ name: 'pts', scope: 'part1', detail: 'List<(Int, Int)>' }),
+        expect.objectContaining({ name: 'squares', scope: 'part1', detail: 'List<?>' }),
+        expect.objectContaining({ name: 'cur', scope: 'part1', detail: '(Int, Int)' }),
+        expect.objectContaining({ name: 'delta', scope: 'part1', detail: '(Int, Int)' }),
+      ]),
+    );
+
+    // Works with recovered WASM symbols
+    const resWithWasm = completeAt(SCREENSHOT_CODE, lint.symbols);
+    const labels = optionLabels(resWithWasm);
+    expect(labels).toContain('append');
+    expect(labels).toContain('extend');
+    expect(labels).toContain('pop');
+    expect(labels).toContain('sort');
+    expect(labels).toContain('map');
+    expect(labels).toContain('filter');
+    expect(labels).toContain('to_set');
+    expect(labels).toContain('nums'); // allowed on List<?>
+    expect(labels).not.toContain('find_all');
+    expect(labels).not.toContain('lines');
+    expect(labels).not.toContain('keys');
+    expect(labels).not.toContain('add');
+    expect(labels).not.toContain('if');
+
+    // Also works instantaneously with empty WASM symbols (before debounce fires)
+    const resSync = completeAt(SCREENSHOT_CODE, []);
+    expect(optionLabels(resSync)).toContain('append');
+    expect(optionLabels(resSync)).not.toContain('find_all');
+  });
+
+  it('instantiates generic types for List<(Int, Int)> and enforces List<Str>.nums constraint', () => {
+    const ptsCode = [
+      'common:',
+      '    g = Grid(input())',
+      'part1:',
+      '    pts = g.find_all("#")',
+      '    pts.|',
+    ].join('\n');
+    const ptsRes = completeAt(ptsCode, []);
+    expect(ptsRes).not.toBeNull();
+    const labels = optionLabels(ptsRes);
+    expect(labels).toContain('append');
+    expect(labels).toContain('to_set');
+    expect(labels).not.toContain('nums'); // pts is List<(Int, Int)>, not List<Str>
+
+    const popOpt = ptsRes!.options.find((o) => o.label === 'pop');
+    const toSetOpt = ptsRes!.options.find((o) => o.label === 'to_set');
+    const findOpt = ptsRes!.options.find((o) => o.label === 'find');
+    expect(popOpt?.detail).toBe('([idx]) -> (Int, Int)');
+    expect(toSetOpt?.detail).toBe('() -> Set<(Int, Int)>');
+    expect(findOpt?.detail).toBe('(pred) -> (Int, Int)?');
+
+    const linesCode = [
+      'part1:',
+      '    lines = input().lines()',
+      '    lines.|',
+    ].join('\n');
+    expect(optionLabels(completeAt(linesCode, []))).toContain('nums');
+  });
+
+  it('offers receiver-specific members for Grid, Str, Dict, Set, Char, Int, and Opt', () => {
+    // Grid properties + methods
+    const gridRes = completeAt('common:\n    g = Grid(input())\npart1:\n    g.|', []);
+    const gridLabels = optionLabels(gridRes);
+    expect(gridLabels).toEqual(
+      expect.arrayContaining(['w', 'h', 'rows', 'cols', 'find_all', 'neighbors', 'bfs', 'path']),
+    );
+    expect(gridLabels).not.toContain('append');
+    expect(gridLabels).not.toContain('lines');
+    expect(gridRes!.options.find((o) => o.label === 'w')?.type).toBe('property');
+
+    // Str via chain & indexing
+    const strRes = completeAt('part1:\n    input().lines()[0].|', []);
+    expect(optionLabels(strRes)).toEqual(
+      expect.arrayContaining(['split', 'nums', 'strip', 'replace', 'parse', 'starts', 'ends']),
+    );
+    expect(optionLabels(strRes)).not.toContain('append');
+
+    // Dict<Str, Int> vs Dict<Str, List<Str>> (most_common constraint)
+    const countDictRes = completeAt('part1:\n    d = {"a": 1}\n    d.|', []);
+    expect(optionLabels(countDictRes)).toEqual(
+      expect.arrayContaining(['get', 'keys', 'values', 'items', 'pop', 'update', 'most_common', 'least_common']),
+    );
+    expect(countDictRes!.options.find((o) => o.label === 'items')?.detail).toBe(
+      '() -> List<(Str, Int)>',
+    );
+
+    const adjDictRes = completeAt('part1:\n    adj = {"a": ["b"]}\n    adj.|', []);
+    expect(optionLabels(adjDictRes)).toContain('keys');
+    expect(optionLabels(adjDictRes)).not.toContain('most_common');
+
+    // Set
+    const setRes = completeAt('part1:\n    seen = set()\n    seen.|', []);
+    expect(optionLabels(setRes)).toEqual(['add', 'discard']);
+
+    // Char via Grid indexing
+    const charRes = completeAt('common:\n    g = Grid(input())\npart1:\n    g[0, 0].|', []);
+    expect(optionLabels(charRes)).toEqual(['code']);
+
+    // Int via tuple indexing & parenthesized int
+    const intRes = completeAt('part1:\n    p = (65, 66)\n    p[0].|', []);
+    expect(optionLabels(intRes)).toEqual(['chr']);
+    expect(optionLabels(completeAt('part1:\n    (65).|', []))).toEqual(['chr']);
+
+    // Opt<List<...>> both unwrapped (`!`) and narrowed
+    const optUnwrapped = completeAt(
+      'common:\n    g = Grid(input())\npart1:\n    route = g.path((0, 0), (1, 1))\n    route!.|',
+      [],
+    );
+    expect(optionLabels(optUnwrapped)).toContain('append');
+    expect(String(optUnwrapped!.options[0]!.section)).not.toContain('null');
+
+    const optNarrowed = completeAt(
+      'common:\n    g = Grid(input())\npart1:\n    route = g.path((0, 0), (1, 1))\n    if route != null:\n        route.|',
+      [],
+    );
+    expect(optionLabels(optNarrowed)).toContain('append');
+    expect(String(optNarrowed!.options[0]!.section)).toContain('null');
+  });
+
+  it('infers loop variables (including implicit enumerate and shadowing) and inline lambda params', () => {
+    // Implicit enumerate: `for i, line in input().lines():` -> i: Int, line: Str
+    const enumLine = completeAt(
+      'part1:\n    for i, line in input().lines():\n        line.|',
+      [],
+    );
+    expect(optionLabels(enumLine)).toContain('split');
+    expect(optionLabels(enumLine)).not.toContain('append');
+
+    const enumIdx = completeAt(
+      'part1:\n    for i, line in input().lines():\n        i.|',
+      [],
+    );
+    expect(optionLabels(enumIdx)).toEqual(['chr']);
+
+    // Shadowing inside loop and restoration after loop
+    const insideShadow = completeAt(
+      'part1:\n    x = "abc"\n    for x in [1, 2, 3]:\n        x.|',
+      [],
+    );
+    expect(optionLabels(insideShadow)).toEqual(['chr']);
+
+    const afterShadow = completeAt(
+      'part1:\n    x = "abc"\n    for x in [1, 2, 3]:\n        pass\n    x.|',
+      [],
+    );
+    expect(optionLabels(afterShadow)).toContain('strip');
+
+    // Inline lambda `lines.filter(s => s.`
+    const lambdaRes = completeAt(
+      'part1:\n    lines = input().lines()\n    lines.filter(s => s.|)',
+      [],
+    );
+    expect(optionLabels(lambdaRes)).toContain('starts');
+    expect(optionLabels(lambdaRes)).not.toContain('append');
+  });
+
+  it('suppresses completion on memberless types, ranges, bare numbers, strings, and comments', () => {
+    // Tuple has no dot methods
+    expect(completeAt('part1:\n    p = (1, 2)\n    p.|', [])).toBeNull();
+    // Bool has no dot methods
+    expect(completeAt('part1:\n    ok = true\n    ok.|', [])).toBeNull();
+    // Range operator `..`
+    expect(completeAt('part1:\n    for i in 0..|', [])).toBeNull();
+    // Bare number literal `3.` should not auto-pop during float/range typing
+    expect(completeAt('part1:\n    x = 3.|', [], false)).toBeNull();
+    // Explicit Ctrl+Space on `65.` or typing `65.c` DOES offer `chr`
+    expect(optionLabels(completeAt('part1:\n    x = 65.|', [], true))).toEqual(['chr']);
+    expect(optionLabels(completeAt('part1:\n    x = 65.c|', [], false))).toEqual(['chr']);
+    // Inside string literal
+    expect(completeAt('part1:\n    s = "squares.|"', [])).toBeNull();
+    // Inside line comment
+    expect(completeAt('part1:\n    // squares.|', [])).toBeNull();
+    // Inside block comment
+    expect(completeAt('part1:\n    /* squares.| */', [])).toBeNull();
+  });
+
+  it('keeps non-dot completion scope-aware and excludes dot-only methods', () => {
+    const symbols: WasmSymbolInfo[] = [
+      { name: 'SHARED', scope: 'const', kind: 'const', detail: 'Int', ru_type: 'целое число' },
+      { name: 'grid_g', scope: 'common', kind: 'var', detail: 'Grid', ru_type: 'сетка' },
+      { name: 'p1_only', scope: 'part1', kind: 'var', detail: 'List<Int>', ru_type: 'список' },
+      { name: 'p2_only', scope: 'part2', kind: 'var', detail: 'Str', ru_type: 'строка' },
+    ];
+
+    const res = completeAt('part1:\n    p|', symbols);
+    const labels = optionLabels(res);
+    expect(labels).toContain('p1_only');
+    expect(labels).toContain('SHARED');
+    expect(labels).toContain('grid_g');
+    expect(labels).not.toContain('p2_only');
+    // Dot-only methods must not pollute global completion
+    expect(labels).not.toContain('append');
+    expect(labels).not.toContain('find_all');
+    expect(labels).not.toContain('lines');
+    // Real standalone builtins ARE included
+    expect(labels).toContain('print');
+    expect(labels).toContain('len');
+    expect(labels).toContain('sorted');
+  });
+
+  it('inserts parens cleanly on method apply without duplicating existing `(`', () => {
+    const applyOption = (docWithCaret: string, label: string) => {
+      const pos = docWithCaret.indexOf('|');
+      const doc = docWithCaret.slice(0, pos) + docWithCaret.slice(pos + 1);
+      const view = new EditorView({ state: EditorState.create({ doc, selection: { anchor: pos } }) });
+      try {
+        const ctx = new CompletionContext(view.state, pos, true);
+        const res = aoclangCompletionSource(ctx, () => []);
+        const opt = res?.options.find((o) => o.label === label);
+        expect(opt, `Missing option ${label}`).toBeDefined();
+        if (typeof opt!.apply === 'function') {
+          opt!.apply(view, opt!, res!.from, pos);
+        } else {
+          const text = opt!.apply ?? opt!.label;
+          view.dispatch({
+            changes: { from: res!.from, to: pos, insert: text },
+            selection: { anchor: res!.from + text.length },
+          });
+        }
+        const out = view.state.doc.toString();
+        const head = view.state.selection.main.head;
+        return out.slice(0, head) + '|' + out.slice(head);
+      } finally {
+        view.destroy();
+      }
+    };
+
+    // Method with required arg -> cursor inside `()`
+    expect(applyOption('part1:\n    xs = []\n    xs.|', 'append')).toBe(
+      'part1:\n    xs = []\n    xs.append(|)',
+    );
+    // Method with zero args -> cursor AFTER `()`
+    expect(applyOption('part1:\n    s = input()\n    s.|', 'lines')).toBe(
+      'part1:\n    s = input()\n    s.lines()|',
+    );
+    // Property -> no parens
+    expect(applyOption('common:\n    g = Grid(input())\npart1:\n    g.|', 'w')).toBe(
+      'common:\n    g = Grid(input())\npart1:\n    g.w|',
+    );
+    // Existing `(` right after partial -> no duplicate parens
+    expect(applyOption('part1:\n    xs = []\n    xs.app|(1)', 'append')).toBe(
+      'part1:\n    xs = []\n    xs.append|(1)',
+    );
+  });
+
+  it('provides receiver-aware and scope-aware hover tooltips', () => {
+    const code = [
+      'common:',
+      '    g = Grid(input())',
+      'part1:',
+      '    x = "hello"',
+      '    pts = g.find_all("#")',
+      '    p = g.find("#")',
+      '    idx = x.find("e")',
+      '    hit = pts.find(pt => pt[0] > 0)',
+      '    w = g.w',
+      '    pts.append((1, 2))',
+      '    ms = find([true, false])',
+      'part2:',
+      '    x = 42',
+      '    print(x)',
+    ].join('\n');
+
+    const hoverOn = (needle: string, tokenOffset = 0, symbols: WasmSymbolInfo[] = []) => {
+      const idx = code.indexOf(needle);
+      expect(idx, `Needle not found: ${needle}`).toBeGreaterThanOrEqual(0);
+      return resolveHoverInfo(code, idx + tokenOffset, symbols);
+    };
+
+    expect(hoverOn('g.find("#")', 2)?.signature).toBe('Grid.find(ch) -> (Int, Int)?');
+    expect(hoverOn('x.find("e")', 2)?.signature).toBe('Str.find(sub) -> Int');
+    expect(hoverOn('pts.find(pt', 4)?.signature).toBe('List<(Int, Int)>.find(pred) -> (Int, Int)?');
+    expect(hoverOn('g.w', 2)?.signature).toBe('Grid.w -> Int');
+    expect(hoverOn('pts.append', 4)?.signature).toBe('List<(Int, Int)>.append(x) -> Unit');
+    expect(hoverOn('find([true', 1)?.signature).toBe('find(mask) -> List<Int>');
+
+    const scopedSymbols: WasmSymbolInfo[] = [
+      { name: 'x', scope: 'part1', kind: 'var', detail: 'Str', ru_type: 'строка' },
+      { name: 'x', scope: 'part2', kind: 'var', detail: 'Int', ru_type: 'целое число' },
+    ];
+    expect(hoverOn('x.find', 0, scopedSymbols)?.signature).toBe('x: Str');
+    expect(hoverOn('print(x)', 6, scopedSymbols)?.signature).toBe('x: Int');
+  });
+});

@@ -229,6 +229,21 @@ export interface TemplateEntry {
   expectedPart2?: string;
 }
 
+export type ReceiverKind = 'List' | 'Str' | 'Dict' | 'Set' | 'Grid' | 'RectIndex' | 'Char' | 'Int';
+
+export interface MemberDoc {
+  name: string;
+  receiver: ReceiverKind;
+  kind: 'method' | 'property';
+  params: string;
+  returnType: string;
+  summaryRu: string;
+  takesArgs?: 'none' | 'optional' | 'required';
+  itemConstraint?: 'Str' | 'Int';
+  mutates?: boolean;
+  boost?: number;
+}
+
 export interface BuiltinDoc {
   name: string;
   kind: 'fn' | 'method' | 'const' | 'keyword' | 'snippet';

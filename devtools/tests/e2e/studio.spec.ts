@@ -600,6 +600,79 @@ test.describe('AoC Studio E2E, Live WASM Worker & Typography Audit', () => {
     expect(consoleErrors).toEqual([]);
   });
 
+  test('triggers context-aware dot completion for arrays and grids with >= 12px typography', async ({
+    page,
+  }) => {
+    const consoleErrors: string[] = [];
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('pageerror', (err) => consoleErrors.push(err.message));
+
+    await page.setViewportSize({ width: 1280, height: 680 });
+    await page.goto('/harness.html?scenario=2026-day3');
+    await expect(page.getByTestId('wasm-status')).toContainText('WASM готов');
+
+    const editorContent = page.locator(
+      '[data-testid="layout-wide"] [data-testid="code-editor"] .cm-content',
+    );
+    await editorContent.click();
+    await page.keyboard.press(process.platform === 'darwin' ? 'Meta+A' : 'Control+A');
+
+    // Insert exact snippet from user workflow, stopping right before the dot on `squares`
+    const snippetPrefix = [
+      '// AoC 2026 · Day 3',
+      'common:',
+      '    g = Grid(input(2026))',
+      '',
+      'part1:',
+      '    pts = g.find_all("#")',
+      '    squares = []',
+      '',
+      '    for cur in pts:',
+      '        for corner in pts:',
+      '            continue if cur == corner',
+      '            delta = corner - cur',
+      '            if delta[0] == delta[1]:',
+      '                squares',
+    ].join('\n');
+    await page.keyboard.insertText(snippetPrefix);
+
+    // Type `.` -> context-aware List completion must open automatically
+    await page.keyboard.type('.');
+    const menu = page.locator('.cm-tooltip-autocomplete');
+    await expect(menu).toBeVisible();
+    await expect(menu).toContainText('Список · List<?>');
+    await expect(menu).toContainText('append');
+    await expect(menu).toContainText('pop');
+    await expect(menu).not.toContainText('find_all');
+    await expect(menu).not.toContainText('lines');
+
+    // Audit typography (>= 12px) while autocomplete dropdown & info panel are open
+    await auditTypography(page, 'autocomplete-list-open');
+
+    // Filter to `append` and accept with Enter -> inserts `append()` with cursor inside parens
+    await page.keyboard.type('app');
+    await expect(menu).toContainText('append');
+    await page.keyboard.press('Enter');
+    await expect(menu).toHaveCount(0);
+    await page.keyboard.type('cur');
+    await expect(editorContent).toContainText('squares.append(cur)');
+
+    // Move to next line and type `g.` -> Grid properties & methods appear (no List methods)
+    await page.keyboard.press('End');
+    await page.keyboard.press('Enter');
+    await page.keyboard.type('g.');
+    await expect(menu).toBeVisible();
+    await expect(menu).toContainText('Сетка · Grid');
+    await expect(menu).toContainText('find_all');
+    await expect(menu).toContainText('neighbors');
+    await expect(menu).not.toContainText('append');
+    await auditTypography(page, 'autocomplete-grid-open');
+
+    expect(consoleErrors).toEqual([]);
+  });
+
   test('unpacked Chrome MV3 extension loads cleanly and activates ONLY on adventofcode.com', async () => {
     const extDir = fileURLToPath(new URL('../../.output/chrome-mv3', import.meta.url));
     expect(existsSync(resolve(extDir, 'manifest.json')), 'Run wxt build before E2E').toBe(true);

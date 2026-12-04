@@ -1,0 +1,1858 @@
+import {
+  MEMBERS_BY_NAME,
+  MEMBERS_BY_RECEIVER,
+} from '../core/advisor/builtinsCatalog';
+import type { MemberDoc, ReceiverKind, WasmSymbolInfo } from '../core/domain/schemas';
+
+export type AocType =
+  | { kind: 'Int' }
+  | { kind: 'Float' }
+  | { kind: 'Bool' }
+  | { kind: 'Char' }
+  | { kind: 'Str' }
+  | { kind: 'Grid' }
+  | { kind: 'RectIndex' }
+  | { kind: 'Unit' }
+  | { kind: 'Null' }
+  | { kind: 'Unknown' }
+  | { kind: 'List'; item: AocType }
+  | { kind: 'Set'; item: AocType }
+  | { kind: 'Dict'; key: AocType; value: AocType }
+  | { kind: 'Tuple'; items: AocType[] }
+  | { kind: 'Opt'; inner: AocType }
+  | { kind: 'Func'; params: AocType[]; ret: AocType };
+
+export type SectionName = 'const' | 'common' | 'part1' | 'part2';
+
+export interface CursorScope {
+  section: SectionName | null;
+  fnName: string | null;
+}
+
+export interface DotContext {
+  dotPos: number;
+  from: number;
+  partial: string;
+  receiverExpr: string;
+  isBareNumberLiteral: boolean;
+}
+
+export interface ResolvedMember {
+  doc: MemberDoc;
+  signature: string;
+  detail: string;
+  returnType: string;
+}
+
+const T_INT: AocType = { kind: 'Int' };
+const T_FLOAT: AocType = { kind: 'Float' };
+const T_BOOL: AocType = { kind: 'Bool' };
+const T_CHAR: AocType = { kind: 'Char' };
+const T_STR: AocType = { kind: 'Str' };
+const T_GRID: AocType = { kind: 'Grid' };
+const T_RECT_INDEX: AocType = { kind: 'RectIndex' };
+const T_UNIT: AocType = { kind: 'Unit' };
+const T_NULL: AocType = { kind: 'Null' };
+const T_UNKNOWN: AocType = { kind: 'Unknown' };
+const T_POINT: AocType = { kind: 'Tuple', items: [T_INT, T_INT] };
+
+const NON_RECEIVER_KEYWORDS = new Set([
+  'const',
+  'common',
+  'part1',
+  'part2',
+  'if',
+  'elif',
+  'else',
+  'match',
+  'case',
+  'while',
+  'for',
+  'in',
+  'fn',
+  'return',
+  'break',
+  'continue',
+  'pass',
+  'assert',
+  'and',
+  'or',
+  'not',
+  'use',
+]);
+
+const BUILTIN_CONST_TYPES: Record<string, AocType> = {
+  DIRS4: { kind: 'List', item: T_POINT },
+  DIRS8: { kind: 'List', item: T_POINT },
+  NORTH: T_POINT,
+  EAST: T_POINT,
+  SOUTH: T_POINT,
+  WEST: T_POINT,
+  LEFT: T_INT,
+  RIGHT: T_INT,
+  FORWARD: T_INT,
+  BACK: T_INT,
+  true: T_BOOL,
+  false: T_BOOL,
+  null: T_NULL,
+  None: T_NULL,
+};
+
+function tList(item: AocType): AocType {
+  return { kind: 'List', item };
+}
+
+function tSet(item: AocType): AocType {
+  return { kind: 'Set', item };
+}
+
+function tDict(key: AocType, value: AocType): AocType {
+  return { kind: 'Dict', key, value };
+}
+
+function tTuple(items: AocType[]): AocType {
+  return { kind: 'Tuple', items };
+}
+
+function tOpt(inner: AocType): AocType {
+  return inner.kind === 'Opt' ? inner : { kind: 'Opt', inner };
+}
+
+function splitTopLevel(input: string, sep: string): string[] {
+  const parts: string[] = [];
+  let depthParen = 0;
+  let depthBracket = 0;
+  let depthBrace = 0;
+  let depthAngle = 0;
+  let inString = false;
+  let start = 0;
+
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i]!;
+    if (inString) {
+      if (ch === '\\') {
+        i += 1;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '(') depthParen += 1;
+    else if (ch === ')') depthParen = Math.max(0, depthParen - 1);
+    else if (ch === '[') depthBracket += 1;
+    else if (ch === ']') depthBracket = Math.max(0, depthBracket - 1);
+    else if (ch === '{') depthBrace += 1;
+    else if (ch === '}') depthBrace = Math.max(0, depthBrace - 1);
+    else if (ch === '<') depthAngle += 1;
+    else if (ch === '>') {
+      // Ignore `->` and `=>` when tracking generic angle brackets
+      const prev = i > 0 ? input[i - 1] : '';
+      if (prev !== '-' && prev !== '=') {
+        depthAngle = Math.max(0, depthAngle - 1);
+      }
+    }
+
+    if (
+      depthParen === 0 &&
+      depthBracket === 0 &&
+      depthBrace === 0 &&
+      depthAngle === 0 &&
+      input.startsWith(sep, i)
+    ) {
+      parts.push(input.slice(start, i));
+      start = i + sep.length;
+      i += sep.length - 1;
+    }
+  }
+  parts.push(input.slice(start));
+  return parts;
+}
+
+function findMatchingOpen(text: string, closeIdx: number): number {
+  const closeCh = text[closeIdx];
+  const openCh = closeCh === ')' ? '(' : closeCh === ']' ? '[' : closeCh === '}' ? '{' : '';
+  if (!openCh) return -1;
+
+  let depth = 0;
+  for (let i = closeIdx; i >= 0; i -= 1) {
+    const ch = text[i]!;
+    if (ch === '"') {
+      // Walk backward over string literal
+      i -= 1;
+      while (i >= 0) {
+        if (text[i] === '"') {
+          let backslashes = 0;
+          let k = i - 1;
+          while (k >= 0 && text[k] === '\\') {
+            backslashes += 1;
+            k -= 1;
+          }
+          if (backslashes % 2 === 0) break;
+        }
+        i -= 1;
+      }
+      continue;
+    }
+    if (ch === closeCh) depth += 1;
+    else if (ch === openCh) {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function findMatchingClose(text: string, openIdx: number): number {
+  const openCh = text[openIdx];
+  const closeCh = openCh === '(' ? ')' : openCh === '[' ? ']' : openCh === '{' ? '}' : '';
+  if (!closeCh) return -1;
+
+  let depth = 0;
+  let inString = false;
+  for (let i = openIdx; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inString) {
+      if (ch === '\\') i += 1;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === openCh) depth += 1;
+    else if (ch === closeCh) {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+export function parseAocType(raw: string): AocType {
+  const s = raw.trim();
+  if (!s || s === '?' || s === 'Error') return T_UNKNOWN;
+
+  // Function type: `fn(A, B) -> R` or `(A, B) -> R`
+  const arrowParts = splitTopLevel(s, '->');
+  if (arrowParts.length >= 2) {
+    const left = arrowParts[0]!.trim();
+    const right = arrowParts.slice(1).join('->').trim();
+    const paramsRaw = left.startsWith('fn(') && left.endsWith(')')
+      ? left.slice(3, -1).trim()
+      : left.startsWith('(') && left.endsWith(')')
+        ? left.slice(1, -1).trim()
+        : null;
+    if (paramsRaw !== null) {
+      const params = paramsRaw.length === 0 ? [] : splitTopLevel(paramsRaw, ',').map(parseAocType);
+      return { kind: 'Func', params, ret: parseAocType(right) };
+    }
+  }
+
+  // Optional suffix: `T?`
+  if (s.endsWith('?')) {
+    return tOpt(parseAocType(s.slice(0, -1)));
+  }
+
+  switch (s) {
+    case 'Int':
+      return T_INT;
+    case 'Float':
+      return T_FLOAT;
+    case 'Bool':
+      return T_BOOL;
+    case 'Char':
+      return T_CHAR;
+    case 'Str':
+      return T_STR;
+    case 'Grid':
+      return T_GRID;
+    case 'RectIndex':
+      return T_RECT_INDEX;
+    case 'Unit':
+      return T_UNIT;
+    case 'Null':
+      return T_NULL;
+    default:
+      break;
+  }
+
+  if (s.startsWith('List<') && s.endsWith('>')) {
+    return tList(parseAocType(s.slice(5, -1)));
+  }
+  if (s.startsWith('Set<') && s.endsWith('>')) {
+    return tSet(parseAocType(s.slice(4, -1)));
+  }
+  if (s.startsWith('Dict<') && s.endsWith('>')) {
+    const inner = splitTopLevel(s.slice(5, -1), ',');
+    if (inner.length === 2) {
+      return tDict(parseAocType(inner[0]!), parseAocType(inner[1]!));
+    }
+    return tDict(T_UNKNOWN, T_UNKNOWN);
+  }
+  if (s.startsWith('Opt<') && s.endsWith('>')) {
+    return tOpt(parseAocType(s.slice(4, -1)));
+  }
+  if (s.startsWith('(') && s.endsWith(')')) {
+    const closeIdx = findMatchingClose(s, 0);
+    if (closeIdx === s.length - 1) {
+      const parts = splitTopLevel(s.slice(1, -1), ',');
+      if (parts.length >= 2) {
+        return tTuple(parts.map(parseAocType));
+      }
+      if (parts.length === 1) {
+        return parseAocType(parts[0]!);
+      }
+    }
+  }
+  return T_UNKNOWN;
+}
+
+export function formatAocType(ty: AocType): string {
+  switch (ty.kind) {
+    case 'Int':
+    case 'Float':
+    case 'Bool':
+    case 'Char':
+    case 'Str':
+    case 'Grid':
+    case 'RectIndex':
+    case 'Unit':
+    case 'Null':
+      return ty.kind;
+    case 'Unknown':
+      return '?';
+    case 'List':
+      return `List<${formatAocType(ty.item)}>`;
+    case 'Set':
+      return `Set<${formatAocType(ty.item)}>`;
+    case 'Dict':
+      return `Dict<${formatAocType(ty.key)}, ${formatAocType(ty.value)}>`;
+    case 'Tuple':
+      return `(${ty.items.map(formatAocType).join(', ')})`;
+    case 'Opt':
+      return `${formatAocType(ty.inner)}?`;
+    case 'Func':
+      return `(${ty.params.map(formatAocType).join(', ')}) -> ${formatAocType(ty.ret)}`;
+  }
+}
+
+export function unwrapOpt(ty: AocType): { type: AocType; wasOpt: boolean } {
+  if (ty.kind === 'Opt') {
+    return { type: ty.inner, wasOpt: true };
+  }
+  return { type: ty, wasOpt: false };
+}
+
+export function typeSpecificity(ty: AocType): number {
+  switch (ty.kind) {
+    case 'Unknown':
+    case 'Null':
+      return 0;
+    case 'List':
+    case 'Set':
+      return 1 + typeSpecificity(ty.item);
+    case 'Opt':
+      return 1 + typeSpecificity(ty.inner);
+    case 'Dict':
+      return 1 + typeSpecificity(ty.key) + typeSpecificity(ty.value);
+    case 'Tuple':
+      return 1 + ty.items.reduce((acc, item) => acc + typeSpecificity(item), 0);
+    case 'Func':
+      return (
+        1 +
+        ty.params.reduce((acc, p) => acc + typeSpecificity(p), 0) +
+        typeSpecificity(ty.ret)
+      );
+    default:
+      return 2;
+  }
+}
+
+export function moreSpecificType(a: AocType, b: AocType): AocType {
+  if (a.kind === 'Unknown' || a.kind === 'Null') return b;
+  if (b.kind === 'Unknown' || b.kind === 'Null') return a;
+  if (a.kind === 'List' && b.kind === 'List') {
+    return tList(moreSpecificType(a.item, b.item));
+  }
+  if (a.kind === 'Set' && b.kind === 'Set') {
+    return tSet(moreSpecificType(a.item, b.item));
+  }
+  if (a.kind === 'Dict' && b.kind === 'Dict') {
+    return tDict(moreSpecificType(a.key, b.key), moreSpecificType(a.value, b.value));
+  }
+  if (a.kind === 'Opt' && b.kind === 'Opt') {
+    return tOpt(moreSpecificType(a.inner, b.inner));
+  }
+  if (a.kind === 'Tuple' && b.kind === 'Tuple' && a.items.length === b.items.length) {
+    return tTuple(a.items.map((item, idx) => moreSpecificType(item, b.items[idx]!)));
+  }
+  return typeSpecificity(b) > typeSpecificity(a) ? b : a;
+}
+
+export function isInsideCommentOrString(docText: string, pos: number): boolean {
+  let inBlockComment = false;
+  let inLineComment = false;
+  let inString = false;
+
+  const limit = Math.min(pos, docText.length);
+  for (let i = 0; i < limit; i += 1) {
+    const ch = docText[i]!;
+    const next = i + 1 < limit ? docText[i + 1] : '';
+
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false;
+        i += 1;
+      }
+      continue;
+    }
+    if (inLineComment) {
+      if (ch === '\n') inLineComment = false;
+      continue;
+    }
+    if (inString) {
+      if (ch === '\\') {
+        i += 1;
+      } else if (ch === '"' || ch === '\n') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '/' && next === '/') {
+      inLineComment = true;
+      i += 1;
+    } else if (ch === '/' && next === '*') {
+      inBlockComment = true;
+      i += 1;
+    } else if (ch === '"') {
+      inString = true;
+    }
+  }
+
+  return inBlockComment || inLineComment || inString;
+}
+
+function stripLineComment(line: string): string {
+  let inString = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]!;
+    if (inString) {
+      if (ch === '\\') i += 1;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '/' && line[i + 1] === '/') {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function indentOf(line: string): number {
+  let count = 0;
+  while (count < line.length) {
+    const ch = line[count];
+    if (ch === ' ') count += 1;
+    else if (ch === '\t') count += 4;
+    else break;
+  }
+  return count;
+}
+
+export function detectCursorScope(docText: string, pos: number): CursorScope {
+  const prefix = docText.slice(0, pos);
+  const lines = prefix.split('\n');
+  let section: SectionName | null = null;
+  const fnStack: Array<{ name: string; indent: number }> = [];
+
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const rawLine = lines[idx]!;
+    const isCursorLine = idx === lines.length - 1;
+    const code = stripLineComment(rawLine);
+    const trimmed = code.trim();
+    const curIndent = indentOf(rawLine);
+
+    if (trimmed.length === 0) {
+      // On an indented blank cursor line, keep active fn scope if cursor indent > fn indent
+      if (isCursorLine) {
+        while (fnStack.length > 0 && curIndent <= fnStack[fnStack.length - 1]!.indent) {
+          fnStack.pop();
+        }
+      }
+      continue;
+    }
+
+    const secMatch = code.match(/^\s*(const|common|part1|part2)\s*:/);
+    if (secMatch) {
+      section = secMatch[1] as SectionName;
+      fnStack.length = 0;
+      continue;
+    }
+
+    while (fnStack.length > 0 && curIndent <= fnStack[fnStack.length - 1]!.indent) {
+      fnStack.pop();
+    }
+
+    const fnMatch = code.match(/^\s*fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
+    if (fnMatch) {
+      // Single-line function (`fn f(x): x + 1`) only owns its own line
+      const colonIdx = code.indexOf(':');
+      const isSingleLine = colonIdx >= 0 && code.slice(colonIdx + 1).trim().length > 0;
+      if (isCursorLine || !isSingleLine) {
+        fnStack.push({ name: fnMatch[1]!, indent: curIndent });
+      }
+    }
+  }
+
+  return {
+    section,
+    fnName: fnStack.length > 0 ? fnStack[fnStack.length - 1]!.name : null,
+  };
+}
+
+export function isSymbolVisibleInScope(sym: WasmSymbolInfo, scope: CursorScope): boolean {
+  if (sym.scope === 'const') return true;
+  if (sym.scope === 'common') return scope.section !== 'const';
+  if (sym.scope.startsWith('fn ')) {
+    return scope.fnName !== null && sym.scope === `fn ${scope.fnName}`;
+  }
+  if (sym.scope === 'part1' || sym.scope === 'part2') {
+    if (scope.section === null) return true;
+    return scope.section === sym.scope;
+  }
+  return true;
+}
+
+export function symbolScopePriority(sym: WasmSymbolInfo, scope: CursorScope): number {
+  if (scope.fnName && sym.scope === `fn ${scope.fnName}`) return 4;
+  if (scope.section && sym.scope === scope.section) return 3;
+  if (sym.scope === 'common') return 2;
+  if (sym.scope === 'const') return 1;
+  return 0;
+}
+
+export function extractReceiverBeforeDot(lineBeforeDot: string): {
+  receiverExpr: string;
+  isBareNumberLiteral: boolean;
+} | null {
+  if (lineBeforeDot.length === 0) return null;
+  if (/\s$/.test(lineBeforeDot)) return null;
+
+  let i = lineBeforeDot.length - 1;
+  let segmentCount = 0;
+
+  while (i >= 0) {
+    // Allow postfix `!` unwrap operator
+    while (i >= 0 && lineBeforeDot[i] === '!') {
+      i -= 1;
+    }
+    if (i < 0) return null;
+
+    const ch = lineBeforeDot[i]!;
+    if (ch === ')' || ch === ']' || ch === '}') {
+      const openIdx = findMatchingOpen(lineBeforeDot, i);
+      if (openIdx < 0) return null;
+      segmentCount += 1;
+      i = openIdx - 1;
+      // If `(...)` or `[...]` is immediately preceded by an identifier/chain/bracket/string,
+      // absorb the callee or indexed object (unless the preceding identifier is a keyword like `if(...)`);
+      // `{...}` is always a primary literal.
+      if (ch !== '}' && i >= 0 && /[A-Za-z0-9_!)\]}"]/.test(lineBeforeDot[i]!)) {
+        if (/[A-Za-z0-9_]/.test(lineBeforeDot[i]!)) {
+          let kwStart = i;
+          while (kwStart > 0 && /[A-Za-z0-9_]/.test(lineBeforeDot[kwStart - 1]!)) {
+            kwStart -= 1;
+          }
+          const precedingWord = lineBeforeDot.slice(kwStart, i + 1);
+          if (NON_RECEIVER_KEYWORDS.has(precedingWord)) {
+            break;
+          }
+        }
+        continue;
+      }
+      break;
+    }
+
+    if (ch === '"') {
+      // Walk backward to matching opening quote
+      let openQuote = i - 1;
+      while (openQuote >= 0) {
+        if (lineBeforeDot[openQuote] === '"') {
+          let backslashes = 0;
+          let k = openQuote - 1;
+          while (k >= 0 && lineBeforeDot[k] === '\\') {
+            backslashes += 1;
+            k -= 1;
+          }
+          if (backslashes % 2 === 0) break;
+        }
+        openQuote -= 1;
+      }
+      if (openQuote < 0) return null;
+      segmentCount += 1;
+      i = openQuote - 1;
+      break;
+    }
+
+    if (/[A-Za-z0-9_!]/.test(ch)) {
+      const end = i + 1;
+      while (i >= 0 && /[A-Za-z0-9_!]/.test(lineBeforeDot[i]!)) {
+        i -= 1;
+      }
+      const token = lineBeforeDot.slice(i + 1, end);
+
+      // Handle float literals like `3.14`
+      if (/^\d[\d_]*$/.test(token) && i >= 0 && lineBeforeDot[i] === '.') {
+        let k = i - 1;
+        if (k >= 0 && /\d/.test(lineBeforeDot[k]!)) {
+          while (k >= 0 && /[\d_]/.test(lineBeforeDot[k]!)) {
+            k -= 1;
+          }
+          i = k;
+          segmentCount += 1;
+          break;
+        }
+      }
+
+      if (segmentCount === 0 && NON_RECEIVER_KEYWORDS.has(token)) {
+        return null;
+      }
+
+      segmentCount += 1;
+      // If preceded by single `.` (not `..`), continue absorbing receiver chain
+      if (i >= 0 && lineBeforeDot[i] === '.' && (i === 0 || lineBeforeDot[i - 1] !== '.')) {
+        i -= 1;
+        continue;
+      }
+      break;
+    }
+
+    return null;
+  }
+
+  const receiverExpr = lineBeforeDot.slice(i + 1).trim();
+  if (!receiverExpr) return null;
+  const isBareNumberLiteral = /^\d[\d_]*$/.test(receiverExpr);
+  return { receiverExpr, isBareNumberLiteral };
+}
+
+export function extractDotContext(docText: string, pos: number): DotContext | null {
+  if (isInsideCommentOrString(docText, pos)) return null;
+
+  const lineStart = docText.lastIndexOf('\n', pos - 1) + 1;
+  const linePrefix = docText.slice(lineStart, pos);
+  const match = linePrefix.match(/\.([A-Za-z_][A-Za-z0-9_]*!?)?$/);
+  if (!match) return null;
+
+  const partial = match[1] ?? '';
+  const dotPos = pos - match[0].length;
+  // Reject range operators `..` and `..=`
+  if (dotPos > lineStart && docText[dotPos - 1] === '.') return null;
+
+  const lineBeforeDot = docText.slice(lineStart, dotPos);
+  const extracted = extractReceiverBeforeDot(lineBeforeDot);
+  if (!extracted) return null;
+
+  return {
+    dotPos,
+    from: dotPos + 1,
+    partial,
+    receiverExpr: extracted.receiverExpr,
+    isBareNumberLiteral: extracted.isBareNumberLiteral,
+  };
+}
+
+function inferMethodReturnType(recv: AocType, methodName: string): AocType {
+  const { type } = unwrapOpt(recv);
+  switch (type.kind) {
+    case 'Str':
+      switch (methodName) {
+        case 'lines':
+        case 'words':
+        case 'split':
+          return tList(T_STR);
+        case 'chars':
+          return tList(T_CHAR);
+        case 'nums':
+          return tList(T_INT);
+        case 'blocks':
+          return tList(tList(T_STR));
+        case 'int':
+        case 'find':
+        case 'code':
+        case 'rotate_to!':
+        case 'roll_to!':
+          return T_INT;
+        case 'float':
+          return T_FLOAT;
+        case 'strip':
+        case 'upper':
+        case 'lower':
+        case 'replace':
+        case 'join':
+        case 'rotate':
+        case 'roll':
+          return T_STR;
+        case 'starts':
+        case 'ends':
+        case 'matches':
+          return T_BOOL;
+        case 'rotate!':
+        case 'roll!':
+          return T_UNIT;
+        case 'rotate_to':
+        case 'roll_to':
+          return tTuple([T_STR, T_INT]);
+        case 'scan':
+          return tList(T_UNKNOWN);
+        case 'parse':
+          return tOpt(T_UNKNOWN);
+        default:
+          return T_UNKNOWN;
+      }
+
+    case 'List':
+      switch (methodName) {
+        case 'append':
+        case 'extend':
+        case 'insert':
+        case 'remove':
+        case 'sort':
+        case 'sorted!':
+        case 'reverse':
+        case 'rotate!':
+        case 'roll!':
+          return T_UNIT;
+        case 'pop':
+          return type.item;
+        case 'index':
+        case 'count':
+        case 'count_if':
+        case 'count_distinct_by':
+        case 'rotate_to!':
+        case 'roll_to!':
+          return T_INT;
+        case 'sorted':
+        case 'rotate':
+        case 'roll':
+        case 'filter':
+        case 'take':
+        case 'drop':
+          return type;
+        case 'rotate_to':
+        case 'roll_to':
+          return tTuple([type, T_INT]);
+        case 'map':
+        case 'flat_map':
+        case 'filter_map':
+        case 'scan':
+          return tList(T_UNKNOWN);
+        case 'windows':
+        case 'chunks':
+          return tList(type);
+        case 'enumerate':
+          return tList(tTuple([T_INT, type.item]));
+        case 'indices':
+        case 'nums':
+          return tList(T_INT);
+        case 'find':
+          return tOpt(type.item);
+        case 'partition':
+          return tTuple([type, type]);
+        case 'rle':
+          return tList(tTuple([type.item, T_INT]));
+        case 'any':
+        case 'all':
+          return T_BOOL;
+        case 'to_set':
+          return tSet(type.item);
+        default:
+          return T_UNKNOWN;
+      }
+
+    case 'Dict':
+      switch (methodName) {
+        case 'get':
+        case 'pop':
+          return type.value;
+        case 'keys':
+          return tList(type.key);
+        case 'values':
+          return tList(type.value);
+        case 'items':
+          return tList(tTuple([type.key, type.value]));
+        case 'most_common':
+        case 'least_common':
+          return tList(tTuple([type.key, T_INT]));
+        case 'update':
+          return T_UNIT;
+        default:
+          return T_UNKNOWN;
+      }
+
+    case 'Set':
+      return methodName === 'add' || methodName === 'discard' ? T_UNIT : T_UNKNOWN;
+
+    case 'Grid':
+      switch (methodName) {
+        case 'find':
+          return tOpt(T_POINT);
+        case 'find_all':
+        case 'neighbors':
+          return tList(T_POINT);
+        case 'only':
+          return T_POINT;
+        case 'get':
+          return T_CHAR;
+        case 'count':
+          return T_INT;
+        case 'bfs':
+        case 'bfs_multi':
+        case 'dijkstra':
+          return tDict(T_POINT, T_INT);
+        case 'path':
+          return tOpt(tList(T_POINT));
+        case 'regions':
+          return tList(tList(T_POINT));
+        case 'rotate':
+        case 'flip':
+        case 'transpose':
+          return T_GRID;
+        case 'show':
+          return T_UNIT;
+        default:
+          return T_UNKNOWN;
+      }
+
+    case 'RectIndex':
+      switch (methodName) {
+        case 'any':
+          return T_BOOL;
+        case 'count':
+          return T_INT;
+        default:
+          return T_UNKNOWN;
+      }
+
+    case 'Char':
+      return methodName === 'code' ? T_INT : T_UNKNOWN;
+
+    case 'Int':
+      return methodName === 'chr' ? T_CHAR : T_UNKNOWN;
+
+    default:
+      return T_UNKNOWN;
+  }
+}
+
+function inferAttrType(recv: AocType, attrName: string): AocType {
+  const { type } = unwrapOpt(recv);
+  if (type.kind === 'Grid') {
+    if (attrName === 'w' || attrName === 'h') return T_INT;
+    if (attrName === 'rows' || attrName === 'cols') return tList(T_STR);
+  }
+  return T_UNKNOWN;
+}
+
+function listItemOf(ty: AocType): AocType {
+  const { type } = unwrapOpt(ty);
+  if (type.kind === 'List' || type.kind === 'Set') return type.item;
+  if (type.kind === 'Str') return T_CHAR;
+  return T_UNKNOWN;
+}
+
+function inferBuiltinCallReturnType(
+  fname: string,
+  argExprs: string[],
+  env: ReadonlyMap<string, AocType>,
+  fnEnv: ReadonlyMap<string, AocType>,
+  depth: number,
+): AocType {
+  const userFn = fnEnv.get(fname);
+  if (userFn && userFn.kind === 'Func') {
+    return userFn.ret;
+  }
+
+  const argType = (idx: number): AocType => {
+    const raw = argExprs[idx];
+    if (!raw) return T_UNKNOWN;
+    // Strip named arg prefix `key=...`
+    const eqMatch = raw.match(/^[A-Za-z_][A-Za-z0-9_]*\s*=(?!=)\s*(.*)$/);
+    return inferExprTypeInternal(eqMatch ? eqMatch[1]! : raw, env, fnEnv, depth + 1);
+  };
+
+  switch (fname) {
+    case 'input':
+    case 'str':
+      return T_STR;
+    case 'Grid':
+      return T_GRID;
+    case 'RectIndex':
+      return T_RECT_INDEX;
+    case 'len':
+    case 'int':
+    case 'gcd':
+    case 'lcm':
+    case 'count':
+    case 'count_in_rect':
+    case 'bsearch':
+    case 'covered_len':
+    case 'manhattan':
+    case 'count_paths':
+    case 'choose':
+    case 'factorial':
+    case 'isqrt':
+    case 'mod_pow':
+    case 'from_digits':
+    case 'shoelace2':
+    case 'rotate_to!':
+    case 'roll_to!':
+      return T_INT;
+    case 'float':
+    case 'mean':
+    case 'shoelace':
+    case 'extrapolate':
+      return T_FLOAT;
+    case 'all':
+    case 'any':
+    case 'in_rect':
+      return T_BOOL;
+    case 'print':
+    case 'sorted!':
+    case 'rotate!':
+    case 'roll!':
+      return T_UNIT;
+    case 'set':
+      return argExprs.length === 0 ? tSet(T_UNKNOWN) : tSet(listItemOf(argType(0)));
+    case 'digits':
+    case 'find':
+      return tList(T_INT);
+    case 'merge_intervals':
+    case 'subtract_intervals':
+      return tList(T_POINT);
+    case 'turn_left':
+    case 'turn_right':
+    case 'turn_back':
+    case 'divmod':
+    case 'cycle':
+      return T_POINT;
+    case 'crt':
+      return tOpt(T_POINT);
+    case 'mod_inv':
+      return tOpt(T_INT);
+    case 'solve':
+      return tOpt(tList(T_FLOAT));
+    case 'sorted':
+    case 'unique':
+    case 'take':
+    case 'drop':
+    case 'cumsum':
+    case 'diff': {
+      const a0 = unwrapOpt(argType(0)).type;
+      return a0.kind === 'List' ? a0 : tList(T_UNKNOWN);
+    }
+    case 'reversed':
+    case 'rotate':
+    case 'roll': {
+      const a0 = unwrapOpt(argType(0)).type;
+      return a0.kind === 'Str' || a0.kind === 'List' ? a0 : T_UNKNOWN;
+    }
+    case 'rotate_to':
+    case 'roll_to':
+      return tTuple([unwrapOpt(argType(0)).type, T_INT]);
+    case 'pairs':
+    case 'all_pairs': {
+      const item = listItemOf(argType(0));
+      return tList(tTuple([item, item]));
+    }
+    case 'triples': {
+      const item = listItemOf(argType(0));
+      return tList(tTuple([item, item, item]));
+    }
+    case 'windows':
+    case 'chunks':
+    case 'combinations':
+    case 'comb_rep':
+    case 'choices':
+    case 'permutations':
+    case 'subsets':
+      return tList(tList(listItemOf(argType(0))));
+    case 'enumerate':
+      return tList(tTuple([T_INT, listItemOf(argType(0))]));
+    case 'rle':
+      return tList(tTuple([listItemOf(argType(0)), T_INT]));
+    case 'zip':
+    case 'product':
+      return tList(tTuple(argExprs.map((_, idx) => listItemOf(argType(idx)))));
+    case 'flatten':
+      return tList(listItemOf(listItemOf(argType(0))));
+    case 'transpose':
+      return tList(tList(listItemOf(listItemOf(argType(0)))));
+    case 'count_by':
+      return tDict(listItemOf(argType(0)), T_INT);
+    case 'group_by':
+      return tDict(T_UNKNOWN, tList(listItemOf(argType(0))));
+    case 'most_common':
+    case 'least_common': {
+      const a0 = unwrapOpt(argType(0)).type;
+      if (a0.kind === 'Dict') return tList(tTuple([a0.key, T_INT]));
+      return tList(tTuple([listItemOf(a0), T_INT]));
+    }
+    case 'graph':
+    case 'digraph': {
+      const edge = listItemOf(argType(0));
+      const v = edge.kind === 'Tuple' && edge.items[0] ? edge.items[0] : T_UNKNOWN;
+      return tDict(v, tList(v));
+    }
+    case 'wgraph':
+    case 'wdigraph': {
+      const edge = listItemOf(argType(0));
+      const v = edge.kind === 'Tuple' && edge.items[0] ? edge.items[0] : T_UNKNOWN;
+      return tDict(v, tList(tTuple([v, T_INT])));
+    }
+    case 'bfs':
+    case 'dijkstra':
+      return tDict(argType(0), T_INT);
+    case 'bfs_multi':
+      return tDict(listItemOf(argType(0)), T_INT);
+    case 'dfs':
+      return tList(argType(0));
+    case 'components':
+      return tList(tList(listItemOf(argType(0))));
+    case 'max_clique': {
+      const a0 = unwrapOpt(argType(0)).type;
+      return tList(a0.kind === 'Dict' ? a0.key : T_UNKNOWN);
+    }
+    case 'path':
+      return tOpt(tList(argType(0)));
+    case 'toposort':
+      return tOpt(tList(listItemOf(argType(0))));
+    case 'dijkstra_path':
+    case 'astar':
+      return tOpt(tTuple([T_INT, tList(argType(0))]));
+    case 'dijkstra_best':
+      return tOpt(tTuple([T_INT, tSet(argType(0))]));
+    case 'repeat':
+      return argExprs.length === 3 ? argType(0) : tList(argType(0));
+    case 'fixpoint':
+      return tTuple([argType(0), T_INT]);
+    case 'abs':
+    case 'clamp':
+    case 'min':
+    case 'max': {
+      const a0 = unwrapOpt(argType(0)).type;
+      if ((fname === 'min' || fname === 'max') && argExprs.length === 1 && a0.kind === 'List') {
+        return a0.item;
+      }
+      return a0;
+    }
+    case 'sum':
+    case 'prod':
+    case 'median': {
+      const item = listItemOf(argType(0));
+      return item.kind === 'Bool' ? T_INT : item;
+    }
+    case 'sign':
+    case 'floor':
+    case 'ceil':
+    case 'round': {
+      const a0 = unwrapOpt(argType(0)).type;
+      return a0.kind === 'List' ? tList(T_INT) : T_INT;
+    }
+    case 'sqrt': {
+      const a0 = unwrapOpt(argType(0)).type;
+      return a0.kind === 'List' ? tList(T_FLOAT) : T_FLOAT;
+    }
+    default:
+      return T_UNKNOWN;
+  }
+}
+
+function findTopLevelBinaryOp(expr: string, ops: readonly string[]): { idx: number; op: string } | null {
+  let depthParen = 0;
+  let depthBracket = 0;
+  let depthBrace = 0;
+  let inString = false;
+
+  // Scan right-to-left for left-associative split
+  for (let i = expr.length - 1; i >= 0; i -= 1) {
+    const ch = expr[i]!;
+    if (ch === '"') {
+      let backslashes = 0;
+      let k = i - 1;
+      while (k >= 0 && expr[k] === '\\') {
+        backslashes += 1;
+        k -= 1;
+      }
+      if (backslashes % 2 === 0) inString = !inString;
+      continue;
+    }
+    if (inString) continue;
+    if (ch === ')') depthParen += 1;
+    else if (ch === '(') depthParen = Math.max(0, depthParen - 1);
+    else if (ch === ']') depthBracket += 1;
+    else if (ch === '[') depthBracket = Math.max(0, depthBracket - 1);
+    else if (ch === '}') depthBrace += 1;
+    else if (ch === '{') depthBrace = Math.max(0, depthBrace - 1);
+    if (depthParen > 0 || depthBracket > 0 || depthBrace > 0) continue;
+
+    for (const op of ops) {
+      const start = i - op.length + 1;
+      if (start <= 0) continue;
+      if (!expr.startsWith(op, start)) continue;
+      if (/^[a-z]+$/.test(op)) {
+        const before = expr[start - 1] ?? ' ';
+        const after = expr[i + 1] ?? ' ';
+        if (/[A-Za-z0-9_]/.test(before) || /[A-Za-z0-9_]/.test(after)) continue;
+      }
+      // Avoid splitting unary +/- or compound operators (`->`, `=>`, `++`, `**`, `//`, `==`, `!=`, `<=`, `>=`)
+      if (op === '+' || op === '-') {
+        const prev = expr[start - 1] ?? '';
+        const next = expr[i + 1] ?? '';
+        if (prev === op || next === op || next === '=' || next === '>') continue;
+        const leftTrim = expr.slice(0, start).trimEnd();
+        if (!leftTrim || /[(\[{,=+\-*/%<>!&|^:]/.test(leftTrim[leftTrim.length - 1]!)) continue;
+      }
+      if (op === '*' || op === '/') {
+        const prev = expr[start - 1] ?? '';
+        const next = expr[i + 1] ?? '';
+        if (prev === op || next === op || next === '=') continue;
+      }
+      return { idx: start, op };
+    }
+  }
+  return null;
+}
+
+function inferExprTypeInternal(
+  rawExpr: string,
+  env: ReadonlyMap<string, AocType>,
+  fnEnv: ReadonlyMap<string, AocType>,
+  depth: number,
+): AocType {
+  if (depth > 16) return T_UNKNOWN;
+  const expr = rawExpr.trim();
+  if (!expr) return T_UNKNOWN;
+
+  // Parenthesized expression or tuple literal
+  if (expr.startsWith('(') && expr.endsWith(')') && findMatchingClose(expr, 0) === expr.length - 1) {
+    const inner = expr.slice(1, -1).trim();
+    if (!inner) return T_UNIT;
+    const parts = splitTopLevel(inner, ',');
+    if (parts.length >= 2) {
+      return tTuple(parts.map((p) => inferExprTypeInternal(p, env, fnEnv, depth + 1)));
+    }
+    return inferExprTypeInternal(inner, env, fnEnv, depth + 1);
+  }
+
+  // Ternary expression `then_expr if cond else else_expr`
+  const ternaryElse = findTopLevelBinaryOp(expr, ['else']);
+  if (ternaryElse) {
+    const beforeElse = expr.slice(0, ternaryElse.idx);
+    const ternaryIf = findTopLevelBinaryOp(beforeElse, ['if']);
+    if (ternaryIf) {
+      const thenTy = inferExprTypeInternal(beforeElse.slice(0, ternaryIf.idx), env, fnEnv, depth + 1);
+      const elseTy = inferExprTypeInternal(expr.slice(ternaryElse.idx + 4), env, fnEnv, depth + 1);
+      return moreSpecificType(thenTy, elseTy);
+    }
+  }
+
+  // Null coalescing `a ?? b`
+  const coalesce = findTopLevelBinaryOp(expr, ['??']);
+  if (coalesce) {
+    const lhs = inferExprTypeInternal(expr.slice(0, coalesce.idx), env, fnEnv, depth + 1);
+    const rhs = inferExprTypeInternal(expr.slice(coalesce.idx + 2), env, fnEnv, depth + 1);
+    return moreSpecificType(unwrapOpt(lhs).type, rhs);
+  }
+
+  // Comparisons & boolean operators -> Bool (or List<Bool> for vector mask)
+  const cmpOp = findTopLevelBinaryOp(expr, ['or', 'and', '==', '!=', '<=', '>=', '<', '>', 'in']);
+  if (cmpOp) {
+    if (cmpOp.op !== 'or' && cmpOp.op !== 'and' && cmpOp.op !== 'in') {
+      const lhs = inferExprTypeInternal(expr.slice(0, cmpOp.idx), env, fnEnv, depth + 1);
+      const rhs = inferExprTypeInternal(expr.slice(cmpOp.idx + cmpOp.op.length), env, fnEnv, depth + 1);
+      if (lhs.kind === 'List' || rhs.kind === 'List') return tList(T_BOOL);
+    }
+    return T_BOOL;
+  }
+
+  // Concatenation `++`, arithmetic `+`/`-`, set operators `|`/`&`, multiplicative `*`/`/`/`%`/`**`
+  const arithOp = findTopLevelBinaryOp(expr, ['++', '+', '-', '|', '&', '**', '*', '/', '%']);
+  if (arithOp) {
+    const lhs = inferExprTypeInternal(expr.slice(0, arithOp.idx), env, fnEnv, depth + 1);
+    const rhs = inferExprTypeInternal(
+      expr.slice(arithOp.idx + arithOp.op.length),
+      env,
+      fnEnv,
+      depth + 1,
+    );
+    if (arithOp.op === '++') return moreSpecificType(lhs, rhs);
+    if (lhs.kind === 'Str' || rhs.kind === 'Str') return T_STR;
+    if (lhs.kind === 'Set' || rhs.kind === 'Set') return moreSpecificType(lhs, rhs);
+    if (lhs.kind === 'List' || rhs.kind === 'List') return lhs.kind === 'List' ? lhs : rhs;
+    if (lhs.kind === 'Tuple' && rhs.kind === 'Tuple') return moreSpecificType(lhs, rhs);
+    if (lhs.kind === 'Float' || rhs.kind === 'Float') return T_FLOAT;
+    if (lhs.kind === 'Int' || rhs.kind === 'Int') return T_INT;
+    return moreSpecificType(lhs, rhs);
+  }
+
+  // Postfix unwrap `!` (mutating method calls end with `)`, so trailing `!` is always Opt unwrap)
+  if (expr.endsWith('!') && !expr.endsWith('!=')) {
+    const inner = inferExprTypeInternal(expr.slice(0, -1), env, fnEnv, depth + 1);
+    return unwrapOpt(inner).type;
+  }
+
+  // Literals
+  if (expr.startsWith('"') && expr.endsWith('"') && expr.length >= 2) {
+    // Verify it is a single string literal (not `"a" + "b"`, already handled above, or `"a".foo`)
+    let endQuote = -1;
+    for (let i = 1; i < expr.length; i += 1) {
+      if (expr[i] === '\\') {
+        i += 1;
+      } else if (expr[i] === '"') {
+        endQuote = i;
+        break;
+      }
+    }
+    if (endQuote === expr.length - 1) return T_STR;
+  }
+
+  if (expr.startsWith('[') && expr.endsWith(']') && findMatchingClose(expr, 0) === expr.length - 1) {
+    const inner = expr.slice(1, -1).trim();
+    if (!inner) return tList(T_UNKNOWN);
+    // Comprehension `[body for pat in iter ...]`
+    const compMatch = inner.match(/^([\s\S]+?)\s+for\s+([A-Za-z0-9_,\s()]+?)\s+in\s+([\s\S]+)$/);
+    if (compMatch) {
+      const compEnv = new Map(env);
+      const iterPart = compMatch[3]!.split(/\s+(?:if|for)\s+/)[0]!;
+      const iterTy = inferIterableType(iterPart, env, fnEnv, depth + 1);
+      bindLoopPattern(compEnv, compMatch[2]!, iterTy);
+      const bodyTy = inferExprTypeInternal(compMatch[1]!, compEnv, fnEnv, depth + 1);
+      return tList(bodyTy);
+    }
+    const items = splitTopLevel(inner, ',').filter((p) => p.trim().length > 0);
+    if (items.length === 0) return tList(T_UNKNOWN);
+    let itemTy: AocType = T_UNKNOWN;
+    for (const item of items.slice(0, 4)) {
+      itemTy = moreSpecificType(itemTy, inferExprTypeInternal(item, env, fnEnv, depth + 1));
+    }
+    return tList(itemTy);
+  }
+
+  if (expr.startsWith('{') && expr.endsWith('}') && findMatchingClose(expr, 0) === expr.length - 1) {
+    const inner = expr.slice(1, -1).trim();
+    if (!inner) return tDict(T_UNKNOWN, T_UNKNOWN);
+    const items = splitTopLevel(inner, ',').filter((p) => p.trim().length > 0);
+    const first = items[0] ?? '';
+    const kv = splitTopLevel(first, ':');
+    if (kv.length >= 2) {
+      const kRaw = kv[0]!;
+      const vRaw = kv.slice(1).join(':');
+      const compMatch = vRaw.match(/^([\s\S]+?)\s+for\s+([A-Za-z0-9_,\s()]+?)\s+in\s+([\s\S]+)$/);
+      if (compMatch) {
+        const compEnv = new Map(env);
+        const iterPart = compMatch[3]!.split(/\s+(?:if|for)\s+/)[0]!;
+        bindLoopPattern(compEnv, compMatch[2]!, inferIterableType(iterPart, env, fnEnv, depth + 1));
+        return tDict(
+          inferExprTypeInternal(kRaw, compEnv, fnEnv, depth + 1),
+          inferExprTypeInternal(compMatch[1]!, compEnv, fnEnv, depth + 1),
+        );
+      }
+      return tDict(
+        inferExprTypeInternal(kRaw, env, fnEnv, depth + 1),
+        inferExprTypeInternal(vRaw, env, fnEnv, depth + 1),
+      );
+    }
+    // Set literal or set comprehension
+    const compMatch = inner.match(/^([\s\S]+?)\s+for\s+([A-Za-z0-9_,\s()]+?)\s+in\s+([\s\S]+)$/);
+    if (compMatch) {
+      const compEnv = new Map(env);
+      const iterPart = compMatch[3]!.split(/\s+(?:if|for)\s+/)[0]!;
+      bindLoopPattern(compEnv, compMatch[2]!, inferIterableType(iterPart, env, fnEnv, depth + 1));
+      return tSet(inferExprTypeInternal(compMatch[1]!, compEnv, fnEnv, depth + 1));
+    }
+    return tSet(inferExprTypeInternal(first, env, fnEnv, depth + 1));
+  }
+
+  if (/^-?\d[\d_]*$/.test(expr)) return T_INT;
+  if (/^-?\d[\d_]*\.\d[\d_]*(?:[eE][+-]?\d+)?$/.test(expr)) return T_FLOAT;
+
+  // Postfix indexing `base[idx]` or slicing `base[a:b]`
+  if (expr.endsWith(']')) {
+    const openIdx = findMatchingOpen(expr, expr.length - 1);
+    if (openIdx > 0) {
+      const base = expr.slice(0, openIdx).trim();
+      const idxContent = expr.slice(openIdx + 1, -1).trim();
+      const baseTy = unwrapOpt(inferExprTypeInternal(base, env, fnEnv, depth + 1)).type;
+      const isSlice = splitTopLevel(idxContent, ':').length > 1;
+      if (isSlice) {
+        if (baseTy.kind === 'List' || baseTy.kind === 'Str') return baseTy;
+        return T_UNKNOWN;
+      }
+      if (baseTy.kind === 'List') {
+        const idxTy = inferExprTypeInternal(idxContent, env, fnEnv, depth + 1);
+        if (idxTy.kind === 'List' && idxTy.item.kind === 'Bool') return baseTy;
+        return baseTy.item;
+      }
+      if (baseTy.kind === 'Str' || baseTy.kind === 'Grid') return T_CHAR;
+      if (baseTy.kind === 'Dict') return baseTy.value;
+      if (baseTy.kind === 'Tuple') {
+        if (/^\d+$/.test(idxContent)) {
+          const n = Number.parseInt(idxContent, 10);
+          return baseTy.items[n] ?? T_UNKNOWN;
+        }
+      }
+      return T_UNKNOWN;
+    }
+  }
+
+  // Postfix call: either `base.method(args)` or `fn(args)`
+  if (expr.endsWith(')')) {
+    const openIdx = findMatchingOpen(expr, expr.length - 1);
+    if (openIdx > 0) {
+      const callee = expr.slice(0, openIdx).trim();
+      const argsRaw = expr.slice(openIdx + 1, -1).trim();
+      const argExprs = argsRaw.length === 0 ? [] : splitTopLevel(argsRaw, ',').map((a) => a.trim());
+
+      // Check `base.method`
+      const methodMatch = callee.match(/^([\s\S]+)\.([A-Za-z_][A-Za-z0-9_]*!?)$/);
+      if (methodMatch && !methodMatch[1]!.endsWith('.')) {
+        const baseTy = inferExprTypeInternal(methodMatch[1]!, env, fnEnv, depth + 1);
+        const methodName = methodMatch[2]!;
+        const inferred = inferMethodReturnType(baseTy, methodName);
+        // Refine `list.map(x => expr)` return type when lambda is inline
+        if (
+          inferred.kind === 'List' &&
+          inferred.item.kind === 'Unknown' &&
+          methodName === 'map' &&
+          argExprs.length === 1
+        ) {
+          const unwrappedBase = unwrapOpt(baseTy).type;
+          if (unwrappedBase.kind === 'List') {
+            const lambdaMatch = argExprs[0]!.match(/^\(?([A-Za-z_][A-Za-z0-9_]*)\)?\s*=>\s*([\s\S]+)$/);
+            if (lambdaMatch) {
+              const lambdaEnv = new Map(env);
+              lambdaEnv.set(lambdaMatch[1]!, unwrappedBase.item);
+              const mappedItem = inferExprTypeInternal(lambdaMatch[2]!, lambdaEnv, fnEnv, depth + 1);
+              return tList(mappedItem);
+            }
+          }
+        }
+        return inferred;
+      }
+
+      if (/^[A-Za-z_][A-Za-z0-9_]*!?$/.test(callee)) {
+        return inferBuiltinCallReturnType(callee, argExprs, env, fnEnv, depth);
+      }
+    }
+  }
+
+  // Postfix property access `base.prop`
+  const attrMatch = expr.match(/^([\s\S]+)\.([A-Za-z_][A-Za-z0-9_]*)$/);
+  if (attrMatch && !attrMatch[1]!.endsWith('.')) {
+    const baseTy = inferExprTypeInternal(attrMatch[1]!, env, fnEnv, depth + 1);
+    return inferAttrType(baseTy, attrMatch[2]!);
+  }
+
+  // Plain identifier lookup
+  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(expr)) {
+    return env.get(expr) ?? BUILTIN_CONST_TYPES[expr] ?? T_UNKNOWN;
+  }
+
+  return T_UNKNOWN;
+}
+
+function inferIterableType(
+  rawIter: string,
+  env: ReadonlyMap<string, AocType>,
+  fnEnv: ReadonlyMap<string, AocType>,
+  depth: number,
+): { kind: 'Range' } | { kind: 'Type'; ty: AocType } {
+  const trimmed = rawIter.trim();
+  if (/^range\s*\(/.test(trimmed) || splitTopLevel(trimmed, '..').length > 1) {
+    return { kind: 'Range' };
+  }
+  return { kind: 'Type', ty: unwrapOpt(inferExprTypeInternal(trimmed, env, fnEnv, depth)).type };
+}
+
+function bindUnpackNames(env: Map<string, AocType>, rawPat: string, ty: AocType): void {
+  const pat = rawPat.trim();
+  if (!pat || pat === '_') return;
+  if (pat.startsWith('(') && pat.endsWith(')') && findMatchingClose(pat, 0) === pat.length - 1) {
+    bindUnpackNames(env, pat.slice(1, -1), ty);
+    return;
+  }
+  const parts = splitTopLevel(pat, ',').map((p) => p.trim());
+  if (parts.length === 1) {
+    if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(parts[0]!)) {
+      const prev = env.get(parts[0]!);
+      env.set(parts[0]!, prev ? moreSpecificType(prev, ty) : ty);
+    }
+    return;
+  }
+  const unwrapped = unwrapOpt(ty).type;
+  if (unwrapped.kind === 'Tuple' && unwrapped.items.length === parts.length) {
+    parts.forEach((p, idx) => bindUnpackNames(env, p, unwrapped.items[idx]!));
+  } else if (unwrapped.kind === 'List') {
+    parts.forEach((p) => bindUnpackNames(env, p, unwrapped.item));
+  }
+}
+
+function bindLoopPattern(
+  env: Map<string, AocType>,
+  rawPat: string,
+  iterable: { kind: 'Range' } | { kind: 'Type'; ty: AocType },
+): void {
+  const pat = rawPat.trim();
+  if (!pat) return;
+
+  const hasOuterParen =
+    pat.startsWith('(') && pat.endsWith(')') && findMatchingClose(pat, 0) === pat.length - 1;
+  const innerPat = hasOuterParen ? pat.slice(1, -1).trim() : pat;
+  const parts = splitTopLevel(innerPat, ',').map((p) => p.trim());
+
+  if (iterable.kind === 'Range') {
+    if (parts.length === 1) bindUnpackNames(env, parts[0]!, T_INT);
+    return;
+  }
+
+  const iterTy = iterable.ty;
+  let elementTy: AocType = T_UNKNOWN;
+  if (iterTy.kind === 'List' || iterTy.kind === 'Set') elementTy = iterTy.item;
+  else if (iterTy.kind === 'Str') elementTy = T_CHAR;
+  else if (iterTy.kind === 'Dict') elementTy = tTuple([iterTy.key, iterTy.value]);
+  else if (iterTy.kind === 'Grid') elementTy = T_POINT;
+
+  // Single name over Dict iterates keys (collections.rs:1106)
+  if (parts.length === 1 && !hasOuterParen) {
+    const ty = iterTy.kind === 'Dict' ? iterTy.key : elementTy;
+    bindUnpackNames(env, parts[0]!, ty);
+    return;
+  }
+
+  // Multiple names: tuple parts if matching length, else `(index, element)` for 2 names without parens
+  if (elementTy.kind === 'Tuple' && elementTy.items.length === parts.length) {
+    parts.forEach((p, idx) => bindUnpackNames(env, p, elementTy.items[idx]!));
+    return;
+  }
+  if (!hasOuterParen && parts.length === 2) {
+    bindUnpackNames(env, parts[0]!, T_INT);
+    bindUnpackNames(env, parts[1]!, elementTy);
+    return;
+  }
+  if (!hasOuterParen && elementTy.kind === 'List') {
+    parts.forEach((p) => bindUnpackNames(env, p, elementTy.item));
+  }
+}
+
+function bindInlineLambdaParams(
+  linePrefix: string,
+  env: Map<string, AocType>,
+  fnEnv: ReadonlyMap<string, AocType>,
+): void {
+  // Find rightmost `=>` on current line before cursor
+  const arrowIdx = linePrefix.lastIndexOf('=>');
+  if (arrowIdx < 0) return;
+
+  const beforeArrow = linePrefix.slice(0, arrowIdx).trimEnd();
+  // Extract parameter list immediately before `=>`: either `x` or `(a, b)`
+  let params: string[] = [];
+  let paramsStart = beforeArrow.length;
+  if (beforeArrow.endsWith(')')) {
+    const open = findMatchingOpen(beforeArrow, beforeArrow.length - 1);
+    if (open < 0) return;
+    paramsStart = open;
+    params = splitTopLevel(beforeArrow.slice(open + 1, -1), ',')
+      .map((p) => p.trim())
+      .filter((p) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(p));
+  } else {
+    const m = beforeArrow.match(/([A-Za-z_][A-Za-z0-9_]*)$/);
+    if (!m) return;
+    paramsStart = beforeArrow.length - m[1]!.length;
+    params = [m[1]!];
+  }
+  if (params.length === 0) return;
+
+  // Check `passable=(a, b) =>`
+  const beforeParams = beforeArrow.slice(0, paramsStart).trimEnd();
+  if (/\bpassable\s*=$/.test(beforeParams)) {
+    for (const p of params) {
+      if (p !== '_') env.set(p, T_CHAR);
+    }
+    return;
+  }
+
+  // Find enclosing `recv.method(` call
+  let depth = 0;
+  let callOpen = -1;
+  for (let i = paramsStart - 1; i >= 0; i -= 1) {
+    const ch = beforeArrow[i]!;
+    if (ch === ')') depth += 1;
+    else if (ch === '(') {
+      if (depth === 0) {
+        callOpen = i;
+        break;
+      }
+      depth -= 1;
+    }
+  }
+  if (callOpen < 0) return;
+
+  const calleeBefore = beforeArrow.slice(0, callOpen);
+  const methodMatch = calleeBefore.match(/\.([A-Za-z_][A-Za-z0-9_]*!?)$/);
+  if (!methodMatch) return;
+  const methodName = methodMatch[1]!;
+  const dotIdx = calleeBefore.length - methodMatch[0].length;
+  const recvExtracted = extractReceiverBeforeDot(calleeBefore.slice(0, dotIdx));
+  if (!recvExtracted) return;
+
+  const recvTy = unwrapOpt(inferExprTypeInternal(recvExtracted.receiverExpr, env, fnEnv, 0)).type;
+  if (recvTy.kind === 'List') {
+    if (
+      [
+        'map',
+        'filter',
+        'flat_map',
+        'filter_map',
+        'find',
+        'partition',
+        'any',
+        'all',
+        'count_if',
+        'count_distinct_by',
+        'sort',
+        'sorted',
+        'sorted!',
+      ].includes(methodName)
+    ) {
+      if (params[0] && params[0] !== '_') {
+        env.set(params[0], recvTy.item);
+      }
+    } else if ((methodName === 'fold' || methodName === 'scan' || methodName === 'reduce') && params.length === 2) {
+      const argsBeforeLambda = beforeArrow.slice(callOpen + 1, paramsStart).trim();
+      if ((methodName === 'fold' || methodName === 'scan') && argsBeforeLambda.endsWith(',')) {
+        const initExpr = argsBeforeLambda.slice(0, -1).trim();
+        const initTy = inferExprTypeInternal(initExpr, env, fnEnv, 0);
+        if (params[0] && params[0] !== '_') env.set(params[0], initTy);
+      }
+      if (params[1] && params[1] !== '_') {
+        env.set(params[1], recvTy.item);
+      }
+    }
+  } else if (recvTy.kind === 'Grid' && methodName === 'dijkstra') {
+    for (const p of params) {
+      if (p !== '_') env.set(p, T_CHAR);
+    }
+  }
+}
+
+export function buildTypeEnvironment(
+  docText: string,
+  pos: number,
+  wasmSymbols: readonly WasmSymbolInfo[],
+  scope: CursorScope,
+): { env: Map<string, AocType>; fnEnv: Map<string, AocType> } {
+  const env = new Map<string, AocType>();
+  const fnEnv = new Map<string, AocType>();
+
+  // 1. Seed from compiler-inferred WASM symbols (sorted lowest -> highest priority so local shadows outer)
+  const visible = wasmSymbols
+    .filter((sym) => isSymbolVisibleInScope(sym, scope))
+    .sort((a, b) => symbolScopePriority(a, scope) - symbolScopePriority(b, scope));
+
+  for (const sym of visible) {
+    const ty = parseAocType(sym.detail);
+    if (sym.kind === 'fn') {
+      fnEnv.set(sym.name, ty);
+    } else {
+      const prev = env.get(sym.name);
+      env.set(sym.name, prev ? moreSpecificType(prev, ty) : ty);
+    }
+  }
+
+  // 2. Overlay synchronous local inference up to the cursor (covers new lines before lint debounce
+  //    and code with syntax errors elsewhere)
+  const prefix = docText.slice(0, pos);
+  const lines = prefix.split('\n');
+  const cursorLineIdx = lines.length - 1;
+  const cursorIndent = indentOf(lines[cursorLineIdx] ?? '');
+
+  let curSection: SectionName | null = null;
+  const fnStack: Array<{ name: string; indent: number }> = [];
+  const loopStack: Array<{ indent: number; names: Array<[string, AocType | undefined]> }> = [];
+
+  const isSectionVisible = (sec: SectionName | null): boolean => {
+    if (sec === 'const') return true;
+    if (sec === 'common') return scope.section !== 'const';
+    if (sec === null) return true;
+    return scope.section === null || sec === scope.section;
+  };
+
+  for (let idx = 0; idx < cursorLineIdx; idx += 1) {
+    const rawLine = lines[idx]!;
+    const code = stripLineComment(rawLine);
+    const trimmed = code.trim();
+    if (!trimmed) continue;
+
+    const lineIndent = indentOf(rawLine);
+
+    const secMatch = code.match(/^\s*(const|common|part1|part2)\s*:/);
+    if (secMatch) {
+      curSection = secMatch[1] as SectionName;
+      fnStack.length = 0;
+      while (loopStack.length > 0) {
+        const popped = loopStack.pop()!;
+        for (const [n, old] of popped.names) {
+          if (old) env.set(n, old);
+          else env.delete(n);
+        }
+      }
+      continue;
+    }
+
+    while (fnStack.length > 0 && lineIndent <= fnStack[fnStack.length - 1]!.indent) {
+      fnStack.pop();
+    }
+    while (loopStack.length > 0 && lineIndent <= loopStack[loopStack.length - 1]!.indent) {
+      const popped = loopStack.pop()!;
+      for (const [n, old] of popped.names) {
+        if (old) env.set(n, old);
+        else env.delete(n);
+      }
+    }
+
+    const fnMatch = code.match(/^\s*fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
+    if (fnMatch) {
+      const colonIdx = code.indexOf(':');
+      const isSingleLine = colonIdx >= 0 && code.slice(colonIdx + 1).trim().length > 0;
+      if (!isSingleLine) {
+        fnStack.push({ name: fnMatch[1]!, indent: lineIndent });
+      }
+      continue;
+    }
+
+    const activeFn = fnStack.length > 0 ? fnStack[fnStack.length - 1]!.name : null;
+    if (!isSectionVisible(curSection)) continue;
+    if (activeFn !== null && activeFn !== scope.fnName) continue;
+
+    // `for pat in iter:`
+    const forMatch = trimmed.match(/^for\s+([\s\S]+?)\s+in\s+([\s\S]+?)\s*:\s*$/);
+    if (forMatch) {
+      const pat = forMatch[1]!;
+      const iterExpr = forMatch[2]!;
+      const iterTy = inferIterableType(iterExpr, env, fnEnv, 0);
+      const temp = new Map<string, AocType>();
+      bindLoopPattern(temp, pat, iterTy);
+      const saved: Array<[string, AocType | undefined]> = [];
+      for (const [name, ty] of temp.entries()) {
+        const prev = env.get(name);
+        saved.push([name, prev]);
+        env.set(name, ty.kind !== 'Unknown' ? ty : (prev ?? ty));
+      }
+      loopStack.push({ indent: lineIndent, names: saved });
+      continue;
+    }
+
+    // Simple assignment `lhs = rhs` (excluding `==`, `!=`, `<=`, `>=`, `+=`, etc.)
+    const assignMatch = trimmed.match(/^([A-Za-z_][A-Za-z0-9_,\s()]*)\s*=(?![=>])\s*([\s\S]+)$/);
+    if (assignMatch) {
+      const lhs = assignMatch[1]!.trim();
+      const rhs = assignMatch[2]!.trim();
+      if (!NON_RECEIVER_KEYWORDS.has(lhs.split(/\s+/)[0] ?? '')) {
+        const rhsTy = inferExprTypeInternal(rhs, env, fnEnv, 0);
+        if (rhsTy.kind !== 'Unknown') {
+          bindUnpackNames(env, lhs, rhsTy);
+        }
+      }
+    }
+  }
+
+  // Pop any loops that ended before the cursor line's indentation
+  while (loopStack.length > 0 && cursorIndent <= loopStack[loopStack.length - 1]!.indent) {
+    const popped = loopStack.pop()!;
+    for (const [n, old] of popped.names) {
+      if (old) env.set(n, old);
+      else env.delete(n);
+    }
+  }
+
+  // Inline lambda parameters on the cursor line (`pts.map(p => p.`)
+  const cursorLinePrefix = lines[cursorLineIdx] ?? '';
+  bindInlineLambdaParams(cursorLinePrefix, env, fnEnv);
+
+  return { env, fnEnv };
+}
+
+export function resolveReceiverType(
+  docText: string,
+  pos: number,
+  receiverExpr: string,
+  wasmSymbols: readonly WasmSymbolInfo[],
+  scope: CursorScope,
+): AocType {
+  const { env, fnEnv } = buildTypeEnvironment(docText, pos, wasmSymbols, scope);
+  return inferExprTypeInternal(receiverExpr, env, fnEnv, 0);
+}
+
+function instantiateTemplate(template: string, receiverType: AocType): string {
+  if (receiverType.kind === 'List') {
+    const itemStr = formatAocType(receiverType.item);
+    if (itemStr !== '?') {
+      return template.replace(/\bT\b/g, itemStr);
+    }
+  } else if (receiverType.kind === 'Set') {
+    const itemStr = formatAocType(receiverType.item);
+    if (itemStr !== '?') {
+      return template.replace(/\bT\b/g, itemStr);
+    }
+  } else if (receiverType.kind === 'Dict') {
+    const kStr = formatAocType(receiverType.key);
+    const vStr = formatAocType(receiverType.value);
+    let out = template;
+    if (kStr !== '?') out = out.replace(/\bK\b/g, kStr);
+    if (vStr !== '?') out = out.replace(/\bV\b/g, vStr);
+    return out;
+  }
+  return template;
+}
+
+function formatResolvedMember(doc: MemberDoc, receiverType: AocType): ResolvedMember {
+  const returnType = instantiateTemplate(doc.returnType, receiverType);
+  const params = doc.params;
+  const detail =
+    doc.kind === 'property' ? returnType : `${params} -> ${returnType}`;
+  const signature =
+    doc.kind === 'property'
+      ? `${formatAocType(receiverType)}.${doc.name} -> ${returnType}`
+      : `${formatAocType(receiverType)}.${doc.name}${params} -> ${returnType}`;
+  return { doc, signature, detail, returnType };
+}
+
+export function isReceiverKindWithMembers(ty: AocType): ty is Extract<
+  AocType,
+  { kind: ReceiverKind }
+> {
+  return (
+    ty.kind === 'List' ||
+    ty.kind === 'Str' ||
+    ty.kind === 'Dict' ||
+    ty.kind === 'Set' ||
+    ty.kind === 'Grid' ||
+    ty.kind === 'RectIndex' ||
+    ty.kind === 'Char' ||
+    ty.kind === 'Int'
+  );
+}
+
+export function getMembersForType(receiverType: AocType): {
+  resolvedReceiver: AocType;
+  wasOpt: boolean;
+  members: ResolvedMember[];
+} {
+  const { type, wasOpt } = unwrapOpt(receiverType);
+
+  if (isReceiverKindWithMembers(type)) {
+    const rawMembers = MEMBERS_BY_RECEIVER.get(type.kind) ?? [];
+    const filtered = rawMembers.filter((member) => {
+      if (!member.itemConstraint) return true;
+      if (type.kind === 'List' && member.itemConstraint === 'Str') {
+        return type.item.kind === 'Str' || type.item.kind === 'Unknown';
+      }
+      if (type.kind === 'Dict' && member.itemConstraint === 'Int') {
+        return type.value.kind === 'Int' || type.value.kind === 'Unknown';
+      }
+      return true;
+    });
+
+    return {
+      resolvedReceiver: type,
+      wasOpt,
+      members: filtered.map((doc) => formatResolvedMember(doc, type)),
+    };
+  }
+
+  // Known concrete types that have NO dot-members in aoc-lang (Tuple, Bool, Float, Unit, Null, Func)
+  if (type.kind !== 'Unknown') {
+    return { resolvedReceiver: type, wasOpt, members: [] };
+  }
+
+  // Unknown receiver type (e.g. uncalled `fn foo(x): x.`): offer deduplicated methods with receiver hint
+  const all: ResolvedMember[] = [];
+  for (const [, docs] of MEMBERS_BY_RECEIVER.entries()) {
+    for (const doc of docs) {
+      all.push({
+        doc,
+        returnType: doc.returnType,
+        detail:
+          doc.kind === 'property'
+            ? `${doc.receiver} · ${doc.returnType}`
+            : `${doc.receiver}${doc.params} -> ${doc.returnType}`,
+        signature:
+          doc.kind === 'property'
+            ? `${doc.receiver}.${doc.name} -> ${doc.returnType}`
+            : `${doc.receiver}.${doc.name}${doc.params} -> ${doc.returnType}`,
+      });
+    }
+  }
+  return { resolvedReceiver: type, wasOpt, members: all };
+}
+
+export function findMemberDocForType(
+  receiverType: AocType,
+  memberName: string,
+): ResolvedMember | null {
+  const { members } = getMembersForType(receiverType);
+  const exact = members.find((m) => m.doc.name === memberName);
+  if (exact) return exact;
+
+  // Fallback by name if receiver was unknown or partially typed
+  if (unwrapOpt(receiverType).type.kind === 'Unknown') {
+    const candidates = MEMBERS_BY_NAME.get(memberName);
+    if (candidates && candidates.length === 1) {
+      const doc = candidates[0]!;
+      return {
+        doc,
+        returnType: doc.returnType,
+        detail: doc.kind === 'property' ? doc.returnType : `${doc.params} -> ${doc.returnType}`,
+        signature:
+          doc.kind === 'property'
+            ? `${doc.receiver}.${doc.name} -> ${doc.returnType}`
+            : `${doc.receiver}.${doc.name}${doc.params} -> ${doc.returnType}`,
+      };
+    }
+  }
+  return null;
+}
+
+export function receiverSectionLabel(receiverType: AocType): string {
+  switch (receiverType.kind) {
+    case 'List':
+      return `Список · ${formatAocType(receiverType)}`;
+    case 'Str':
+      return 'Строка · Str';
+    case 'Dict':
+      return `Словарь · ${formatAocType(receiverType)}`;
+    case 'Set':
+      return `Множество · ${formatAocType(receiverType)}`;
+    case 'Grid':
+      return 'Сетка · Grid';
+    case 'RectIndex':
+      return 'Индекс точек · RectIndex';
+    case 'Char':
+      return 'Символ · Char';
+    case 'Int':
+      return 'Число · Int';
+    default:
+      return 'Методы и поля';
+  }
+}

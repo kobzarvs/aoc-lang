@@ -6,37 +6,76 @@
 #[proc_macro]
 pub fn aoc(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let input: proc_macro2::TokenStream = input.into();
-    let errors = match aoclang_core::extract_source(input) {
-        Ok((name, source)) => {
-            match aoclang_core::compile(&name, &source) {
-                Ok(code) => {
-                    dump(&name, &code);
-                    return match code.parse::<proc_macro2::TokenStream>() {
+    match aoclang_core::extract_source_with_spans(input) {
+        Ok((name, source, spans)) => match aoclang_core::compile(&name, &source) {
+            Ok(code) => {
+                dump(&name, &code);
+                match code.parse::<proc_macro2::TokenStream>() {
                     Ok(tokens) => tokens.into(),
                     // сгенерированный код не разбирается — дефект компилятора языка, а не программы
-                    Err(error) => format!(
-                        "fn main() {{}}\ncompile_error!({:?});",
-                        format!("внутренняя ошибка aoclang: сгенерированный код не разбирается: {error}")
-                    )
-                    .parse()
-                    .unwrap(),
-                };
+                    Err(error) => emit_errors([(
+                        spans.body_span(),
+                        format!("внутренняя ошибка aoclang: сгенерированный код не разбирается: {error}"),
+                    )]),
                 }
-                Err(errors) => aoclang_core::diag::render(&name, &source, &errors),
             }
-        }
+            Err(errors) => {
+                let items = errors.iter().map(|err| {
+                    let span = spans.span_for(err.line, err.col);
+                    let message = if spans.has_inner_spans() {
+                        aoclang_core::diag::format_header(&name, err)
+                    } else {
+                        aoclang_core::diag::render_one(&name, &source, err)
+                    };
+                    (span, message)
+                });
+                emit_errors(items)
+            }
+        },
         Err(message) if message == aoclang_core::SOURCE_TEXT_UNAVAILABLE && in_rust_analyzer() => {
             // В rust-analyzer-proc-macro-srv метод Span::source_text() для блока `{ ... }` возвращает
-            // None. Отдаём пустой main(), чтобы не показывать ложную ошибку в IDE; настоящую
-            // компиляцию и ошибки языка проверяет rustc (в т. ч. через cargo check при сохранении).
-            return "fn main() {}".parse().unwrap();
+            // None (как и start()/end()/local_file()). Отдаём пустой main(), чтобы не показывать
+            // ложную ошибку; настоящую компиляцию и ошибки с точными позициями токенов проверяет
+            // rustc (в т. ч. через cargo check при сохранении в rust-analyzer).
+            "fn main() {}".parse().unwrap()
         }
-        Err(message) => message,
-    };
-    // main нужен и при ошибке, иначе rustc добавит своё «main function not found»
-    format!("fn main() {{}}\ncompile_error!({errors:?});")
-        .parse()
-        .unwrap()
+        Err(message) => emit_errors([(proc_macro2::Span::call_site(), message)]),
+    }
+}
+
+/// Выдаёт `fn main() {}` и отдельный `compile_error!` для каждой ошибки в её точном спане.
+/// `main` нужен и при ошибке, иначе rustc добавит своё «main function not found».
+fn emit_errors(
+    errors: impl IntoIterator<Item = (proc_macro2::Span, String)>,
+) -> proc_macro::TokenStream {
+    let mut out: proc_macro2::TokenStream = "fn main() {}".parse().unwrap();
+    for (span, message) in errors {
+        out.extend(compile_error_at(span, &message));
+    }
+    out.into()
+}
+
+fn compile_error_at(span: proc_macro2::Span, message: &str) -> proc_macro2::TokenStream {
+    use proc_macro2::{Delimiter, Group, Ident, Literal, Punct, Spacing, TokenStream, TokenTree};
+
+    let mut lit = Literal::string(message);
+    lit.set_span(span);
+
+    let mut args = Group::new(Delimiter::Parenthesis, TokenStream::from(TokenTree::Literal(lit)));
+    args.set_span(span);
+
+    let mut bang = Punct::new('!', Spacing::Alone);
+    bang.set_span(span);
+
+    let mut semi = Punct::new(';', Spacing::Alone);
+    semi.set_span(span);
+
+    TokenStream::from_iter([
+        TokenTree::Ident(Ident::new("compile_error", span)),
+        TokenTree::Punct(bang),
+        TokenTree::Group(args),
+        TokenTree::Punct(semi),
+    ])
 }
 
 fn in_rust_analyzer() -> bool {

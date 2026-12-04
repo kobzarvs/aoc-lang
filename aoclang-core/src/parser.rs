@@ -155,18 +155,24 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn mk(&mut self, line: u32, kind: ExprKind) -> PResult<Expr> {
+    fn mk(&mut self, line: u32, col: u32, kind: ExprKind) -> PResult<Expr> {
         let mut depth = 1;
         kind.for_each_child(&mut |child| depth = depth.max(self.depths[child.id] + 1));
         if depth > 96 {
-            return Err(CompileError::new(
+            return Err(CompileError::with_col(
                 line,
+                col,
                 "слишком глубокое выражение (больше 96 уровней)",
             ));
         }
         let id = self.depths.len();
         self.depths.push(depth);
-        Ok(Expr { id, line, kind })
+        Ok(Expr {
+            id,
+            line,
+            col,
+            kind,
+        })
     }
 
     fn nested<T>(&mut self, parse: impl FnOnce(&mut Self) -> PResult<T>) -> PResult<T> {
@@ -784,7 +790,8 @@ impl<'a> Parser<'a> {
             parts.push(self.expression()?);
         }
         let line = parts[0].line;
-        self.mk(line, ExprKind::Tuple(parts))
+        let col = parts[0].col;
+        self.mk(line, col, ExprKind::Tuple(parts))
     }
 
     /// Цели присваивания: имена, элементы контейнеров и кортежи из них.
@@ -810,8 +817,9 @@ impl<'a> Parser<'a> {
     fn check_target(&self, expr: &Expr) -> PResult<()> {
         match expr.kind {
             ExprKind::Name(_) | ExprKind::Index { .. } | ExprKind::Attr { .. } => Ok(()),
-            _ => Err(CompileError::new(
+            _ => Err(CompileError::with_col(
                 expr.line,
+                expr.col,
                 "слева от «=» может стоять только имя, элемент контейнера или кортеж имён",
             )),
         }
@@ -876,8 +884,10 @@ impl<'a> Parser<'a> {
             self.expect_kw("else")?;
             let otherwise = self.expression()?;
             let line = first.line;
+            let col = first.col;
             return self.mk(
                 line,
+                col,
                 ExprKind::IfExp {
                     cond: Box::new(cond),
                     then: Box::new(first),
@@ -893,8 +903,10 @@ impl<'a> Parser<'a> {
         if self.eat_punct("??") {
             let rhs = self.nested(Self::coalesce)?;
             let line = lhs.line;
+            let col = lhs.col;
             return self.mk(
                 line,
+                col,
                 ExprKind::Coalesce {
                     lhs: Box::new(lhs),
                     rhs: Box::new(rhs),
@@ -908,6 +920,7 @@ impl<'a> Parser<'a> {
     /// Скобки без `=>` — это кортеж или выражение в скобках, тогда позиция возвращается.
     fn try_lambda(&mut self) -> PResult<Option<Expr>> {
         let line = self.peek().line;
+        let col = self.peek().col;
         if let Tok::Ident(_) = &self.peek().tok {
             if *self.after() == Tok::Punct("=>") {
                 let params = vec![self.ident()?];
@@ -915,6 +928,7 @@ impl<'a> Parser<'a> {
                 let body = self.expression()?;
                 return Ok(Some(self.mk(
                     line,
+                    col,
                     ExprKind::Lambda {
                         params,
                         body: Box::new(body),
@@ -945,6 +959,7 @@ impl<'a> Parser<'a> {
                 let body = self.expression()?;
                 return Ok(Some(self.mk(
                     line,
+                    col,
                     ExprKind::Lambda {
                         params,
                         body: Box::new(body),
@@ -966,8 +981,10 @@ impl<'a> Parser<'a> {
             Ok(operands.pop().expect("есть хотя бы один операнд"))
         } else {
             let line = operands[0].line;
+            let col = operands[0].col;
             self.mk(
                 line,
+                col,
                 ExprKind::Boolean {
                     op: BoolOp::Or,
                     operands,
@@ -986,8 +1003,10 @@ impl<'a> Parser<'a> {
             Ok(operands.pop().expect("есть хотя бы один операнд"))
         } else {
             let line = operands[0].line;
+            let col = operands[0].col;
             self.mk(
                 line,
+                col,
                 ExprKind::Boolean {
                     op: BoolOp::And,
                     operands,
@@ -999,9 +1018,10 @@ impl<'a> Parser<'a> {
     fn not_expr(&mut self) -> PResult<Expr> {
         if self.at_kw("not") {
             let line = self.peek().line;
+            let col = self.peek().col;
             self.bump();
             let operand = self.nested(Self::not_expr)?;
-            return self.mk(line, ExprKind::Not(Box::new(operand)));
+            return self.mk(line, col, ExprKind::Not(Box::new(operand)));
         }
         self.comparison()
     }
@@ -1038,8 +1058,10 @@ impl<'a> Parser<'a> {
             Ok(first)
         } else {
             let line = first.line;
+            let col = first.col;
             self.mk(
                 line,
+                col,
                 ExprKind::Compare {
                     first: Box::new(first),
                     rest,
@@ -1059,8 +1081,10 @@ impl<'a> Parser<'a> {
         };
         let stop = self.binary(0)?;
         let line = start.line;
+        let col = start.col;
         self.mk(
             line,
+            col,
             ExprKind::Range {
                 start: Box::new(start),
                 stop: Box::new(stop),
@@ -1083,8 +1107,10 @@ impl<'a> Parser<'a> {
             self.bump();
             let rhs = self.binary(level + 1)?;
             let line = lhs.line;
+            let col = lhs.col;
             lhs = self.mk(
                 line,
+                col,
                 ExprKind::Binary {
                     op,
                     lhs: Box::new(lhs),
@@ -1098,6 +1124,7 @@ impl<'a> Parser<'a> {
     fn factor(&mut self) -> PResult<Expr> {
         if self.at_punct("-") {
             let line = self.peek().line;
+            let col = self.peek().col;
             self.bump();
             if let Tok::Int(text) = &self.peek().tok
                 && !matches!(self.after(), Tok::Punct("**" | "." | "(" | "[" | "!"))
@@ -1107,12 +1134,13 @@ impl<'a> Parser<'a> {
                     && let Ok(value) = format!("-{digits}").parse::<i64>()
                 {
                     self.bump();
-                    return self.mk(line, ExprKind::Int(value));
+                    return self.mk(line, col, ExprKind::Int(value));
                 }
             }
             let operand = self.nested(Self::factor)?;
             return self.mk(
                 line,
+                col,
                 ExprKind::Unary {
                     op: UnOp::Neg,
                     operand: Box::new(operand),
@@ -1129,8 +1157,10 @@ impl<'a> Parser<'a> {
             self.bump();
             let exp = self.nested(Self::factor)?;
             let line = base.line;
+            let col = base.col;
             return self.mk(
                 line,
+                col,
                 ExprKind::Binary {
                     op: BinOp::Pow,
                     lhs: Box::new(base),
@@ -1154,8 +1184,10 @@ impl<'a> Parser<'a> {
                 }
                 let args = self.args()?;
                 let line = expr.line;
+                let col = expr.col;
                 expr = self.mk(
                     line,
+                    col,
                     ExprKind::Call {
                         func: Box::new(expr),
                         args,
@@ -1164,8 +1196,10 @@ impl<'a> Parser<'a> {
             } else if self.at_punct("(") {
                 let args = self.args()?;
                 let line = expr.line;
+                let col = expr.col;
                 expr = self.mk(
                     line,
+                    col,
                     ExprKind::Call {
                         func: Box::new(expr),
                         args,
@@ -1178,6 +1212,7 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let mut name = self.ident()?;
                 let line = expr.line;
+                let col = expr.col;
                 if self.at_punct("!") && matches!(self.after(), Tok::Punct("(")) {
                     self.bump();
                     name.push('!');
@@ -1186,6 +1221,7 @@ impl<'a> Parser<'a> {
                     let args = self.args()?;
                     self.mk(
                         line,
+                        col,
                         ExprKind::Method {
                             recv: Box::new(expr),
                             name,
@@ -1195,6 +1231,7 @@ impl<'a> Parser<'a> {
                 } else {
                     self.mk(
                         line,
+                        col,
                         ExprKind::Attr {
                             recv: Box::new(expr),
                             name,
@@ -1203,7 +1240,8 @@ impl<'a> Parser<'a> {
                 };
             } else if self.eat_punct("!") {
                 let line = expr.line;
-                expr = self.mk(line, ExprKind::Unwrap(Box::new(expr)))?;
+                let col = expr.col;
+                expr = self.mk(line, col, ExprKind::Unwrap(Box::new(expr)))?;
             } else {
                 break;
             }
@@ -1213,12 +1251,14 @@ impl<'a> Parser<'a> {
 
     fn index_or_slice(&mut self, recv: Expr) -> PResult<Expr> {
         let line = recv.line;
+        let col = recv.col;
         if self.at_punct(":") {
             self.bump();
             let stop = self.slice_bound()?;
             self.expect_punct("]")?;
             return self.mk(
                 line,
+                col,
                 ExprKind::Slice {
                     recv: Box::new(recv),
                     start: None,
@@ -1233,6 +1273,7 @@ impl<'a> Parser<'a> {
             self.expect_punct("]")?;
             return self.mk(
                 line,
+                col,
                 ExprKind::Slice {
                     recv: Box::new(recv),
                     start: Some(Box::new(first)),
@@ -1261,11 +1302,13 @@ impl<'a> Parser<'a> {
             parts.pop().expect("есть хотя бы один элемент")
         } else {
             let line = parts[0].line;
-            self.mk(line, ExprKind::Tuple(parts))?
+            let col = parts[0].col;
+            self.mk(line, col, ExprKind::Tuple(parts))?
         };
         Ok(match default {
             Some(default) => self.mk(
                 line,
+                col,
                 ExprKind::IndexDefault {
                     recv: Box::new(recv),
                     index: Box::new(index),
@@ -1274,6 +1317,7 @@ impl<'a> Parser<'a> {
             )?,
             None => self.mk(
                 line,
+                col,
                 ExprKind::Index {
                     recv: Box::new(recv),
                     index: Box::new(index),
@@ -1307,8 +1351,10 @@ impl<'a> Parser<'a> {
                 1 => conds.pop(),
                 _ => {
                     let line = conds[0].line;
+                    let col = conds[0].col;
                     Some(self.mk(
                         line,
+                        col,
                         ExprKind::Boolean {
                             op: BoolOp::And,
                             operands: conds,
@@ -1346,9 +1392,11 @@ impl<'a> Parser<'a> {
             let value = self.expression()?;
             if args.is_empty() && name.is_none() && self.at_kw("for") {
                 let line = value.line;
+                let col = value.col;
                 let clauses = self.comp_clauses()?;
                 let comp = self.mk(
                     line,
+                    col,
                     ExprKind::Comprehension {
                         expr: Box::new(value),
                         clauses,
@@ -1412,9 +1460,11 @@ impl<'a> Parser<'a> {
                 self.bump();
                 if self.starts_match_arms(self.pos) {
                     let arms = self.match_expr_arms()?;
-                    let subject = self.mk(line, ExprKind::Name(IMPLICIT_MATCH_ARG.to_string()))?;
+                    let subject =
+                        self.mk(line, col, ExprKind::Name(IMPLICIT_MATCH_ARG.to_string()))?;
                     let body = self.mk(
                         line,
+                        col,
                         ExprKind::Match {
                             subject: Box::new(subject),
                             arms,
@@ -1538,7 +1588,7 @@ impl<'a> Parser<'a> {
                 ));
             }
         };
-        self.mk(line, kind)
+        self.mk(line, col, kind)
     }
 }
 

@@ -112,6 +112,69 @@ fn errors_of_a_program_are_reported_at_build_time() {
         !text.contains("function not found in crate"),
         "вывод:\n{text}"
     );
+    // каждая ошибка указывает на свой токен и строку исходного файла, а не на весь блок aoc!
+    assert!(
+        text.contains("--> src/main.rs:9:15"),
+        "ожидался спан токена `best` в строке 9:15:\n{text}"
+    );
+    assert!(
+        text.contains("--> src/main.rs:11:15"),
+        "ожидался спан токена `x` в строке 11:15:\n{text}"
+    );
+}
+
+#[test]
+fn named_arg_type_error_points_at_argument_token() {
+    let program = "use aoclang::aoc;\n\naoc! { day02 {\n    part1:\n        colors = \"roygbv\".chars()\n        result = colors.sorted(reverse=true, first='r')\n        print(result)\n}}\n";
+    let (ok, text) = check("named-arg-span", program);
+    assert!(!ok, "программа с ошибкой типа не должна собираться:\n{text}");
+    assert!(
+        text.contains("aoc! day02, строка 3: строковый литерал не может быть целое число"),
+        "вывод:\n{text}"
+    );
+    assert!(
+        text.contains("--> src/main.rs:6:52"),
+        "ожидался спан именно литерала `'r'` в строке 6:52:\n{text}"
+    );
+}
+
+#[test]
+fn single_line_brace_and_raw_string_errors_report_correctly() {
+    let inline = "use aoclang::aoc;\n\naoc! { day01 { part1: print(best) } }\n";
+    let (ok, text) = check("inline-span", inline);
+    assert!(!ok, "вывод:\n{text}");
+    assert!(
+        text.contains("aoc! day01, строка 1: ожидался конец строки, а найден «print»"),
+        "вывод:\n{text}"
+    );
+    assert!(
+        text.contains("--> src/main.rs:3:23"),
+        "ожидался спан токена `print` в однострочном блоке 3:23:\n{text}"
+    );
+
+    let inline_multiline = "use aoclang::aoc;\n\naoc! { day01 { part1:\n    print(best)\n} }\n";
+    let (ok, text) = check("inline-multiline-span", inline_multiline);
+    assert!(!ok, "вывод:\n{text}");
+    assert!(
+        text.contains("aoc! day01, строка 2: неизвестное имя «best»"),
+        "вывод:\n{text}"
+    );
+    assert!(
+        text.contains("--> src/main.rs:4:11"),
+        "ожидался спан токена `best` в строке 4:11:\n{text}"
+    );
+
+    let raw = "use aoclang::aoc;\n\naoc! { day01 r#\"\n    part1:\n        print(best)\n\"# }\n";
+    let (ok, text) = check("raw-error", raw);
+    assert!(!ok, "вывод:\n{text}");
+    assert!(
+        text.contains("aoc! day01, строка 2: неизвестное имя «best»"),
+        "вывод:\n{text}"
+    );
+    assert!(
+        text.contains("print(best)"),
+        "для сырой строки должен сохраняться фрагмент исходной строки:\n{text}"
+    );
 }
 
 #[test]

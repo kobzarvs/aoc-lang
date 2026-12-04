@@ -27,26 +27,31 @@ impl CompileError {
     }
 }
 
+/// Заголовок одной ошибки без фрагмента исходной строки (когда сам компилятор уже подчёркивает токен).
+pub fn format_header(name: &str, error: &CompileError) -> String {
+    format!("aoc! {name}, строка {}: {}", error.line, error.message)
+}
+
+/// Форматирует одну ошибку с фрагментом исходной строки (для строковых литералов `r#"..."#` и консоли).
+pub fn render_one(name: &str, source: &str, error: &CompileError) -> String {
+    let lines: Vec<&str> = source.split('\n').collect();
+    let text = lines
+        .get(error.line.saturating_sub(1) as usize)
+        .copied()
+        .unwrap_or("")
+        .trim_end();
+    if text.is_empty() {
+        format_header(name, error)
+    } else {
+        format!("{}\n    {text}\n    ^", format_header(name, error))
+    }
+}
+
 /// Собирает список ошибок в готовый для показа текст (по одной на строку).
 pub fn render(name: &str, source: &str, errors: &[CompileError]) -> String {
-    let lines: Vec<&str> = source.split('\n').collect();
     errors
         .iter()
-        .map(|error| {
-            let text = lines
-                .get(error.line.saturating_sub(1) as usize)
-                .copied()
-                .unwrap_or("")
-                .trim_end();
-            if text.is_empty() {
-                format!("aoc! {name}, строка {}: {}", error.line, error.message)
-            } else {
-                format!(
-                    "aoc! {name}, строка {}: {}\n    {text}\n    ^",
-                    error.line, error.message
-                )
-            }
-        })
+        .map(|error| render_one(name, source, error))
         .collect::<Vec<_>>()
         .join("\n")
 }

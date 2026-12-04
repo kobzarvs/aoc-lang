@@ -360,7 +360,7 @@ struct Infer<'a> {
     element_uses: Vec<(u32, Type, String)>,
     /// Первый проход: аргумент-имя связывается с параметром в конце прохода, когда его тип решён
     /// (и «может отсутствовать» снято: проверку уточнят следующие проходы).
-    pending_args: Vec<(Type, Type, u32)>,
+    pending_args: Vec<(Type, Type, u32, Option<u32>)>,
     /// Переменные цикла `for`: тип переменной и тип элемента связываются в конце прохода,
     /// причём присваивание внутри тела (`x = f(x)`) делает необязательной переменную, а не элемент.
     loop_bindings: Vec<(Type, Type, u32)>,
@@ -880,11 +880,11 @@ impl<'a> Infer<'a> {
             }
         }
         self.table.realize_defaults();
-        for (param, arg, line) in std::mem::take(&mut self.pending_args) {
+        for (param, arg, line, col) in std::mem::take(&mut self.pending_args) {
             match self.table.resolve(&arg) {
-                Type::Opt(inner) => self.unify(line, &param, &inner),
+                Type::Opt(inner) => self.unify_at(line, col, &param, &inner),
                 Type::Var(_) | Type::Null | Type::Error => {}
-                other => self.unify(line, &param, &other),
+                other => self.unify_at(line, col, &param, &other),
             }
         }
         let mut null_inner = HashMap::new();
@@ -1030,7 +1030,8 @@ impl<'a> Infer<'a> {
         errors.append(&mut element_errors);
         errors.append(&mut cmp_errors);
         // одно нарушение типа может проявиться в нескольких ограничениях: оставляем одно сообщение
-        errors.sort_by_key(|e| (e.line, e.message.clone()));
+        // (при совпадении строки и текста предпочитаем запись с точной колонкой)
+        errors.sort_by_key(|e| (e.line, e.message.clone(), e.col.is_none()));
         errors.dedup_by(|a, b| a.line == b.line && a.message == b.message);
         if errors.is_empty() {
             unresolved.sort_by(|a, b| (a.line, &a.message).cmp(&(b.line, &b.message)));
@@ -1113,25 +1114,54 @@ impl<'a> Infer<'a> {
 
     /// Сообщает об ошибке и возвращает тип-заглушку, который сочетается с чем угодно.
     fn error(&mut self, line: u32, message: impl Into<String>) -> Type {
-        self.errors.push(CompileError::new(line, message.into()));
+        self.error_at(line, None, message)
+    }
+
+    pub(super) fn error_at(
+        &mut self,
+        line: u32,
+        col: Option<u32>,
+        message: impl Into<String>,
+    ) -> Type {
+        let err = match col.filter(|&c| c > 0) {
+            Some(c) => CompileError::with_col(line, c, message.into()),
+            None => CompileError::new(line, message.into()),
+        };
+        self.errors.push(err);
         Type::Error
+    }
+
+    pub(super) fn error_expr(&mut self, expr: &Expr, message: impl Into<String>) -> Type {
+        self.error_at(expr.line, (expr.col > 0).then_some(expr.col), message)
     }
 
     /// Аргумент `print` или `str`: у функции-значения нет текста.
     fn text_argument(&mut self, scope: &Scope, expr: &Expr, state: &FlowState) -> Type {
         let ty = self.expr(scope, expr, state);
         if contains_func(&self.resolved(&ty, Some(expr))) {
-            self.error(expr.line, "функцию-значение нельзя напечатать");
+            self.error_expr(expr, "функцию-значение нельзя напечатать");
         }
         ty
     }
 
     fn unify(&mut self, line: u32, a: &Type, b: &Type) {
+        self.unify_at(line, None, a, b);
+    }
+
+    pub(super) fn unify_at(&mut self, line: u32, col: Option<u32>, a: &Type, b: &Type) {
         if let Err(e) = self.table.unify(a, b) {
             let message = self.mismatch_message(line, a, b, e.0);
-            self.errors
-                .push(CompileError::new(line, friendly(&message)));
+            self.error_at(line, col, friendly(&message));
         }
+    }
+
+    pub(super) fn unify_expr(&mut self, expr: &Expr, a: &Type, b: &Type) {
+        self.unify_at(expr.line, (expr.col > 0).then_some(expr.col), a, b);
+    }
+
+    pub(super) fn unify_at_expr(&mut self, line: u32, expr: &Expr, a: &Type, b: &Type) {
+        let col = (line == expr.line && expr.col > 0).then_some(expr.col);
+        self.unify_at(line, col, a, b);
     }
 
     /// Первый проход: операнд — ещё неизвестный параметр функции, а второй — подвижный литерал.
@@ -1398,15 +1428,14 @@ impl<'a> Infer<'a> {
     /// Проверяет, что операнд — проверенное число. `false` — ошибка уже записана.
     fn numeric(&mut self, expr: &Expr, ty: &Type) -> bool {
         if self.is_optional(ty, Some(expr)) {
-            self.errors
-                .push(CompileError::new(expr.line, friendly(" или null")));
+            self.error_expr(expr, friendly(" или null"));
             return false;
         }
         match self.resolved(ty, Some(expr)) {
             Type::Int | Type::Float | Type::Var(_) | Type::Error => true,
             other => {
                 let message = format!("ожидалось число, а получено {}", name(&other));
-                self.errors.push(CompileError::new(expr.line, message));
+                self.error_expr(expr, message);
                 false
             }
         }
@@ -1416,18 +1445,18 @@ impl<'a> Infer<'a> {
     fn require_bool(&mut self, expr: &Expr, ty: &Type) {
         match self.resolved(ty, Some(expr)) {
             Type::List(item) if matches!(*item, Type::Bool) => {
-                self.errors.push(CompileError::new(
-                    expr.line,
+                self.error_expr(
+                    expr,
                     "маска — не логическое значение: сведите её через all(…), any(…) или sum(…)",
-                ));
+                );
             }
             Type::Opt(inner)
                 if matches!(&*inner, Type::List(item) if matches!(**item, Type::Bool)) =>
             {
-                self.errors.push(CompileError::new(
-                    expr.line,
+                self.error_expr(
+                    expr,
                     "маска — не логическое значение: сведите её через all(…), any(…) или sum(…)",
-                ));
+                );
             }
             Type::Bool
             | Type::Int
@@ -1444,7 +1473,7 @@ impl<'a> Infer<'a> {
             other => {
                 let what = self.type_name(&other);
                 let message = format!("ожидалось логическое значение, а получено {what}");
-                self.errors.push(CompileError::new(expr.line, message));
+                self.error_expr(expr, message);
             }
         }
     }
@@ -1452,8 +1481,8 @@ impl<'a> Infer<'a> {
     fn unknown_name(&mut self, expr: &Expr, scope: &Scope, name: &str) -> Type {
         // встроенная функция без скобок: `print(bfs)` вместо `print(bfs(…))`
         if BUILTINS.contains(&name) {
-            return self.error(
-                expr.line,
+            return self.error_expr(
+                expr,
                 format!("«{name}» — встроенная функция: для вызова нужны скобки, {name}(…)"),
             );
         }
@@ -1461,7 +1490,7 @@ impl<'a> Infer<'a> {
             Some(candidate) => format!("неизвестное имя «{name}»; может, «{candidate}»?"),
             None => format!("неизвестное имя «{name}»"),
         };
-        self.error(expr.line, message)
+        self.error_expr(expr, message)
     }
 
     /// Ближайшее по написанию имя среди встроенных функций, видимых функций пользователя
@@ -2405,14 +2434,12 @@ impl<'a> Infer<'a> {
             } else {
                 rhs
             };
-            self.errors
-                .push(CompileError::new(expr.line, friendly(" или null")));
-            return Type::Error;
+            return self.error_expr(expr, friendly(" или null"));
         }
         // битовые сдвиги: только целые числа
         if matches!(op, BinOp::Shl | BinOp::Shr) {
-            self.unify(lhs.line, &Type::Int, left);
-            self.unify(rhs.line, &Type::Int, right);
+            self.unify_expr(lhs, &Type::Int, left);
+            self.unify_expr(rhs, &Type::Int, right);
             return Type::Int;
         }
         // подвижный литерал показывается типом по умолчанию, пока не связан: `"a" * 3` — текст
@@ -2439,8 +2466,8 @@ impl<'a> Infer<'a> {
         if matches!(op, BinOp::Intersect | BinOp::Union | BinOp::SymDiff) {
             return match (&left_kind, &right_kind) {
                 (Type::Int, Type::Int) | (Type::Int, Type::Var(_)) | (Type::Var(_), Type::Int) => {
-                    self.unify(lhs.line, &Type::Int, left);
-                    self.unify(rhs.line, &Type::Int, right);
+                    self.unify_expr(lhs, &Type::Int, left);
+                    self.unify_expr(rhs, &Type::Int, right);
                     Type::Int
                 }
                 (Type::Var(_), Type::Var(_)) => self.silent(),
@@ -2639,18 +2666,18 @@ impl<'a> Infer<'a> {
         match self.resolved(&ty, Some(cond)) {
             // маска — не логическое значение (раздел 9)
             Type::List(item) if matches!(*item, Type::Bool) => {
-                self.errors.push(CompileError::new(
-                    cond.line,
+                self.error_expr(
+                    cond,
                     "маска — не логическое значение: сведите её через all(…), any(…) или sum(…)",
-                ));
+                );
             }
             Type::Opt(inner)
                 if matches!(&*inner, Type::List(item) if matches!(**item, Type::Bool)) =>
             {
-                self.errors.push(CompileError::new(
-                    cond.line,
+                self.error_expr(
+                    cond,
                     "маска — не логическое значение: сведите её через all(…), any(…) или sum(…)",
-                ));
+                );
             }
             Type::Bool
             | Type::Int
@@ -2667,7 +2694,7 @@ impl<'a> Infer<'a> {
             other => {
                 let what = self.type_name(&other);
                 let message = format!("в условии ожидалось логическое значение, а получено {what}");
-                self.errors.push(CompileError::new(cond.line, message));
+                self.error_expr(cond, message);
             }
         }
         self.null_facts(scope, cond, state)
@@ -2838,8 +2865,8 @@ impl<'a> Infer<'a> {
     /// Имя не обозначает переменную: объясняем, почему.
     fn unknown_var(&mut self, scope: &Scope, expr: &Expr, name: &str) -> Type {
         if name == "_" {
-            return self.error(
-                expr.line,
+            return self.error_expr(
+                expr,
                 "«_» нельзя использовать как значение: оно служит только для пропуска",
             );
         }
@@ -2866,7 +2893,7 @@ impl<'a> Infer<'a> {
             let message = format!(
                 "имя «{name}» принадлежит циклу или списковому включению: снаружи оно не видно"
             );
-            return self.error(expr.line, message);
+            return self.error_expr(expr, message);
         }
         let key = (scope.clone(), self.bind_key(scope, name));
         // переменная появится ниже по тексту: говорим «до присваивания», а не «неизвестное имя»
@@ -2880,11 +2907,11 @@ impl<'a> Infer<'a> {
             && self.fn_locals.get(scope).is_some_and(|l| l.contains(name));
         if assigned_in_function || assigned_later {
             let message = format!("переменная «{name}» используется до присваивания");
-            return self.error(expr.line, message);
+            return self.error_expr(expr, message);
         }
         if self.function_key(scope, name).is_some() {
-            return self.error(
-                expr.line,
+            return self.error_expr(
+                expr,
                 format!("«{name}» — функция: для вызова нужны скобки, {name}(…)"),
             );
         }
@@ -2905,7 +2932,7 @@ impl<'a> Infer<'a> {
                 let message = format!(
                     "функция «{owner}» не видит переменную «{name}» из части задачи: передайте её параметром"
                 );
-                return self.error(expr.line, message);
+                return self.error_expr(expr, message);
             }
         }
         self.unknown_name(expr, scope, name)
@@ -2955,8 +2982,8 @@ impl<'a> Infer<'a> {
         if (key.is_some() || stored)
             && let Some(arg) = args.iter().find(|arg| arg.name.is_some())
         {
-            return self.error(
-                arg.value.line,
+            return self.error_expr(
+                &arg.value,
                 "именованные аргументы допустимы только у встроенных функций",
             );
         }
@@ -3012,14 +3039,18 @@ impl<'a> Infer<'a> {
                 // параметр функции становится таким же, и проверить его — уже дело самой функции
                 if self.is_optional(&ty, Some(&arg.value)) {
                     let inner = self.inner_type(&ty, arg.value.line);
-                    self.unify(arg.value.line, param, &Type::Opt(Box::new(inner)));
+                    self.unify_expr(&arg.value, param, &Type::Opt(Box::new(inner)));
                 } else if self.previous.is_none() && matches!(arg.value.kind, ExprKind::Name(_)) {
                     // первый проход ещё не знает, какие имена «могут отсутствовать»: прямая связь
                     // параметра с переменной сделала бы её необязательной после `x = f(x)`
-                    self.pending_args
-                        .push((param.clone(), ty.clone(), arg.value.line));
+                    self.pending_args.push((
+                        param.clone(),
+                        ty.clone(),
+                        arg.value.line,
+                        (arg.value.col > 0).then_some(arg.value.col),
+                    ));
                 } else {
-                    self.unify(arg.value.line, param, &ty);
+                    self.unify_expr(&arg.value, param, &ty);
                 }
             }
             // тип результата мог стать известен только в первом проходе (функция определена позже);

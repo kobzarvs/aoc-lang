@@ -233,8 +233,7 @@ impl<'a> Infer<'a> {
     /// Непроверенное значение «может отсутствовать»: ошибка записана, возвращается `true`.
     pub(super) fn unchecked(&mut self, expr: &Expr, ty: &Type) -> bool {
         if self.is_optional(ty, Some(expr)) {
-            self.errors
-                .push(CompileError::new(expr.line, friendly(" или null")));
+            self.error_expr(expr, friendly(" или null"));
             return true;
         }
         false
@@ -248,10 +247,12 @@ impl<'a> Infer<'a> {
     /// Элемент коллекции не может оказаться `null`.
     fn check_collection_item(&mut self, line: u32, expr: &Expr, ty: &Type) -> bool {
         if self.is_optional(ty, Some(expr)) {
-            self.errors.push(CompileError::new(
+            let col = (line == expr.line && expr.col > 0).then_some(expr.col);
+            self.error_at(
                 line,
+                col,
                 "в коллекции не может храниться null: проверьте значение на null до использования",
-            ));
+            );
             return false;
         }
         true
@@ -264,8 +265,8 @@ impl<'a> Infer<'a> {
                 .is_some_and(|n| !named.contains(&n.as_str()))
         }) {
             let given = arg.name.as_deref().unwrap_or_default().to_string();
-            self.error(
-                arg.value.line,
+            self.error_expr(
+                &arg.value,
                 format!("у «{name}» нет именованного аргумента «{given}»"),
             );
             return false;
@@ -324,7 +325,7 @@ impl<'a> Infer<'a> {
         if self.unchecked(expr, ty) {
             return;
         }
-        self.unify(line, &Type::Int, ty);
+        self.unify_at_expr(line, expr, &Type::Int, ty);
     }
 
     /// Аргумент должен быть символом (литерал из одного символа подходит).
@@ -332,7 +333,7 @@ impl<'a> Infer<'a> {
         if self.unchecked(expr, ty) {
             return;
         }
-        self.unify(line, &Type::Char, ty);
+        self.unify_at_expr(line, expr, &Type::Char, ty);
     }
 
     /// Аргумент должен быть парой целых — позицией сетки.
@@ -340,7 +341,7 @@ impl<'a> Infer<'a> {
         if self.unchecked(expr, ty) {
             return;
         }
-        self.unify(line, &point(), ty);
+        self.unify_at_expr(line, expr, &point(), ty);
     }
 
     /// Именованный аргумент `name` — логическое значение.
@@ -383,7 +384,7 @@ impl<'a> Infer<'a> {
         if self.unchecked(expr, ty) {
             return;
         }
-        self.unify(line, &Type::Str, ty);
+        self.unify_at_expr(line, expr, &Type::Str, ty);
     }
 
     /// Проверяет, что все захваченные сохранённой стрелочной функцией значения
@@ -436,7 +437,7 @@ impl<'a> Infer<'a> {
         if let ExprKind::Name(fname) = &arg.kind {
             self.check_stored_lambda_use(arg.line, scope, fname, state);
         }
-        self.unify(line, ty, &Type::Func(params, Box::new(ret)));
+        self.unify_at_expr(line, arg, ty, &Type::Func(params, Box::new(ret)));
     }
 
     /// Опции `sort`/`sorted`: `key=` — функция от элемента, `reverse=` — логическое значение.
@@ -526,7 +527,7 @@ impl<'a> Infer<'a> {
             self.error(index.line, "индекс — целое число, а здесь дробное");
             return false;
         }
-        self.unify(index.line, &Type::Int, ty);
+        self.unify_expr(index, &Type::Int, ty);
         !matches!(self.table.resolve(ty), Type::Float)
     }
 
@@ -593,7 +594,7 @@ impl<'a> Infer<'a> {
                 self.check_stored_lambda_use(element.line, scope, fname, state);
             }
             self.check_collection_item(expr.line, element, &ty);
-            self.unify(element.line, &item, &ty);
+            self.unify_expr(element, &item, &ty);
         }
         list(item)
     }
@@ -609,7 +610,7 @@ impl<'a> Infer<'a> {
         for element in items {
             let ty = self.expr(scope, element, state);
             self.check_collection_item(expr.line, element, &ty);
-            self.unify(element.line, &item, &ty);
+            self.unify_expr(element, &item, &ty);
         }
         self.key_sites.push((expr.line, item.clone()));
         Type::Set(Box::new(item))
@@ -632,8 +633,8 @@ impl<'a> Infer<'a> {
                 self.check_stored_lambda_use(v.line, scope, fname, state);
             }
             self.check_collection_item(expr.line, v, &vt);
-            self.unify(k.line, &key, &kt);
-            self.unify(v.line, &value, &vt);
+            self.unify_expr(k, &key, &kt);
+            self.unify_expr(v, &value, &vt);
         }
         self.key_sites.push((expr.line, key.clone()));
         Type::Dict(Box::new(key), Box::new(value))
@@ -703,7 +704,7 @@ impl<'a> Infer<'a> {
             }
             Type::Dict(key, value) => {
                 if index_ok {
-                    self.unify(index.line, key, &index_ty);
+                    self.unify_expr(index, key, &index_ty);
                 }
                 (**value).clone()
             }
@@ -773,10 +774,10 @@ impl<'a> Infer<'a> {
         match &kind {
             Type::Dict(key, value) => {
                 if index_ok {
-                    self.unify(index.line, key, &index_ty);
+                    self.unify_expr(index, key, &index_ty);
                 }
                 if default_ok {
-                    self.unify(default.line, value, &default_ty);
+                    self.unify_expr(default, value, &default_ty);
                 }
                 (**value).clone()
             }
@@ -821,7 +822,7 @@ impl<'a> Infer<'a> {
             }
             Type::Dict(key, item) => {
                 if index_ok && item_ok {
-                    self.unify(index.line, key, &index_ty);
+                    self.unify_expr(index, key, &index_ty);
                     self.unify(target.line, item, value);
                     self.mark_mutated(scope, recv);
                 }
@@ -1863,8 +1864,8 @@ impl<'a> Infer<'a> {
         state: &FlowState,
     ) -> Type {
         if let Some(arg) = args.iter().find(|arg| arg.name.is_some()) {
-            return self.error(
-                arg.value.line,
+            return self.error_expr(
+                &arg.value,
                 "у функции-значения аргументы только позиционные",
             );
         }
@@ -1900,9 +1901,9 @@ impl<'a> Infer<'a> {
             let ty = self.expr(scope, &arg.value, state);
             if self.is_optional(&ty, Some(&arg.value)) {
                 let inner = self.inner_type(&ty, arg.value.line);
-                self.unify(arg.value.line, param, &Type::Opt(Box::new(inner)));
+                self.unify_expr(&arg.value, param, &Type::Opt(Box::new(inner)));
             } else {
-                self.unify(arg.value.line, param, &ty);
+                self.unify_expr(&arg.value, param, &ty);
             }
         }
         ret
@@ -2128,7 +2129,7 @@ impl<'a> Infer<'a> {
                         self.check_stored_lambda_use(arg_expr.line, scope, fname, state);
                     }
                     if self.check_collection_item(line, &arg_expr, &ty) {
-                        self.unify(line, item, &ty);
+                        self.unify_at_expr(line, &arg_expr, item, &ty);
                     }
                 }
                 self.mark_mutated(scope, recv);
@@ -2138,7 +2139,7 @@ impl<'a> Infer<'a> {
                 if self.arity(line, name, args, 1..=1, &[]) {
                     let (arg_expr, ty) = self.arg(scope, args, 0, state);
                     if !self.unchecked(&arg_expr, &ty) {
-                        self.unify(line, &list((**item).clone()), &ty);
+                        self.unify_at_expr(line, &arg_expr, &list((**item).clone()), &ty);
                     }
                 }
                 self.mark_mutated(scope, recv);
@@ -2161,7 +2162,7 @@ impl<'a> Infer<'a> {
                         self.check_stored_lambda_use(value_expr.line, scope, fname, state);
                     }
                     if self.check_collection_item(line, &value_expr, &value) {
-                        self.unify(line, item, &value);
+                        self.unify_at_expr(line, &value_expr, item, &value);
                     }
                 }
                 self.mark_mutated(scope, recv);
@@ -2172,7 +2173,7 @@ impl<'a> Infer<'a> {
                 if self.arity(line, name, args, 1..=1, &[]) {
                     let (arg_expr, ty) = self.arg(scope, args, 0, state);
                     if !self.unchecked(&arg_expr, &ty) {
-                        self.unify(line, item, &ty);
+                        self.unify_at_expr(line, &arg_expr, item, &ty);
                     }
                 }
                 self.mark_mutated(scope, recv);
@@ -2183,7 +2184,7 @@ impl<'a> Infer<'a> {
                 if self.arity(line, name, args, 1..=1, &[]) {
                     let (arg_expr, ty) = self.arg(scope, args, 0, state);
                     if !self.unchecked(&arg_expr, &ty) {
-                        self.unify(line, item, &ty);
+                        self.unify_at_expr(line, &arg_expr, item, &ty);
                     }
                 }
                 Type::Int
@@ -2239,7 +2240,7 @@ impl<'a> Infer<'a> {
                 if self.arity(line, name, args, 1..=1, &["dir"]) {
                     let (arg_expr, ty) = self.arg(scope, args, 0, state);
                     if !self.unchecked(&arg_expr, &ty) {
-                        self.unify(line, item, &ty);
+                        self.unify_at_expr(line, &arg_expr, item, &ty);
                     }
                     self.dir_option(scope, args, state);
                 }
@@ -2511,11 +2512,11 @@ impl<'a> Infer<'a> {
                 if self.arity(line, name, args, 2..=2, &[]) {
                     let (key_expr, key_ty) = self.arg(scope, args, 0, state);
                     if !self.unchecked(&key_expr, &key_ty) {
-                        self.unify(line, key, &key_ty);
+                        self.unify_at_expr(line, &key_expr, key, &key_ty);
                     }
                     let (default_expr, default) = self.arg(scope, args, 1, state);
                     if self.check_collection_item(line, &default_expr, &default) {
-                        self.unify(line, value, &default);
+                        self.unify_at_expr(line, &default_expr, value, &default);
                     }
                 }
                 (**value).clone()
@@ -2541,7 +2542,7 @@ impl<'a> Infer<'a> {
                 if self.arity(line, name, args, 1..=1, &[]) {
                     let (key_expr, key_ty) = self.arg(scope, args, 0, state);
                     if !self.unchecked(&key_expr, &key_ty) {
-                        self.unify(line, key, &key_ty);
+                        self.unify_at_expr(line, &key_expr, key, &key_ty);
                     }
                 }
                 self.mark_mutated(scope, recv);
@@ -2551,7 +2552,12 @@ impl<'a> Infer<'a> {
                 if self.arity(line, name, args, 1..=1, &[]) {
                     let (arg_expr, ty) = self.arg(scope, args, 0, state);
                     if !self.unchecked(&arg_expr, &ty) {
-                        self.unify(line, &Type::Dict(key.clone(), value.clone()), &ty);
+                        self.unify_at_expr(
+                            line,
+                            &arg_expr,
+                            &Type::Dict(key.clone(), value.clone()),
+                            &ty,
+                        );
                     }
                 }
                 self.mark_mutated(scope, recv);
@@ -3976,6 +3982,7 @@ fn dummy_expr() -> Expr {
     Expr {
         id: usize::MAX,
         line: 0,
+        col: 0,
         kind: ExprKind::Null,
     }
 }

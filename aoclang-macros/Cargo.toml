@@ -8,4 +8,4 @@ proc-macro = true
 
 [dependencies]
 aoclang-core = { path = "../aoclang-core" }
-proc-macro2 = "1"
+proc-macro2 = { version = "1", features = ["span-locations"] }

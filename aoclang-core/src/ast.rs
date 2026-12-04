@@ -5,6 +5,7 @@ pub struct Expr {
     /// Уникальный номер: по нему вывод типов хранит тип каждого выражения.
     pub id: usize,
     pub line: u32,
+    pub col: u32,
     pub kind: ExprKind,
 }
 

@@ -9,19 +9,25 @@ import type {
 } from '@/core/domain/schemas';
 import AsciiGridView from './AsciiGridView.vue';
 
-const props = defineProps<{
-  snapshot: RawPuzzleSnapshot | null;
-  testCases: TestCase[];
-  runResults: Record<string, CaseExecutionResult>;
-  personalResult: CaseExecutionResult | null;
-  personalInputLoading: boolean;
-  personalInputError: string | null;
-  activeRunningCaseId: string | null;
-  testSummary: { total: number; passed: number; failed: number };
-  submittedAnswers: { part1: SubmittedAnswerRecord[]; part2: SubmittedAnswerRecord[] };
-  submittingPart: 1 | 2 | null;
-  lastSubmitNotice: { part: 1 | 2; verdict: AnswerSubmitVerdict; text: string } | null;
-}>();
+const props = withDefaults(
+  defineProps<{
+    snapshot: RawPuzzleSnapshot | null;
+    testCases: TestCase[];
+    runResults: Record<string, CaseExecutionResult>;
+    personalResult: CaseExecutionResult | null;
+    personalInputLoading: boolean;
+    personalInputError: string | null;
+    activeRunningCaseId: string | null;
+    inspectedCaseId?: string | null;
+    testSummary: { total: number; passed: number; failed: number };
+    submittedAnswers: { part1: SubmittedAnswerRecord[]; part2: SubmittedAnswerRecord[] };
+    submittingPart: 1 | 2 | null;
+    lastSubmitNotice: { part: 1 | 2; verdict: AnswerSubmitVerdict; text: string } | null;
+  }>(),
+  {
+    inspectedCaseId: null,
+  },
+);
 
 const emit = defineEmits<{
   runCase: [caseId: string];
@@ -313,6 +319,7 @@ async function copyText(val: string): Promise<void> {
         v-for="tc in testCases"
         :key="tc.id"
         class="result-card"
+        :class="{ 'is-inspected': inspectedCaseId === tc.id }"
         :data-testid="`test-card-${tc.id}`"
       >
         <div class="card-head">
@@ -338,6 +345,8 @@ async function copyText(val: string): Promise<void> {
             <button
               type="button"
               class="btn-tiny"
+              :data-testid="`run-case-${tc.id}`"
+              title="Запустить этот пример и открыть полный вывод под кодом"
               @click="emit('runCase', tc.id)"
             >
               ▶
@@ -511,6 +520,10 @@ async function copyText(val: string): Promise<void> {
 
 .personal-card {
   border-color: var(--accent-gold);
+}
+
+.result-card.is-inspected {
+  border-color: var(--accent-emerald);
 }
 
 .card-head {

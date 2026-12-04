@@ -66,6 +66,18 @@ function hashText(s: string): string {
   return (h >>> 0).toString(36);
 }
 
+export const DEFAULT_EXAMPLE_OUTPUT_SPLIT_PCT = 38;
+export const MIN_EXAMPLE_OUTPUT_SPLIT_PCT = 18;
+export const MAX_EXAMPLE_OUTPUT_SPLIT_PCT = 78;
+
+function clampExampleOutputSplitPct(pct: number): number {
+  if (!Number.isFinite(pct)) return DEFAULT_EXAMPLE_OUTPUT_SPLIT_PCT;
+  return Math.max(
+    MIN_EXAMPLE_OUTPUT_SPLIT_PCT,
+    Math.min(MAX_EXAMPLE_OUTPUT_SPLIT_PCT, Number(pct.toFixed(2))),
+  );
+}
+
 export function useStudioState() {
   const purifier = usePort(PURIFIER_KEY);
   const translator = usePort(TRANSLATOR_KEY);
@@ -131,6 +143,9 @@ export function useStudioState() {
   const runResults = ref<Record<string, CaseExecutionResult>>({});
   const personalResult = ref<CaseExecutionResult | null>(null);
   const activeRunningCaseId = ref<string | null>(null);
+  const inspectedCaseId = ref<string | null>(null);
+  const exampleOutputCollapsed = ref(false);
+  const exampleOutputSplitPct = ref(DEFAULT_EXAMPLE_OUTPUT_SPLIT_PCT);
   const toastMessage = ref<string | null>(null);
 
   let lintTimer: number | undefined;
@@ -158,6 +173,18 @@ export function useStudioState() {
     ...extractedTests.value,
     ...customTests.value,
   ]);
+
+  const inspectedTestCase = computed<TestCase | null>(() => {
+    const id = inspectedCaseId.value;
+    if (!id) return null;
+    return allTestCases.value.find((tc) => tc.id === id) ?? null;
+  });
+
+  const inspectedCaseResult = computed<CaseExecutionResult | null>(() => {
+    const id = inspectedCaseId.value;
+    if (!id) return null;
+    return runResults.value[id] ?? null;
+  });
 
   const testSummary = computed(() => {
     const cases = allTestCases.value;
@@ -366,6 +393,8 @@ export function useStudioState() {
     snapshot.value = snap;
     pageError.value = null;
     runResults.value = {};
+    inspectedCaseId.value = null;
+    exampleOutputCollapsed.value = false;
     personalResult.value = null;
     personalInput.value = null;
     personalInputError.value = null;
@@ -594,7 +623,12 @@ export function useStudioState() {
 
   async function removeCustomTest(id: string): Promise<void> {
     customTests.value = customTests.value.filter((t) => t.id !== id);
-    delete runResults.value[id];
+    if (inspectedCaseId.value === id) {
+      inspectedCaseId.value = null;
+    }
+    const nextResults = { ...runResults.value };
+    delete nextResults[id];
+    runResults.value = nextResults;
     await persistCustomTests();
   }
 
@@ -613,6 +647,16 @@ export function useStudioState() {
       return;
     }
 
+    if (onlyCaseId) {
+      inspectedCaseId.value = onlyCaseId;
+      exampleOutputCollapsed.value = false;
+      if (onlyCaseId in runResults.value) {
+        const nextResults = { ...runResults.value };
+        delete nextResults[onlyCaseId];
+        runResults.value = nextResults;
+      }
+    }
+
     const suiteInputs: SuiteTestCaseInput[] = targets.map((tc) => ({
       id: tc.id,
       label: tc.label,
@@ -625,6 +669,9 @@ export function useStudioState() {
     }));
 
     isRunning.value = true;
+    if (onlyCaseId) {
+      activeRunningCaseId.value = onlyCaseId;
+    }
     try {
       const { check, cancelled } = await wasmRunner.runSuite(
         blockName.value,
@@ -646,6 +693,25 @@ export function useStudioState() {
       );
 
       if (cancelled) {
+        if (onlyCaseId && !runResults.value[onlyCaseId]) {
+          const targetCase = targets[0]!;
+          runResults.value = {
+            ...runResults.value,
+            [onlyCaseId]: {
+              caseId: targetCase.id,
+              label: targetCase.label,
+              kind: 'example',
+              partFilter: targetCase.part,
+              status: 'cancelled',
+              setupMs: 0,
+              setupOutput: null,
+              part1: null,
+              part2: null,
+              runtimeError: null,
+              runtimeErrorLine: null,
+            },
+          };
+        }
         showToast('Выполнение остановлено (WASM-воркер перезапущен)');
       } else if (!check.ok) {
         showToast(`Ошибки компиляции: ${check.diagnostics.length}`);
@@ -846,6 +912,28 @@ export function useStudioState() {
     await vault.set('leftSidebarSections', next);
   }
 
+  function toggleExampleOutputCollapse(): void {
+    exampleOutputCollapsed.value = !exampleOutputCollapsed.value;
+  }
+
+  function closeExampleOutput(): void {
+    inspectedCaseId.value = null;
+    exampleOutputCollapsed.value = false;
+  }
+
+  async function setExampleOutputSplitPct(pct: number, persist = false): Promise<void> {
+    const clamped = clampExampleOutputSplitPct(pct);
+    exampleOutputSplitPct.value = clamped;
+    if (persist) {
+      await vault.set('exampleOutputSplitPct', clamped);
+    }
+  }
+
+  async function rerunInspectedCase(): Promise<void> {
+    if (!inspectedCaseId.value) return;
+    await runExampleSuite(inspectedCaseId.value);
+  }
+
   async function copyRustDayFile(): Promise<string> {
     const content = formatRustDayFile(blockName.value, code.value);
     try {
@@ -900,6 +988,12 @@ export function useStudioState() {
       }
     });
 
+    const loadOutputSplit = vault.get('exampleOutputSplitPct').then((savedPct) => {
+      if (typeof savedPct === 'number' && Number.isFinite(savedPct)) {
+        exampleOutputSplitPct.value = clampExampleOutputSplitPct(savedPct);
+      }
+    });
+
     // Initialize WASM worker + load AoC page snapshot immediately in parallel
     const bootWasm = wasmRunner
       .init()
@@ -912,7 +1006,13 @@ export function useStudioState() {
         wasmBootError.value = err instanceof Error ? err.message : 'Ошибка загрузки WASM';
       });
 
-    await Promise.all([loadMode, loadSidebarSections, bootWasm, refreshSnapshot(false)]);
+    await Promise.all([
+      loadMode,
+      loadSidebarSections,
+      loadOutputSplit,
+      bootWasm,
+      refreshSnapshot(false),
+    ]);
   });
 
   onBeforeUnmount(() => {
@@ -962,6 +1062,11 @@ export function useStudioState() {
     runResults,
     personalResult,
     activeRunningCaseId,
+    inspectedCaseId,
+    inspectedTestCase,
+    inspectedCaseResult,
+    exampleOutputCollapsed,
+    exampleOutputSplitPct,
     toastMessage,
     blockName,
     testSummary,
@@ -971,6 +1076,10 @@ export function useStudioState() {
     selectYear,
     selectDay,
     toggleLeftSection,
+    toggleExampleOutputCollapse,
+    closeExampleOutput,
+    setExampleOutputSplitPct,
+    rerunInspectedCase,
     refreshGeneratedRust,
     insertTemplate,
     updateTestCase,

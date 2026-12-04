@@ -207,7 +207,7 @@ onBeforeUnmount(() => {
 .editor-host {
   height: 100%;
   width: 100%;
-  min-height: 180px;
+  min-height: 0;
   overflow: hidden;
 }
 </style>

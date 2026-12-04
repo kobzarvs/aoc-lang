@@ -20,7 +20,13 @@ import {
   WASM_RUNNER_KEY,
 } from '@/di/keys';
 
-function makeStubWasm(answerBox: { part1: string; part2: string }): IWasmRunner {
+function makeStubWasm(answerBox: {
+  part1: string;
+  part2: string;
+  part1FullOutput?: string;
+  setupOutput?: string | null;
+  runtimeError?: string | null;
+}): IWasmRunner {
   return {
     init: vi.fn(async () => undefined),
     lint: vi.fn(async (blockName) => ({
@@ -42,30 +48,48 @@ function makeStubWasm(answerBox: { part1: string; part2: string }): IWasmRunner 
         handlers?: SuiteRunHandlers,
       ) => {
       const results = cases.map((c) => {
+        const p1Out = answerBox.part1FullOutput ?? `${answerBox.part1}\n`;
+        const p1Matched =
+          c.expectedPart1 !== undefined ? answerBox.part1.trim() === c.expectedPart1.trim() : undefined;
+        const p2Matched =
+          c.expectedPart2 !== undefined ? answerBox.part2.trim() === c.expectedPart2.trim() : undefined;
+        const status = answerBox.runtimeError
+          ? ('error' as const)
+          : c.kind === 'example' && (p1Matched !== undefined || p2Matched !== undefined)
+            ? ((p1Matched ?? true) && (p2Matched ?? true) ? ('pass' as const) : ('fail' as const))
+            : ('done' as const);
         const res = {
           caseId: c.id,
           label: c.label,
           kind: c.kind,
           partFilter: c.partFilter,
-          status: 'done' as const,
+          status,
           setupMs: 0.2,
-          setupOutput: null,
-          part1: {
-            output: `${answerBox.part1}\n`,
-            answer: answerBox.part1,
-            ms: 0.4,
-            interrupted: false,
-          },
-          part2: answerBox.part2
-            ? {
-                output: `${answerBox.part2}\n`,
-                answer: answerBox.part2,
-                ms: 0.3,
-                interrupted: false,
-              }
-            : null,
-          runtimeError: null,
-          runtimeErrorLine: null,
+          setupOutput: answerBox.setupOutput ?? null,
+          part1:
+            c.partFilter === 0 || c.partFilter === 1
+              ? {
+                  output: p1Out,
+                  answer: answerBox.part1,
+                  expected: c.expectedPart1,
+                  matched: p1Matched,
+                  ms: 0.4,
+                  interrupted: false,
+                }
+              : null,
+          part2:
+            (c.partFilter === 0 || c.partFilter === 2) && answerBox.part2
+              ? {
+                  output: `${answerBox.part2}\n`,
+                  answer: answerBox.part2,
+                  expected: c.expectedPart2,
+                  matched: p2Matched,
+                  ms: 0.3,
+                  interrupted: false,
+                }
+              : null,
+          runtimeError: answerBox.runtimeError ?? null,
+          runtimeErrorLine: answerBox.runtimeError ? 3 : null,
         };
         handlers?.onCaseDone?.(res);
         return res;
@@ -293,6 +317,146 @@ describe('Submit Button, VS Code Collapsible Left Sidebar & Full-Window Editor',
     expect(expandBtn.attributes('aria-pressed')).toBe('false');
     expect(wrapper.get('[data-testid="split-pane-left"]').attributes('style')).not.toContain('display: none');
     expect(wrapper.get('[data-testid="split-pane-right"]').attributes('style')).not.toContain('display: none');
+
+    wrapper.unmount();
+  });
+
+  it('opens collapsible, mouse-resizable full-output split pane under code when running a specific example', async () => {
+    const vault = new InMemoryStorageVault();
+    const mockClient = new MockAocPageClient('2026-day3');
+    const answerBox = {
+      part1: '1',
+      part2: '',
+      part1FullOutput: 'debug line 1: corners=4\ndebug line 2: side=2\n1\n',
+    };
+    const fakeWasm = makeStubWasm(answerBox);
+
+    const wrapper = mount(StudioApp, {
+      global: {
+        provide: {
+          [EXTRACTOR_KEY as symbol]: new DomPuzzleExtractor(),
+          [PURIFIER_KEY as symbol]: new DeterministicBriefPurifier(),
+          [TRANSLATOR_KEY as symbol]: new FallbackGlossaryTranslator(),
+          [ADVISOR_KEY as symbol]: new OfflineAlgorithmAdvisor(),
+          [WASM_RUNNER_KEY as symbol]: fakeWasm,
+          [PAGE_CLIENT_KEY as symbol]: mockClient,
+          [VAULT_KEY as symbol]: vault,
+          [HARNESS_CLIENT_KEY as symbol]: mockClient,
+        },
+      },
+    });
+    await flushPromises();
+
+    // Initially hidden; running ALL examples does not pop open the single-example split pane
+    expect(wrapper.find('[data-testid="layout-wide"] [data-testid="example-output-pane"]').exists()).toBe(false);
+    await wrapper.get('[data-testid="layout-wide"] [data-testid="run-examples-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="layout-wide"] [data-testid="example-output-pane"]').exists()).toBe(false);
+
+    // Running a SPECIFIC example opens the split output pane with full multi-line stdout
+    await wrapper.get('[data-testid="layout-wide"] [data-testid="run-case-p1-ex1"]').trigger('click');
+    await flushPromises();
+
+    const outputPane = wrapper.get('[data-testid="layout-wide"] [data-testid="example-output-pane"]');
+    expect(outputPane.isVisible()).toBe(true);
+    expect(wrapper.get('[data-testid="layout-wide"] [data-testid="test-card-p1-ex1"]').classes()).toContain(
+      'is-inspected',
+    );
+    expect(
+      wrapper.get('[data-testid="layout-wide"] [data-testid="example-output-pre"]').element.textContent,
+    ).toBe(answerBox.part1FullOutput);
+    expect(wrapper.get('[data-testid="layout-wide"] [data-testid="example-output-lines"]').text()).toContain(
+      '3 стр.',
+    );
+    expect(wrapper.get('[data-testid="layout-wide"] [data-testid="example-output-status"]').text()).toBe(
+      'PASS',
+    );
+    expect(wrapper.find('[data-testid="layout-wide"] [data-testid="example-output-resizer"]').exists()).toBe(
+      true,
+    );
+
+    // Mouse drag on the horizontal sash resizes the split pane and persists height in vault
+    const splitHost = wrapper.get('[data-testid="layout-wide"] [data-testid="playground-split-host"]');
+    vi.spyOn(splitHost.element, 'getBoundingClientRect').mockReturnValue({
+      x: 0,
+      y: 0,
+      top: 0,
+      left: 0,
+      right: 500,
+      bottom: 507,
+      width: 500,
+      height: 507,
+      toJSON: () => ({}),
+    });
+
+    const resizer = wrapper.get('[data-testid="layout-wide"] [data-testid="example-output-resizer"]');
+    resizer.element.dispatchEvent(
+      new PointerEvent('pointerdown', { clientY: 300, button: 0, pointerType: 'mouse', pointerId: 1 }),
+    );
+    window.dispatchEvent(new PointerEvent('pointermove', { clientY: 200, pointerId: 1 }));
+    window.dispatchEvent(new PointerEvent('pointerup', { clientY: 200, pointerId: 1 }));
+    await flushPromises();
+
+    expect(outputPane.attributes('style')).toContain('flex-basis: 58%');
+    expect(await vault.get('exampleOutputSplitPct')).toBe(58);
+
+    // Double-clicking the sash resets to default 38%
+    await resizer.trigger('dblclick');
+    await flushPromises();
+    expect(outputPane.attributes('style')).toContain('flex-basis: 38%');
+    expect(await vault.get('exampleOutputSplitPct')).toBe(38);
+
+    // Keyboard ArrowUp resizes upward
+    await resizer.trigger('keydown', { key: 'ArrowUp' });
+    await flushPromises();
+    expect(outputPane.attributes('style')).toContain('flex-basis: 42%');
+
+    // Collapse hides output body & resizer, keeping docked header bar
+    const toggleBtn = wrapper.get('[data-testid="layout-wide"] [data-testid="toggle-example-output"]');
+    expect(toggleBtn.attributes('aria-expanded')).toBe('true');
+    await toggleBtn.trigger('click');
+    await flushPromises();
+
+    expect(toggleBtn.attributes('aria-expanded')).toBe('false');
+    expect(wrapper.find('[data-testid="layout-wide"] [data-testid="example-output-body"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="layout-wide"] [data-testid="example-output-resizer"]').exists()).toBe(
+      false,
+    );
+
+    // Running another specific example while collapsed automatically re-expands and updates content
+    answerBox.part1 = '5';
+    answerBox.part1FullOutput = 'trace: dense 3x3\nfound=5\n5\n';
+    await wrapper.get('[data-testid="layout-wide"] [data-testid="run-case-p1-ex4"]').trigger('click');
+    await flushPromises();
+
+    expect(toggleBtn.attributes('aria-expanded')).toBe('true');
+    expect(
+      wrapper.get('[data-testid="layout-wide"] [data-testid="example-output-pre"]').element.textContent,
+    ).toBe(answerBox.part1FullOutput);
+    expect(wrapper.get('[data-testid="layout-wide"] [data-testid="example-output-pane"]').attributes('style')).toContain(
+      'flex-basis: 42%',
+    );
+
+    // Re-run directly from output pane header picks up updated output
+    answerBox.part1FullOutput = 'rerun trace\n5\n';
+    await wrapper.get('[data-testid="layout-wide"] [data-testid="rerun-example-output-btn"]').trigger('click');
+    await flushPromises();
+    expect(
+      wrapper.get('[data-testid="layout-wide"] [data-testid="example-output-pre"]').element.textContent,
+    ).toBe('rerun trace\n5\n');
+
+    // Closing dismisses the split pane completely
+    await wrapper.get('[data-testid="layout-wide"] [data-testid="close-example-output-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="layout-wide"] [data-testid="example-output-pane"]').exists()).toBe(false);
+
+    // Switching day resets an open output pane cleanly
+    await wrapper.get('[data-testid="layout-wide"] [data-testid="run-case-p1-ex1"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="layout-wide"] [data-testid="example-output-pane"]').exists()).toBe(true);
+    mockClient.selectScenario('2026-day1');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="layout-wide"] [data-testid="example-output-pane"]').exists()).toBe(false);
 
     wrapper.unmount();
   });

@@ -357,6 +357,134 @@ test.describe('AoC Studio E2E, Live WASM Worker & Typography Audit', () => {
     ).toContainText('777');
   });
 
+  test('shows collapsible, mouse-resizable full-output split pane under code when running a specific example', async ({
+    page,
+  }) => {
+    const consoleErrors: string[] = [];
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('pageerror', (err) => consoleErrors.push(err.message));
+
+    await page.setViewportSize({ width: 1280, height: 680 });
+    await page.goto('/harness.html?scenario=2026-day3');
+    await expect(page.getByTestId('wasm-status')).toContainText('WASM готов');
+
+    const wide = page.locator('[data-testid="layout-wide"]');
+    await expect(wide.getByTestId('example-output-pane')).toHaveCount(0);
+
+    // Enter a program that prints multiple debug lines before the final answer
+    const editorContent = wide.locator('[data-testid="code-editor"] .cm-content');
+    await editorContent.click();
+    await page.keyboard.press(process.platform === 'darwin' ? 'Meta+A' : 'Control+A');
+    await page.keyboard.insertText(
+      [
+        'common:',
+        '    lines = input().lines()',
+        '',
+        'part1:',
+        '    print("debug-rows:", len(lines))',
+        '    print("first-row:", lines[0])',
+        '    print("last-row:", lines[len(lines) - 1])',
+        '    print(1)',
+        '',
+      ].join('\n'),
+    );
+
+    // Run a specific example card -> split output opens underneath the code editor with full stdout
+    await wide.getByTestId('run-case-p1-ex1').click();
+
+    const outputPane = wide.getByTestId('example-output-pane');
+    const editorSlot = wide.getByTestId('playground-editor-slot');
+    const resizer = wide.getByTestId('example-output-resizer');
+
+    await expect(outputPane).toBeVisible();
+    await expect(resizer).toBeVisible();
+    await expect(wide.getByTestId('example-output-status')).toHaveText('PASS');
+    await expect(wide.getByTestId('example-output-lines')).toContainText('4 стр.');
+
+    const fullPre = wide.getByTestId('example-output-pre');
+    await expect(fullPre).toContainText('debug-rows: 3');
+    await expect(fullPre).toContainText('first-row: .#.#.');
+    await expect(fullPre).toContainText('last-row: .#.#.');
+    await expect(fullPre).toContainText('\n1\n');
+
+    // Verify split pane is physically below the editor
+    const editorBox0 = (await editorSlot.boundingBox())!;
+    const outputBox0 = (await outputPane.boundingBox())!;
+    expect(outputBox0.y).toBeGreaterThanOrEqual(editorBox0.y + editorBox0.height);
+    expect(outputBox0.height).toBeGreaterThan(120);
+
+    // Drag the horizontal sash UP with the mouse -> output pane grows, editor shrinks
+    const resizerBox0 = (await resizer.boundingBox())!;
+    const cx = resizerBox0.x + resizerBox0.width / 2;
+    const cy = resizerBox0.y + resizerBox0.height / 2;
+    await page.mouse.move(cx, cy);
+    await page.mouse.down();
+    await page.mouse.move(cx, cy - 100, { steps: 8 });
+    await page.mouse.up();
+
+    const outputBoxGrown = (await outputPane.boundingBox())!;
+    const editorBoxShrunk = (await editorSlot.boundingBox())!;
+    expect(outputBoxGrown.height).toBeGreaterThan(outputBox0.height + 60);
+    expect(editorBoxShrunk.height).toBeLessThan(editorBox0.height - 60);
+
+    // Drag the horizontal sash DOWN with the mouse -> output pane shrinks
+    const resizerBox1 = (await resizer.boundingBox())!;
+    const cy1 = resizerBox1.y + resizerBox1.height / 2;
+    await page.mouse.move(cx, cy1);
+    await page.mouse.down();
+    await page.mouse.move(cx, cy1 + 140, { steps: 8 });
+    await page.mouse.up();
+
+    const outputBoxShrunk = (await outputPane.boundingBox())!;
+    expect(outputBoxShrunk.height).toBeLessThan(outputBoxGrown.height - 80);
+
+    // Double-click sash resets back to default proportion
+    await resizer.dblclick();
+    const outputBoxReset = (await outputPane.boundingBox())!;
+    expect(Math.abs(outputBoxReset.height - outputBox0.height)).toBeLessThan(12);
+
+    // Typography check (>= 12px) in both themes while split output pane is open
+    await auditTypography(page, 'example-output-wide-initial-theme');
+    await page.getByTestId('theme-toggle-btn').click();
+    await auditTypography(page, 'example-output-wide-toggled-theme');
+    await page.getByTestId('theme-toggle-btn').click();
+
+    // Collapse split section -> body & resizer hide, editor reclaims vertical space
+    await wide.getByTestId('toggle-example-output').click();
+    await expect(wide.getByTestId('example-output-body')).toHaveCount(0);
+    await expect(resizer).toHaveCount(0);
+    const collapsedOutputBox = (await outputPane.boundingBox())!;
+    const expandedEditorBox = (await editorSlot.boundingBox())!;
+    expect(collapsedOutputBox.height).toBeLessThanOrEqual(46);
+    expect(expandedEditorBox.height).toBeGreaterThan(editorBox0.height + 120);
+
+    // Expand split section again -> body & resizer return
+    await wide.getByTestId('toggle-example-output').click();
+    await expect(wide.getByTestId('example-output-body')).toBeVisible();
+    await expect(resizer).toBeVisible();
+
+    // Running another specific example while collapsed auto-expands and shows the new output
+    await wide.getByTestId('toggle-example-output').click();
+    await expect(wide.getByTestId('example-output-body')).toHaveCount(0);
+    await wide.getByTestId('run-case-p1-ex4').click();
+    await expect(wide.getByTestId('example-output-body')).toBeVisible();
+    await expect(wide.getByTestId('example-output-pre')).toContainText('first-row: ###');
+
+    // Narrow layout: running a specific example switches to code tab with split output visible & >= 12px
+    await page.setViewportSize({ width: 500, height: 900 });
+    const narrow = page.locator('[data-testid="layout-narrow"]');
+    await expect(narrow).toBeVisible();
+    await page.getByTestId('narrow-tab-tests').click();
+    await narrow.getByTestId('run-case-p1-ex2').click();
+    await expect(narrow.getByTestId('example-output-pane')).toBeVisible();
+    await expect(narrow.getByTestId('example-output-pre')).toContainText('debug-rows: 4');
+    await auditTypography(page, 'example-output-narrow');
+
+    expect(consoleErrors).toEqual([]);
+  });
+
   test('enforces >= 12px minimum font size and 16px body across dark/light themes and wide/narrow DevTools layouts', async ({
     page,
   }) => {

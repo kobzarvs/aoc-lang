@@ -54,6 +54,11 @@ function onInsertTemplate(templateId: string): void {
   studio.insertTemplate(templateId);
   narrowTab.value = 'code';
 }
+
+function onRunSingleCase(caseId: string): void {
+  narrowTab.value = 'code';
+  void studio.runExampleSuite(caseId);
+}
 </script>
 
 <template>
@@ -121,12 +126,21 @@ function onInsertTemplate(templateId: string): void {
               :is-running="studio.isRunning.value"
               :wasm-ready="studio.wasmReady.value"
               :expanded="editorExpanded"
+              :inspected-test-case="studio.inspectedTestCase.value"
+              :inspected-result="studio.inspectedCaseResult.value"
+              :active-running-case-id="studio.activeRunningCaseId.value"
+              :output-collapsed="studio.exampleOutputCollapsed.value"
+              :output-split-pct="studio.exampleOutputSplitPct.value"
               @update:code="studio.code.value = $event"
               @run-examples="studio.runExampleSuite()"
               @run-personal="studio.runOnPersonalInput()"
               @kill-run="studio.killExecution()"
               @open-generated-rust="studio.refreshGeneratedRust()"
               @toggle-expand="onToggleEditorExpand"
+              @toggle-output-collapse="studio.toggleExampleOutputCollapse()"
+              @close-output="studio.closeExampleOutput()"
+              @rerun-inspected="studio.rerunInspectedCase()"
+              @update-output-split-pct="(pct, persist) => studio.setExampleOutputSplitPct(pct, persist)"
             />
           </template>
 
@@ -139,11 +153,12 @@ function onInsertTemplate(templateId: string): void {
               :personal-input-loading="studio.personalInputLoading.value"
               :personal-input-error="studio.personalInputError.value"
               :active-running-case-id="studio.activeRunningCaseId.value"
+              :inspected-case-id="studio.inspectedCaseId.value"
               :test-summary="studio.testSummary.value"
               :submitted-answers="studio.submittedAnswers.value"
               :submitting-part="studio.submittingPart.value"
               :last-submit-notice="studio.lastSubmitNotice.value"
-              @run-case="studio.runExampleSuite($event)"
+              @run-case="onRunSingleCase($event)"
               @run-personal="studio.runOnPersonalInput()"
               @add-custom-test="studio.addCustomTest($event)"
               @remove-custom-test="studio.removeCustomTest($event)"
@@ -226,12 +241,21 @@ function onInsertTemplate(templateId: string): void {
             :is-running="studio.isRunning.value"
             :wasm-ready="studio.wasmReady.value"
             :expanded="editorExpanded"
+            :inspected-test-case="studio.inspectedTestCase.value"
+            :inspected-result="studio.inspectedCaseResult.value"
+            :active-running-case-id="studio.activeRunningCaseId.value"
+            :output-collapsed="studio.exampleOutputCollapsed.value"
+            :output-split-pct="studio.exampleOutputSplitPct.value"
             @update:code="studio.code.value = $event"
             @run-examples="studio.runExampleSuite()"
             @run-personal="studio.runOnPersonalInput()"
             @kill-run="studio.killExecution()"
             @open-generated-rust="studio.refreshGeneratedRust()"
             @toggle-expand="onToggleEditorExpand"
+            @toggle-output-collapse="studio.toggleExampleOutputCollapse()"
+            @close-output="studio.closeExampleOutput()"
+            @rerun-inspected="studio.rerunInspectedCase()"
+            @update-output-split-pct="(pct, persist) => studio.setExampleOutputSplitPct(pct, persist)"
           />
 
           <TestBenchPane
@@ -243,11 +267,12 @@ function onInsertTemplate(templateId: string): void {
             :personal-input-loading="studio.personalInputLoading.value"
             :personal-input-error="studio.personalInputError.value"
             :active-running-case-id="studio.activeRunningCaseId.value"
+            :inspected-case-id="studio.inspectedCaseId.value"
             :test-summary="studio.testSummary.value"
             :submitted-answers="studio.submittedAnswers.value"
             :submitting-part="studio.submittingPart.value"
             :last-submit-notice="studio.lastSubmitNotice.value"
-            @run-case="studio.runExampleSuite($event)"
+            @run-case="onRunSingleCase($event)"
             @run-personal="studio.runOnPersonalInput()"
             @add-custom-test="studio.addCustomTest($event)"
             @remove-custom-test="studio.removeCustomTest($event)"

@@ -334,6 +334,7 @@ export interface VaultSchema {
   theme: 'auto' | 'dark' | 'light';
   briefViewMode: 'ru' | 'en';
   splitRatios: [number, number, number];
+  exampleOutputSplitPct: number;
   codeByDay: Record<string, string>;
   customTestsByDay: Record<string, TestCase[]>;
   personalInputByKey: Record<string, string>;

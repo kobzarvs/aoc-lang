@@ -85,7 +85,7 @@
   },
   {
     "id": "algo-dag",
-    "title": "Топосортировка и подсчёт путей в DAG",
+    "title": "Топосортировка и подсчёт путей в DAG (графе без циклов)",
     "category": "Алгоритмы",
     "blockName": "dag_solver",
     "description": "Построение ориентированного графа digraph, проверка порядка зависимостей toposort и мгновенный подсчёт всех путей count_paths.",
@@ -121,10 +121,10 @@
   },
   {
     "id": "algo-math",
-    "title": "КТО (crt), extrapolate, shoelace2 и СЛАУ solve",
+    "title": "Китайская теорема (crt), extrapolate, shoelace2 и СЛАУ (solve)",
     "category": "Алгоритмы",
     "blockName": "math_toolbox",
-    "description": "Китайская теорема об остатках, полиномиальная экстраполяция, точная площадь многоугольника + теорема Пика и решение СЛАУ.",
+    "description": "Китайская теорема об остатках (КТО), полиномиальная экстраполяция, точная площадь многоугольника + теорема Пика и решение систем линейных алгебраических уравнений (СЛАУ).",
     "hint": "В part2 решается классическая система 94·A + 22·B = 8400, 34·A + 67·B = 5400 и вычисляется число целых точек внутри контура.",
     "code": "common:\n    lines = input().lines()\n    seq = lines[0].nums()\n\npart1:\n    // 1) Полиномиальная экстраполяция следующего члена ряда\n    nxt = round(extrapolate(seq, len(seq)))\n    print(\"Следующий член ряда:\", nxt)\n\n    // 2) Китайская теорема об остатках: x ≡ 2 (mod 3), x ≡ 3 (mod 5), x ≡ 2 (mod 7)\n    r1 = crt(2, 3, 3, 5)\n    if r1 != null:\n        rem, modv = r1\n        r2 = crt(rem, modv, 2, 7)\n        if r2 != null:\n            print(\"Решение КТО (остаток, модуль):\", r2)\n\npart2:\n    // 3) Точная площадь траншеи: shoelace2 + теорема Пика\n    poly = [(0, 0), (6, 0), (6, 5), (4, 5), (4, 7), (0, 7)]\n    area2 = shoelace2(poly)\n    boundary = 6 + 5 + 2 + 2 + 4 + 7\n    interior = (area2 - boundary) / 2 + 1\n    print(\"Удвоенная площадь:\", area2, \"всего клеток:\", interior + boundary)\n\n    // 4) Система линейных уравнений (Claw Contraption)\n    sol = solve([[94, 22], [34, 67]], [8400, 5400])\n    if sol != null:\n        print(\"Решение СЛАУ (A, B):\", round(sol[0]), round(sol[1]))",
     "input": "10 13 16 21 30 45",

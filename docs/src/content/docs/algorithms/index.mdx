@@ -44,11 +44,11 @@ import { Card, CardGrid, Aside, Badge } from '@astrojs/starlight/components';
     [Открыть раздел →](./simulation-and-cycles/)
   </Card>
   <Card title="Теория чисел, СЛАУ и геометрия" icon="puzzle">
-    Синхронизация периодов (`gcd`, `lcm`, `crt`), модульная арифметика (`mod_pow`, `mod_inv`), системы уравнений `solve`, полиномиальная экстраполяция `extrapolate`, точные площади `shoelace2` и теорема Пика.
+    Синхронизация периодов (`gcd`, `lcm`, `crt`), модульная арифметика (`mod_pow`, `mod_inv`), системы линейных алгебраических уравнений — СЛАУ (`solve`), полиномиальная экстраполяция (`extrapolate`), точные площади (`shoelace2`) и теорема Пика.
     [Открыть раздел →](./math-and-geometry/)
   </Card>
   <Card title="Комбинаторика и перебор" icon="list-format">
-    Различия `permutations`, `combinations`, `comb_rep`, `choices`, `subsets`, `product`, `all_pairs`, точные границы перебора в Rust, лимит 64 МиБ и переход к отсечению и ДП.
+    Различия `permutations`, `combinations`, `comb_rep`, `choices`, `subsets`, `product`, `all_pairs`, точные границы перебора в Rust, лимит 64 МиБ и переход к отсечению и динамическому программированию (ДП).
     [Открыть раздел →](./combinatorics/)
   </Card>
   <Card title="Повороты Part 2 и оптимизация" icon="star">
@@ -163,7 +163,7 @@ import { Card, CardGrid, Aside, Badge } from '@astrojs/starlight/components';
 | Кратчайший путь со стоимостью шагов / поворотов | `g.dijkstra`, `dijkstra_path`, `dijkstra_best` | $O((V + E)\log V)$ | [Сетки](./grids-and-directions/) / [Графы](./graphs-and-pathfinding/) |
 | Большая карта, известна оценка до цели | `astar(start, goal, nb, h)` | Зависит от $h(v)$ | [Графы](./graphs-and-pathfinding/) |
 | Порядок выполнения зависимостей | `toposort(nodes, edges)` | $O((V + E)\log V)$ | [Графы](./graphs-and-pathfinding/) |
-| Сколько всех путей в DAG (без циклов) | `count_paths(start, goal, nb)` | $O((V + E)\log V)$ | [Графы](./graphs-and-pathfinding/) |
+| Сколько всех путей в DAG (ориентированном графе без циклов) | `count_paths(start, goal, nb)` | $O((V + E)\log V)$ | [Графы](./graphs-and-pathfinding/) |
 | Максимальная группа «каждый с каждым» | `max_clique(adj)` | $O(3^{n/3})$ (Брон — Кербош) | [Графы](./graphs-and-pathfinding/) |
 | Покрытие/объединение миллиардных диапазонов | `merge_intervals`, `subtract_intervals`, `covered_len` | $O(n \log n)$ | [Интервалы](./intervals-and-search/) |
 | Минимальное $x$, при котором условие выполнено | `bsearch(lo, hi, pred)` | $O(\log(\text{hi}-\text{lo}) \cdot T_{\text{pred}})$ | [Интервалы](./intervals-and-search/) |
@@ -173,7 +173,7 @@ import { Card, CardGrid, Aside, Badge } from '@astrojs/starlight/components';
 | Синхронизация периодов и сравнений по модулю | `lcm(xs)`, `crt(r1, m1, r2, m2)` | $O(n \log M)$ | [Математика](./math-and-geometry/) |
 | Огромные степени или деление по модулю | `mod_pow(a, e, m)`, `mod_inv(a, m)` | $O(\log e)$, $O(\log m)$ | [Математика](./math-and-geometry/) |
 | Следующий член полиномиального ряда | `extrapolate(ys, x)` | $O(n^2)$ | [Математика](./math-and-geometry/) |
-| Система линейных уравнений $Ax = b$ | `solve(a, b)` | $O(n^3)$ | [Математика](./math-and-geometry/) |
+| Система линейных алгебраических уравнений (СЛАУ) $Ax = b$ | `solve(a, b)` | $O(n^3)$ | [Математика](./math-and-geometry/) |
 | Точная площадь многоугольника и точки внутри | `shoelace2(pts)` + теорема Пика | $O(n)$ | [Математика](./math-and-geometry/) |
 | Перебор порядков, выборок, операторов | `permutations`, `combinations`, `choices`, `subsets` | $O(n!)$ / $O(k^n)$ / $O(2^n)$ | [Комбинаторика](./combinatorics/) |
 

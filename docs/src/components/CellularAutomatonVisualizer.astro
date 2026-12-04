@@ -61,6 +61,11 @@ const widgetId = `aoc-ca-viz-${Math.random().toString(36).slice(2, 8)}`;
     aria-labelledby={`${widgetId}-tab-part1`}
     data-role="panel"
   >
+    <div class="aoc-ca-brief" data-role="mode-brief">
+      <div class="aoc-ca-brief-title" data-role="mode-brief-title"></div>
+      <p class="aoc-ca-brief-body" data-role="mode-brief-body"></p>
+    </div>
+
     <div class="aoc-ca-toolbar">
       <div class="aoc-ca-brushes" role="group" aria-label="Режим клика по клетке">
         <span class="aoc-ca-tool-label">Клик:</span>
@@ -68,13 +73,13 @@ const widgetId = `aoc-ca-viz-${Math.random().toString(36).slice(2, 8)}`;
           Осмотр
         </button>
         <button type="button" class="aoc-ca-brush" data-brush="L">
-          Кресло <code>L</code>
-        </button>
-        <button type="button" class="aoc-ca-brush" data-brush=".">
-          Пол <code>.</code>
+          Свободно <code>L</code>
         </button>
         <button type="button" class="aoc-ca-brush" data-brush="#">
           Занято <code>#</code>
+        </button>
+        <button type="button" class="aoc-ca-brush" data-brush=".">
+          Пол <code>.</code>
         </button>
       </div>
 
@@ -102,12 +107,21 @@ const widgetId = `aoc-ca-viz-${Math.random().toString(36).slice(2, 8)}`;
             aria-label="Сетка зала ожидания 10 на 10"
           ></div>
 
-          <div class="aoc-ca-legend">
-            <span class="aoc-ca-leg"><i class="sw sw-empty"></i>Кресло <span class="aoc-ca-sym">L</span></span>
-            <span class="aoc-ca-leg"><i class="sw sw-occ"></i>Занято <span class="aoc-ca-sym">#</span></span>
-            <span class="aoc-ca-leg"><i class="sw sw-born"></i>Сели <span class="aoc-ca-sym">L→#</span></span>
-            <span class="aoc-ca-leg"><i class="sw sw-left"></i>Ушли <span class="aoc-ca-sym">#→L</span></span>
-            <span class="aoc-ca-leg"><i class="sw sw-floor"></i>Пол <span class="aoc-ca-sym">.</span></span>
+          <div class="aoc-ca-legend-block">
+            <div class="aoc-ca-legend">
+              <span class="aoc-ca-leg"><i class="sw sw-empty"></i>Свободное кресло <span class="aoc-ca-sym">L</span></span>
+              <span class="aoc-ca-leg"><i class="sw sw-occ"></i>Занятое кресло <span class="aoc-ca-sym">#</span></span>
+              <span class="aoc-ca-leg"><i class="sw sw-floor"></i>Пол (проход) <span class="aoc-ca-sym">.</span></span>
+              <span class="aoc-ca-leg"><i class="sw sw-born"></i>Сели <span class="aoc-ca-sym">L→#</span></span>
+              <span class="aoc-ca-leg"><i class="sw sw-left"></i>Ушли <span class="aoc-ca-sym">#→L</span></span>
+            </div>
+            <div class="aoc-ca-legend aoc-ca-legend--rings">
+              <span class="aoc-ca-leg"><i class="sw sw-ring-insp"></i>Выбранная клетка</span>
+              <span class="aoc-ca-leg"><i class="sw sw-ring-occ"></i>Занятый сосед</span>
+              <span class="aoc-ca-leg"><i class="sw sw-ring-other"></i>Проверенный сосед</span>
+              <span class="aoc-ca-leg"><i class="sw sw-ray"></i>Луч сквозь пол (Part 2)</span>
+              <span class="aoc-ca-leg"><i class="sw sw-ring-stale"></i>Перезаписан («На месте»)</span>
+            </div>
           </div>
         </div>
 
@@ -141,12 +155,14 @@ const widgetId = `aoc-ca-viz-${Math.random().toString(36).slice(2, 8)}`;
 
     <div class="aoc-ca-code-strip">
       <div class="aoc-ca-code-label" data-role="code-caption"></div>
-      <pre class="aoc-ca-code"><code data-role="code-snippet"></code></pre>
+      <pre class="aoc-ca-code aoc-syntax-host"><code data-role="code-snippet"></code></pre>
     </div>
   </div>
 </div>
 
 <script>
+  import { highlightAocCode } from '../data/highlight';
+
   type Cell = '.' | 'L' | '#';
   type Mode = 'part1' | 'part2' | 'inplace';
   type Brush = 'inspect' | Cell;
@@ -197,6 +213,21 @@ const widgetId = `aoc-ca-viz-${Math.random().toString(36).slice(2, 8)}`;
     'L.LLLLL.LL',
   ];
 
+  const MODE_BRIEFS: Record<Mode, { title: string; body: string }> = {
+    part1: {
+      title: 'Part 1 · Зал ожидания 10×10: 8 ближайших соседей (порог ≥ 4)',
+      body: 'Символы на карте: L — свободное кресло, # — занятое кресло, . — пол (проход, никогда не меняется). На каждом раунде все клетки обновляются одновременно: L → #, если среди 8 соседних клеток вокруг нет ни одного #; # → L, если заняты ≥ 4 соседей. Цель — дождаться равновесия (Δ = 0) и посчитать число занятых кресел #.',
+    },
+    part2: {
+      title: 'Part 2 · Зал ожидания 10×10: видимость по 8 лучам сквозь пол (порог ≥ 5)',
+      body: 'Те же символы (L — свободно, # — занято, . — пол), но теперь пассажир смотрит в 8 направлениях сквозь пустой пол . (бежевые клетки при наведении) до первого встретившегося кресла L или #. Правила: L → # при 0 видимых занятых кресел; # → L при ≥ 5 видимых занятых кресел.',
+    },
+    inplace: {
+      title: 'Антипаттерн · Ошибка обновления «на месте» (без копии out = cur)',
+      body: 'Те же правила Part 1 (8 соседей, порог ≥ 4), но новые значения пишутся прямо в исходную сетку cur при обходе слева направо, сверху вниз. Верхне-левые соседи (красная рамка) уже перезаписаны в ЭТОМ же раунде — синхронность ломается, и автомат ошибочно замирает на 23 креслах за 1 раунд вместо 37 за 5 раундов.',
+    },
+  };
+
   const CODE_SNIPPETS: Record<Mode, { caption: string; code: string }> = {
     part1: {
       caption: 'Part 1 (aoclang) — синхронный шаг с независимой копией out = cur и 8 соседями:',
@@ -220,9 +251,13 @@ for x, y in cur:
     },
     inplace: {
       caption: 'Антипаттерн — обновление «на месте» (без копии out = cur): верхние/левые клетки портят соседей:',
-      code: `// ❌ Если менять cur прямо внутри обхода for x, y in cur:
-// (0, 0) станет "#" сразу → (0, 1) увидит его в ЭТОМ же раунде и останется "L".
-// В результате вместо 37 кресел за 5 раундов автомат «застынет» на 23 за 1 раунд!`,
+      code: `// ❌ Ошибка: нет копии out = cur — меняем cur прямо внутри обхода!
+for x, y in cur:
+    c = cur[x, y]
+    if c == ".": continue
+    occ = count(cur[q] == "#" for q in cur.neighbors((x, y), diag=true))
+    if c == "L" and occ == 0: cur[x, y] = "#"   // (0, 0) портит соседа (0, 1) в этом же раунде!
+    elif c == "#" and occ >= 4: cur[x, y] = "L"`,
     },
   };
 
@@ -440,6 +475,9 @@ for x, y in cur:
     const inspectCoord = root.querySelector<HTMLElement>('[data-role="inspect-coord"]')!;
     const inspectText = root.querySelector<HTMLElement>('[data-role="inspect-text"]')!;
     const inspectHint = root.querySelector<HTMLElement>('[data-role="inspect-hint"]')!;
+    const modeBriefEl = root.querySelector<HTMLElement>('[data-role="mode-brief"]')!;
+    const modeBriefTitle = root.querySelector<HTMLElement>('[data-role="mode-brief-title"]')!;
+    const modeBriefBody = root.querySelector<HTMLElement>('[data-role="mode-brief-body"]')!;
     const codeCaption = root.querySelector<HTMLElement>('[data-role="code-caption"]')!;
     const codeSnippet = root.querySelector<HTMLElement>('[data-role="code-snippet"]')!;
 
@@ -499,9 +537,14 @@ for x, y in cur:
     }
 
     function updateCode() {
+      const brief = MODE_BRIEFS[mode];
+      modeBriefTitle.textContent = brief.title;
+      modeBriefBody.textContent = brief.body;
+      modeBriefEl.classList.toggle('is-warn', mode === 'inplace');
+
       const snippet = CODE_SNIPPETS[mode];
       codeCaption.textContent = snippet.caption;
-      codeSnippet.textContent = snippet.code;
+      codeSnippet.innerHTML = highlightAocCode(snippet.code);
     }
 
     const cellButtons: HTMLButtonElement[] = [];
@@ -589,7 +632,7 @@ for x, y in cur:
         const classes = ['aoc-ca-cell'];
         if (ch === '.') {
           classes.push('is-floor');
-          btn.textContent = '·';
+          btn.textContent = '.';
         } else if (ch === 'L') {
           classes.push('is-empty');
           btn.textContent = 'L';
@@ -673,49 +716,54 @@ for x, y in cur:
 
       const [x, y] = xy(insp);
       const ch = frame.cells[insp];
-      inspectCoord.textContent = `(${x}, ${y}) · "${ch}"`;
+      const cellLabel =
+        ch === '.' ? '. (пол)' : ch === 'L' ? 'L (свободно)' : '# (занято)';
+      inspectCoord.textContent = `(x=${x}, y=${y}) · ${cellLabel}`;
 
       if (ch === '.') {
         inspectText.textContent =
-          'Клетка пола ".": в каждом раунде пропускается через continue и никогда не меняется.';
+          'Клетка пола "." — это пустой проход без кресла. Пассажир сюда не садится: цикл пропускает её через continue, и она никогда не меняется.';
         inspectHint.textContent =
           mode === 'part2'
-            ? 'В Part 2 лучи видимости проходят сквозь "." до первого кресла L или #.'
-            : 'Пол отделяет кластеры кресел друг от друга.';
+            ? 'В Part 2 лучи взгляда свободно проходят сквозь клетки пола "." до первого встретившегося кресла L или #.'
+            : 'В Part 1 клетка пола "." просто не считается занятым креслом и отделяет группы кресел друг от друга.';
         return;
       }
 
       const limit = mode === 'part2' ? 5 : 4;
       const { neighbors, occ } = getNeighborhood(frame.cells, insp, mode);
-      const nbKind = mode === 'part2' ? 'видимых кресел по 8 лучам' : 'соседних клеток';
+      const nbKind =
+        mode === 'part2' ? 'первых видимых кресел по 8 лучам' : 'соседних клеток вокруг';
 
       if (mode === 'inplace') {
         const earlierCount = neighbors.filter((n) => {
           const [nx, ny] = xy(n);
           return ny < y || (ny === y && nx < x);
         }).length;
-        inspectText.textContent = `Сейчас "${ch}", занятых соседей в этом кадре: ${occ}. При обновлении «на месте» ${earlierCount} верхне-левых соседа (красная рамка) уже перезаписаны в текущем проходе — правило синхронности нарушено.`;
+        const kindWord = ch === 'L' ? 'свободное кресло L' : 'занятое кресло #';
+        inspectText.textContent = `Выбрано ${kindWord}; занятых соседей (#) в этом кадре: ${occ}. При обходе «на месте» ${earlierCount} соседа выше/левее (красная рамка) уже были перезаписаны раньше в этом же раунде — проверка видит «будущее» поколение вместо прошлого.`;
         inspectHint.textContent =
-          'Поэтому цикл for x, y in cur: без out = cur смешивает два поколения в одной сетке.';
+          'Поэтому цикл for x, y in cur: без копии out = cur нарушает синхронность и сбивает ответ.';
         return;
       }
 
       let decision = '';
       if (ch === 'L') {
         if (occ === 0) {
-          decision = 'occ == 0 → на следующем шаге займётся (#)';
+          decision = 'занятых 0 → на следующем шаге сядет пассажир (L → #)';
         } else {
-          decision = `occ = ${occ} > 0 → останется свободным (L)`;
+          decision = `занятых ${occ} > 0 → кресло останется свободным (L)`;
         }
       } else {
         if (occ >= limit) {
-          decision = `occ = ${occ} ≥ ${limit} → на следующем шаге освободится (L)`;
+          decision = `занятых ${occ} ≥ ${limit} (тесно) → на следующем шаге пассажир уйдёт (# → L)`;
         } else {
-          decision = `occ = ${occ} < ${limit} → останется занятым (#)`;
+          decision = `занятых ${occ} < ${limit} → кресло останется занятым (#)`;
         }
       }
 
-      inspectText.textContent = `Проверено ${neighbors.length} ${nbKind}, занятых: ${occ}. Итог: ${decision}.`;
+      const kindPrefix = ch === 'L' ? 'Свободное кресло L' : 'Занятое кресло #';
+      inspectText.textContent = `${kindPrefix}. Проверено ${neighbors.length} ${nbKind}, занятых (#, оранжевая рамка): ${occ}. Итог: ${decision}.`;
 
       if (frame.isConfirm) {
         inspectHint.textContent =
@@ -1111,6 +1159,32 @@ for x, y in cur:
     border-color: var(--aoc-terminal-border);
   }
 
+  .aoc-ca-brief {
+    padding: 0.7rem 1rem;
+    background: var(--aoc-emerald-soft);
+    border-bottom: 1px solid var(--aoc-border);
+    border-left: 4px solid var(--aoc-emerald);
+  }
+
+  .aoc-ca-brief.is-warn {
+    background: var(--aoc-danger-soft);
+    border-left-color: var(--aoc-danger);
+  }
+
+  .aoc-ca-brief-title {
+    font-size: 0.875rem;
+    font-weight: 700;
+    color: var(--aoc-ink);
+    margin-bottom: 0.25rem;
+  }
+
+  .aoc-ca-brief-body {
+    margin: 0;
+    font-size: 0.8125rem;
+    line-height: 1.5;
+    color: var(--aoc-ink);
+  }
+
   .aoc-ca-toolbar {
     display: flex;
     flex-wrap: wrap;
@@ -1361,13 +1435,25 @@ for x, y in cur:
     }
   }
 
+  .aoc-ca-legend-block {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+    padding-top: 0.2rem;
+  }
+
   .aoc-ca-legend {
     display: flex;
     flex-wrap: wrap;
     justify-content: center;
-    gap: 0.45rem 0.85rem;
+    gap: 0.4rem 0.75rem;
     font-size: 0.75rem;
     color: #464c3f;
+  }
+
+  .aoc-ca-legend--rings {
+    padding-top: 0.4rem;
+    border-top: 1px dashed #cfd0c0;
   }
 
   .aoc-ca-leg {
@@ -1401,6 +1487,11 @@ for x, y in cur:
   .sw-born { background: #3d7536; border-color: #1d3c1c; box-shadow: inset 0 0 0 1.5px #dafa7b; }
   .sw-left { background: #faeed9; border-color: #c96f08; }
   .sw-floor { background: #ebe7da; border-color: #dadacb; }
+  .sw-ring-insp { background: #fbf9f3; border: 2px solid #1f241c; }
+  .sw-ring-occ { background: #2f5a2e; border: 2px solid #d97706; }
+  .sw-ring-other { background: #fbf9f3; border: 2px solid #2f5a2e; }
+  .sw-ray { background: #f4e6c8; border-color: #d6a44e; }
+  .sw-ring-stale { background: #fbf9f3; border: 2px solid #b42318; }
 
   .aoc-ca-side {
     display: flex;
@@ -1509,7 +1600,7 @@ for x, y in cur:
     font-feature-settings: "liga" 0, "calt" 0;
     font-size: 0.875rem;
     line-height: 1.55;
-    color: var(--aoc-chartreuse);
+    color: var(--aoc-terminal-text);
     overflow-x: auto;
   }
 </style>

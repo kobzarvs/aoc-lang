@@ -51,6 +51,8 @@ const widgetId = `aoc-graph-viz-${Math.random().toString(36).slice(2, 8)}`;
   </div>
 
   <div id={`${widgetId}-panel`} role="tabpanel" aria-labelledby={`${widgetId}-tab-bfs`} data-role="algo-panel">
+    <div class="aoc-gv-brief" data-role="algo-brief"></div>
+
     <div class="aoc-gv-brush-bar">
       <div class="aoc-gv-brushes">
         <span class="aoc-gv-brush-label">Кисть (клик по клетке):</span>
@@ -71,10 +73,11 @@ const widgetId = `aoc-graph-viz-${Math.random().toString(36).slice(2, 8)}`;
       <div class="aoc-gv-legend">
         <span class="aoc-gv-leg"><i class="sw sw-start"></i>Старт S</span>
         <span class="aoc-gv-leg"><i class="sw sw-goal"></i>Цель E</span>
+        <span class="aoc-gv-leg"><i class="sw sw-floor"></i>Проход . (вес 1)</span>
+        <span class="aoc-gv-leg"><i class="sw sw-swamp"></i>Болото ~ (вес 4)</span>
         <span class="aoc-gv-leg"><i class="sw sw-wall"></i>Стена #</span>
-        <span class="aoc-gv-leg"><i class="sw sw-swamp"></i>Болото ~ (4)</span>
-        <span class="aoc-gv-leg"><i class="sw sw-visited"></i>Волна поиска</span>
-        <span class="aoc-gv-leg"><i class="sw sw-path"></i>Кратчайший путь</span>
+        <span class="aoc-gv-leg"><i class="sw sw-visited"></i>Волна поиска (число = цена от S)</span>
+        <span class="aoc-gv-leg"><i class="sw sw-path"></i>Найденный маршрут</span>
       </div>
     </div>
 
@@ -82,12 +85,14 @@ const widgetId = `aoc-graph-viz-${Math.random().toString(36).slice(2, 8)}`;
       <div class="aoc-gv-code-label" data-role="code-caption">
         Вызов в <code>aoclang</code> (BFS без весов — игнорирует вязкость <code>~</code>):
       </div>
-      <pre class="aoc-gv-code"><code data-role="code-snippet"></code></pre>
+      <pre class="aoc-gv-code aoc-syntax-host"><code data-role="code-snippet"></code></pre>
     </div>
   </div>
 </div>
 
 <script>
+  import { highlightAocCode } from '../data/highlight';
+
   type CellKind = '.' | '#' | '~';
   type AlgoKind = 'bfs' | 'dijkstra' | 'astar';
 
@@ -113,16 +118,22 @@ const widgetId = `aoc-graph-viz-${Math.random().toString(36).slice(2, 8)}`;
     '...........',
   ];
 
-  const SNIPPETS: Record<AlgoKind, { caption: string; code: string }> = {
+  const SNIPPETS: Record<AlgoKind, { brief: string; caption: string; code: string }> = {
     bfs: {
+      brief:
+        'BFS (поиск в ширину): считает, что каждая проходимая клетка стоит 1, и НЕ замечает, что болото "~" в 4 раза дороже обычного прохода ".". Находит минимум по числу шагов, но итоговая стоимость маршрута получается завышенной.',
       caption: 'Вызов в aoclang — невесовой BFS (каждая проходимая клетка стоит 1):',
       code: `route = g.path(start, goal, passable=(_, b) => b != "#")\nif route != null:\n    print(len(route) - 1)`,
     },
     dijkstra: {
+      brief:
+        'Дейкстра: учитывает веса клеток (проход "." = 1, болото "~" = 4, стена "#" запрещена) и всегда находит маршрут с минимальной суммарной стоимостью, обходя дорогое болото. Волна расширяется во все стороны равномерно по цене.',
       caption: 'Вызов в aoclang — взвешенный Дейкстра (обходит болото ~ стоимостью 4):',
       code: `res = dijkstra_path(start, goal,\n    p => [(q, 4 if g[q] == "~" else 1) for q in g.neighbors(p) if g[q] != "#"])\nif res != null:\n    cost, route = res`,
     },
     astar: {
+      brief:
+        'A* с манхэттенской эвристикой: учитывает те же веса ("." = 1, "~" = 4), но при выборе следующей клетки прибавляет оценку расстояния до цели E. Находит точно такой же оптимальный маршрут, как Дейкстра, но раскрывает заметно меньше клеток!',
       caption: 'Вызов в aoclang — A* с манхэттенской эвристикой (раскрывает меньше вершин):',
       code: `res = astar(start, goal,\n    p => [(q, 4 if g[q] == "~" else 1) for q in g.neighbors(p) if g[q] != "#"],\n    p => manhattan(p, goal))`,
     },
@@ -245,6 +256,7 @@ const widgetId = `aoc-graph-viz-${Math.random().toString(36).slice(2, 8)}`;
     const statExpanded = root.querySelector<HTMLElement>('[data-stat="expanded"]')!;
     const statSteps = root.querySelector<HTMLElement>('[data-stat="steps"]')!;
     const statCost = root.querySelector<HTMLElement>('[data-stat="cost"]')!;
+    const algoBrief = root.querySelector<HTMLElement>('[data-role="algo-brief"]')!;
     const codeCaption = root.querySelector<HTMLElement>('[data-role="code-caption"]')!;
     const codeSnippet = root.querySelector<HTMLElement>('[data-role="code-snippet"]')!;
 
@@ -274,8 +286,9 @@ const widgetId = `aoc-graph-viz-${Math.random().toString(36).slice(2, 8)}`;
 
     function updateCode() {
       const info = SNIPPETS[algo];
+      algoBrief.textContent = info.brief;
       codeCaption.textContent = info.caption;
-      codeSnippet.textContent = info.code;
+      codeSnippet.innerHTML = highlightAocCode(info.code);
     }
 
     function renderGrid() {
@@ -523,6 +536,16 @@ const widgetId = `aoc-graph-viz-${Math.random().toString(36).slice(2, 8)}`;
     border-color: var(--aoc-terminal-border);
   }
 
+  .aoc-gv-brief {
+    padding: 0.65rem 1rem;
+    background: var(--aoc-emerald-soft);
+    border-bottom: 1px solid var(--aoc-border);
+    border-left: 4px solid var(--aoc-emerald);
+    font-size: 0.8125rem;
+    line-height: 1.5;
+    color: var(--aoc-ink);
+  }
+
   .aoc-gv-brush-bar {
     display: flex;
     flex-wrap: wrap;
@@ -682,6 +705,7 @@ const widgetId = `aoc-graph-viz-${Math.random().toString(36).slice(2, 8)}`;
   }
   .sw-start { background: #2f5a2e; }
   .sw-goal { background: #1f241c; }
+  .sw-floor { background: #fbf9f3; }
   .sw-wall { background: #232b22; }
   .sw-swamp { background: #f2dfba; }
   .sw-visited { background: rgba(47, 90, 46, 0.25); }
@@ -707,7 +731,7 @@ const widgetId = `aoc-graph-viz-${Math.random().toString(36).slice(2, 8)}`;
     font-feature-settings: "liga" 0, "calt" 0;
     font-size: 0.875rem;
     line-height: 1.55;
-    color: var(--aoc-chartreuse);
+    color: var(--aoc-terminal-text);
     overflow-x: auto;
   }
 </style>

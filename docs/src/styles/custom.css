@@ -869,3 +869,45 @@ html:not([data-has-sidebar]) {
   margin-inline: auto;
   padding: 0.5rem 0 2.5rem;
 }
+
+/* Shared botanical dark-terminal syntax highlighting tokens
+   (used by CellularAutomatonVisualizer, GraphVisualizer, Playground, IdeWorkbench) */
+.aoc-syntax-host {
+  color: var(--aoc-terminal-text);
+}
+.aoc-syntax-host .tok-cm {
+  color: #8c9e87;
+  font-style: italic;
+}
+.aoc-syntax-host .tok-sec {
+  color: #dafa7b;
+  font-weight: 600;
+}
+.aoc-syntax-host .tok-kw {
+  color: #f29e96;
+  font-weight: 600;
+}
+.aoc-syntax-host .tok-const {
+  color: #f6b756;
+  font-weight: 500;
+}
+.aoc-syntax-host .tok-fn {
+  color: #7fccc2;
+}
+.aoc-syntax-host .tok-type {
+  color: #e5c878;
+  font-weight: 600;
+}
+.aoc-syntax-host .tok-str {
+  color: #a7d18c;
+}
+.aoc-syntax-host .tok-ph {
+  color: #dafa7b;
+  font-weight: 600;
+}
+.aoc-syntax-host .tok-num {
+  color: #d9a0c8;
+}
+.aoc-syntax-host .tok-op {
+  color: #e79a78;
+}

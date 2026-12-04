@@ -256,7 +256,7 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
       <div class="aoc-ide-editor-wrap">
         <div class="aoc-ide-gutter" data-role="gutter" aria-hidden="true"></div>
         <div class="aoc-ide-code-stage">
-          <pre class="aoc-ide-highlight" data-role="highlight" aria-hidden="true"></pre>
+          <pre class="aoc-ide-highlight aoc-syntax-host" data-role="highlight" aria-hidden="true"></pre>
           <textarea
             class="aoc-ide-textarea"
             data-role="code-input"
@@ -354,7 +354,7 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
           data-aux-panel="rust"
           hidden
         >
-          <pre class="aoc-ide-rust-view" data-role="rust-output">// Инициализация компилятора aoclang-core…</pre>
+          <pre class="aoc-ide-rust-view aoc-syntax-host" data-role="rust-output">// Инициализация компилятора aoclang-core…</pre>
         </div>
       </section>
 
@@ -440,6 +440,8 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
 </div>
 
 <script>
+  import { highlightAocLine, highlightRustCode } from '../data/highlight';
+
   interface PresetItem {
     id: string;
     title: string;
@@ -526,122 +528,6 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
 
   function isWorkerFailure(err: unknown): err is WorkerFailure {
     return Boolean(err && typeof err === 'object' && 'stage' in err && 'errorMessage' in err);
-  }
-
-  function escapeHtml(str: string): string {
-    return str
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;');
-  }
-
-  const KW_FLOW = new Set([
-    'if', 'elif', 'else', 'match', 'case', 'while', 'for', 'return',
-    'break', 'continue', 'pass', 'assert', 'fn', 'in', 'and', 'or', 'not',
-  ]);
-  const KW_SECTIONS = new Set(['const', 'common', 'part1', 'part2']);
-  const KW_CONST = new Set([
-    'true', 'false', 'null', 'None',
-    'NORTH', 'EAST', 'SOUTH', 'WEST', 'DIRS4', 'DIRS8',
-    'LEFT', 'RIGHT', 'FORWARD', 'BACK',
-  ]);
-
-  function highlightAocLine(line: string): string {
-    let out = '';
-    let i = 0;
-    const n = line.length;
-
-    while (i < n) {
-      if (line[i] === '/' && line[i + 1] === '/') {
-        out += `<span class="tok-cm">${escapeHtml(line.slice(i))}</span>`;
-        break;
-      }
-
-      if (line[i] === '"') {
-        let j = i + 1;
-        while (j < n && line[j] !== '"') {
-          if (line[j] === '\\' && j + 1 < n) j += 2;
-          else j += 1;
-        }
-        if (j < n) j += 1;
-        const rawStr = escapeHtml(line.slice(i, j)).replace(
-          /\{(int|uint|float|ident|word|char|rest|ws|_)\}/g,
-          '<span class="tok-ph">{$1}</span>'
-        );
-        out += `<span class="tok-str">${rawStr}</span>`;
-        i = j;
-        continue;
-      }
-
-      if (/[0-9]/.test(line[i])) {
-        let j = i;
-        while (j < n && /[0-9.]/.test(line[j])) {
-          if (line[j] === '.' && line[j + 1] === '.') break;
-          j += 1;
-        }
-        out += `<span class="tok-num">${escapeHtml(line.slice(i, j))}</span>`;
-        i = j;
-        continue;
-      }
-
-      if (/[A-Za-z_]/.test(line[i])) {
-        let j = i;
-        while (j < n && /[A-Za-z0-9_]/.test(line[j])) j += 1;
-        if (j < n && line[j] === '!' && (line.slice(i, j) === 'aoc' || line[j + 1] === '(')) {
-          j += 1;
-        }
-        const word = line.slice(i, j);
-        const restAfter = line.slice(j);
-        const beforeTrim = line.slice(0, i).trim();
-
-        if (word === 'aoc!') {
-          out += `<span class="tok-sec">${escapeHtml(word)}</span>`;
-        } else if (KW_SECTIONS.has(word) && beforeTrim === '' && /^\s*:/.test(restAfter)) {
-          out += `<span class="tok-sec">${escapeHtml(word)}</span>`;
-        } else if (KW_FLOW.has(word)) {
-          out += `<span class="tok-kw">${escapeHtml(word)}</span>`;
-        } else if (KW_CONST.has(word)) {
-          out += `<span class="tok-const">${escapeHtml(word)}</span>`;
-        } else if (/^\s*\(/.test(restAfter)) {
-          out += `<span class="tok-fn">${escapeHtml(word)}</span>`;
-        } else if (/^[A-Z]/.test(word)) {
-          out += `<span class="tok-type">${escapeHtml(word)}</span>`;
-        } else {
-          out += escapeHtml(word);
-        }
-        i = j;
-        continue;
-      }
-
-      const two = line.slice(i, i + 2);
-      const three = line.slice(i, i + 3);
-      if (three === '..=') {
-        out += `<span class="tok-op">..=</span>`;
-        i += 3;
-        continue;
-      }
-      if (
-        two === '=>' || two === '..' || two === '??' || two === '++' ||
-        two === '--' || two === '**' || two === '==' || two === '!=' ||
-        two === '<=' || two === '>=' || two === '+=' || two === '-=' ||
-        two === '*=' || two === '/=' || two === '%=' || two === '<<' || two === '>>'
-      ) {
-        out += `<span class="tok-op">${escapeHtml(two)}</span>`;
-        i += 2;
-        continue;
-      }
-
-      if (/[+\-*/%<>=&|^!:]/.test(line[i])) {
-        out += `<span class="tok-op">${escapeHtml(line[i])}</span>`;
-        i += 1;
-        continue;
-      }
-
-      out += escapeHtml(line[i]);
-      i += 1;
-    }
-
-    return out || '&nbsp;';
   }
 
   function encodeBase64Url(text: string): string {
@@ -880,7 +766,7 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
 
     function updateGeneratedRust(rustCode: string, placeholder = PLACEHOLDER_RUST_ERROR) {
       const hasRust = rustCode.length > 0;
-      rustOutput.textContent = hasRust ? rustCode : placeholder;
+      rustOutput.innerHTML = highlightRustCode(hasRust ? rustCode : placeholder);
       copyRustBtn.disabled = !hasRust;
     }
 
@@ -2160,44 +2046,6 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
     background: rgba(218, 250, 123, 0.24);
   }
 
-  /* Syntax colors */
-  .aoc-ide-highlight :global(.tok-cm) {
-    color: #82947d;
-    font-style: italic;
-  }
-  .aoc-ide-highlight :global(.tok-sec) {
-    color: #dafa7b;
-    font-weight: 600;
-  }
-  .aoc-ide-highlight :global(.tok-kw) {
-    color: #8fd182;
-    font-weight: 600;
-  }
-  .aoc-ide-highlight :global(.tok-const) {
-    color: #f6b756;
-    font-weight: 500;
-  }
-  .aoc-ide-highlight :global(.tok-fn) {
-    color: #8cd8d0;
-  }
-  .aoc-ide-highlight :global(.tok-type) {
-    color: #e6c677;
-    font-weight: 600;
-  }
-  .aoc-ide-highlight :global(.tok-str) {
-    color: #f0d696;
-  }
-  .aoc-ide-highlight :global(.tok-ph) {
-    color: #dafa7b;
-    font-weight: 600;
-  }
-  .aoc-ide-highlight :global(.tok-num) {
-    color: #f4a261;
-  }
-  .aoc-ide-highlight :global(.tok-op) {
-    color: #b7d89c;
-  }
-
   /* Splitters */
   .aoc-ide-splitter-v {
     width: 5px;
@@ -2325,7 +2173,7 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
   }
 
   .aoc-ide-rust-view {
-    color: #cde3c3;
+    color: var(--aoc-terminal-text);
     white-space: pre;
   }
 

@@ -100,7 +100,7 @@ import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
 | `comb_rep(xs, k)` | $\dbinom{n + k - 1}{k}$ | `List<List<T>>` | Неубывающие выборки индексов |
 | `choices(xs, k)` | $n^k$ | `List<List<T>>` | Декартова степень `xs^k` |
 | `subsets(xs)` | $2^n$ | `List<List<T>>` | По возрастанию размера; **лимит 64 МиБ** до аллокации |
-| `product(a, b[, c])` | $|a| \cdot |b|$ (или $|a| \cdot |b| \cdot |c|$) | `List<(A, B)>` / `List<(A, B, C)>` | Кортежи без вложенных списков |
+| `product(a, b[, c])` | $\lvert a \rvert \cdot \lvert b \rvert$ (или $\lvert a \rvert \cdot \lvert b \rvert \cdot \lvert c \rvert$) | `List<(A, B)>` / `List<(A, B, C)>` | Кортежи без вложенных списков |
 | `all_pairs(xs)` | $\dbinom{n}{2} = \dfrac{n(n - 1)}{2}$ | `List<(T, T)>` | Все пары `(xs[i], xs[j])` с `i < j` |
 | `choose(n, k)` | $\dbinom{n}{k}$ | `Int` | $O(\min(k, n-k))$ в `u128`; `0` при `k < 0` или `k > n` |
 | `factorial(n)` | $n!$ | `Int` | `0! = 1`; точно до `20!` ($2.43 \times 10^{18}$) |

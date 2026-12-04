@@ -64,85 +64,87 @@ import { Card, CardGrid, Aside, Badge } from '@astrojs/starlight/components';
 Эмпирическое распределение по **126 задачам** (2015–2025): одна задача может одновременно относиться к основной и вторичной областям, а в столбцах ниже показаны доли основных областей и частоты конкретных приёмов.
 
 <figure style={{ margin: '1.5rem 0', border: '1px solid var(--sl-color-hairline, #cfd0c0)', borderRadius: '10px', overflow: 'hidden', background: '#fbf9f3' }}>
-  <svg viewBox="0 0 780 350" role="img" aria-label="Диаграмма распределения областей знаний и приёмов по 126 задачам Advent of Code" style={{ width: '100%', height: 'auto', display: 'block' }}>
-    <rect x="0" y="0" width="780" height="350" fill="#fbf9f3" />
-    <text x="24" y="34" fill="#1f241c" font-size="16" font-weight="700" font-family="IBM Plex Sans, system-ui, sans-serif">Основные области знаний (126 задач AoC, 2015–2025)</text>
-    <text x="415" y="34" fill="#1f241c" font-size="16" font-weight="700" font-family="IBM Plex Sans, system-ui, sans-serif">Топ приёмов в решениях</text>
-    <line x1="392" y1="20" x2="392" y2="328" stroke="#cfd0c0" stroke-width="1" stroke-dasharray="4 4" />
+  <svg viewBox="0 0 780 370" role="img" aria-label="Диаграмма распределения областей знаний и приёмов по 126 задачам Advent of Code" style={{ width: '100%', height: 'auto', display: 'block' }}>
+    <rect x="0" y="0" width="780" height="370" fill="#fbf9f3" />
+    <text x="24" y="32" fill="#1f241c" font-size="15" font-weight="700" font-family="IBM Plex Sans, system-ui, sans-serif">Основные области знаний</text>
+    <text x="24" y="50" fill="#53584b" font-size="12" font-family="IBM Plex Sans, system-ui, sans-serif">Доля в корпусе (126 задач AoC, 2015–2025)</text>
+    <text x="415" y="32" fill="#1f241c" font-size="15" font-weight="700" font-family="IBM Plex Sans, system-ui, sans-serif">Топ приёмов в решениях</text>
+    <text x="415" y="50" fill="#53584b" font-size="12" font-family="IBM Plex Sans, system-ui, sans-serif">Частота среди тех же 126 задач</text>
+    <line x1="392" y1="20" x2="392" y2="348" stroke="#cfd0c0" stroke-width="1" stroke-dasharray="4 4" />
 
     {/* Left chart: Domains */}
-    <text x="24" y="68" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Строки / парсинг</text>
-    <rect x="195" y="54" width="144" height="18" rx="3" fill="#2f5a2e" />
-    <text x="346" y="68" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">19%</text>
+    <text x="24" y="88" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Строки / парсинг</text>
+    <rect x="195" y="74" width="144" height="18" rx="3" fill="#2f5a2e" />
+    <text x="346" y="88" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">19%</text>
 
-    <text x="24" y="98" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Симуляция / автоматы</text>
-    <rect x="195" y="84" width="129" height="18" rx="3" fill="#2f5a2e" />
-    <text x="331" y="98" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">17%</text>
+    <text x="24" y="118" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Симуляция / автоматы</text>
+    <rect x="195" y="104" width="129" height="18" rx="3" fill="#2f5a2e" />
+    <text x="331" y="118" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">17%</text>
 
-    <text x="24" y="128" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Геометрия / сетки</text>
-    <rect x="195" y="114" width="121" height="18" rx="3" fill="#2f5a2e" />
-    <text x="323" y="128" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">16%</text>
+    <text x="24" y="148" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Геометрия / сетки</text>
+    <rect x="195" y="134" width="121" height="18" rx="3" fill="#2f5a2e" />
+    <text x="323" y="148" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">16%</text>
 
-    <text x="24" y="158" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Математика / числа</text>
-    <rect x="195" y="144" width="76" height="18" rx="3" fill="#c96f08" />
-    <text x="278" y="158" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">10%</text>
+    <text x="24" y="178" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Математика / числа</text>
+    <rect x="195" y="164" width="76" height="18" rx="3" fill="#c96f08" />
+    <text x="278" y="178" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">10%</text>
 
-    <text x="24" y="188" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Графы и поиск пути</text>
-    <rect x="195" y="174" width="76" height="18" rx="3" fill="#c96f08" />
-    <text x="278" y="188" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">10%</text>
+    <text x="24" y="208" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Графы и поиск пути</text>
+    <rect x="195" y="194" width="76" height="18" rx="3" fill="#c96f08" />
+    <text x="278" y="208" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">10%</text>
 
-    <text x="24" y="218" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Биты и кодирование</text>
-    <rect x="195" y="204" width="46" height="18" rx="3" fill="#53584b" />
-    <text x="248" y="218" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">6%</text>
+    <text x="24" y="238" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Биты и кодирование</text>
+    <rect x="195" y="224" width="46" height="18" rx="3" fill="#53584b" />
+    <text x="248" y="238" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">6%</text>
 
-    <text x="24" y="248" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Алгебра и статистика</text>
-    <rect x="195" y="234" width="38" height="18" rx="3" fill="#53584b" />
-    <text x="240" y="248" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">5%</text>
+    <text x="24" y="268" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Алгебра и статистика</text>
+    <rect x="195" y="254" width="38" height="18" rx="3" fill="#53584b" />
+    <text x="240" y="268" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">5%</text>
 
-    <text x="24" y="278" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Интервалы / ДП / комб.</text>
-    <rect x="195" y="264" width="53" height="18" rx="3" fill="#53584b" />
-    <text x="255" y="278" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">7%</text>
+    <text x="24" y="298" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Интервалы / ДП / комб.</text>
+    <rect x="195" y="284" width="53" height="18" rx="3" fill="#53584b" />
+    <text x="255" y="298" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">7%</text>
 
-    <text x="24" y="308" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Прочее (логика, СД)</text>
-    <rect x="195" y="294" width="76" height="18" rx="3" fill="#8c9180" />
-    <text x="278" y="308" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">10%</text>
+    <text x="24" y="328" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Прочее (логика, СД)</text>
+    <rect x="195" y="314" width="76" height="18" rx="3" fill="#8c9180" />
+    <text x="278" y="328" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">10%</text>
 
     {/* Right chart: Top techniques */}
-    <text x="415" y="68" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Парсинг (split/nums)</text>
-    <rect x="582" y="54" width="144" height="18" rx="3" fill="#2f5a2e" />
-    <text x="733" y="68" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">32%</text>
+    <text x="415" y="88" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Парсинг (split/nums)</text>
+    <rect x="582" y="74" width="144" height="18" rx="3" fill="#2f5a2e" />
+    <text x="733" y="88" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">32%</text>
 
-    <text x="415" y="98" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Свёртка (sum/fold)</text>
-    <rect x="582" y="84" width="139" height="18" rx="3" fill="#2f5a2e" />
-    <text x="728" y="98" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">31%</text>
+    <text x="415" y="118" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Свёртка (sum/fold)</text>
+    <rect x="582" y="104" width="139" height="18" rx="3" fill="#2f5a2e" />
+    <text x="728" y="118" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">31%</text>
 
-    <text x="415" y="128" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Полный перебор</text>
-    <rect x="582" y="114" width="104" height="18" rx="3" fill="#c96f08" />
-    <text x="693" y="128" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">23%</text>
+    <text x="415" y="148" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Полный перебор</text>
+    <rect x="582" y="134" width="104" height="18" rx="3" fill="#c96f08" />
+    <text x="693" y="148" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">23%</text>
 
-    <text x="415" y="158" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Пошаговая симуляция</text>
-    <rect x="582" y="144" width="81" height="18" rx="3" fill="#c96f08" />
-    <text x="670" y="158" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">18%</text>
+    <text x="415" y="178" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Пошаговая симуляция</text>
+    <rect x="582" y="164" width="81" height="18" rx="3" fill="#c96f08" />
+    <text x="670" y="178" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">18%</text>
 
-    <text x="415" y="188" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Векторы направлений</text>
-    <rect x="582" y="174" width="76" height="18" rx="3" fill="#2f5a2e" />
-    <text x="665" y="188" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">17%</text>
+    <text x="415" y="208" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Векторы направлений</text>
+    <rect x="582" y="194" width="76" height="18" rx="3" fill="#2f5a2e" />
+    <text x="665" y="208" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">17%</text>
 
-    <text x="415" y="218" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Подсчёт частот</text>
-    <rect x="582" y="204" width="68" height="18" rx="3" fill="#53584b" />
-    <text x="657" y="218" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">15%</text>
+    <text x="415" y="238" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Подсчёт частот</text>
+    <rect x="582" y="224" width="68" height="18" rx="3" fill="#53584b" />
+    <text x="657" y="238" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">15%</text>
 
-    <text x="415" y="248" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Сортировка и Set</text>
-    <rect x="582" y="234" width="63" height="18" rx="3" fill="#53584b" />
-    <text x="652" y="248" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">14%</text>
+    <text x="415" y="268" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Сортировка и Set</text>
+    <rect x="582" y="254" width="63" height="18" rx="3" fill="#53584b" />
+    <text x="652" y="268" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">14%</text>
 
-    <text x="415" y="278" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Пары и окна (zip)</text>
-    <rect x="582" y="264" width="59" height="18" rx="3" fill="#53584b" />
-    <text x="648" y="278" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">13%</text>
+    <text x="415" y="298" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Пары и окна (zip)</text>
+    <rect x="582" y="284" width="59" height="18" rx="3" fill="#53584b" />
+    <text x="648" y="298" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">13%</text>
 
-    <text x="415" y="308" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Ходьба по сетке</text>
-    <rect x="582" y="294" width="59" height="18" rx="3" fill="#53584b" />
-    <text x="648" y="308" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">13%</text>
+    <text x="415" y="328" fill="#1f241c" font-size="13" font-family="IBM Plex Sans, system-ui, sans-serif">Ходьба по сетке</text>
+    <rect x="582" y="314" width="59" height="18" rx="3" fill="#53584b" />
+    <text x="648" y="328" fill="#1f241c" font-size="12" font-weight="600" font-family="JetBrains Mono, monospace">13%</text>
   </svg>
   <figcaption style={{ padding: '0.65rem 1rem', fontSize: '0.875rem', color: '#53584b', borderTop: '1px solid #e3e2d5', background: '#f5f2e9' }}>
     Эмпирическая статистика корпуса из 126 задач Advent of Code (2015–2025). Почти 72% задач приходятся на парсинг, симуляцию, 2D-геометрию, математику и графы.

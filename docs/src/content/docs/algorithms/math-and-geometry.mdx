@@ -139,7 +139,7 @@ import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
 
 | Функция | Сигнатура и результат | Сложность | Описание и особые случаи |
 |---|---|---|---|
-| `gcd` | `gcd(a, b)` → `Int` | $O(\log\min(|a|, |b|))$ | Неотрицательный НОД; остановка при переполнении (`gcd(i64::MIN, 0)`) |
+| `gcd` | `gcd(a, b)` → `Int` | $O(\log\min(\lvert a \rvert, \lvert b \rvert))$ | Неотрицательный НОД; остановка при переполнении (`gcd(i64::MIN, 0)`) |
 | `lcm` | `lcm(xs)` → `Int` | $O(n \log M)$ | НОК списка (`[]` → `1`, при наличии `0` → `0`); проверка переполнения `i64` |
 | `mod_pow` | `mod_pow(a, e, m)` → `Int` | $O(\log e)$ | $a^e \bmod m$ с промежуточной 128-битной арифметикой (`e >= 0, m > 0`) |
 | `mod_inv` | `mod_inv(a, m)` → `Opt<Int>` | $O(\log m)$ | Обратный $a^{-1} \bmod m$, или `null` при $\gcd(a, m) \ne 1$ или $m \le 0$ |
@@ -153,7 +153,7 @@ import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
 | `extrapolate` | `extrapolate(ys, x)` → `Float` | $O(n^2)$ | Интерполяция Лагранжа через $(0, y_0), \dots, (n-1, y_{n-1})$ в точке `x` |
 | `shoelace2` | `shoelace2(pts)` → `Int` | $O(n)$ | Точная удвоенная целая площадь $2A$ (`0`, если меньше 3 точек); 192-битная промежуточная сумма |
 | `shoelace` | `shoelace(pts)` → `Float` | $O(n)$ | Дробная площадь $A$ |
-| `digits` | `digits(n[, base])` → `List<Int>` | $O(\log_b |n|)$ | Цифры `|n|` от старших к младшим (`base >= 2`, по умолчанию `10`; `0` → `[0]`) |
+| `digits` | `digits(n[, base])` → `List<Int>` | $O(\log_b \lvert n \rvert)$ | Цифры $\lvert n \rvert$ от старших к младшим (`base >= 2`, по умолчанию `10`; `0` → `[0]`) |
 | `from_digits` | `from_digits(ds[, base])` → `Int` | $O(k)$ | Восстановление числа из списка цифр (`base >= 2`, проверка переполнения `i64`) |
 | `isqrt` | `isqrt(n)` → `Int` | $O(1)$ | Точный целый $\lfloor\sqrt{n}\rfloor$ без потерь `f64` (при `n < 0` — остановка) |
 | `divmod` | `divmod(a, b)` → `(Int, Int)` | $O(1)$ | Пара `(a / b, a % b)` с округлением вниз (как в Python) |
@@ -247,7 +247,7 @@ part2:
   </TabItem>
 </Tabs>
 
-### Пример 3. Площадь траншеи за $O(n)$ через `shoelace2` и теорему Пика
+### Пример 3. Площадь траншеи за O(n) через `shoelace2` и теорему Пика
 
 Мотив *Lavaduct Lagoon (AoC 2023/18)*: команды вида `R 6`, `D 5`, `L 2` задают контур. Даже если длины шагов измеряются десятками миллионов, достаточно накопить вершины и периметр:
 

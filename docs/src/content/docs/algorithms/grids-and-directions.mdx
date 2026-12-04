@@ -41,7 +41,7 @@ import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
 В `aoclang` используется **экранная система координат**: `x` — это **столбец** (слева направо), а `y` — **строка** (сверху вниз). Позиция — обычный кортеж `(x, y)`, поддерживающий векторное сложение `p + d`, вычитание `p - q` и умножение на скаляр `d * k`.
 
 <figure style={{ margin: '1.5rem 0', border: '1px solid var(--sl-color-hairline, #cfd0c0)', borderRadius: '10px', overflow: 'hidden', background: '#fbf9f3' }}>
-  <svg viewBox="0 0 760 300" role="img" aria-label="Схема координатной системы Grid в aoclang: ось x вправо, ось y вниз, векторы NORTH EAST SOUTH WEST и повороты turn_left turn_right" style={{ width: '100%', height: 'auto', display: 'block' }}>
+  <svg viewBox="0 0 760 314" role="img" aria-label="Схема координатной системы Grid в aoclang: ось x вправо, ось y вниз, векторы NORTH EAST SOUTH WEST и повороты turn_left turn_right" style={{ width: '100%', height: 'auto', display: 'block' }}>
     <defs>
       <marker id="arrow-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
         <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f241c" />
@@ -54,7 +54,7 @@ import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
       </marker>
     </defs>
 
-    <rect x="0" y="0" width="760" height="300" fill="#fbf9f3" />
+    <rect x="0" y="0" width="760" height="314" fill="#fbf9f3" />
 
     {/* Left panel: Grid coordinates */}
     <text x="28" y="30" fill="#1f241c" font-size="15" font-weight="700" font-family="IBM Plex Sans, system-ui, sans-serif">1. Индексация g[x, y]</text>
@@ -101,10 +101,10 @@ import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
     <text x="184" y="192" text-anchor="middle" fill="#2f5a2e" font-size="12" font-family="JetBrains Mono, monospace">S</text>
     <text x="136" y="144" text-anchor="middle" fill="#2f5a2e" font-size="12" font-family="JetBrains Mono, monospace">W</text>
 
-    <text x="64" y="278" fill="#53584b" font-size="12" font-family="IBM Plex Sans, system-ui, sans-serif">Зелёным отмечены 4 соседа: g.neighbors((2, 1))</text>
+    <text x="64" y="282" fill="#53584b" font-size="12" font-family="IBM Plex Sans, system-ui, sans-serif">Зелёным отмечены 4 соседа: g.neighbors((2, 1))</text>
 
     {/* Divider */}
-    <line x1="376" y1="22" x2="376" y2="282" stroke="#cfd0c0" stroke-width="1" stroke-dasharray="4 4" />
+    <line x1="376" y1="22" x2="376" y2="296" stroke="#cfd0c0" stroke-width="1" stroke-dasharray="4 4" />
 
     {/* Right panel: Compass & Turns */}
     <text x="404" y="30" fill="#1f241c" font-size="15" font-weight="700" font-family="IBM Plex Sans, system-ui, sans-serif">2. Векторы DIRS4 и повороты на 90°</text>
@@ -128,16 +128,17 @@ import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
 
     {/* Curved turn_right (CW) arc: N -> E */}
     <path d="M 588 104 A 52 52 0 0 1 616 132" fill="none" stroke="#c96f08" stroke-width="2" marker-end="url(#arrow-amber)" />
-    <text x="618" y="102" fill="#c96f08" font-size="12" font-weight="700" font-family="JetBrains Mono, monospace">turn_right</text>
+    <text x="618" y="100" fill="#c96f08" font-size="12" font-weight="700" font-family="JetBrains Mono, monospace">turn_right</text>
     <text x="618" y="118" fill="#53584b" font-size="12" font-family="JetBrains Mono, monospace">(-dy, dx)</text>
 
     {/* Curved turn_left (CCW) arc: N -> W */}
     <path d="M 548 104 A 52 52 0 0 0 520 132" fill="none" stroke="#c96f08" stroke-width="2" marker-end="url(#arrow-amber)" />
-    <text x="518" y="102" text-anchor="end" fill="#c96f08" font-size="12" font-weight="700" font-family="JetBrains Mono, monospace">turn_left</text>
+    <text x="518" y="100" text-anchor="end" fill="#c96f08" font-size="12" font-weight="700" font-family="JetBrains Mono, monospace">turn_left</text>
     <text x="518" y="118" text-anchor="end" fill="#53584b" font-size="12" font-family="JetBrains Mono, monospace">(dy, -dx)</text>
 
     {/* Footer note */}
-    <text x="404" y="278" fill="#53584b" font-size="12" font-family="IBM Plex Sans, system-ui, sans-serif">Поскольку ось y идёт вниз, turn_right(NORTH) == EAST, turn_back(d) == -d</text>
+    <text x="568" y="274" text-anchor="middle" fill="#53584b" font-size="12" font-family="IBM Plex Sans, system-ui, sans-serif">Поскольку ось y идёт вниз,</text>
+    <text x="568" y="292" text-anchor="middle" fill="#53584b" font-size="12" font-family="IBM Plex Sans, system-ui, sans-serif">turn_right(NORTH) == EAST, turn_back(d) == -d</text>
   </svg>
   <figcaption style={{ padding: '0.65rem 1rem', fontSize: '0.875rem', color: '#53584b', borderTop: '1px solid #e3e2d5', background: '#f5f2e9' }}>
     Индексация сетки и повороты на 90°. Порядок направлений в <code>DIRS4</code> — по часовой стрелке: <code>[NORTH, EAST, SOUTH, WEST]</code>.

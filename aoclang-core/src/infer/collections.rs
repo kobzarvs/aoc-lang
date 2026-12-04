@@ -113,6 +113,7 @@ const METHODS: &[(&str, &[&str])] = &[
             "regions",
         ],
     ),
+    ("индекса точек", &["any", "count"]),
 ];
 
 pub(super) fn plural(n: usize, one: &str, few: &str, many: &str) -> String {
@@ -159,6 +160,7 @@ fn owner_name(ty: &Type) -> &'static str {
         Type::Dict(..) => "словаря",
         Type::Set(_) => "множества",
         Type::Grid => "сетки",
+        Type::RectIndex => "индекса точек",
         Type::Int | Type::Float => "числа",
         Type::Bool => "логического значения",
         Type::Tuple(_) => "кортежа",
@@ -225,6 +227,7 @@ impl<'a> Infer<'a> {
             | Type::Bool
             | Type::Char
             | Type::Grid
+            | Type::RectIndex
             | Type::Unit => ty.clone(),
             Type::Var(_) | Type::Error | Type::Null => self.table.fresh(),
         }
@@ -344,11 +347,13 @@ impl<'a> Infer<'a> {
         self.unify_at_expr(line, expr, &point(), ty);
     }
 
-    /// Именованный аргумент `name` — логическое значение.
+    /// Именованный аргумент `name` — строго логическое значение (`Bool`).
     fn bool_option(&mut self, scope: &Scope, args: &[Arg], name: &str, state: &FlowState) {
         if let Some(arg) = args.iter().find(|arg| arg.name.as_deref() == Some(name)) {
             let ty = self.expr(scope, &arg.value, state);
-            self.require_bool(&arg.value, &ty);
+            if !self.unchecked(&arg.value, &ty) {
+                self.unify_at_expr(arg.value.line, &arg.value, &Type::Bool, &ty);
+            }
         }
     }
 
@@ -470,7 +475,9 @@ impl<'a> Infer<'a> {
             .find(|arg| arg.name.as_deref() == Some("reverse"))
         {
             let ty = self.expr(scope, &arg.value, state);
-            self.require_bool(&arg.value, &ty);
+            if !self.unchecked(&arg.value, &ty) {
+                self.unify_at_expr(arg.value.line, &arg.value, &Type::Bool, &ty);
+            }
         }
     }
 
@@ -501,6 +508,7 @@ impl<'a> Infer<'a> {
                     }
                     let is_common = owner == Scope::Common;
                     self.mutated.insert((owner, internal.clone()));
+                    self.mutated_exprs.insert(expr.id, internal.clone());
                     if is_common {
                         self.mutated_where
                             .entry(scope.clone())
@@ -927,7 +935,7 @@ impl<'a> Infer<'a> {
                     );
                 }
             }
-            Type::Grid => {
+            Type::Grid | Type::RectIndex => {
                 if !self.unchecked(item, &item_ty) {
                     self.expect_point(item.line, item, &item_ty);
                 }
@@ -2711,6 +2719,21 @@ impl<'a> Infer<'a> {
                 }
                 list(list(point()))
             }
+            // ---- индекс точек
+            (Type::RectIndex, "any" | "count") => {
+                if self.arity(line, name, args, 2..=2, &["border"]) {
+                    let (a_expr, a_ty) = self.arg(scope, args, 0, state);
+                    let (b_expr, b_ty) = self.arg(scope, args, 1, state);
+                    self.expect_point(a_expr.line, &a_expr, &a_ty);
+                    self.expect_point(b_expr.line, &b_expr, &b_ty);
+                    self.bool_option(scope, args, "border", state);
+                }
+                if name == "any" {
+                    Type::Bool
+                } else {
+                    Type::Int
+                }
+            }
             // ---- множества
             (Type::Set(item), "add" | "discard") => {
                 if self.arity(line, name, args, 1..=1, &[]) {
@@ -2799,9 +2822,9 @@ impl<'a> Infer<'a> {
                     Type::Error
                 } else {
                     match self.resolved_fresh(line, &ty, Some(&arg.value)) {
-                        Type::List(_) | Type::Str | Type::Dict(..) | Type::Set(_) | Type::Grid => Type::Int,
+                        Type::List(_) | Type::Str | Type::Dict(..) | Type::Set(_) | Type::Grid | Type::RectIndex => Type::Int,
                         Type::Var(_) => self.silent(),
-                        other => self.error(line, format!("в len(…) ожидается список, строка, словарь, множество или сетка, а это {}", self.type_name(&other))),
+                        other => self.error(line, format!("в len(…) ожидается список, строка, словарь, множество, сетка или RectIndex, а это {}", self.type_name(&other))),
                     }
                 }
             }
@@ -3137,6 +3160,71 @@ impl<'a> Infer<'a> {
                                 self.type_name(&other)
                             ),
                         ),
+                    }
+                }
+            }
+            "RectIndex" => {
+                if !self.arity(line, name, args, 1..=1, &[]) {
+                    Type::Error
+                } else {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    if self.unchecked(&arg_expr, &ty) {
+                        Type::Error
+                    } else {
+                        match self.resolved_fresh(line, &ty, Some(&arg_expr)) {
+                            Type::List(item) | Type::Set(item) => {
+                                self.unify(arg_expr.line, &point(), &item);
+                                Type::RectIndex
+                            }
+                            Type::Var(_) => Type::RectIndex,
+                            other => self.error(
+                                line,
+                                format!(
+                                    "RectIndex(…) строится из списка или множества точек (x, y), а это {}",
+                                    self.type_name(&other)
+                                ),
+                            ),
+                        }
+                    }
+                }
+            }
+            "in_rect" | "count_in_rect" => {
+                let result = if name == "in_rect" {
+                    Type::Bool
+                } else {
+                    Type::Int
+                };
+                if !self.arity(line, name, args, 3..=3, &["border"]) {
+                    Type::Error
+                } else {
+                    let (target, target_ty) = self.arg(scope, args, 0, state);
+                    let (a_expr, a_ty) = self.arg(scope, args, 1, state);
+                    let (b_expr, b_ty) = self.arg(scope, args, 2, state);
+                    self.expect_point(a_expr.line, &a_expr, &a_ty);
+                    self.expect_point(b_expr.line, &b_expr, &b_ty);
+                    self.bool_option(scope, args, "border", state);
+                    if self.unchecked(&target, &target_ty) {
+                        Type::Error
+                    } else {
+                        match self.resolved_fresh(line, &target_ty, Some(&target)) {
+                            Type::Tuple(_) => {
+                                self.expect_point(target.line, &target, &target_ty);
+                                result
+                            }
+                            Type::List(item) | Type::Set(item) => {
+                                self.unify(target.line, &point(), &item);
+                                result
+                            }
+                            Type::RectIndex | Type::Var(_) => result,
+                            Type::Error => Type::Error,
+                            other => self.error(
+                                target.line,
+                                format!(
+                                    "«{name}» ожидает точку (x, y), список/множество точек или RectIndex, а это {}",
+                                    self.type_name(&other)
+                                ),
+                            ),
+                        }
                     }
                 }
             }

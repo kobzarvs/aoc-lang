@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::ast::*;
 use crate::diag::CompileError;
-use crate::infer::{FnInfo, ParamMode, Scope, assigned_names};
+use crate::infer::{Analysis, FnInfo, ParamMode, Scope, assigned_names};
 use crate::types::Type;
 
 pub fn analyze(
@@ -1081,4 +1081,313 @@ pub fn ctx_mutable(
         }
     }
     direct
+}
+
+/// Множество внутренних имён переменных (из `analysis.names` или исходных), которые могут
+/// измениться или быть заново связаны внутри данного цикла или включения (`stmts` + `extra_exprs`).
+///
+/// Используется генератором Rust и WASM-интерпретатором для безопасного выноса
+/// ленивого `RectIndex` за пределы инвариантных циклов.
+pub fn loop_modified_vars(
+    analysis: &Analysis,
+    owner: &Scope,
+    stmts: &[Stmt],
+    extra_exprs: &[&Expr],
+) -> HashSet<String> {
+    let fn_owner = match owner {
+        Scope::Fn { section, .. } => section_scope(*section),
+        other => other.clone(),
+    };
+    let mut out = HashSet::new();
+    let mut may_touch_common = false;
+    collect_loop_mods_stmts(analysis, &fn_owner, stmts, &mut out, &mut may_touch_common);
+    for expr in extra_exprs {
+        collect_loop_mods_expr(analysis, &fn_owner, expr, &mut out, &mut may_touch_common);
+    }
+    if may_touch_common {
+        for name in &analysis.common_modified_by_fns {
+            out.insert(name.clone());
+        }
+    }
+    out
+}
+
+fn resolved_key(analysis: &Analysis, id: usize, source: &str) -> String {
+    analysis
+        .names
+        .get(&id)
+        .cloned()
+        .unwrap_or_else(|| source.to_string())
+}
+
+fn collect_assign_target_keys(analysis: &Analysis, target: &Expr, out: &mut HashSet<String>) {
+    match &target.kind {
+        ExprKind::Name(n) => {
+            out.insert(resolved_key(analysis, target.id, n));
+        }
+        ExprKind::Tuple(items) | ExprKind::List(items) => {
+            for item in items {
+                collect_assign_target_keys(analysis, item, out);
+            }
+        }
+        _ => {
+            if let Some((root_expr, n)) = place_root_expr(target) {
+                out.insert(resolved_key(analysis, root_expr.id, n));
+            }
+        }
+    }
+}
+
+fn collect_loop_mods_stmts(
+    analysis: &Analysis,
+    fn_owner: &Scope,
+    stmts: &[Stmt],
+    out: &mut HashSet<String>,
+    may_touch_common: &mut bool,
+) {
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::Assign { targets, value } => {
+                for t in targets {
+                    collect_assign_target_keys(analysis, t, out);
+                    collect_loop_mods_expr(analysis, fn_owner, t, out, may_touch_common);
+                }
+                collect_loop_mods_expr(analysis, fn_owner, value, out, may_touch_common);
+            }
+            StmtKind::AugAssign { target, value, .. } => {
+                if let Some((root_expr, n)) = place_root_expr(target) {
+                    out.insert(resolved_key(analysis, root_expr.id, n));
+                }
+                collect_loop_mods_expr(analysis, fn_owner, target, out, may_touch_common);
+                collect_loop_mods_expr(analysis, fn_owner, value, out, may_touch_common);
+            }
+            StmtKind::Expr(expr) | StmtKind::Assert(expr) => {
+                collect_loop_mods_expr(analysis, fn_owner, expr, out, may_touch_common);
+            }
+            StmtKind::Return(value) => {
+                if let Some(expr) = value {
+                    collect_loop_mods_expr(analysis, fn_owner, expr, out, may_touch_common);
+                }
+            }
+            StmtKind::If { arms, otherwise } => {
+                for (cond, body) in arms {
+                    collect_loop_mods_expr(analysis, fn_owner, cond, out, may_touch_common);
+                    collect_loop_mods_stmts(analysis, fn_owner, body, out, may_touch_common);
+                }
+                if let Some(body) = otherwise {
+                    collect_loop_mods_stmts(analysis, fn_owner, body, out, may_touch_common);
+                }
+            }
+            StmtKind::Match { subject, arms } => {
+                collect_loop_mods_expr(analysis, fn_owner, subject, out, may_touch_common);
+                for (arm_i, arm) in arms.iter().enumerate() {
+                    if let Some(bindings) = analysis.match_stmt_vars.get(&(stmt.id, arm_i)) {
+                        for internal in bindings.values() {
+                            out.insert(internal.clone());
+                        }
+                    }
+                    if let Some(g) = &arm.guard {
+                        collect_loop_mods_expr(analysis, fn_owner, g, out, may_touch_common);
+                    }
+                    collect_loop_mods_stmts(analysis, fn_owner, &arm.body, out, may_touch_common);
+                }
+            }
+            StmtKind::While { cond, body } => {
+                collect_loop_mods_expr(analysis, fn_owner, cond, out, may_touch_common);
+                collect_loop_mods_stmts(analysis, fn_owner, body, out, may_touch_common);
+            }
+            StmtKind::For { iter, body, .. } => {
+                if let Some(vars) = analysis.loop_vars.get(&stmt.id) {
+                    for v in vars {
+                        out.insert(v.clone());
+                    }
+                }
+                collect_loop_mods_expr(analysis, fn_owner, iter, out, may_touch_common);
+                collect_loop_mods_stmts(analysis, fn_owner, body, out, may_touch_common);
+            }
+            StmtKind::FnDef { .. } | StmtKind::Break | StmtKind::Continue | StmtKind::Pass => {}
+        }
+    }
+}
+
+fn has_func_arg(analysis: &Analysis, args: &[Arg]) -> bool {
+    args.iter()
+        .any(|a| matches!(analysis.expr_types.get(&a.value.id), Some(Type::Func(..))))
+}
+
+fn collect_loop_mods_expr(
+    analysis: &Analysis,
+    fn_owner: &Scope,
+    expr: &Expr,
+    out: &mut HashSet<String>,
+    may_touch_common: &mut bool,
+) {
+    if let Some(mutated) = analysis.mutated_exprs.get(&expr.id) {
+        out.insert(mutated.clone());
+    }
+    match &expr.kind {
+        ExprKind::Unary { operand, .. } | ExprKind::Not(operand) | ExprKind::Unwrap(operand) => {
+            collect_loop_mods_expr(analysis, fn_owner, operand, out, may_touch_common);
+        }
+        ExprKind::Binary { lhs, rhs, .. } | ExprKind::Coalesce { lhs, rhs } => {
+            collect_loop_mods_expr(analysis, fn_owner, lhs, out, may_touch_common);
+            collect_loop_mods_expr(analysis, fn_owner, rhs, out, may_touch_common);
+        }
+        ExprKind::Range { start, stop, .. } => {
+            collect_loop_mods_expr(analysis, fn_owner, start, out, may_touch_common);
+            collect_loop_mods_expr(analysis, fn_owner, stop, out, may_touch_common);
+        }
+        ExprKind::Compare { first, rest } => {
+            collect_loop_mods_expr(analysis, fn_owner, first, out, may_touch_common);
+            for (_, e) in rest {
+                collect_loop_mods_expr(analysis, fn_owner, e, out, may_touch_common);
+            }
+        }
+        ExprKind::Boolean { operands, .. } => {
+            for e in operands {
+                collect_loop_mods_expr(analysis, fn_owner, e, out, may_touch_common);
+            }
+        }
+        ExprKind::Call { func, args } => {
+            if let ExprKind::Name(callee) = &func.kind {
+                if let Some(target) = resolve_callee(fn_owner, callee, &analysis.functions) {
+                    if let Some(modes) = analysis.param_modes.get(&target) {
+                        for (pos, arg) in args.iter().enumerate() {
+                            if modes.get(pos) == Some(&ParamMode::Mutate)
+                                && let Some((root_expr, n)) = place_root_expr(&arg.value)
+                            {
+                                out.insert(resolved_key(analysis, root_expr.id, n));
+                            }
+                        }
+                    }
+                    *may_touch_common = true;
+                } else if matches!(analysis.expr_types.get(&func.id), Some(Type::Func(..)))
+                    || has_func_arg(analysis, args)
+                {
+                    *may_touch_common = true;
+                }
+            } else {
+                // Вызов функционального значения / замыкания.
+                *may_touch_common = true;
+            }
+            collect_loop_mods_expr(analysis, fn_owner, func, out, may_touch_common);
+            for arg in args {
+                collect_loop_mods_expr(analysis, fn_owner, &arg.value, out, may_touch_common);
+            }
+        }
+        ExprKind::Method { recv, args, .. } => {
+            if has_func_arg(analysis, args) {
+                *may_touch_common = true;
+            }
+            collect_loop_mods_expr(analysis, fn_owner, recv, out, may_touch_common);
+            for arg in args {
+                collect_loop_mods_expr(analysis, fn_owner, &arg.value, out, may_touch_common);
+            }
+        }
+        ExprKind::Index { recv, index } => {
+            collect_loop_mods_expr(analysis, fn_owner, recv, out, may_touch_common);
+            collect_loop_mods_expr(analysis, fn_owner, index, out, may_touch_common);
+        }
+        ExprKind::IndexDefault {
+            recv,
+            index,
+            default,
+        } => {
+            collect_loop_mods_expr(analysis, fn_owner, recv, out, may_touch_common);
+            collect_loop_mods_expr(analysis, fn_owner, index, out, may_touch_common);
+            collect_loop_mods_expr(analysis, fn_owner, default, out, may_touch_common);
+        }
+        ExprKind::Attr { recv, .. } => {
+            collect_loop_mods_expr(analysis, fn_owner, recv, out, may_touch_common);
+        }
+        ExprKind::Slice { recv, start, stop } => {
+            collect_loop_mods_expr(analysis, fn_owner, recv, out, may_touch_common);
+            if let Some(s) = start {
+                collect_loop_mods_expr(analysis, fn_owner, s, out, may_touch_common);
+            }
+            if let Some(s) = stop {
+                collect_loop_mods_expr(analysis, fn_owner, s, out, may_touch_common);
+            }
+        }
+        ExprKind::List(items) | ExprKind::Set(items) | ExprKind::Tuple(items) => {
+            for item in items {
+                collect_loop_mods_expr(analysis, fn_owner, item, out, may_touch_common);
+            }
+        }
+        ExprKind::Dict(pairs) => {
+            for (k, v) in pairs {
+                collect_loop_mods_expr(analysis, fn_owner, k, out, may_touch_common);
+                collect_loop_mods_expr(analysis, fn_owner, v, out, may_touch_common);
+            }
+        }
+        ExprKind::Lambda { body, .. } => {
+            collect_loop_mods_expr(analysis, fn_owner, body, out, may_touch_common);
+        }
+        ExprKind::Comprehension { expr: item, clauses } | ExprKind::SetComp { expr: item, clauses } => {
+            if let Some(meta) = analysis.comp_clauses.get(&expr.id) {
+                for (names, _) in meta {
+                    for n in names {
+                        out.insert(n.clone());
+                    }
+                }
+            }
+            collect_loop_mods_expr(analysis, fn_owner, item, out, may_touch_common);
+            for clause in clauses {
+                collect_loop_mods_expr(analysis, fn_owner, &clause.iter, out, may_touch_common);
+                if let Some(c) = &clause.cond {
+                    collect_loop_mods_expr(analysis, fn_owner, c, out, may_touch_common);
+                }
+            }
+        }
+        ExprKind::DictComp {
+            key,
+            value,
+            clauses,
+        } => {
+            if let Some(meta) = analysis.comp_clauses.get(&expr.id) {
+                for (names, _) in meta {
+                    for n in names {
+                        out.insert(n.clone());
+                    }
+                }
+            }
+            collect_loop_mods_expr(analysis, fn_owner, key, out, may_touch_common);
+            collect_loop_mods_expr(analysis, fn_owner, value, out, may_touch_common);
+            for clause in clauses {
+                collect_loop_mods_expr(analysis, fn_owner, &clause.iter, out, may_touch_common);
+                if let Some(c) = &clause.cond {
+                    collect_loop_mods_expr(analysis, fn_owner, c, out, may_touch_common);
+                }
+            }
+        }
+        ExprKind::IfExp {
+            cond,
+            then,
+            otherwise,
+        } => {
+            collect_loop_mods_expr(analysis, fn_owner, cond, out, may_touch_common);
+            collect_loop_mods_expr(analysis, fn_owner, then, out, may_touch_common);
+            collect_loop_mods_expr(analysis, fn_owner, otherwise, out, may_touch_common);
+        }
+        ExprKind::Match { subject, arms } => {
+            collect_loop_mods_expr(analysis, fn_owner, subject, out, may_touch_common);
+            for (arm_i, arm) in arms.iter().enumerate() {
+                if let Some(bindings) = analysis.match_expr_vars.get(&(expr.id, arm_i)) {
+                    for internal in bindings.values() {
+                        out.insert(internal.clone());
+                    }
+                }
+                if let Some(g) = &arm.guard {
+                    collect_loop_mods_expr(analysis, fn_owner, g, out, may_touch_common);
+                }
+                collect_loop_mods_expr(analysis, fn_owner, &arm.body, out, may_touch_common);
+            }
+        }
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Str(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Null
+        | ExprKind::Name(_) => {}
+    }
 }

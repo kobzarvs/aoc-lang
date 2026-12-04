@@ -538,7 +538,7 @@ fn collection_functions() {
         messages("part1:\n    print(len(5))\n"),
         vec![(
             2,
-            "в len(…) ожидается список, строка, словарь, множество или сетка, а это целое число"
+            "в len(…) ожидается список, строка, словарь, множество, сетка или RectIndex, а это целое число"
                 .to_string()
         )]
     );
@@ -2013,5 +2013,68 @@ fn empty_list_siblings_and_lambda_mutation_checks() {
     assert!(
         analyze_src("part1:\n    xs = [1, 2]\n    print(xs.map(x => [xs.pop() for xs in [[x]]][0]))\n")
             .is_ok()
+    );
+}
+
+#[test]
+fn rect_index_and_in_rect_inference() {
+    let src = concat!(
+        "part1:\n",
+        "    pts = [(0, 0), (5, 5), (10, 10)]\n",
+        "    pset = set(pts)\n",
+        "    idx = RectIndex(pts)\n",
+        "    idx2 = RectIndex(pset)\n",
+        "    b1 = in_rect((5, 5), (0, 0), (10, 10))\n",
+        "    b2 = in_rect((5, 5), (0, 0), (10, 10), border=false)\n",
+        "    b3 = in_rect(pts, (0, 0), (10, 10), border=false)\n",
+        "    b4 = in_rect(pset, (0, 0), (10, 10), border=true)\n",
+        "    b5 = in_rect(idx, (0, 0), (10, 10), border=false)\n",
+        "    b6 = idx.any((0, 0), (10, 10), border=false)\n",
+        "    b7 = (5, 5) in idx\n",
+        "    c1 = count_in_rect((5, 5), (0, 0), (10, 10), border=true)\n",
+        "    c2 = count_in_rect(pts, (0, 0), (10, 10))\n",
+        "    c3 = count_in_rect(pset, (0, 0), (10, 10), border=false)\n",
+        "    c4 = count_in_rect(idx, (0, 0), (10, 10), border=true)\n",
+        "    c5 = idx.count((0, 0), (10, 10), border=false)\n",
+        "    n = len(idx)\n",
+        "    ok = true if idx else false\n",
+        "    print(idx2, b1, b2, b3, b4, b5, b6, b7, c1, c2, c3, c4, c5, n, ok)\n",
+    );
+    let a = analyze_src(src).expect("типы RectIndex и in_rect должны выводиться без ошибок");
+    let scope = Scope::Part(SectionKind::Part1);
+    assert_eq!(var(&a, scope.clone(), "idx"), Type::RectIndex);
+    assert_eq!(var(&a, scope.clone(), "idx2"), Type::RectIndex);
+    for b in ["b1", "b2", "b3", "b4", "b5", "b6", "b7", "ok"] {
+        assert_eq!(var(&a, scope.clone(), b), Type::Bool);
+    }
+    for c in ["c1", "c2", "c3", "c4", "c5", "n"] {
+        assert_eq!(var(&a, scope.clone(), c), Type::Int);
+    }
+
+    // Ошибки типов
+    assert!(
+        messages("part1:\n    print(in_rect(42, (0, 0), (10, 10)))\n")
+            .iter()
+            .any(|(_, m)| m.contains("in_rect"))
+    );
+    assert!(
+        messages("part1:\n    print(RectIndex([1, 2, 3]))\n")
+            .iter()
+            .any(|(_, m)| m.contains("кортеж"))
+    );
+    assert!(
+        messages("part1:\n    print(in_rect((1, 2), (0, 0), (10, 10), border=1))\n")
+            .iter()
+            .any(|(_, m)| m.contains("логическое"))
+    );
+    assert!(
+        messages("part1:\n    print(count_in_rect((1, 2), (0, 0), (10, 10), border=1))\n")
+            .iter()
+            .any(|(_, m)| m.contains("логическое"))
+    );
+    assert!(
+        messages("part1:\n    idx = RectIndex([(0, 0)])\n    print(idx.coun((0, 0), (1, 1)))\n")
+            .iter()
+            .any(|(_, m)| m.contains("индекса точек") && m.contains("count"))
     );
 }

@@ -1057,3 +1057,69 @@ fn header_comment_strips_control_characters_and_types_empty_literals() {
         "{code}"
     );
 }
+
+#[test]
+fn in_rect_hoists_loop_cache_only_when_invariant() {
+    // 1. Инвариантный список (даже если заполнялся до цикла!) — кэш выносится за цикл
+    let hoisted = generated(concat!(
+        "part1:\n",
+        "    pts = []\n",
+        "    pts.append((0, 0))\n",
+        "    pts.append((5, 5))\n",
+        "    pts.append((10, 10))\n",
+        "    ans = 0\n",
+        "    for a, b in all_pairs(pts):\n",
+        "        if in_rect(pts, a, b, border=false):\n",
+        "            ans += count_in_rect(pts, a, b, border=false)\n",
+        "    print(ans)\n",
+    ));
+    assert!(
+        hoisted.contains("aoclang::rt::LoopRectCache::new()"),
+        "ожидался вынесенный LoopRectCache:\n{hoisted}"
+    );
+    assert!(
+        hoisted.contains(".any_slice(") && hoisted.contains(".count_slice("),
+        "ожидались обращения к кэшу в цикле:\n{hoisted}"
+    );
+
+    // 2. Генератор/включение — кэш тоже выносится перед включением
+    let comp = generated(concat!(
+        "part1:\n",
+        "    pts = [(0, 0), (5, 5), (10, 10)]\n",
+        "    res = [a for a, b in all_pairs(pts) if in_rect(pts, a, b, border=false)]\n",
+        "    print(len(res))\n",
+    ));
+    assert!(
+        comp.contains("aoclang::rt::LoopRectCache::new()"),
+        "ожидался вынесенный LoopRectCache перед включением:\n{comp}"
+    );
+
+    // 3. Мутация через пользовательскую функцию внутри цикла запрещает вынос кэша
+    let mutated = generated(concat!(
+        "part1:\n",
+        "    fn push_pt(xs, p):\n",
+        "        xs.append(p)\n",
+        "    pts = [(0, 0), (10, 10)]\n",
+        "    for i in 0..3:\n",
+        "        print(in_rect(pts, (0, 0), (10, 10), border=false))\n",
+        "        push_pt(pts, (5, 5))\n",
+    ));
+    assert!(
+        !mutated.contains("LoopRectCache"),
+        "при мутации pts через fn внутри цикла кэш выносить нельзя:\n{mutated}"
+    );
+    assert!(
+        mutated.contains("aoclang::rt::in_rect_slice("),
+        "должен остаться прямой вызов in_rect_slice:\n{mutated}"
+    );
+
+    // 4. Одиночная точка — прямой O(1) вызов без кэша
+    let single = generated(concat!(
+        "part1:\n",
+        "    p = (5, 5)\n",
+        "    for i in 0..3:\n",
+        "        print(in_rect(p, (0, 0), (10, 10), border=false))\n",
+    ));
+    assert!(single.contains("aoclang::rt::in_rect_point("), "{single}");
+    assert!(!single.contains("LoopRectCache"), "{single}");
+}

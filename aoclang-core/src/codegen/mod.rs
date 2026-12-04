@@ -282,6 +282,7 @@ pub fn rust_type(ty: &Type) -> String {
         Type::Char => "char".to_string(),
         Type::Str => "String".to_string(),
         Type::Grid => "aoclang::Grid".to_string(),
+        Type::RectIndex => "aoclang::RectIndex".to_string(),
         Type::Unit => "()".to_string(),
         Type::Null => "Option<()>".to_string(),
         Type::Error | Type::Var(_) => "()".to_string(),
@@ -336,6 +337,7 @@ fn default_value(ty: &Type) -> String {
         ),
         Type::Opt(_) | Type::Null => "None".to_string(),
         Type::Grid => "aoclang::Grid::default()".to_string(),
+        Type::RectIndex => "aoclang::RectIndex::default()".to_string(),
         Type::Func(params, ret) => {
             let mut parts: Vec<String> = params.iter().map(rust_type).collect();
             parts.push(rust_type(ret));
@@ -419,19 +421,28 @@ fn rust_fn_name(owner: &Scope, name: &str) -> String {
     }
 }
 
-/// Стабильные строковые переменные, индексируемые внутри одного цикла.
+/// Стабильные строковые переменные и кэши `RectIndex` внутри одного цикла или включения.
 struct LoopStrings {
+    id: usize,
     scope: Scope,
     rebound: HashSet<String>,
+    modified: HashSet<String>,
     iteration_names: Vec<String>,
     caches: BTreeSet<String>,
+    rect_caches: BTreeSet<String>,
 }
 
 impl LoopStrings {
     fn declarations(self) -> impl Iterator<Item = String> {
-        self.caches
+        let chars = self
+            .caches
             .into_iter()
-            .map(|name| format!("let {name} = std::cell::OnceCell::<Vec<char>>::new();"))
+            .map(|name| format!("let {name} = std::cell::OnceCell::<Vec<char>>::new();"));
+        let rects = self
+            .rect_caches
+            .into_iter()
+            .map(|name| format!("let {name} = aoclang::rt::LoopRectCache::new();"));
+        chars.chain(rects)
     }
 }
 
@@ -460,6 +471,7 @@ struct Gen<'a> {
     /// Общая структура захвачена во владение (внутри сохранённой стрелочной функции).
     ctx_owned: bool,
     loop_strings: Vec<LoopStrings>,
+    loop_id: usize,
     /// Имя источника активного for, его исходное место и ячейка для первого переприсваивания.
     loop_sources: Vec<(String, String, String)>,
     /// Функции, которым общая структура нужна изменяемой.
@@ -501,6 +513,7 @@ impl<'a> Gen<'a> {
             captured_common: HashSet::new(),
             ctx_owned: false,
             loop_strings: Vec::new(),
+            loop_id: 0,
             loop_sources: Vec::new(),
             ctx_mut,
         }
@@ -1097,23 +1110,42 @@ impl<'a> Gen<'a> {
             }
             StmtKind::Match { subject, arms } => return self.match_stmt(stmt, subject, arms),
             StmtKind::While { cond, body } => {
-                self.with_loop_strings(body, Vec::new(), |g| g.while_statement(cond, body));
+                self.with_loop_strings(body, &[cond], Vec::new(), |g| g.while_statement(cond, body));
                 return self.analysis.diverging_loops.contains(&stmt.id);
             }
             StmtKind::For { pattern, iter, body } => {
                 let names = self.analysis.loop_vars[&stmt.id].clone();
-                self.with_loop_strings(body, names, |g| g.for_statement(stmt, pattern, iter, body));
+                self.with_loop_strings(body, &[iter], names, |g| g.for_statement(stmt, pattern, iter, body));
             }
         }
         false
     }
 
-    fn with_loop_strings(&mut self, body: &[Stmt], iteration_names: Vec<String>, emit_loop: impl FnOnce(&mut Self)) {
+    fn next_loop_id(&mut self) -> usize {
+        let id = self.loop_id;
+        self.loop_id += 1;
+        id
+    }
+
+    fn with_loop_strings(
+        &mut self,
+        body: &[Stmt],
+        extra_exprs: &[&Expr],
+        iteration_names: Vec<String>,
+        emit_loop: impl FnOnce(&mut Self),
+    ) {
+        let id = self.next_loop_id();
+        let scope = self.scope();
+        let modified =
+            crate::params::loop_modified_vars(self.analysis, &scope, body, extra_exprs);
         self.loop_strings.push(LoopStrings {
-            scope: self.scope(),
+            id,
+            scope,
             rebound: crate::infer::assigned_names(body),
+            modified,
             iteration_names,
             caches: BTreeSet::new(),
+            rect_caches: BTreeSet::new(),
         });
         let start = self.out.len();
         emit_loop(self);
@@ -2255,7 +2287,7 @@ impl<'a> Gen<'a> {
             Type::Bool => probe,
             Type::Int => format!("({probe} != 0)"),
             Type::Float => format!("({probe} != 0.0)"),
-            Type::Str | Type::List(_) | Type::Dict(..) | Type::Set(_) | Type::Grid => {
+            Type::Str | Type::List(_) | Type::Dict(..) | Type::Set(_) | Type::Grid | Type::RectIndex => {
                 format!("(!{probe}.is_empty())")
             }
             Type::Null => format!("({probe}.is_some())"),
@@ -2263,7 +2295,7 @@ impl<'a> Gen<'a> {
                 Type::Bool => format!("(({probe}) == Some(true))"),
                 Type::Int => format!("(({probe}).is_some_and(|__v| __v != 0))"),
                 Type::Float => format!("(({probe}).is_some_and(|__v| __v != 0.0))"),
-                Type::Str | Type::List(_) | Type::Dict(..) | Type::Set(_) | Type::Grid => {
+                Type::Str | Type::List(_) | Type::Dict(..) | Type::Set(_) | Type::Grid | Type::RectIndex => {
                     format!("(({probe}).as_ref().is_some_and(|__v| !__v.is_empty()))")
                 }
                 _ => format!("({probe}.is_some())"),
@@ -3318,7 +3350,7 @@ impl<'a> Gen<'a> {
 
 fn is_concrete_type(ty: &Type) -> bool {
     match ty {
-        Type::Int | Type::Float | Type::Bool | Type::Char | Type::Str | Type::Grid => true,
+        Type::Int | Type::Float | Type::Bool | Type::Char | Type::Str | Type::Grid | Type::RectIndex => true,
         Type::Unit | Type::Null | Type::Error | Type::Var(_) | Type::Func(..) => false,
         Type::List(item) | Type::Set(item) | Type::Opt(item) => is_concrete_type(item),
         Type::Dict(k, v) => is_concrete_type(k) && is_concrete_type(v),

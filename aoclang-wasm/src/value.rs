@@ -6,6 +6,8 @@ use std::rc::Rc;
 
 use aoclang_core::ast::{Expr, SectionKind};
 
+use crate::rect::RectIndex;
+
 pub const MAX_SINGLE_ALLOC_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_PART_ALLOC_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
@@ -390,6 +392,7 @@ pub enum Value {
     Dict(Rc<BTreeMap<OrdValue, Value>>),
     Set(Rc<BTreeSet<OrdValue>>),
     Grid(Rc<Grid>),
+    RectIndex(Rc<RectIndex>),
     Closure(Rc<Closure>),
 }
 
@@ -422,6 +425,11 @@ impl Value {
     #[inline]
     pub fn grid(g: Grid) -> Self {
         Self::Grid(Rc::new(g))
+    }
+
+    #[inline]
+    pub fn rect_index(r: RectIndex) -> Self {
+        Self::RectIndex(Rc::new(r))
     }
 
     #[inline]
@@ -512,7 +520,8 @@ impl Value {
             Value::Dict(_) => 9,
             Value::Set(_) => 10,
             Value::Grid(_) => 11,
-            Value::Closure(_) => 12,
+            Value::RectIndex(_) => 12,
+            Value::Closure(_) => 13,
         }
     }
 
@@ -587,6 +596,13 @@ impl Value {
                     a.cmp(b)
                 }
             }
+            (Value::RectIndex(a), Value::RectIndex(b)) => {
+                if Rc::ptr_eq(a, b) {
+                    Ordering::Equal
+                } else {
+                    a.cmp(b)
+                }
+            }
             (Value::Closure(a), Value::Closure(b)) => a.expr_id.cmp(&b.expr_id),
             (a, b) => a.tag().cmp(&b.tag()),
         }
@@ -620,6 +636,7 @@ impl Value {
                         .all(|((k1, v1), (k2, v2))| k1 == k2 && v1.aoc_eq(v2))
             }
             (Value::Grid(a), Value::Grid(b)) => Rc::ptr_eq(a, b) || a == b,
+            (Value::RectIndex(a), Value::RectIndex(b)) => Rc::ptr_eq(a, b) || a == b,
             _ => false,
         }
     }
@@ -652,6 +669,7 @@ impl Value {
                 a.len().partial_cmp(&b.len())
             }
             (Value::Grid(a), Value::Grid(b)) => a.partial_cmp(b),
+            (Value::RectIndex(a), Value::RectIndex(b)) => a.partial_cmp(b),
             _ => Some(self.aoc_cmp(other)),
         }
     }
@@ -667,6 +685,7 @@ impl Value {
             Value::Dict(m) => !m.is_empty(),
             Value::Set(s) => !s.is_empty(),
             Value::Grid(g) => !g.is_empty(),
+            Value::RectIndex(r) => !r.is_empty(),
             Value::Unit | Value::Char(_) | Value::Tuple(_) | Value::Closure(_) => true,
         }
     }
@@ -857,6 +876,12 @@ impl Value {
                         out.push(ch);
                     }
                 }
+                Ok(())
+            }
+            Value::RectIndex(r) => {
+                let text = format!("RectIndex({})", r.len());
+                ensure(out, text.len())?;
+                out.push_str(&text);
                 Ok(())
             }
             Value::Closure(_) => {

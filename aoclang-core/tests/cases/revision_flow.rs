@@ -308,6 +308,70 @@ part1:
         "",
     )
     .stops_with("строка 3: assert не выполнено: 2 > 5"),
+    Program::new(
+        "rect_index_and_in_rect_parity",
+        r#"const:
+    FIXED = [(0, 0), (10, 10), (5, 5), (0, 5)]
+
+common:
+    fn check_idx(idx, a, b):
+        return idx.any(a, b, border=false), idx.count(a, b, border=true), idx.count(a, b, border=false)
+
+part1:
+    print(
+        in_rect((5, 5), (0, 0), (10, 10)),
+        in_rect((5, 5), (10, 10), (0, 0), border=false),
+        in_rect((0, 5), (0, 10), (10, 0), border=true),
+        in_rect((0, 5), (10, 0), (0, 10), border=false),
+        count_in_rect((5, 5), (0, 0), (10, 10), border=false),
+        count_in_rect((0, 0), (0, 0), (10, 10), border=false),
+        count_in_rect((0, 0), (0, 0), (10, 10), border=true),
+    )
+
+    pts = []
+    for p in [(0, 0), (10, 10), (5, 5), (5, 5), (0, 5), (-4, 8)]:
+        pts.append(p)
+    pset = set(pts)
+    idx = RectIndex(pts)
+    sidx = RectIndex(pset)
+    print(idx, len(idx), (5, 5) in idx, (1, 1) in idx, true if idx else false)
+    print(in_rect(idx, (0, 0), (10, 10), border=false), count_in_rect(idx, (0, 0), (10, 10)), count_in_rect(idx, (0, 0), (10, 10), border=false))
+    print(in_rect(sidx, (0, 0), (10, 10), border=false), count_in_rect(sidx, (0, 0), (10, 10), border=true), count_in_rect(sidx, (0, 0), (10, 10), border=false))
+    print(check_idx(idx, (10, 0), (0, 10)))
+
+    big = [(-1000000000, -1000000000), (0, 0), (1000000000, 1000000000)]
+    bidx = RectIndex(big)
+    print(bidx.any((-1000000000, -1000000000), (1000000000, 1000000000), border=false), bidx.count((-1000000000, -1000000000), (1000000000, 1000000000), border=true), bidx.count((-1000000000, -1000000000), (1000000000, 1000000000), border=false))
+
+    strict_pairs = [a for a, b in all_pairs(pts) if in_rect(pts, a, b, border=false)]
+    edge_pairs = count(count_in_rect(pset, a, b) > 2 for a, b in all_pairs(pts))
+    const_hits = 0
+    for a, b in all_pairs(FIXED):
+        const_hits += 1 if in_rect(FIXED, a, b, border=false)
+    print(len(strict_pairs), edge_pairs, const_hits)
+
+part2:
+    fn push_pt(xs, p):
+        xs.append(p)
+    pts = [(0, 0), (10, 10)]
+    trace1 = []
+    for i in 0..3:
+        trace1.append(count_in_rect(pts, (0, 0), (10, 10), border=false))
+        push_pt(pts, (i + 1, i + 1))
+    print(trace1)
+
+    pts2 = [(0, 0), (10, 10)]
+    trace2 = []
+    for step in 0..3:
+        hits = 0
+        for a, b in all_pairs(pts2):
+            hits += 1 if in_rect(pts2, a, b, border=false)
+        trace2.append(hits)
+        pts2.append((step + 2, step + 2))
+    print(trace2)
+"#,
+        "true true true false 1 0 1\nRectIndex(6) 6 true false true\ntrue 5 2\ntrue 4 1\n(true, 5, 2)\ntrue 3 1\n1 7 1\n[0, 1, 2]\n[0, 1, 3]\n",
+    ),
 ];
 
 pub const BROKEN: &[Broken] = &[
@@ -380,5 +444,20 @@ part1:
         name: "postfix_if_assign_not_defined_in_all_branches",
         source: "part1:\n    flag = true\n    x = 1 if flag\n    print(x)\n",
         messages: &["строка 4: переменная «x» может быть не задана в этом месте"],
+    },
+    Broken {
+        name: "in_rect_bad_target_type",
+        source: "part1:\n    print(in_rect(42, (0, 0), (10, 10)))\n",
+        messages: &["строка 2: «in_rect» ожидает точку (x, y), список/множество точек или RectIndex"],
+    },
+    Broken {
+        name: "in_rect_non_bool_border",
+        source: "part1:\n    print(in_rect((5, 5), (0, 0), (10, 10), border=1))\n",
+        messages: &["строка 2: числовой литерал не может быть логическое значение"],
+    },
+    Broken {
+        name: "rect_index_non_point_list",
+        source: "part1:\n    print(RectIndex([1, 2]))\n",
+        messages: &["строка 2: числовой литерал не может быть кортеж из целое число, целое число"],
     },
 ];

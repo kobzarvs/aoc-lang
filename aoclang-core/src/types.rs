@@ -19,6 +19,7 @@ pub enum Type {
     Char,
     Str,
     Grid,
+    RectIndex,
     Unit,
     /// Тип значения `null`, пока неизвестно, чего именно не оказалось.
     Null,
@@ -439,6 +440,7 @@ pub fn name(t: &Type) -> String {
         Char => "символ".to_string(),
         Str => "строка".to_string(),
         Grid => "сетка".to_string(),
+        RectIndex => "индекс точек".to_string(),
         Unit => "отсутствие значения".to_string(),
         Error => "значение с ошибкой".to_string(),
         Null => "null".to_string(),

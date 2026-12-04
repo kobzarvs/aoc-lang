@@ -1,6 +1,7 @@
 //! WebAssembly compiler + in-browser AST evaluator for `aoclang`.
 
 mod eval;
+mod rect;
 mod stdlib;
 mod template;
 mod value;
@@ -361,6 +362,7 @@ fn short_type(t: &aoclang_core::types::Type) -> String {
         Type::Char => "Char".to_string(),
         Type::Str => "Str".to_string(),
         Type::Grid => "Grid".to_string(),
+        Type::RectIndex => "RectIndex".to_string(),
         Type::Unit => "Unit".to_string(),
         Type::Null => "Null".to_string(),
         Type::Error => "Error".to_string(),

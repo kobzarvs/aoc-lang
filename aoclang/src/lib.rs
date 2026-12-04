@@ -5,6 +5,7 @@ pub mod algo;
 pub mod comb;
 pub mod grid;
 pub mod input;
+pub mod rect;
 pub mod rt;
 pub mod seq;
 pub mod show;
@@ -12,6 +13,7 @@ pub mod sim;
 pub mod text;
 
 pub use grid::Grid;
+pub use rect::RectIndex;
 
 pub use aoclang_macros::aoc;
 pub use show::{Show, print, to_str};

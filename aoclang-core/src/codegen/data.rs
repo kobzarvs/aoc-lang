@@ -241,6 +241,29 @@ impl<'a> Gen<'a> {
         None
     }
 
+    fn loop_rect_cache(&mut self, recv: &Expr) -> Option<String> {
+        if !matches!(recv.kind, ExprKind::Name(_)) {
+            return None;
+        }
+        let key = self.name_key(recv);
+        let scope = self.scope();
+        let mut target_depth: Option<usize> = None;
+        for (depth, frame) in self.loop_strings.iter().enumerate().rev() {
+            if frame.scope != scope {
+                break;
+            }
+            if frame.iteration_names.contains(&key) || frame.modified.contains(&key) {
+                break;
+            }
+            target_depth = Some(depth);
+        }
+        let depth = target_depth?;
+        let frame = &mut self.loop_strings[depth];
+        let cache = format!("__rect_{}_{}", frame.id, rust_ident(&key));
+        frame.rect_caches.insert(cache.clone());
+        Some(cache)
+    }
+
     pub(super) fn index(&mut self, expr: &Expr, recv: &Expr, index: &Expr) -> Code {
         let line = expr.line;
         let ty = self.ty(expr);
@@ -476,7 +499,8 @@ impl<'a> Gen<'a> {
                 it.value(),
                 c.place()
             ),
-            _ => unreachable!("in для списка, словаря, множества, строки или сетки"),
+            Type::RectIndex => format!("{}.contains({})", c.place(), it.value()),
+            _ => unreachable!("in для списка, словаря, множества, строки, сетки или индекса точек"),
         }
     }
 
@@ -952,11 +976,32 @@ impl<'a> Gen<'a> {
     fn comp_common(&mut self, expr: &Expr, target: CompTarget<'_>, clauses: &[CompClause]) -> Code {
         let ty = self.ty(expr);
         let meta = self.analysis.comp_clauses[&expr.id].clone();
+        let mut extra_exprs: Vec<&Expr> = Vec::new();
+        match target {
+            CompTarget::List(e) | CompTarget::Set(e) => extra_exprs.push(e),
+            CompTarget::Dict(k, v) => {
+                extra_exprs.push(k);
+                extra_exprs.push(v);
+            }
+        }
+        for clause in clauses {
+            extra_exprs.push(&clause.iter);
+            if let Some(c) = &clause.cond {
+                extra_exprs.push(c);
+            }
+        }
+        let id = self.next_loop_id();
+        let scope = self.scope();
+        let modified =
+            crate::params::loop_modified_vars(self.analysis, &scope, &[], &extra_exprs);
         self.loop_strings.push(LoopStrings {
-            scope: self.scope(),
+            id,
+            scope,
             rebound: HashSet::new(),
+            modified,
             iteration_names: meta.iter().flat_map(|(names, _)| names.iter().cloned()).collect(),
             caches: BTreeSet::new(),
+            rect_caches: BTreeSet::new(),
         });
         let mut pre = Vec::new();
         let acc = self.fresh();
@@ -1935,6 +1980,10 @@ impl<'a> Gen<'a> {
                 let diag = named_text("diag", "false");
                 format!("{place}.regions({diag})")
             }
+            (Type::RectIndex, "any" | "count") => {
+                let border = named_text("border", "true");
+                format!("{place}.{name}({}, {}, {border})", arg(0), arg(1))
+            }
             _ => unreachable!("метод «{name}» проверен выводом типов"),
         };
         self.result(text, ty, pre)
@@ -1973,17 +2022,23 @@ impl<'a> Gen<'a> {
         }
         let (mut pre, materialized) = self.materialize_except(raw, &keep_place);
         let mut codes = Vec::new();
+        let mut pos_exprs: Vec<&Expr> = Vec::new();
         let mut key: Option<Code> = None;
         let mut first: Option<Code> = None;
         let mut reverse = "false".to_string();
         let mut dir = "aoclang::seq::DIR_LEFT".to_string();
+        let mut border = "true".to_string();
         for (arg, code) in args.iter().zip(materialized) {
             match arg.name.as_deref() {
-                None => codes.push(code),
+                None => {
+                    pos_exprs.push(&arg.value);
+                    codes.push(code);
+                }
                 Some("key") => key = Some(code),
                 Some("reverse") => reverse = code.value(),
                 Some("first") => first = Some(code),
                 Some("dir") => dir = code.value(),
+                Some("border") => border = code.value(),
                 _ => {}
             }
         }
@@ -2314,6 +2369,83 @@ impl<'a> Gen<'a> {
                 Type::Str => format!("aoclang::Grid::from_text({}, {line})", refer(0)),
                 _ => format!("aoclang::Grid::from_lines({}, {line})", refer(0)),
             },
+            "RectIndex" => match &codes[0].ty {
+                Type::Set(_) => format!("aoclang::RectIndex::from_set({})", refer(0)),
+                _ => format!("aoclang::RectIndex::from_slice({})", refer(0)),
+            },
+            "in_rect" | "count_in_rect" => {
+                let is_count = name == "count_in_rect";
+                match &codes[0].ty {
+                    Type::Tuple(_) => {
+                        let helper = if is_count {
+                            "count_in_rect_point"
+                        } else {
+                            "in_rect_point"
+                        };
+                        format!(
+                            "aoclang::rt::{helper}({}, {}, {}, {border})",
+                            value(0),
+                            value(1),
+                            value(2)
+                        )
+                    }
+                    Type::RectIndex => {
+                        let method = if is_count { "count" } else { "any" };
+                        format!(
+                            "{}.{method}({}, {}, {border})",
+                            codes[0].place(),
+                            value(1),
+                            value(2)
+                        )
+                    }
+                    Type::Set(_) => {
+                        if let Some(cache) = self.loop_rect_cache(pos_exprs[0]) {
+                            let method = if is_count { "count_set" } else { "any_set" };
+                            format!(
+                                "{cache}.{method}({}, {}, {}, {border})",
+                                refer(0),
+                                value(1),
+                                value(2)
+                            )
+                        } else {
+                            let helper = if is_count {
+                                "count_in_rect_set"
+                            } else {
+                                "in_rect_set"
+                            };
+                            format!(
+                                "aoclang::rt::{helper}({}, {}, {}, {border})",
+                                refer(0),
+                                value(1),
+                                value(2)
+                            )
+                        }
+                    }
+                    _ => {
+                        if let Some(cache) = self.loop_rect_cache(pos_exprs[0]) {
+                            let method = if is_count { "count_slice" } else { "any_slice" };
+                            format!(
+                                "{cache}.{method}({}, {}, {}, {border})",
+                                refer(0),
+                                value(1),
+                                value(2)
+                            )
+                        } else {
+                            let helper = if is_count {
+                                "count_in_rect_slice"
+                            } else {
+                                "in_rect_slice"
+                            };
+                            format!(
+                                "aoclang::rt::{helper}({}, {}, {}, {border})",
+                                refer(0),
+                                value(1),
+                                value(2)
+                            )
+                        }
+                    }
+                }
+            }
             "bfs" => format!("aoclang::algo::bfs({}, {})", value(0), callback(&codes[1])),
             "bfs_multi" => format!(
                 "aoclang::algo::bfs_multi({}, {})",

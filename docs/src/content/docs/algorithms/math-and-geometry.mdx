@@ -153,6 +153,9 @@ import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
 | `extrapolate` | `extrapolate(ys, x)` → `Float` | $O(n^2)$ | Интерполяция Лагранжа через $(0, y_0), \dots, (n-1, y_{n-1})$ в точке `x` (`[]` → `0.0`) |
 | `shoelace2` | `shoelace2(pts)` → `Int` | $O(n)$ | Точная удвоенная целая площадь $2A$ (`0`, если меньше 3 точек); 192-битная промежуточная сумма |
 | `shoelace` | `shoelace(pts)` → `Float` | $O(n)$ | Дробная площадь $A$ (`0.0`, если меньше 3 точек; 192-битная промежуточная сумма) |
+| `in_rect` | `in_rect(target, a, b[, border=true])` → `Bool` | $O(1)$ / $O(\log U)$ | Проверяет попадание одной точки `(x, y)` (за $O(1)$), `List`/`Set` точек или `RectIndex` в прямоугольник с любыми противоположными углами `a`, `b` (`border=true` — с границами, `border=false` — строго внутри); в циклах по неизменяемому `pts` 2D префиксные суммы выносятся автоматически |
+| `count_in_rect` | `count_in_rect(target, a, b[, border=true])` → `Int` | $O(1)$ / $O(\log U)$ | Количество точек из `target` (точка, `List`, `Set` или `RectIndex`) внутри прямоугольника `(a, b)` с границами (`border=true`) или строго внутри (`border=false`) |
+| `RectIndex` | `RectIndex(pts)` → `RectIndex` | Построение $O(U_x U_y)$, запрос $O(1)$ / $O(\log U)$ | Явный 2D-индекс префиксных сумм со сжатием координат (и fallback на Merge Sort Tree при больших $U_x \cdot U_y$); методы `idx.any(a, b[, border=])`, `idx.count(a, b[, border=])`, `p in idx`, `len(idx)` |
 | `digits` | `digits(n[, base])` → `List<Int>` | $O(\log_b \lvert n \rvert)$ | Цифры $\lvert n \rvert$ от старших к младшим (`base >= 2`, по умолчанию `10`; `0` → `[0]`) |
 | `from_digits` | `from_digits(ds[, base])` → `Int` | $O(k)$ | Восстановление числа из списка цифр (`base >= 2`, по умолчанию `10`, проверка переполнения `i64`) |
 | `isqrt` | `isqrt(n)` → `Int` | $O(1)$ | Точный целый $\lfloor\sqrt{n}\rfloor$ без потерь `f64` (при `n < 0` — остановка) |
@@ -336,6 +339,34 @@ U 3
 L 2
 U 2`}
 />
+
+### Пример 4. Проверка третьей точки в прямоугольнике через `in_rect`, `count_in_rect` и `RectIndex`
+
+**Постановка задачи:** дан набор координат `(x, y)`. Нужно проверить как попадание одной точки в прямоугольник `(left, top)-(right, bottom)`, так и найти среди всех пар противоположных углов `(a, b)` прямоугольники, внутри которых нет ни одной третьей точки из набора — без перебора $O(n^3)$.
+
+```aoclang
+common:
+    pts = [(0, 0), (10, 10), (5, 5), (0, 5), (10, 0)]
+
+part1:
+    // Одиночная точка: быстрое сравнение за O(1), порядок углов не важен
+    p = (5, 5)
+    print(in_rect(p, (0, 0), (10, 10)))                    // true (границы включены)
+    print(in_rect((0, 5), (10, 0), (0, 10), border=false)) // false (точка на ребре)
+
+    // Множество точек в цикле: компилятор сам вынесет 2D префиксные суммы за цикл
+    empty_inside = count(not in_rect(pts, a, b, border=false) for a, b in all_pairs(pts))
+    no_third_at_all = count(count_in_rect(pts, a, b) == 2 for a, b in all_pairs(pts))
+    print(empty_inside, no_third_at_all)
+
+part2:
+    // Явный RectIndex — удобно хранить в common/const и передавать в функции
+    idx = RectIndex(pts)
+    print(idx.any((0, 0), (10, 10), border=false))         // true (внутри есть (5, 5))
+    print(idx.count((0, 0), (10, 10), border=true))        // 5 (включая границы)
+    print(idx.count((0, 0), (10, 10), border=false))       // 1 (строго внутри)
+    print((5, 5) in idx, len(idx))                         // true 5
+```
 
 ---
 

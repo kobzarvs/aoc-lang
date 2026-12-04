@@ -3,6 +3,11 @@
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+pub use crate::rect::{
+    LoopRectCache, count_in_rect_point, count_in_rect_set, count_in_rect_slice, in_rect_point,
+    in_rect_set, in_rect_slice,
+};
+
 static PROGRAM: OnceLock<&'static str> = OnceLock::new();
 
 /// Имя программы для сообщений во время выполнения.

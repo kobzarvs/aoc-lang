@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use aoclang_core::ast::*;
@@ -10,6 +10,10 @@ use aoclang_core::infer::{Analysis, ParamMode, Scope};
 use aoclang_core::template::TemplatePart;
 use aoclang_core::types::Type;
 
+use crate::rect::{
+    RectIndex, count_in_rect_point, count_in_rect_values_list, count_in_rect_values_set,
+    in_rect_point, in_rect_values_list, in_rect_values_set,
+};
 use crate::stdlib;
 use crate::template::{parse_template_value, scan_template_values};
 use crate::value::{
@@ -102,6 +106,18 @@ struct SortOpts {
     first_n: Option<i64>,
 }
 
+enum WasmRectCache {
+    SeenOnce,
+    Ready(Rc<RectIndex>),
+}
+
+struct RectLoopFrame {
+    frame_depth: usize,
+    iteration_names: Vec<String>,
+    modified: Rc<HashSet<String>>,
+    caches: HashMap<String, WasmRectCache>,
+}
+
 pub struct PartRun {
     pub output: String,
     pub ms: f64,
@@ -130,6 +146,8 @@ pub struct Evaluator<'a> {
     lambda_cache: HashMap<usize, (Rc<[String]>, Rc<Expr>)>,
     frames: Vec<CallFrame>,
     loop_watchers: Vec<LoopSourceWatcher>,
+    rect_loop_frames: Vec<RectLoopFrame>,
+    loop_mod_cache: HashMap<usize, Rc<HashSet<String>>>,
     stdout: String,
 }
 
@@ -162,6 +180,8 @@ impl<'a> Evaluator<'a> {
             lambda_cache: HashMap::new(),
             frames: Vec::new(),
             loop_watchers: Vec::new(),
+            rect_loop_frames: Vec::new(),
+            loop_mod_cache: HashMap::new(),
             stdout: String::new(),
         };
 
@@ -1024,7 +1044,7 @@ impl<'a> Evaluator<'a> {
                     .map(|_| Control::None)
             }
             StmtKind::If { arms, otherwise } => self.exec_if(arms, otherwise.as_deref()),
-            StmtKind::While { cond, body } => self.exec_while(cond, body),
+            StmtKind::While { cond, body } => self.exec_while(stmt.id, cond, body),
             StmtKind::For {
                 pattern,
                 iter,
@@ -1057,16 +1077,92 @@ impl<'a> Evaluator<'a> {
         Ok(Control::None)
     }
 
-    fn exec_while(&mut self, cond: &Expr, body: &[Stmt]) -> EvalResult<Control> {
-        while self.eval_truth(cond)? {
-            self.tick()?;
-            match self.exec_stmts(body)? {
-                Control::None | Control::Continue => {}
-                Control::Break => break,
-                Control::Return(v) => return Ok(Control::Return(v)),
-            }
+    fn current_owner_scope(&self) -> Scope {
+        let sec = self
+            .frames
+            .last()
+            .map(|f| f.owner_section)
+            .unwrap_or(SectionKind::Common);
+        match sec {
+            SectionKind::Const | SectionKind::Common => Scope::Common,
+            other => Scope::Part(other),
         }
-        Ok(Control::None)
+    }
+
+    fn with_rect_loop<T>(
+        &mut self,
+        node_id: usize,
+        stmts: &[Stmt],
+        extra_exprs: &[&Expr],
+        iteration_names: Vec<String>,
+        run: impl FnOnce(&mut Self) -> EvalResult<T>,
+    ) -> EvalResult<T> {
+        let modified = if let Some(cached) = self.loop_mod_cache.get(&node_id) {
+            Rc::clone(cached)
+        } else {
+            let owner = self.current_owner_scope();
+            let computed = Rc::new(aoclang_core::params::loop_modified_vars(
+                self.analysis,
+                &owner,
+                stmts,
+                extra_exprs,
+            ));
+            self.loop_mod_cache.insert(node_id, Rc::clone(&computed));
+            computed
+        };
+        let frame_depth = self.frames.len();
+        self.rect_loop_frames.push(RectLoopFrame {
+            frame_depth,
+            iteration_names,
+            modified,
+            caches: HashMap::new(),
+        });
+        let res = run(self);
+        self.rect_loop_frames.pop();
+        res
+    }
+
+    fn find_rect_loop_slot(&self, call_expr: &Expr) -> Option<(usize, String)> {
+        let ExprKind::Call { args, .. } = &call_expr.kind else {
+            return None;
+        };
+        let first_pos = args.iter().find(|a| a.name.is_none())?;
+        let ExprKind::Name(source) = &first_pos.value.kind else {
+            return None;
+        };
+        let key = self
+            .analysis
+            .names
+            .get(&first_pos.value.id)
+            .cloned()
+            .unwrap_or_else(|| source.clone());
+        let depth_now = self.frames.len();
+        let mut target_depth = None;
+        for (depth, frame) in self.rect_loop_frames.iter().enumerate().rev() {
+            if frame.frame_depth != depth_now {
+                break;
+            }
+            if frame.iteration_names.contains(&key) || frame.modified.contains(&key) {
+                break;
+            }
+            target_depth = Some(depth);
+        }
+        target_depth.map(|d| (d, key))
+    }
+
+    #[inline(never)]
+    fn exec_while(&mut self, stmt_id: usize, cond: &Expr, body: &[Stmt]) -> EvalResult<Control> {
+        self.with_rect_loop(stmt_id, body, &[cond], Vec::new(), |ev| {
+            while ev.eval_truth(cond)? {
+                ev.tick()?;
+                match ev.exec_stmts(body)? {
+                    Control::None | Control::Continue => {}
+                    Control::Break => break,
+                    Control::Return(v) => return Ok(Control::Return(v)),
+                }
+            }
+            Ok(Control::None)
+        })
     }
 
     #[inline(never)]
@@ -1340,7 +1436,26 @@ impl<'a> Evaluator<'a> {
         Err(EvalError::runtime(line, "недопустимая цель присваивания"))
     }
 
+    #[inline(never)]
     fn exec_for(
+        &mut self,
+        stmt: &Stmt,
+        pattern: &Pattern,
+        iter: &Expr,
+        body: &[Stmt],
+    ) -> EvalResult<Control> {
+        let iter_names = self
+            .analysis
+            .loop_vars
+            .get(&stmt.id)
+            .cloned()
+            .unwrap_or_default();
+        self.with_rect_loop(stmt.id, body, &[iter], iter_names, |ev| {
+            ev.exec_for_inner(stmt, pattern, iter, body)
+        })
+    }
+
+    fn exec_for_inner(
         &mut self,
         stmt: &Stmt,
         pattern: &Pattern,
@@ -1910,77 +2025,144 @@ impl<'a> Evaluator<'a> {
             ExprKind::Comprehension {
                 expr: item,
                 clauses,
-            } => {
-                let meta: &[(Vec<String>, Type)] = self
-                    .analysis
-                    .comp_clauses
-                    .get(&expr.id)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let mut out = Vec::new();
-                self.eval_comp_clauses(clauses, meta, 0, &mut |ev| {
-                    let v = ev.eval_expr(item)?;
-                    let next_bytes =
-                        (out.len().saturating_add(1)).saturating_mul(size_of::<Value>());
-                    check_single_alloc(next_bytes, "comprehension", line)?;
-                    ev.reserve_bytes(size_of::<Value>(), "comprehension", line)?;
-                    out.push(v);
-                    Ok(())
-                })?;
-                Ok(Value::list(out))
-            }
+            } => self.eval_list_comp(expr.id, item, clauses, line),
             ExprKind::SetComp {
                 expr: item,
                 clauses,
-            } => {
-                let meta: &[(Vec<String>, Type)] = self
-                    .analysis
-                    .comp_clauses
-                    .get(&expr.id)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let mut out = BTreeSet::new();
-                self.eval_comp_clauses(clauses, meta, 0, &mut |ev| {
-                    let v = OrdValue(ev.eval_expr(item)?);
-                    if !out.contains(&v) {
-                        let next_bytes = (out.len().saturating_add(1))
-                            .saturating_mul(BTREE_SET_ENTRY_BYTES);
-                        check_single_alloc(next_bytes, "set", line)?;
-                        ev.reserve_bytes(BTREE_SET_ENTRY_BYTES, "set", line)?;
-                        out.insert(v);
-                    }
-                    Ok(())
-                })?;
-                Ok(Value::set(out))
-            }
+            } => self.eval_set_comp(expr.id, item, clauses, line),
             ExprKind::DictComp {
                 key,
                 value,
                 clauses,
-            } => {
-                let meta: &[(Vec<String>, Type)] = self
-                    .analysis
-                    .comp_clauses
-                    .get(&expr.id)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let mut out = BTreeMap::new();
-                self.eval_comp_clauses(clauses, meta, 0, &mut |ev| {
-                    let k = OrdValue(ev.eval_expr(key)?);
-                    let v = ev.eval_expr(value)?;
-                    if !out.contains_key(&k) {
-                        let next_bytes = (out.len().saturating_add(1))
-                            .saturating_mul(BTREE_MAP_ENTRY_BYTES);
-                        check_single_alloc(next_bytes, "dict", line)?;
-                        ev.reserve_bytes(BTREE_MAP_ENTRY_BYTES, "dict", line)?;
-                    }
-                    out.insert(k, v);
-                    Ok(())
-                })?;
-                Ok(Value::dict(out))
-            }
+            } => self.eval_dict_comp(expr.id, key, value, clauses, line),
             _ => unreachable!(),
         }
+    }
+
+    #[inline(never)]
+    fn eval_list_comp(
+        &mut self,
+        expr_id: usize,
+        item: &Expr,
+        clauses: &[CompClause],
+        line: u32,
+    ) -> EvalResult<Value> {
+        let meta: &[(Vec<String>, Type)] = self
+            .analysis
+            .comp_clauses
+            .get(&expr_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut extra_exprs: Vec<&Expr> = vec![item];
+        for clause in clauses {
+            extra_exprs.push(&clause.iter);
+            if let Some(c) = &clause.cond {
+                extra_exprs.push(c);
+            }
+        }
+        let iter_names: Vec<String> = meta
+            .iter()
+            .flat_map(|(names, _)| names.iter().cloned())
+            .collect();
+        let mut out = Vec::new();
+        self.with_rect_loop(expr_id, &[], &extra_exprs, iter_names, |ev| {
+            ev.eval_comp_clauses(clauses, meta, 0, &mut |ev| {
+                let v = ev.eval_expr(item)?;
+                let next_bytes =
+                    (out.len().saturating_add(1)).saturating_mul(size_of::<Value>());
+                check_single_alloc(next_bytes, "comprehension", line)?;
+                ev.reserve_bytes(size_of::<Value>(), "comprehension", line)?;
+                out.push(v);
+                Ok(())
+            })
+        })?;
+        Ok(Value::list(out))
+    }
+
+    #[inline(never)]
+    fn eval_set_comp(
+        &mut self,
+        expr_id: usize,
+        item: &Expr,
+        clauses: &[CompClause],
+        line: u32,
+    ) -> EvalResult<Value> {
+        let meta: &[(Vec<String>, Type)] = self
+            .analysis
+            .comp_clauses
+            .get(&expr_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut extra_exprs: Vec<&Expr> = vec![item];
+        for clause in clauses {
+            extra_exprs.push(&clause.iter);
+            if let Some(c) = &clause.cond {
+                extra_exprs.push(c);
+            }
+        }
+        let iter_names: Vec<String> = meta
+            .iter()
+            .flat_map(|(names, _)| names.iter().cloned())
+            .collect();
+        let mut out = BTreeSet::new();
+        self.with_rect_loop(expr_id, &[], &extra_exprs, iter_names, |ev| {
+            ev.eval_comp_clauses(clauses, meta, 0, &mut |ev| {
+                let v = OrdValue(ev.eval_expr(item)?);
+                if !out.contains(&v) {
+                    let next_bytes =
+                        (out.len().saturating_add(1)).saturating_mul(BTREE_SET_ENTRY_BYTES);
+                    check_single_alloc(next_bytes, "set", line)?;
+                    ev.reserve_bytes(BTREE_SET_ENTRY_BYTES, "set", line)?;
+                    out.insert(v);
+                }
+                Ok(())
+            })
+        })?;
+        Ok(Value::set(out))
+    }
+
+    #[inline(never)]
+    fn eval_dict_comp(
+        &mut self,
+        expr_id: usize,
+        key: &Expr,
+        value: &Expr,
+        clauses: &[CompClause],
+        line: u32,
+    ) -> EvalResult<Value> {
+        let meta: &[(Vec<String>, Type)] = self
+            .analysis
+            .comp_clauses
+            .get(&expr_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut extra_exprs: Vec<&Expr> = vec![key, value];
+        for clause in clauses {
+            extra_exprs.push(&clause.iter);
+            if let Some(c) = &clause.cond {
+                extra_exprs.push(c);
+            }
+        }
+        let iter_names: Vec<String> = meta
+            .iter()
+            .flat_map(|(names, _)| names.iter().cloned())
+            .collect();
+        let mut out = BTreeMap::new();
+        self.with_rect_loop(expr_id, &[], &extra_exprs, iter_names, |ev| {
+            ev.eval_comp_clauses(clauses, meta, 0, &mut |ev| {
+                let k = OrdValue(ev.eval_expr(key)?);
+                let v = ev.eval_expr(value)?;
+                if !out.contains_key(&k) {
+                    let next_bytes =
+                        (out.len().saturating_add(1)).saturating_mul(BTREE_MAP_ENTRY_BYTES);
+                    check_single_alloc(next_bytes, "dict", line)?;
+                    ev.reserve_bytes(BTREE_MAP_ENTRY_BYTES, "dict", line)?;
+                }
+                out.insert(k, v);
+                Ok(())
+            })
+        })?;
+        Ok(Value::dict(out))
     }
 
     fn materialize_range(
@@ -2682,6 +2864,10 @@ impl<'a> Evaluator<'a> {
                 let (x, y) = item.as_pair_i64(line)?;
                 Ok(g.has(x, y))
             }
+            Value::RectIndex(idx) => {
+                let p = item.as_pair_i64(line)?;
+                Ok(idx.contains(p))
+            }
             _ => Err(EvalError::runtime(line, "оператор in не поддерживается")),
         }
     }
@@ -3323,6 +3509,7 @@ impl<'a> Evaluator<'a> {
                 Value::Dict(m) => Ok(Value::Int(m.len() as i64)),
                 Value::Set(s) => Ok(Value::Int(s.len() as i64)),
                 Value::Grid(g) => Ok(Value::Int((g.w * g.h) as i64)),
+                Value::RectIndex(idx) => Ok(Value::Int(idx.len() as i64)),
                 Value::Tuple(t) => Ok(Value::Int(t.len() as i64)),
                 _ => Err(EvalError::runtime(line, "len не поддерживается")),
             },
@@ -4281,6 +4468,8 @@ impl<'a> Evaluator<'a> {
                 }
                 _ => Err(EvalError::runtime(line, "Grid принимает текст или список строк")),
             },
+            "RectIndex" => self.eval_rect_index_ctor(&pos[0], line),
+            "in_rect" | "count_in_rect" => self.eval_rect_query(name, &pos, &named, expr),
             // ---- Graphs, search, intervals, simulation
             "graph" | "digraph" => {
                 let xs = expect_list_ref(&pos[0], line)?;
@@ -4958,6 +5147,160 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    #[inline(never)]
+    fn eval_rect_index_ctor(&mut self, arg: &Value, line: u32) -> EvalResult<Value> {
+        match arg {
+            Value::List(xs) => {
+                let idx = RectIndex::from_list_values(xs, line)?;
+                self.reserve_bytes(idx.estimated_bytes(), "RectIndex", line)?;
+                Ok(Value::rect_index(idx))
+            }
+            Value::Set(set) => {
+                let idx = RectIndex::from_set_values(set, line)?;
+                self.reserve_bytes(idx.estimated_bytes(), "RectIndex", line)?;
+                Ok(Value::rect_index(idx))
+            }
+            _ => Err(EvalError::runtime(
+                line,
+                "RectIndex принимает список или множество точек (x, y)",
+            )),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_rect_query(
+        &mut self,
+        name: &str,
+        pos: &[Value],
+        named: &HashMap<String, Value>,
+        expr: &Expr,
+    ) -> EvalResult<Value> {
+        let line = expr.line;
+        let is_count = name == "count_in_rect";
+        let a = pos[1].as_pair_i64(line)?;
+        let b = pos[2].as_pair_i64(line)?;
+        let border = named
+            .get("border")
+            .map(|v| v.as_bool(line))
+            .transpose()?
+            .unwrap_or(true);
+        match &pos[0] {
+            Value::Tuple(_) => {
+                let p = pos[0].as_pair_i64(line)?;
+                if is_count {
+                    Ok(Value::Int(count_in_rect_point(p, a, b, border)))
+                } else {
+                    Ok(Value::Bool(in_rect_point(p, a, b, border)))
+                }
+            }
+            Value::RectIndex(idx) => {
+                if is_count {
+                    Ok(Value::Int(idx.count(a, b, border)))
+                } else {
+                    Ok(Value::Bool(idx.any(a, b, border)))
+                }
+            }
+            Value::List(xs) => {
+                if let Some((depth, key)) = self.find_rect_loop_slot(expr) {
+                    enum Action {
+                        Query(Rc<RectIndex>),
+                        Build,
+                        ScanFirst,
+                    }
+                    let action = match self.rect_loop_frames[depth].caches.get(&key) {
+                        Some(WasmRectCache::Ready(idx)) => Action::Query(Rc::clone(idx)),
+                        Some(WasmRectCache::SeenOnce) => Action::Build,
+                        None => Action::ScanFirst,
+                    };
+                    match action {
+                        Action::Query(idx) => {
+                            return Ok(if is_count {
+                                Value::Int(idx.count(a, b, border))
+                            } else {
+                                Value::Bool(idx.any(a, b, border))
+                            });
+                        }
+                        Action::Build => {
+                            let idx = RectIndex::from_list_values(xs, line)?;
+                            self.reserve_bytes(idx.estimated_bytes(), "RectIndex", line)?;
+                            let rc = Rc::new(idx);
+                            let out = if is_count {
+                                Value::Int(rc.count(a, b, border))
+                            } else {
+                                Value::Bool(rc.any(a, b, border))
+                            };
+                            self.rect_loop_frames[depth]
+                                .caches
+                                .insert(key, WasmRectCache::Ready(rc));
+                            return Ok(out);
+                        }
+                        Action::ScanFirst => {
+                            self.rect_loop_frames[depth]
+                                .caches
+                                .insert(key, WasmRectCache::SeenOnce);
+                        }
+                    }
+                }
+                if is_count {
+                    Ok(Value::Int(count_in_rect_values_list(xs, a, b, border, line)?))
+                } else {
+                    Ok(Value::Bool(in_rect_values_list(xs, a, b, border, line)?))
+                }
+            }
+            Value::Set(set) => {
+                if let Some((depth, key)) = self.find_rect_loop_slot(expr) {
+                    enum Action {
+                        Query(Rc<RectIndex>),
+                        Build,
+                        ScanFirst,
+                    }
+                    let action = match self.rect_loop_frames[depth].caches.get(&key) {
+                        Some(WasmRectCache::Ready(idx)) => Action::Query(Rc::clone(idx)),
+                        Some(WasmRectCache::SeenOnce) => Action::Build,
+                        None => Action::ScanFirst,
+                    };
+                    match action {
+                        Action::Query(idx) => {
+                            return Ok(if is_count {
+                                Value::Int(idx.count(a, b, border))
+                            } else {
+                                Value::Bool(idx.any(a, b, border))
+                            });
+                        }
+                        Action::Build => {
+                            let idx = RectIndex::from_set_values(set, line)?;
+                            self.reserve_bytes(idx.estimated_bytes(), "RectIndex", line)?;
+                            let rc = Rc::new(idx);
+                            let out = if is_count {
+                                Value::Int(rc.count(a, b, border))
+                            } else {
+                                Value::Bool(rc.any(a, b, border))
+                            };
+                            self.rect_loop_frames[depth]
+                                .caches
+                                .insert(key, WasmRectCache::Ready(rc));
+                            return Ok(out);
+                        }
+                        Action::ScanFirst => {
+                            self.rect_loop_frames[depth]
+                                .caches
+                                .insert(key, WasmRectCache::SeenOnce);
+                        }
+                    }
+                }
+                if is_count {
+                    Ok(Value::Int(count_in_rect_values_set(set, a, b, border, line)?))
+                } else {
+                    Ok(Value::Bool(in_rect_values_set(set, a, b, border, line)?))
+                }
+            }
+            _ => Err(EvalError::runtime(
+                line,
+                format!("«{name}» ожидает точку (x, y), список/множество точек или RectIndex"),
+            )),
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Methods
     // -----------------------------------------------------------------------
@@ -5529,6 +5872,20 @@ impl<'a> Evaluator<'a> {
                     .transpose()?
                     .unwrap_or(false);
                 self.grid_dijkstra(&g, start, &cost_cl, diag, line)
+            }
+            (Value::RectIndex(idx), "any" | "count") => {
+                let a = pos[0].as_pair_i64(line)?;
+                let b = pos[1].as_pair_i64(line)?;
+                let border = named
+                    .get("border")
+                    .map(|v| v.as_bool(line))
+                    .transpose()?
+                    .unwrap_or(true);
+                if name == "any" {
+                    Ok(Value::Bool(idx.any(a, b, border)))
+                } else {
+                    Ok(Value::Int(idx.count(a, b, border)))
+                }
             }
             _ => Err(EvalError::runtime(
                 line,

@@ -107,8 +107,12 @@ pub struct Analysis {
     pub parsed_templates: HashMap<usize, Vec<crate::template::TemplatePart>>,
     /// Переменные, которые меняются на месте (по области видимости и внутреннему имени).
     pub mutated: HashSet<(Scope, String)>,
+    /// Выражения-имена, непосредственно подвергаемые мутации на месте (`expr.id` → внутреннее имя).
+    pub mutated_exprs: HashMap<usize, String>,
     /// Где меняют переменную: область, в которой стоит изменение (в том числе стрелочная функция).
     pub mutated_where: HashMap<Scope, BTreeSet<String>>,
+    /// Общие переменные, изменяемые на месте внутри какой-либо пользовательской функции.
+    pub common_modified_by_fns: HashSet<String>,
     /// Область, в которой записана стрелочная функция (без других стрелочных функций между ними).
     pub lambda_roots: HashMap<Scope, Scope>,
     /// Сохранённые стрелочные функции — по номеру выражения.
@@ -175,6 +179,7 @@ fn run(program: &Program, previous: Option<&Analysis>) -> (Analysis, Vec<Compile
         match_expr_vars: HashMap::new(),
         parsed_templates: HashMap::new(),
         mutated: HashSet::new(),
+        mutated_exprs: HashMap::new(),
         mutated_where: HashMap::new(),
         lambda_roots: HashMap::new(),
         shadow_counter: 0,
@@ -240,6 +245,9 @@ const BUILTINS: &[&str] = &[
     "gcd",
     "lcm",
     "Grid",
+    "RectIndex",
+    "in_rect",
+    "count_in_rect",
     "bfs",
     "dfs",
     "path",
@@ -352,6 +360,7 @@ struct Infer<'a> {
     match_expr_vars: HashMap<(usize, usize), HashMap<String, String>>,
     parsed_templates: HashMap<usize, Vec<crate::template::TemplatePart>>,
     mutated: HashSet<(Scope, String)>,
+    mutated_exprs: HashMap<usize, String>,
     mutated_where: HashMap<Scope, BTreeSet<String>>,
     lambda_roots: HashMap<Scope, Scope>,
     /// Счётчик затеняющих связываний.
@@ -1084,6 +1093,12 @@ impl<'a> Infer<'a> {
                 (id, resolved)
             })
             .collect();
+        let common_modified_by_fns: HashSet<String> = self
+            .mutated_where
+            .iter()
+            .filter(|(scope, _)| matches!(scope, Scope::Fn { .. }))
+            .flat_map(|(_, names)| names.iter().cloned())
+            .collect();
         let analysis = Analysis {
             table: self.table,
             expr_types,
@@ -1101,7 +1116,9 @@ impl<'a> Infer<'a> {
             match_expr_vars: self.match_expr_vars,
             parsed_templates: self.parsed_templates,
             mutated: self.mutated,
+            mutated_exprs: self.mutated_exprs,
             mutated_where: self.mutated_where,
+            common_modified_by_fns,
             lambda_roots: self.lambda_roots,
             stored_lambdas: self.stored_lambdas,
             param_modes,
@@ -1466,6 +1483,7 @@ impl<'a> Infer<'a> {
             | Type::Dict(..)
             | Type::Set(_)
             | Type::Grid
+            | Type::RectIndex
             | Type::Opt(_)
             | Type::Null
             | Type::Var(_)
@@ -2687,6 +2705,7 @@ impl<'a> Infer<'a> {
             | Type::Dict(..)
             | Type::Set(_)
             | Type::Grid
+            | Type::RectIndex
             | Type::Opt(_)
             | Type::Null
             | Type::Var(_)

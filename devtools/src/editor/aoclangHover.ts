@@ -53,6 +53,14 @@ export function resolveHoverInfo(
         symbols,
         scope,
       );
+      if (extracted.receiverExpr === 'Ray' && token === 'through' && receiverType.kind === 'Unknown') {
+        return {
+          from: lineStart + start,
+          to: lineStart + end,
+          signature: 'Ray.through(a, b) -> Ray | Ray3',
+          description: 'Создаёт луч из точки a, проходящий через точку b (dir = b - a).',
+        };
+      }
       const member = findMemberDocForType(receiverType, token);
       if (member) {
         return {

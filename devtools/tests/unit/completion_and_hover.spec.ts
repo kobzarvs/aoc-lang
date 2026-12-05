@@ -347,4 +347,93 @@ describe('Context-aware aoc-lang completion, hover & WASM symbol recovery', () =
     expect(hoverOn('x.find', 0, scopedSymbols)?.signature).toBe('x: Str');
     expect(hoverOn('print(x)', 6, scopedSymbols)?.signature).toBe('x: Int');
   });
+
+  it('infers 2D/3D geometry receivers, Ray.through, and if/elif/while unwrap bindings', () => {
+    // Static Ray.through completion & resulting Ray instance completion
+    const rayStatic = completeAt('part1:\n    r = Ray.|', []);
+    expect(optionLabels(rayStatic)).toEqual(['through']);
+
+    const rayInst = completeAt(
+      'part1:\n    r = Ray.through((0, 0), (3, 4))\n    r.|',
+      [],
+    );
+    expect(optionLabels(rayInst)).toEqual(
+      expect.arrayContaining(['origin', 'dir', 'at', 'project', 'dist', 'perp_at', 'intersect', 'intersects']),
+    );
+
+    // 3D Box -> Box3 members (`volume`, `surface`, `resize`), not 2D `perimeter`
+    const box3Res = completeAt(
+      'part1:\n    b = Box((0, 0, 0), (2, 3, 4))\n    b.|',
+      [],
+    );
+    expect(optionLabels(box3Res)).toEqual(
+      expect.arrayContaining(['lo', 'hi', 'size', 'volume', 'surface', 'cells', 'resize', 'shift', 'corners']),
+    );
+    expect(optionLabels(box3Res)).not.toContain('perimeter');
+
+    // Circle tangent lines -> List<Line> -> indexing gives Line
+    const tangentLineRes = completeAt(
+      'part1:\n    c = Circle((0, 0), 5)\n    ls = c.tangent_lines((10, 0))\n    ls[0].|',
+      [],
+    );
+    expect(optionLabels(tangentLineRes)).toEqual(
+      expect.arrayContaining(['a', 'dir', 'perp_at', 'intersect', 'dist']),
+    );
+
+    // `if hit = r1.intersect(r2):` unwraps Opt<Rectangle> -> Rectangle inside branch, restores outer after
+    const ifLetInside = [
+      'part1:',
+      '    hit = "outer"',
+      '    r1 = Rectangle((0, 0), (10, 10))',
+      '    r2 = r1.resize([(-1, -1), (1, 1)])',
+      '    if hit = r1.intersect(r2):',
+      '        hit.|',
+    ].join('\n');
+    const insideLabels = optionLabels(completeAt(ifLetInside, []));
+    expect(insideLabels).toEqual(
+      expect.arrayContaining(['lo', 'hi', 'w', 'h', 'area', 'resize', 'contains', 'overlaps']),
+    );
+    expect(insideLabels).not.toContain('strip');
+
+    // Real WASM lint recovery on `if hit = r1.intersect(r2):\n        hit.`
+    const lint = LintResultSchema.parse(JSON.parse(lint_program('day_geom', ifLetInside.replace('|', ''))));
+    expect(lint.symbols).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: 'r1', scope: 'part1', detail: 'Rectangle' }),
+        expect.objectContaining({ name: 'r2', scope: 'part1', detail: 'Rectangle' }),
+      ]),
+    );
+
+    const ifLetAfter = [
+      'part1:',
+      '    hit = "outer"',
+      '    r1 = Rectangle((0, 0), (10, 10))',
+      '    if hit = r1.intersect(r1):',
+      '        pass',
+      '    hit.|',
+    ].join('\n');
+    expect(optionLabels(completeAt(ifLetAfter, []))).toContain('strip');
+
+    // Tuple destructuring in `elif (x, y) = g.find("#"):` and ensuring `border=true` named arg is NOT unwrap
+    const elifDestructure = [
+      'common:',
+      '    g = Grid(input())',
+      'part1:',
+      '    border = "keep_str"',
+      '    if in_rect((1, 1), (0, 0), (5, 5), border=true):',
+      '        border.|',
+    ].join('\n');
+    expect(optionLabels(completeAt(elifDestructure, []))).toContain('strip');
+
+    const elifCoord = [
+      'common:',
+      '    g = Grid(input())',
+      'part1:',
+      '    if false:',
+      '        pass',
+      '    elif (x, y) = g.find("#"):',
+      '        x.|',
+    ].join('\n');
+    expect(optionLabels(completeAt(elifCoord, []))).toEqual(['chr']);
+  });
 });

@@ -229,7 +229,25 @@ export interface TemplateEntry {
   expectedPart2?: string;
 }
 
-export type ReceiverKind = 'List' | 'Str' | 'Dict' | 'Set' | 'Grid' | 'RectIndex' | 'Char' | 'Int';
+export type ReceiverKind =
+  | 'List'
+  | 'Str'
+  | 'Dict'
+  | 'Set'
+  | 'Grid'
+  | 'RectIndex'
+  | 'Rectangle'
+  | 'Box3'
+  | 'Segment'
+  | 'Segment3'
+  | 'Ray'
+  | 'Ray3'
+  | 'Line'
+  | 'Line3'
+  | 'Circle'
+  | 'Sphere'
+  | 'Char'
+  | 'Int';
 
 export interface MemberDoc {
   name: string;

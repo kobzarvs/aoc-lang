@@ -89,6 +89,32 @@ export function aoclangCompletionSource(
     }
 
     const receiverType = resolveReceiverType(docText, pos, dot.receiverExpr, wasmSymbols, scope);
+    if (dot.receiverExpr === 'Ray' && receiverType.kind === 'Unknown') {
+      const staticRayThrough: MemberDoc = {
+        name: 'through',
+        receiver: 'Ray',
+        kind: 'method',
+        params: '(a, b)',
+        returnType: 'Ray | Ray3',
+        takesArgs: 'required',
+        summaryRu: 'Создаёт луч из точки a, проходящий через точку b (dir = b - a).',
+      };
+      return {
+        from: dot.from,
+        options: [
+          {
+            label: 'through',
+            type: 'method',
+            detail: '(a, b) -> Ray | Ray3',
+            info: staticRayThrough.summaryRu,
+            section: 'Конструктор луча · Ray',
+            boost: 20,
+            apply: createMemberApply(staticRayThrough),
+          },
+        ],
+        validFor: /^[A-Za-z0-9_!]*$/,
+      };
+    }
     const { resolvedReceiver, wasOpt, members } = getMembersForType(receiverType);
     if (members.length === 0) return null;
 

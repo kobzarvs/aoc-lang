@@ -39,6 +39,16 @@ export interface CursorScope {
   fnName: string | null;
 }
 
+export type PipeOpStr = '|>' | '|?>' | '|>>' | '|?>>';
+
+export interface PipeContext {
+  op: PipeOpStr;
+  from: number;
+  partial: string;
+  lhsExpr: string;
+  stepInputType: AocType;
+}
+
 export interface DotContext {
   dotPos: number;
   from: number;
@@ -172,9 +182,9 @@ function splitTopLevel(input: string, sep: string): string[] {
     else if (ch === '}') depthBrace = Math.max(0, depthBrace - 1);
     else if (ch === '<') depthAngle += 1;
     else if (ch === '>') {
-      // Ignore `->` and `=>` when tracking generic angle brackets
+      // Ignore `->`, `=>`, `|>`, `|?>`, `|>>`, `|?>>` when tracking generic angle brackets
       const prev = i > 0 ? input[i - 1] : '';
-      if (prev !== '-' && prev !== '=') {
+      if (prev !== '-' && prev !== '=' && prev !== '|' && prev !== '?' && prev !== '>') {
         depthAngle = Math.max(0, depthAngle - 1);
       }
     }
@@ -756,10 +766,50 @@ function inferIntersectReturnType(leftRaw: AocType, rightRaw: AocType): AocType 
   return T_UNKNOWN;
 }
 
+function inferParseTemplateType(argRaw: string | undefined, isScan: boolean): AocType {
+  if (!argRaw) return isScan ? tList(T_UNKNOWN) : tOpt(T_UNKNOWN);
+  const trimmed = argRaw.trim();
+  if (!trimmed.startsWith('"') || !trimmed.endsWith('"') || trimmed.length < 2) {
+    return isScan ? tList(T_UNKNOWN) : tOpt(T_UNKNOWN);
+  }
+  const tpl = trimmed.slice(1, -1);
+  const caps: AocType[] = [];
+  for (let i = 0; i < tpl.length; i += 1) {
+    const ch = tpl[i]!;
+    if (ch === '\\') {
+      i += 1;
+      continue;
+    }
+    if (ch === '{') {
+      if (tpl[i + 1] === '{') {
+        i += 1;
+        continue;
+      }
+      const close = tpl.indexOf('}', i + 1);
+      if (close < 0) break;
+      const spec = tpl.slice(i + 1, close);
+      if (spec === 'int' || spec === 'uint') caps.push(T_INT);
+      else if (spec === 'float') caps.push(T_FLOAT);
+      else if (spec === 'ident' || spec === 'word' || spec === 'rest') caps.push(T_STR);
+      else if (spec === 'char') caps.push(T_CHAR);
+      i = close;
+    }
+  }
+  if (isScan) {
+    if (caps.length === 0) return tList(T_STR);
+    if (caps.length === 1) return tList(caps[0]!);
+    return tList(tTuple(caps));
+  }
+  if (caps.length === 0) return T_BOOL;
+  if (caps.length === 1) return tOpt(caps[0]!);
+  return tOpt(tTuple(caps));
+}
+
 function inferMethodReturnType(
   recv: AocType,
   methodName: string,
   firstArgTy: AocType = T_UNKNOWN,
+  argExprs: string[] = [],
 ): AocType {
   const { type } = unwrapOpt(recv);
   switch (type.kind) {
@@ -802,9 +852,9 @@ function inferMethodReturnType(
         case 'roll_to':
           return tTuple([T_STR, T_INT]);
         case 'scan':
-          return tList(T_UNKNOWN);
+          return inferParseTemplateType(argExprs[0], true);
         case 'parse':
-          return tOpt(T_UNKNOWN);
+          return inferParseTemplateType(argExprs[0], false);
         default:
           return T_UNKNOWN;
       }
@@ -1186,6 +1236,9 @@ function inferBuiltinCallReturnType(
     case 'rotate!':
     case 'roll!':
       return T_UNIT;
+    case 'dbg':
+    case 'tap':
+      return argType(0);
     case 'set':
       return argExprs.length === 0 ? tSet(T_UNKNOWN) : tSet(listItemOf(argType(0)));
     case 'digits':
@@ -1466,10 +1519,316 @@ function findTopLevelBinaryOp(expr: string, ops: readonly string[]): { idx: numb
         const next = expr[i + 1] ?? '';
         if (prev === op || next === op || next === '=') continue;
       }
+      if (op === '>') {
+        const prev = expr[start - 1] ?? '';
+        const next = expr[i + 1] ?? '';
+        if (
+          prev === '-' ||
+          prev === '=' ||
+          prev === '|' ||
+          prev === '?' ||
+          prev === '>' ||
+          next === '=' ||
+          next === '>'
+        ) {
+          continue;
+        }
+      }
+      if (op === '<') {
+        const prev = expr[start - 1] ?? '';
+        const next = expr[i + 1] ?? '';
+        if (prev === '<' || next === '=' || next === '<') continue;
+      }
+      if (op === '|') {
+        const prev = expr[start - 1] ?? '';
+        const next = expr[i + 1] ?? '';
+        if (prev === '|' || next === '>' || next === '?' || next === '|') continue;
+      }
+      if (op === '|>' || op === '|?>') {
+        const next = expr[i + 1] ?? '';
+        if (next === '>') continue;
+      }
       return { idx: start, op };
     }
   }
   return null;
+}
+
+const PIPE_OPS: readonly PipeOpStr[] = ['|?>>', '|?>', '|>>', '|>'];
+const PIPE_CONT_OPS = ['|?>>', '|?>', '|>>', '|>', '??'] as const;
+
+function startsWithPipeCont(trimmed: string): boolean {
+  return PIPE_CONT_OPS.some((op) => trimmed.startsWith(op));
+}
+
+function endsWithPipeCont(trimmed: string): boolean {
+  return PIPE_CONT_OPS.some((op) => trimmed.endsWith(op));
+}
+
+function containsPipeItOutsideStrings(expr: string): boolean {
+  let inString = false;
+  let parenDepth = 0;
+  for (let i = 0; i < expr.length; i += 1) {
+    const ch = expr[i]!;
+    if (inString) {
+      if (ch === '\\') i += 1;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '(') {
+      const close = findMatchingClose(expr, i);
+      if (close > i) {
+        const inner = expr.slice(i + 1, close);
+        // Inside `(a |> b)`, `it` after the inner pipe belongs to the inner pipe, not outer
+        const innerPipe = findTopLevelBinaryOp(inner, PIPE_OPS);
+        if (innerPipe) {
+          if (containsPipeItOutsideStrings(inner.slice(0, innerPipe.idx))) return true;
+          i = close;
+          continue;
+        }
+      }
+      parenDepth += 1;
+      continue;
+    }
+    if (ch === ')') {
+      parenDepth = Math.max(0, parenDepth - 1);
+      continue;
+    }
+    if (
+      ch === 'i' &&
+      expr[i + 1] === 't' &&
+      !(i > 0 && /[A-Za-z0-9_.]/.test(expr[i - 1]!)) &&
+      !(i + 2 < expr.length && /[A-Za-z0-9_]/.test(expr[i + 2]!))
+    ) {
+      void parenDepth;
+      return true;
+    }
+  }
+  return false;
+}
+
+function parseInlineLambda(
+  raw: string,
+): { params: string[]; body: string } | null {
+  const s = raw.trim();
+  const arrow = findTopLevelBinaryOp(s, ['=>']);
+  if (!arrow) return null;
+  const lhs = s.slice(0, arrow.idx).trim();
+  const body = s.slice(arrow.idx + 2).trim();
+  if (!body) return null;
+  if (lhs.startsWith('(') && lhs.endsWith(')') && findMatchingClose(lhs, 0) === lhs.length - 1) {
+    const inner = lhs.slice(1, -1).trim();
+    const params =
+      inner.length === 0
+        ? []
+        : splitTopLevel(inner, ',').map((p) => p.trim());
+    if (params.every((p) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(p))) {
+      return { params, body };
+    }
+    return null;
+  }
+  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(lhs)) {
+    return { params: [lhs], body };
+  }
+  return null;
+}
+
+function bindLambdaParamsForInput(
+  targetEnv: Map<string, AocType>,
+  params: string[],
+  inputTy: AocType,
+): void {
+  const unwrapped = unwrapOpt(inputTy).type;
+  if (params.length >= 2 && unwrapped.kind === 'Tuple' && unwrapped.items.length === params.length) {
+    params.forEach((p, idx) => {
+      if (p !== '_') targetEnv.set(p, unwrapped.items[idx]!);
+    });
+    return;
+  }
+  if (params[0] && params[0] !== '_') {
+    targetEnv.set(params[0], inputTy);
+  }
+}
+
+function inferPipeStepOutput(
+  stepIn: AocType,
+  rhsRaw: string,
+  env: ReadonlyMap<string, AocType>,
+  fnEnv: ReadonlyMap<string, AocType>,
+  depth: number,
+): AocType {
+  const rhs = rhsRaw.trim();
+  if (!rhs) return T_UNKNOWN;
+
+  // 1. Explicit `it` expression
+  if (containsPipeItOutsideStrings(rhs)) {
+    const pipeEnv = new Map(env);
+    pipeEnv.set('it', stepIn);
+    return inferExprTypeInternal(rhs, pipeEnv, fnEnv, depth + 1);
+  }
+
+  // 2. Inline lambda `x => ...` or `(a, b) => ...`
+  const lam = parseInlineLambda(rhs);
+  if (lam) {
+    const lamEnv = new Map(env);
+    bindLambdaParamsForInput(lamEnv, lam.params, stepIn);
+    return inferExprTypeInternal(lam.body, lamEnv, fnEnv, depth + 1);
+  }
+
+  // 3. Explicitly parenthesized expression `(expr)` -> callable
+  if (rhs.startsWith('(') && rhs.endsWith(')') && findMatchingClose(rhs, 0) === rhs.length - 1) {
+    const calleeTy = inferExprTypeInternal(rhs.slice(1, -1), env, fnEnv, depth + 1);
+    return calleeTy.kind === 'Func' ? calleeTy.ret : T_UNKNOWN;
+  }
+
+  // 4. Peel trailing `!` and `[...]` postfixes
+  type Postfix = { kind: 'unwrap' } | { kind: 'index'; content: string };
+  const postfixes: Postfix[] = [];
+  let core = rhs;
+  while (core.length > 0) {
+    if (core.endsWith('!') && !core.endsWith('!=')) {
+      postfixes.push({ kind: 'unwrap' });
+      core = core.slice(0, -1).trimEnd();
+      continue;
+    }
+    if (core.endsWith(']')) {
+      const openIdx = findMatchingOpen(core, core.length - 1);
+      if (openIdx > 0) {
+        postfixes.push({ kind: 'index', content: core.slice(openIdx + 1, -1).trim() });
+        core = core.slice(0, openIdx).trimEnd();
+        continue;
+      }
+    }
+    break;
+  }
+
+  let head = '';
+  let argExprs: string[] = [];
+  let hasParens = false;
+  if (core.endsWith(')')) {
+    const openIdx = findMatchingOpen(core, core.length - 1);
+    if (openIdx > 0) {
+      const callee = core.slice(0, openIdx).trim();
+      if (/^[A-Za-z_][A-Za-z0-9_]*!?$/.test(callee)) {
+        head = callee;
+        hasParens = true;
+        const argsRaw = core.slice(openIdx + 1, -1).trim();
+        argExprs = argsRaw.length === 0 ? [] : splitTopLevel(argsRaw, ',').map((a) => a.trim());
+      }
+    }
+  } else if (/^[A-Za-z_][A-Za-z0-9_]*!?$/.test(core)) {
+    head = core;
+  }
+
+  let baseTy: AocType = T_UNKNOWN;
+  if (head) {
+    const varTy = env.get(head);
+    const userFn = fnEnv.get(head);
+    const SYNTH = '__pipe_synth__';
+    const synthEnv = new Map(env);
+    synthEnv.set(SYNTH, stepIn);
+
+    if (varTy && varTy.kind === 'Func') {
+      baseTy = varTy.ret;
+    } else if (userFn && userFn.kind === 'Func') {
+      baseTy = userFn.ret;
+    } else {
+      const unwrappedIn = unwrapOpt(stepIn).type;
+      const isZeroArgMaskBuiltin =
+        !hasParens &&
+        (head === 'find' || head === 'any' || head === 'all' || head === 'count') &&
+        unwrappedIn.kind === 'List';
+
+      if (!hasParens) {
+        const attrTy = inferAttrType(stepIn, head);
+        if (attrTy.kind !== 'Unknown') {
+          baseTy = attrTy;
+        }
+      }
+      if (baseTy.kind === 'Unknown' && !isZeroArgMaskBuiltin) {
+        const firstArgTy =
+          argExprs[0] !== undefined
+            ? inferExprTypeInternal(
+                argExprs[0].replace(/^[A-Za-z_][A-Za-z0-9_]*\s*=(?!=)\s*/, ''),
+                env,
+                fnEnv,
+                depth + 1,
+              )
+            : T_UNKNOWN;
+        const methTy = inferMethodReturnType(stepIn, head, firstArgTy, argExprs);
+        if (methTy.kind !== 'Unknown') {
+          baseTy = methTy;
+          if (
+            baseTy.kind === 'List' &&
+            baseTy.item.kind === 'Unknown' &&
+            (head === 'map' || head === 'filter_map') &&
+            argExprs.length === 1 &&
+            unwrappedIn.kind === 'List'
+          ) {
+            const mapped = inferPipeStepOutput(unwrappedIn.item, argExprs[0]!, env, fnEnv, depth + 1);
+            baseTy = tList(head === 'filter_map' ? unwrapOpt(mapped).type : mapped);
+          }
+        }
+      }
+      if (baseTy.kind === 'Unknown') {
+        baseTy = inferBuiltinCallReturnType(head, [SYNTH, ...argExprs], synthEnv, fnEnv, depth + 1);
+      }
+    }
+  }
+
+  for (let i = postfixes.length - 1; i >= 0; i -= 1) {
+    const pf = postfixes[i]!;
+    if (pf.kind === 'unwrap') {
+      baseTy = unwrapOpt(baseTy).type;
+    } else {
+      const u = unwrapOpt(baseTy).type;
+      const isSlice = splitTopLevel(pf.content, ':').length > 1;
+      if (isSlice) {
+        baseTy = u.kind === 'List' || u.kind === 'Str' ? u : T_UNKNOWN;
+      } else if (u.kind === 'List') {
+        const idxTy = inferExprTypeInternal(pf.content, env, fnEnv, depth + 1);
+        baseTy = idxTy.kind === 'List' && idxTy.item.kind === 'Bool' ? u : u.item;
+      } else if (u.kind === 'Str' || u.kind === 'Grid') {
+        baseTy = T_CHAR;
+      } else if (u.kind === 'Dict') {
+        baseTy = u.value;
+      } else if (u.kind === 'Tuple' && /^\d+$/.test(pf.content)) {
+        baseTy = u.items[Number.parseInt(pf.content, 10)] ?? T_UNKNOWN;
+      } else {
+        baseTy = T_UNKNOWN;
+      }
+    }
+  }
+
+  return baseTy;
+}
+
+function inferPipeExprType(
+  lhsRaw: string,
+  op: PipeOpStr,
+  rhsRaw: string,
+  env: ReadonlyMap<string, AocType>,
+  fnEnv: ReadonlyMap<string, AocType>,
+  depth: number,
+): AocType {
+  const lhsTy = inferExprTypeInternal(lhsRaw, env, fnEnv, depth + 1);
+  const stepIn =
+    op === '|>'
+      ? lhsTy
+      : op === '|?>'
+        ? unwrapOpt(lhsTy).type
+        : listItemOf(lhsTy);
+  const stepOut = inferPipeStepOutput(stepIn, rhsRaw, env, fnEnv, depth);
+  if (op === '|>') return stepOut;
+  if (op === '|?>') {
+    return stepOut.kind === 'Unit' ? T_UNIT : tOpt(unwrapOpt(stepOut).type);
+  }
+  if (op === '|>>') return tList(stepOut);
+  return tList(unwrapOpt(stepOut).type);
 }
 
 function inferExprTypeInternal(
@@ -1513,7 +1872,8 @@ function inferExprTypeInternal(
     return moreSpecificType(unwrapOpt(lhs).type, rhs);
   }
 
-  // Comparisons & boolean operators -> Bool (or List<Bool> for vector mask)
+  // Pipeline operators (`|>`, `|?>`, `|>>`, `|?>>`) — stronger than comparisons & `??` (with mid-pipe `??` handled below)
+  // First check comparisons & boolean operators (which are weaker than pipelines)
   const cmpOp = findTopLevelBinaryOp(expr, ['or', 'and', '==', '!=', '<=', '>=', '<', '>', 'in']);
   if (cmpOp) {
     if (cmpOp.op !== 'or' && cmpOp.op !== 'and' && cmpOp.op !== 'in') {
@@ -1522,6 +1882,19 @@ function inferExprTypeInternal(
       if (lhs.kind === 'List' || rhs.kind === 'List') return tList(T_BOOL);
     }
     return T_BOOL;
+  }
+
+  // Pipelines `lhs |> rhs`, `lhs |?> rhs`, `lhs |>> rhs`, `lhs |?>> rhs`
+  const pipeOp = findTopLevelBinaryOp(expr, PIPE_OPS);
+  if (pipeOp) {
+    return inferPipeExprType(
+      expr.slice(0, pipeOp.idx),
+      pipeOp.op as PipeOpStr,
+      expr.slice(pipeOp.idx + pipeOp.op.length),
+      env,
+      fnEnv,
+      depth,
+    );
   }
 
   // Concatenation `++`, arithmetic `+`/`-`, set operators `|`/`&`, multiplicative `*`/`/`/`%`/`**`
@@ -1703,22 +2076,19 @@ function inferExprTypeInternal(
                 depth + 1,
               )
             : T_UNKNOWN;
-        const inferred = inferMethodReturnType(baseTy, methodName, firstArgTy);
-        // Refine `list.map(x => expr)` return type when lambda is inline
+        const inferred = inferMethodReturnType(baseTy, methodName, firstArgTy, argExprs);
+        // Refine `list.map(...)` and `list.filter_map(...)` return type for lambdas (incl. tuple unpack) and UFCS
         if (
           inferred.kind === 'List' &&
           inferred.item.kind === 'Unknown' &&
-          methodName === 'map' &&
+          (methodName === 'map' || methodName === 'filter_map') &&
           argExprs.length === 1
         ) {
           const unwrappedBase = unwrapOpt(baseTy).type;
           if (unwrappedBase.kind === 'List') {
-            const lambdaMatch = argExprs[0]!.match(/^\(?([A-Za-z_][A-Za-z0-9_]*)\)?\s*=>\s*([\s\S]+)$/);
-            if (lambdaMatch) {
-              const lambdaEnv = new Map(env);
-              lambdaEnv.set(lambdaMatch[1]!, unwrappedBase.item);
-              const mappedItem = inferExprTypeInternal(lambdaMatch[2]!, lambdaEnv, fnEnv, depth + 1);
-              return tList(mappedItem);
+            const mapped = inferPipeStepOutput(unwrappedBase.item, argExprs[0]!, env, fnEnv, depth + 1);
+            if (mapped.kind !== 'Unknown') {
+              return tList(methodName === 'filter_map' ? unwrapOpt(mapped).type : mapped);
             }
           }
         }
@@ -1972,7 +2342,23 @@ function bindInlineLambdaParams(
     return;
   }
 
-  // Find enclosing `recv.method(` call
+  // Check pipe lambda: `lhs |> (a, b) => ...`, `lhs |>> (a, b, c) => ...`, `lhs |?> (r, m) => ...`
+  const pipeBeforeParams = beforeParams.match(/(\|\?>>|\|\?>|\|>>|\|>)$/);
+  if (pipeBeforeParams) {
+    const op = pipeBeforeParams[1] as PipeOpStr;
+    const lhsRaw = stripLeadingStmtPrefix(beforeParams.slice(0, beforeParams.length - op.length));
+    const lhsTy = inferExprTypeInternal(lhsRaw, env, fnEnv, 0);
+    const stepIn =
+      op === '|>'
+        ? lhsTy
+        : op === '|?>'
+          ? unwrapOpt(lhsTy).type
+          : listItemOf(lhsTy);
+    bindLambdaParamsForInput(env, params, stepIn);
+    return;
+  }
+
+  // Find enclosing `recv.method(` or `fn(` call
   let depth = 0;
   let callOpen = -1;
   for (let i = paramsStart - 1; i >= 0; i -= 1) {
@@ -1990,7 +2376,62 @@ function bindInlineLambdaParams(
 
   const calleeBefore = beforeArrow.slice(0, callOpen);
   const methodMatch = calleeBefore.match(/\.([A-Za-z_][A-Za-z0-9_]*!?)$/);
-  if (!methodMatch) return;
+  if (!methodMatch) {
+    // Also support free call `count(xs, (a, b) => ...)` / `tap(x, v => ...)` / piped `xs |> count((a, b) => ...)`
+    const fnMatch = calleeBefore.match(/([A-Za-z_][A-Za-z0-9_]*!?)$/);
+    if (!fnMatch) return;
+    const fnName = fnMatch[1]!;
+    const beforeFn = calleeBefore.slice(0, calleeBefore.length - fnName.length).trimEnd();
+    const pipeBeforeFn = beforeFn.match(/(\|\?>>|\|\?>|\|>>|\|>)$/);
+    let firstArgTy: AocType = T_UNKNOWN;
+    if (pipeBeforeFn) {
+      const op = pipeBeforeFn[1] as PipeOpStr;
+      const lhsRaw = stripLeadingStmtPrefix(beforeFn.slice(0, beforeFn.length - op.length));
+      const lhsTy = inferExprTypeInternal(lhsRaw, env, fnEnv, 0);
+      firstArgTy =
+        op === '|>'
+          ? lhsTy
+          : op === '|?>'
+            ? unwrapOpt(lhsTy).type
+            : listItemOf(lhsTy);
+    } else {
+      const argsBeforeLambda = beforeArrow.slice(callOpen + 1, paramsStart).trim();
+      const firstComma = splitTopLevel(argsBeforeLambda, ',');
+      if (firstComma[0]?.trim()) {
+        firstArgTy = inferExprTypeInternal(firstComma[0].trim(), env, fnEnv, 0);
+      }
+    }
+    if (fnName === 'tap') {
+      bindLambdaParamsForInput(env, params, firstArgTy);
+      return;
+    }
+    const unwrapped = unwrapOpt(firstArgTy).type;
+    if (
+      unwrapped.kind === 'List' &&
+      [
+        'map',
+        'filter',
+        'flat_map',
+        'filter_map',
+        'find',
+        'partition',
+        'any',
+        'all',
+        'count',
+        'count_if',
+        'count_distinct_by',
+        'sort',
+        'sorted',
+        'sorted!',
+        'min',
+        'max',
+        'group_by',
+      ].includes(fnName)
+    ) {
+      bindLambdaParamsForInput(env, params, unwrapped.item);
+    }
+    return;
+  }
   const methodName = methodMatch[1]!;
   const dotIdx = calleeBefore.length - methodMatch[0].length;
   const recvExtracted = extractReceiverBeforeDot(calleeBefore.slice(0, dotIdx));
@@ -2015,9 +2456,7 @@ function bindInlineLambdaParams(
         'sorted!',
       ].includes(methodName)
     ) {
-      if (params[0] && params[0] !== '_') {
-        env.set(params[0], recvTy.item);
-      }
+      bindLambdaParamsForInput(env, params, recvTy.item);
     } else if ((methodName === 'fold' || methodName === 'scan' || methodName === 'reduce') && params.length === 2) {
       const argsBeforeLambda = beforeArrow.slice(callOpen + 1, paramsStart).trim();
       if ((methodName === 'fold' || methodName === 'scan') && argsBeforeLambda.endsWith(',')) {
@@ -2034,6 +2473,131 @@ function bindInlineLambdaParams(
       if (p !== '_') env.set(p, T_CHAR);
     }
   }
+}
+
+function stripLeadingStmtPrefix(raw: string): string {
+  const s = raw.trim();
+  const kwMatch = s.match(/^(?:return|assert)\s+([\s\S]+)$/);
+  if (kwMatch) return kwMatch[1]!.trim();
+  // Strip top-level `lhs = rhs` (excluding `==`, `!=`, `<=`, `>=`, `=>`, `+=`, etc.)
+  let depthParen = 0;
+  let depthBracket = 0;
+  let depthBrace = 0;
+  let inString = false;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i]!;
+    if (inString) {
+      if (ch === '\\') i += 1;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '(') depthParen += 1;
+    else if (ch === ')') depthParen = Math.max(0, depthParen - 1);
+    else if (ch === '[') depthBracket += 1;
+    else if (ch === ']') depthBracket = Math.max(0, depthBracket - 1);
+    else if (ch === '{') depthBrace += 1;
+    else if (ch === '}') depthBrace = Math.max(0, depthBrace - 1);
+    if (depthParen === 0 && depthBracket === 0 && depthBrace === 0 && ch === '=') {
+      const prev = i > 0 ? s[i - 1]! : '';
+      const next = i + 1 < s.length ? s[i + 1]! : '';
+      if (!'=!<>+-*/%&|^'.includes(prev) && next !== '=' && next !== '>') {
+        return s.slice(i + 1).trim();
+      }
+    }
+  }
+  return s;
+}
+
+function collectLogicalCursorExpr(lines: string[], cursorLineIdx: number): string {
+  const curRaw = stripLineComment(lines[cursorLineIdx] ?? '');
+  const parts: string[] = [curRaw];
+  let idx = cursorLineIdx;
+  while (idx > 0) {
+    const curTrim = stripLineComment(lines[idx] ?? '').trim();
+    let prevIdx = idx - 1;
+    let prevTrim = '';
+    while (prevIdx >= 0) {
+      const t = stripLineComment(lines[prevIdx] ?? '').trim();
+      if (t.length > 0) {
+        prevTrim = t;
+        break;
+      }
+      prevIdx -= 1;
+    }
+    if (prevIdx < 0) break;
+    if (startsWithPipeCont(curTrim) || endsWithPipeCont(prevTrim)) {
+      parts.push(prevTrim);
+      idx = prevIdx;
+    } else {
+      break;
+    }
+  }
+  parts.reverse();
+  return parts.join(' ');
+}
+
+function bindPipeTopicIt(
+  logicalCursorLine: string,
+  env: Map<string, AocType>,
+  fnEnv: ReadonlyMap<string, AocType>,
+): void {
+  const expr = stripLeadingStmtPrefix(logicalCursorLine);
+  const pipeOp = findTopLevelBinaryOp(expr, PIPE_OPS);
+  if (!pipeOp) return;
+  const lhsRaw = expr.slice(0, pipeOp.idx).trim();
+  if (!lhsRaw) return;
+  const lhsTy = inferExprTypeInternal(lhsRaw, env, fnEnv, 0);
+  const op = pipeOp.op as PipeOpStr;
+  const stepIn =
+    op === '|>'
+      ? lhsTy
+      : op === '|?>'
+        ? unwrapOpt(lhsTy).type
+        : listItemOf(lhsTy);
+  if (stepIn.kind !== 'Unknown') {
+    env.set('it', stepIn);
+  }
+}
+
+export function extractPipeContext(
+  docText: string,
+  pos: number,
+  wasmSymbols: readonly WasmSymbolInfo[],
+  scope: CursorScope,
+): PipeContext | null {
+  if (isInsideCommentOrString(docText, pos)) return null;
+  const prefix = docText.slice(0, pos);
+  const lines = prefix.split('\n');
+  const cursorLineIdx = lines.length - 1;
+  const logical = collectLogicalCursorExpr(lines, cursorLineIdx);
+  const match = logical.match(/(\|\?>>|\|\?>|\|>>|\|>)\s*([A-Za-z_][A-Za-z0-9_]*!?)?$/);
+  if (!match) return null;
+  const op = match[1] as PipeOpStr;
+  const partial = match[2] ?? '';
+  const from = pos - partial.length;
+  const beforeOp = stripLeadingStmtPrefix(logical.slice(0, logical.length - match[0].length));
+  if (!beforeOp) return null;
+
+  const { env, fnEnv } = buildTypeEnvironment(docText, pos, wasmSymbols, scope);
+  const lhsTy = inferExprTypeInternal(beforeOp, env, fnEnv, 0);
+  const stepInputType =
+    op === '|>'
+      ? lhsTy
+      : op === '|?>'
+        ? unwrapOpt(lhsTy).type
+        : listItemOf(lhsTy);
+
+  return {
+    op,
+    from,
+    partial,
+    lhsExpr: beforeOp,
+    stepInputType,
+  };
 }
 
 export function buildTypeEnvironment(
@@ -2161,12 +2725,27 @@ export function buildTypeEnvironment(
       continue;
     }
 
-    // Simple assignment `lhs = rhs` (excluding `==`, `!=`, `<=`, `>=`, `+=`, etc.)
+    // Simple assignment `lhs = rhs` (joining multiline pipe / `??` continuations!)
     const assignMatch = trimmed.match(/^([A-Za-z_][A-Za-z0-9_,\s()[\]]*)\s*=(?![=>])\s*([\s\S]+)$/);
     if (assignMatch) {
       const lhs = assignMatch[1]!.trim();
-      const rhs = assignMatch[2]!.trim();
-      if (!NON_RECEIVER_KEYWORDS.has(lhs.split(/\s+/)[0] ?? '')) {
+      let rhs = assignMatch[2]!.trim();
+      let look = idx + 1;
+      while (look < cursorLineIdx) {
+        const nextCode = stripLineComment(lines[look]!).trim();
+        if (!nextCode) {
+          look += 1;
+          continue;
+        }
+        if (startsWithPipeCont(nextCode) || endsWithPipeCont(rhs)) {
+          rhs = `${rhs} ${nextCode}`;
+          idx = look;
+          look += 1;
+        } else {
+          break;
+        }
+      }
+      if (lhs !== 'it' && !NON_RECEIVER_KEYWORDS.has(lhs.split(/\s+/)[0] ?? '')) {
         const rhsTy = inferExprTypeInternal(rhs, env, fnEnv, 0);
         if (rhsTy.kind !== 'Unknown') {
           const temp = new Map<string, AocType>();
@@ -2190,10 +2769,12 @@ export function buildTypeEnvironment(
     }
   }
 
-  // Single-line `if pat = opt: ...` and inline lambda parameters on the cursor line
+  // Single-line `if pat = opt: ...`, pipeline topic `it`, and inline lambda parameters on the cursor line
   const cursorLinePrefix = lines[cursorLineIdx] ?? '';
+  const logicalCursorLine = collectLogicalCursorExpr(lines, cursorLineIdx);
   bindSingleLineUnwrapCond(cursorLinePrefix, env, fnEnv);
-  bindInlineLambdaParams(cursorLinePrefix, env, fnEnv);
+  bindPipeTopicIt(logicalCursorLine, env, fnEnv);
+  bindInlineLambdaParams(logicalCursorLine, env, fnEnv);
 
   return { env, fnEnv };
 }

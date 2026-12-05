@@ -19,6 +19,7 @@ const KEYWORDS = new Set([
   'and',
   'or',
   'not',
+  'it',
   'use',
 ]);
 const ATOMS = new Set([
@@ -101,7 +102,7 @@ export const aoclangLanguage = StreamLanguage.define<AocLangState>({
       return 'number';
     }
 
-    if (stream.match(/^(?:=>|\.\.=|\.\.|\?\?|\+\+|--|\*\*|==|!=|<=|>=|\+=|-=|\*=|\/=|%=|<<|>>)/)) {
+    if (stream.match(/^(?:\|\?>>|\|\?>|\|>>|\|>|=>|\.\.=|\.\.|\?\?|\+\+|--|\*\*|==|!=|<=|>=|\+=|-=|\*=|\/=|%=|<<|>>)/)) {
       return 'operator';
     }
 
@@ -122,7 +123,12 @@ export const aoclangLanguage = StreamLanguage.define<AocLangState>({
       if (KEYWORDS.has(word)) return 'keyword';
       if (ATOMS.has(word)) return 'atom';
       if (word === 'Grid' || /^[A-Z][A-Za-z0-9_]*$/.test(word)) return 'typeName';
-      if (/^\s*\(/.test(stream.string.slice(stream.pos)) || word.endsWith('!')) {
+      if (
+        /^\s*\(/.test(stream.string.slice(stream.pos)) ||
+        word.endsWith('!') ||
+        (/(?:\|\?>>|\|\?>|\|>>|\|>)\s*$/.test(stream.string.slice(0, stream.start)) &&
+          !/^\s*=>/.test(stream.string.slice(stream.pos)))
+      ) {
         return 'variableName.function';
       }
       return 'variableName';

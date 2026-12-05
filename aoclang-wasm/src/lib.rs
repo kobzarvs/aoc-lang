@@ -552,16 +552,77 @@ fn indent_width(line: &str) -> usize {
     line.bytes().take_while(|&b| b == b' ' || b == b'\t').count()
 }
 
+fn starts_with_pipe_cont(trimmed: &str) -> bool {
+    ["|?>>", "|?>", "|>>", "|>", "??"]
+        .iter()
+        .any(|op| trimmed.starts_with(op))
+}
+
+fn ends_with_pipe_cont(trimmed: &str) -> bool {
+    ["|?>>", "|?>", "|>>", "|>", "??"]
+        .iter()
+        .any(|op| trimmed.ends_with(op))
+}
+
 fn try_replace_statement_with_pass(lines: &[&str], idx: usize) -> Option<String> {
-    let line = *lines.get(idx)?;
-    let code_part = strip_line_comment(line).trim_end();
+    if idx >= lines.len() {
+        return None;
+    }
+    let mut root_idx = idx;
+    loop {
+        let cur_trimmed = strip_line_comment(lines[root_idx]).trim();
+        let mut prev_idx = root_idx;
+        let mut found_prev = None;
+        while prev_idx > 0 {
+            prev_idx -= 1;
+            let t = strip_line_comment(lines[prev_idx]).trim();
+            if !t.is_empty() {
+                found_prev = Some((prev_idx, t));
+                break;
+            }
+        }
+        let Some((p, prev_trimmed)) = found_prev else {
+            break;
+        };
+        if starts_with_pipe_cont(cur_trimmed) || ends_with_pipe_cont(prev_trimmed) {
+            root_idx = p;
+        } else {
+            break;
+        }
+    }
+
+    let mut end_idx = root_idx;
+    loop {
+        let cur_trimmed = strip_line_comment(lines[end_idx]).trim();
+        let mut next_idx = end_idx + 1;
+        let mut found_next = None;
+        while next_idx < lines.len() {
+            let t = strip_line_comment(lines[next_idx]).trim();
+            if !t.is_empty() {
+                found_next = Some((next_idx, t));
+                break;
+            }
+            next_idx += 1;
+        }
+        let Some((n, next_trimmed)) = found_next else {
+            break;
+        };
+        if ends_with_pipe_cont(cur_trimmed) || starts_with_pipe_cont(next_trimmed) {
+            end_idx = n;
+        } else {
+            break;
+        }
+    }
+
+    let root_line = lines[root_idx];
+    let code_part = strip_line_comment(root_line).trim_end();
     let trimmed = code_part.trim_start();
     if trimmed.is_empty() || trimmed.ends_with(':') {
         return None;
     }
-    let cur_indent = indent_width(line);
+    let cur_indent = indent_width(root_line);
     // Do not replace a header line whose following non-empty line is indented deeper.
-    for next in &lines[idx + 1..] {
+    for next in &lines[end_idx + 1..] {
         let next_trimmed = strip_line_comment(next).trim();
         if !next_trimmed.is_empty() {
             if indent_width(next) > cur_indent {
@@ -570,9 +631,12 @@ fn try_replace_statement_with_pass(lines: &[&str], idx: usize) -> Option<String>
             break;
         }
     }
-    let indent_prefix = &line[..cur_indent];
+    let indent_prefix = &root_line[..cur_indent];
     let mut patched: Vec<String> = lines.iter().map(|l| (*l).to_string()).collect();
-    patched[idx] = format!("{indent_prefix}pass");
+    patched[root_idx] = format!("{indent_prefix}pass");
+    for line in patched.iter_mut().take(end_idx + 1).skip(root_idx + 1) {
+        line.clear();
+    }
     Some(patched.join("\n"))
 }
 
@@ -594,7 +658,7 @@ fn recover_symbols_for_lint(name: &str, source: &str, diagnostics: &[Diagnostic]
         }
         if idx > 0 && idx - 1 < lines.len() {
             let prev_trimmed = strip_line_comment(lines[idx - 1]).trim();
-            if prev_trimmed.ends_with('.') {
+            if prev_trimmed.ends_with('.') || ends_with_pipe_cont(prev_trimmed) {
                 candidate_indices.push(idx - 1);
             }
         }
@@ -1441,6 +1505,38 @@ part2:
                 .all(|s| !s.name.contains('#') && !s.scope.contains('λ')),
             "leaked internal symbols: {:?}",
             lint.symbols
+        );
+
+        // Incomplete multiline pipeline also recovers symbols without leaking `__pipe`
+        let pipe_code = r#"
+common:
+    calories = input()
+        |> blocks
+        |>> nums
+        |>> sum
+
+part1:
+    calories
+        |> sorted
+        |> 
+"#;
+        let pipe_lint = lint_program_result("day_pipe", pipe_code);
+        assert!(!pipe_lint.ok);
+        assert!(
+            pipe_lint
+                .symbols
+                .iter()
+                .any(|s| s.name == "calories" && s.scope == "common" && s.detail == "List<Int>"),
+            "missing calories on incomplete pipe: {:?}",
+            pipe_lint.symbols
+        );
+        assert!(
+            pipe_lint
+                .symbols
+                .iter()
+                .all(|s| !s.name.starts_with("__") && !s.name.contains('#')),
+            "leaked synthetic pipe symbols: {:?}",
+            pipe_lint.symbols
         );
     }
 }

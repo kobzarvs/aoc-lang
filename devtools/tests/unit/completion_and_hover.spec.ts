@@ -436,4 +436,139 @@ describe('Context-aware aoc-lang completion, hover & WASM symbol recovery', () =
     ].join('\n');
     expect(optionLabels(completeAt(elifCoord, []))).toEqual(['chr']);
   });
+
+  it('infers multiline pipelines, pipe UFCS completion & hover, `it`, tuple lambdas, dbg/tap, and WASM lint recovery', () => {
+    const CARET = '¦';
+    const completeAtPipe = (
+      codeWithCaret: string,
+      symbols: WasmSymbolInfo[] = [],
+      explicit = false,
+    ) => {
+      const pos = codeWithCaret.indexOf(CARET);
+      if (pos < 0) throw new Error('Test fixture must contain a ¦ caret marker');
+      const doc = codeWithCaret.slice(0, pos) + codeWithCaret.slice(pos + 1);
+      const state = EditorState.create({ doc });
+      const ctx = new CompletionContext(state, pos, explicit);
+      return aoclangCompletionSource(ctx, () => symbols);
+    };
+
+    // 1. Multiline pipeline assignment: `calories` is List<Int> (so `append` is offered, `nums` is NOT)
+    const pipeAssign = [
+      'common:',
+      '    calories = input()',
+      '        |> blocks',
+      '        |>> nums',
+      '        |>> sum',
+      'part1:',
+      '    calories.¦',
+    ].join('\n');
+    const calLabels = optionLabels(completeAtPipe(pipeAssign, []));
+    expect(calLabels).toContain('append');
+    expect(calLabels).toContain('sorted');
+    expect(calLabels).not.toContain('nums');
+    expect(calLabels).not.toContain('lines');
+
+    // 2. Pipe UFCS completion right after `|>`, `|>>`, `|?>`
+    const strPipe = completeAtPipe('part1:\n    input() |> bl¦', []);
+    expect(optionLabels(strPipe)).toEqual(expect.arrayContaining(['blocks', 'lines', 'nums', 'sum', 'dbg', 'tap', 'it']));
+
+    const mapPipe = completeAtPipe('part1:\n    lines = input().lines()\n    lines |>> st¦', []);
+    expect(optionLabels(mapPipe)).toEqual(expect.arrayContaining(['strip', 'starts', 'split', 'parse']));
+    expect(optionLabels(mapPipe)).not.toContain('append');
+
+    const optPipe = completeAtPipe('common:\n    g = Grid(input())\npart1:\n    g.path((0, 0), (1, 1)) |?> ¦', [], true);
+    expect(optionLabels(optPipe)).toEqual(expect.arrayContaining(['take', 'drop', 'len', 'it']));
+
+    // 3. Pipe completion apply: paren-less for 0-arg methods/properties (`blocks`), parens for required args (`parse(¦)`)
+    const applyPipe = (docWithCaret: string, label: string) => {
+      const pos = docWithCaret.indexOf(CARET);
+      const doc = docWithCaret.slice(0, pos) + docWithCaret.slice(pos + 1);
+      const view = new EditorView({ state: EditorState.create({ doc, selection: { anchor: pos } }) });
+      try {
+        const ctx = new CompletionContext(view.state, pos, true);
+        const res = aoclangCompletionSource(ctx, () => []);
+        const opt = res?.options.find((o) => o.label === label);
+        expect(opt, `Missing pipe option ${label}`).toBeDefined();
+        if (typeof opt!.apply === 'function') {
+          opt!.apply(view, opt!, res!.from, pos);
+        } else {
+          const text = opt!.apply ?? opt!.label;
+          view.dispatch({
+            changes: { from: res!.from, to: pos, insert: text },
+            selection: { anchor: res!.from + text.length },
+          });
+        }
+        const out = view.state.doc.toString();
+        const head = view.state.selection.main.head;
+        return out.slice(0, head) + CARET + out.slice(head);
+      } finally {
+        view.destroy();
+      }
+    };
+    expect(applyPipe('part1:\n    input() |> bl¦', 'blocks')).toBe('part1:\n    input() |> blocks¦');
+    expect(applyPipe('part1:\n    input() |> pa¦', 'parse')).toBe('part1:\n    input() |> parse(¦)');
+
+    // 4. `it.` member completion and `it` hover inside a pipeline
+    const itDot = completeAtPipe('part1:\n    "hello" |> it.¦', []);
+    expect(optionLabels(itDot)).toEqual(expect.arrayContaining(['strip', 'upper', 'chars']));
+    const itHoverDoc = 'part1:\n    x = input()\n        |> lines\n        |> len(it)\n';
+    const itPos = itHoverDoc.indexOf('len(it)') + 4;
+    expect(resolveHoverInfo(itHoverDoc, itPos, [])?.signature).toBe('it: List<Str>');
+
+    // 5. Pipe UFCS hover: `Segment |> len` vs `List |> len`, `Grid |> neighbors`, `dbg`, `tap`
+    const hoverDoc = [
+      'common:',
+      '    g = Grid(input())',
+      'part1:',
+      '    seg = Segment((0, 0), (3, 4))',
+      '    xs = [1, 2, 3]',
+      '    a = seg |> len',
+      '    b = xs |> len |> dbg("n") |> tap(print)',
+      '    c = g |> neighbors((0, 0))',
+      '    d = "1,2\\n3,4" |> lines |?>> parse("{int},{int}")',
+      '    d.¦',
+    ].join('\n');
+    const hoverDocClean = hoverDoc.replace(CARET, '');
+    const hoverAt = (needle: string, offset: number) => {
+      const idx = hoverDocClean.indexOf(needle);
+      expect(idx, `Needle not found: ${needle}`).toBeGreaterThanOrEqual(0);
+      return resolveHoverInfo(hoverDocClean, idx + offset, []);
+    };
+    expect(hoverAt('seg |> len', 7)?.signature).toBe('Segment.len -> Float');
+    expect(hoverAt('xs |> len', 6)?.signature).toBe('len(xs) -> Int');
+    expect(hoverAt('dbg("n")', 1)?.signature).toBe('dbg(x[, label]) -> T');
+    expect(hoverAt('tap(print)', 1)?.signature).toBe('tap(x, f) -> T');
+    expect(hoverAt('g |> neighbors', 5)?.signature).toBe('Grid.neighbors(pos, [diag=false]) -> List<(Int, Int)>');
+    // `d` inferred via `|?>> parse("{int},{int}")` as `List<(Int, Int)>`
+    expect(completeAtPipe(hoverDoc, [])?.options.find((o) => o.label === 'pop')?.detail).toBe(
+      '([idx]) -> (Int, Int)',
+    );
+
+    // 6. Tuple auto-unpacking lambda params in pipe (`pairs(lines) |>> (a, b) => a.`)
+    const tupLam = completeAtPipe(
+      'part1:\n    lines = input().lines()\n    pairs(lines) |>> (a, b) => a.¦',
+      [],
+    );
+    expect(optionLabels(tupLam)).toEqual(expect.arrayContaining(['strip', 'split', 'starts']));
+
+    // 7. Real WASM lint_program symbol recovery on incomplete multiline pipeline
+    const incompletePipe = [
+      'common:',
+      '    calories = input()',
+      '        |> blocks',
+      '        |>> nums',
+      '        |>> sum',
+      'part1:',
+      '    calories',
+      '        |> sorted',
+      '        |> ',
+    ].join('\n');
+    const pipeLint = LintResultSchema.parse(JSON.parse(lint_program('day_pipe', incompletePipe)));
+    expect(pipeLint.ok).toBe(false);
+    expect(pipeLint.symbols).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: 'calories', scope: 'common', detail: 'List<Int>' }),
+      ]),
+    );
+  });
 });

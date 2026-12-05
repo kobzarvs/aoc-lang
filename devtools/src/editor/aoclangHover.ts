@@ -4,6 +4,7 @@ import type { WasmSymbolInfo } from '../core/domain/schemas';
 import {
   buildTypeEnvironment,
   detectCursorScope,
+  extractPipeContext,
   extractReceiverBeforeDot,
   findMemberDocForType,
   formatAocType,
@@ -11,6 +12,7 @@ import {
   isSymbolVisibleInScope,
   resolveReceiverType,
   symbolScopePriority,
+  unwrapOpt,
 } from './typeResolver';
 
 export interface HoverInfo {
@@ -74,6 +76,77 @@ export function resolveHoverInfo(
       }
     }
     return null;
+  }
+
+  // 1b. Pipe UFCS step hover: `<lhs> |> <token>` (excluding `it`, which resolves below as a typed topic)
+  if (token !== 'it') {
+    const pipeCtx = extractPipeContext(docText, lineStart + end, symbols, scope);
+    if (pipeCtx && pipeCtx.partial === token) {
+      // User-defined `fn` or `Func`-typed variable takes precedence over UFCS members
+      let bestCallable: WasmSymbolInfo | null = null;
+      let bestCallablePrio = -1;
+      for (const sym of symbols) {
+        if (sym.name !== token) continue;
+        if (!isSymbolVisibleInScope(sym, scope)) continue;
+        if (sym.kind !== 'fn' && !sym.detail.includes('->')) continue;
+        const prio = symbolScopePriority(sym, scope);
+        if (prio > bestCallablePrio) {
+          bestCallablePrio = prio;
+          bestCallable = sym;
+        }
+      }
+      if (bestCallable) {
+        return {
+          from: lineStart + start,
+          to: lineStart + end,
+          signature: `${bestCallable.name}: ${bestCallable.detail}`,
+          description: `${bestCallable.ru_type} · секция ${bestCallable.scope}`,
+        };
+      }
+
+      const unwrappedIn = unwrapOpt(pipeCtx.stepInputType).type;
+      const followedByParen = /^\s*\(/.test(text.slice(end));
+      const isZeroArgMaskBuiltin =
+        !followedByParen &&
+        (token === 'find' || token === 'any' || token === 'all' || token === 'count') &&
+        unwrappedIn.kind === 'List' &&
+        unwrappedIn.item.kind === 'Bool';
+
+      if (!isZeroArgMaskBuiltin && unwrappedIn.kind !== 'Unknown') {
+        const member = findMemberDocForType(pipeCtx.stepInputType, token);
+        if (member) {
+          return {
+            from: lineStart + start,
+            to: lineStart + end,
+            signature: member.signature,
+            description: member.doc.mutates
+              ? `${member.doc.summaryRu} (изменяет на месте)`
+              : member.doc.summaryRu,
+          };
+        }
+      }
+
+      const builtin = BUILTIN_BY_NAME.get(token);
+      if (builtin) {
+        return {
+          from: lineStart + start,
+          to: lineStart + end,
+          signature: builtin.signature,
+          description: builtin.summaryRu,
+        };
+      }
+      if (unwrappedIn.kind === 'Unknown') {
+        const member = findMemberDocForType(pipeCtx.stepInputType, token);
+        if (member) {
+          return {
+            from: lineStart + start,
+            to: lineStart + end,
+            signature: member.signature,
+            description: member.doc.summaryRu,
+          };
+        }
+      }
+    }
   }
 
   // 2. Scope-aware local/WASM symbol hover

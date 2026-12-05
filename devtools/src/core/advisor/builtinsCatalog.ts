@@ -273,6 +273,8 @@ export const AOCLANG_BUILTINS: BuiltinDoc[] = [
   // Core I/O, Conversions & Collections
   { name: 'input', kind: 'fn', signature: 'input([year], [file]) -> Str', summaryRu: 'Читает вход дня (в WASM автоматически подставляется активный тест или ваш input.txt).' },
   { name: 'print', kind: 'fn', signature: 'print(args...)', summaryRu: 'Печатает результат текущей части (последняя строка используется как ответ).' },
+  { name: 'dbg', kind: 'fn', signature: 'dbg(x[, label]) -> T', summaryRu: 'Печатает значение x (или «label: x») в формате print и возвращает x без изменений; удобно внутри конвейера.' },
+  { name: 'tap', kind: 'fn', signature: 'tap(x, f) -> T', summaryRu: 'Вызывает f(x) ради побочного эффекта (например, tap(print) или tap(v => print(len(v)))) и возвращает x.' },
   { name: 'fail', kind: 'fn', signature: 'fail(msg)', summaryRu: 'Немедленно останавливает выполнение с пользовательским сообщением.' },
   { name: 'len', kind: 'fn', signature: 'len(xs) -> Int', summaryRu: 'Длина списка, строки, словаря, множества или число целых клеток Grid / Rectangle / Box3.' },
   { name: 'int', kind: 'fn', signature: 'int(x) -> Int', summaryRu: 'Преобразует значение (Float, Bool, Char, Str) в целое число Int.' },
@@ -444,6 +446,7 @@ export const AOCLANG_BUILTINS: BuiltinDoc[] = [
   { name: 'true', kind: 'keyword', signature: 'Bool = true', summaryRu: 'Истинное булево значение.' },
   { name: 'false', kind: 'keyword', signature: 'Bool = false', summaryRu: 'Ложное булево значение.' },
   { name: 'null', kind: 'keyword', signature: 'Opt<T> = null', summaryRu: 'Отсутствующее значение (требует проверки != null, ! или ?? перед использованием).' },
+  { name: 'it', kind: 'keyword', signature: 'lhs |> expr(it)', summaryRu: 'Текущее значение шага конвейера (|>, |?>, |>>, |?>>); вычисляется строго один раз.' },
 
   // Productivity Snippets
   {

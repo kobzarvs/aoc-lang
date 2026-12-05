@@ -12,6 +12,7 @@ import {
   buildTypeEnvironment,
   detectCursorScope,
   extractDotContext,
+  extractPipeContext,
   formatAocType,
   getMembersForType,
   isInsideCommentOrString,
@@ -19,6 +20,7 @@ import {
   receiverSectionLabel,
   resolveReceiverType,
   symbolScopePriority,
+  unwrapOpt,
 } from './typeResolver';
 
 const STATIC_COMPLETIONS: Completion[] = AOCLANG_BUILTINS.filter((doc) => doc.kind !== 'method').map(
@@ -66,6 +68,15 @@ function createMemberApply(
       selection: { anchor: cursorPos },
     });
   };
+}
+
+function createPipeMemberApply(
+  doc: MemberDoc,
+): string | ((view: EditorView, completion: Completion, from: number, to: number) => void) {
+  if (doc.kind === 'property' || doc.takesArgs === 'none') {
+    return doc.name;
+  }
+  return createMemberApply(doc);
 }
 
 export function aoclangCompletionSource(
@@ -138,7 +149,73 @@ export function aoclangCompletionSource(
     };
   }
 
-  // 2. Scope-aware standalone completion (variables, functions, builtins, keywords, snippets)
+  // 2. Context-aware UFCS completion right after a pipeline operator (`|>`, `|?>`, `|>>`, `|?>>`)
+  const pipeCtx = extractPipeContext(docText, pos, wasmSymbols, scope);
+  if (pipeCtx) {
+    if (pipeCtx.partial.length === 0 && !context.explicit) return null;
+    const { resolvedReceiver, wasOpt, members } = getMembersForType(pipeCtx.stepInputType);
+    const baseHeader = receiverSectionLabel(resolvedReceiver);
+    const sectionHeader =
+      pipeCtx.op === '|>' && wasOpt ? `${baseHeader} (используйте |?> для Opt)` : baseHeader;
+
+    const pipeMemberOptions: Completion[] =
+      unwrapOpt(pipeCtx.stepInputType).type.kind !== 'Unknown'
+        ? members.map((m) => ({
+            label: m.doc.name,
+            type: m.doc.kind === 'property' ? 'property' : 'method',
+            detail: m.detail,
+            info: m.doc.mutates ? `${m.doc.summaryRu} (изменяет на месте)` : m.doc.summaryRu,
+            section: sectionHeader,
+            boost: 25 + (m.doc.boost ?? 0),
+            apply: createPipeMemberApply(m.doc),
+          }))
+        : [];
+    const memberNames = new Set(pipeMemberOptions.map((o) => o.label));
+
+    const fnAndConstOptions: Completion[] = [];
+    const seenDyn = new Set<string>();
+    for (const sym of wasmSymbols) {
+      if (!isSymbolVisibleInScope(sym, scope)) continue;
+      if (sym.kind !== 'fn' && !sym.detail.includes('->')) continue;
+      if (seenDyn.has(sym.name)) continue;
+      seenDyn.add(sym.name);
+      fnAndConstOptions.push({
+        label: sym.name,
+        type: 'function',
+        detail: `${sym.detail} (${sym.scope})`,
+        info: sym.ru_type,
+        boost: 30,
+      });
+    }
+
+    const itFormatted = formatAocType(pipeCtx.stepInputType);
+    const itOption: Completion = {
+      label: 'it',
+      type: 'keyword',
+      detail: itFormatted !== '?' ? `it: ${itFormatted}` : 'lhs |> expr(it)',
+      info:
+        itFormatted !== '?'
+          ? `текущее значение шага конвейера типа ${itFormatted}`
+          : 'Текущее значение шага конвейера (|>, |?>, |>>, |?>>).',
+      boost: 28,
+    };
+
+    const staticPipeOptions = STATIC_COMPLETIONS.filter(
+      (opt) =>
+        opt.label !== 'it' &&
+        !memberNames.has(opt.label) &&
+        !seenDyn.has(opt.label) &&
+        opt.type === 'function',
+    );
+
+    return {
+      from: pipeCtx.from,
+      options: [itOption, ...pipeMemberOptions, ...fnAndConstOptions, ...staticPipeOptions],
+      validFor: /^[A-Za-z0-9_!]*$/,
+    };
+  }
+
+  // 3. Scope-aware standalone completion (variables, functions, builtins, keywords, snippets)
   const word = context.matchBefore(/[A-Za-z_][A-Za-z0-9_]*!?/);
   if (!word) return null;
   if (word.from === word.to && !context.explicit) return null;
@@ -179,10 +256,13 @@ export function aoclangCompletionSource(
   }
 
   const dynamicOptions = Array.from(bestDynamic.values()).map((entry) => entry.option);
+  const filteredStatic = bestDynamic.has('it')
+    ? STATIC_COMPLETIONS.filter((opt) => opt.label !== 'it')
+    : STATIC_COMPLETIONS;
 
   return {
     from: word.from,
-    options: [...dynamicOptions, ...STATIC_COMPLETIONS],
+    options: [...dynamicOptions, ...filteredStatic],
     validFor: /^[A-Za-z0-9_!]*$/,
   };
 }

@@ -9,8 +9,8 @@ use aoclang_core::ast::{Expr, SectionKind};
 use crate::geom::GeomValue;
 use crate::rect::RectIndex;
 
-pub const MAX_SINGLE_ALLOC_BYTES: usize = 512 * 1024 * 1024;
-pub const MAX_PART_ALLOC_BYTES: usize = 1024 * 1024 * 1024;
+pub const MAX_SINGLE_ALLOC_BYTES: usize = 1024 * 1024 * 1024;
+pub const MAX_PART_ALLOC_BYTES: usize = 2usize * 1024 * 1024 * 1024;
 pub const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_CALL_DEPTH: u32 = 500;
 const MAX_DEBUG_KEY_BYTES: usize = 512;
@@ -62,7 +62,7 @@ pub fn check_single_alloc(bytes: usize, op: &str, line: u32) -> EvalResult<()> {
     if bytes > MAX_SINGLE_ALLOC_BYTES {
         return Err(EvalError::runtime(
             line,
-            format!("{op}: превышен лимит памяти одной операции (512 МиБ)"),
+            format!("{op}: превышен лимит памяти одной операции (1 ГиБ)"),
         ));
     }
     Ok(())

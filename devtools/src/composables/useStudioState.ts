@@ -772,7 +772,7 @@ export function useStudioState() {
         input: inputText,
         expectedPart1: snapshot.value?.solvedAnswers.part1 ?? undefined,
         expectedPart2: snapshot.value?.solvedAnswers.part2 ?? undefined,
-        maxSteps: 300_000_000,
+        maxSteps: 1_000_000_000,
       },
     ];
 

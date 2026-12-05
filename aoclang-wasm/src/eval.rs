@@ -382,7 +382,7 @@ impl<'a> Evaluator<'a> {
             if self.alloc_bytes > MAX_PART_ALLOC_BYTES {
                 return Err(EvalError::runtime(
                     line,
-                    "превышен лимит памяти выполнения (1 ГиБ)",
+                    "превышен лимит памяти выполнения (2 ГиБ)",
                 ));
             }
         }
@@ -4459,7 +4459,7 @@ impl<'a> Evaluator<'a> {
                         if alloc_bytes > MAX_PART_ALLOC_BYTES {
                             return Err(EvalError::runtime(
                                 ln,
-                                "превышен лимит памяти выполнения (1 ГиБ)",
+                                "превышен лимит памяти выполнения (2 ГиБ)",
                             ));
                         }
                         Ok(())
@@ -4496,7 +4496,7 @@ impl<'a> Evaluator<'a> {
                         if alloc_bytes > MAX_PART_ALLOC_BYTES {
                             return Err(EvalError::runtime(
                                 ln,
-                                "превышен лимит памяти выполнения (1 ГиБ)",
+                                "превышен лимит памяти выполнения (2 ГиБ)",
                             ));
                         }
                         Ok(())
@@ -4533,7 +4533,7 @@ impl<'a> Evaluator<'a> {
                         if alloc_bytes > MAX_PART_ALLOC_BYTES {
                             return Err(EvalError::runtime(
                                 ln,
-                                "превышен лимит памяти выполнения (1 ГиБ)",
+                                "превышен лимит памяти выполнения (2 ГиБ)",
                             ));
                         }
                         Ok(())
@@ -4611,7 +4611,7 @@ impl<'a> Evaluator<'a> {
                         if alloc_bytes > MAX_PART_ALLOC_BYTES {
                             return Err(EvalError::runtime(
                                 ln,
-                                "превышен лимит памяти выполнения (1 ГиБ)",
+                                "превышен лимит памяти выполнения (2 ГиБ)",
                             ));
                         }
                         Ok(())
@@ -4646,7 +4646,7 @@ impl<'a> Evaluator<'a> {
                         if alloc_bytes > MAX_PART_ALLOC_BYTES {
                             return Err(EvalError::runtime(
                                 ln,
-                                "превышен лимит памяти выполнения (1 ГиБ)",
+                                "превышен лимит памяти выполнения (2 ГиБ)",
                             ));
                         }
                         Ok(())

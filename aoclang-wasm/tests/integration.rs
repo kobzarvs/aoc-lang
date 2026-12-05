@@ -917,7 +917,7 @@ fn regression_finding_3_memory_and_output_amplification_guards() {
         ),
         (
             "str_mul_huge",
-            "part1:\n    print(len(\"a\" * 1000000000))\n",
+            "part1:\n    print(len(\"a\" * 2000000000))\n",
             "лимит памяти",
         ),
         (

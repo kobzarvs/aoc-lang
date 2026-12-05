@@ -79,6 +79,7 @@ const METHODS: &[(&str, &[&str])] = &[
             "count_if",
             "count_distinct_by",
             "to_set",
+            "to_list",
             "join",
         ],
     ),
@@ -95,7 +96,40 @@ const METHODS: &[(&str, &[&str])] = &[
             "least_common",
         ],
     ),
-    ("множества", &["add", "discard"]),
+    (
+        "множества",
+        &[
+            "add",
+            "discard",
+            "remove",
+            "extend",
+            "count",
+            "sorted",
+            "map",
+            "filter",
+            "reduce",
+            "windows",
+            "chunks",
+            "take",
+            "drop",
+            "enumerate",
+            "flat_map",
+            "filter_map",
+            "find",
+            "fold",
+            "scan",
+            "partition",
+            "rle",
+            "any",
+            "all",
+            "count_if",
+            "count_distinct_by",
+            "to_set",
+            "to_list",
+            "join",
+            "nums",
+        ],
+    ),
     (
         "сетки",
         &[
@@ -716,6 +750,35 @@ impl<'a> Infer<'a> {
                 self.error(
                     line,
                     format!("«{name}» ожидает список, а это {}", self.type_name(&other)),
+                );
+                None
+            }
+        }
+    }
+
+    pub(super) fn seq_element(
+        &mut self,
+        line: u32,
+        name: &str,
+        expr: &Expr,
+        ty: &Type,
+    ) -> Option<Type> {
+        if self.unchecked(expr, ty) {
+            return None;
+        }
+        match self.resolved_fresh(line, ty, Some(expr)) {
+            Type::List(item) | Type::Set(item) => {
+                self.need_element(line, &item, name);
+                Some(*item)
+            }
+            Type::Var(_) => Some(self.table.fresh()),
+            other => {
+                self.error(
+                    line,
+                    format!(
+                        "«{name}» ожидает список или множество, а это {}",
+                        self.type_name(&other)
+                    ),
                 );
                 None
             }
@@ -2212,7 +2275,9 @@ impl<'a> Infer<'a> {
                 list(Type::Int)
             }
             // все числа нескольких строк — как у целого текста
-            (Type::List(item), "nums") if matches!(**item, Type::Str | Type::Var(_)) => {
+            (Type::List(item) | Type::Set(item), "nums")
+                if matches!(**item, Type::Str | Type::Var(_)) =>
+            {
                 self.arity(line, name, args, 0..=0, &[]);
                 self.unify(line, item, &Type::Str);
                 list(Type::Int)
@@ -2256,7 +2321,14 @@ impl<'a> Infer<'a> {
                     if name == "join" {
                         if !self.unchecked(&arg_expr, &ty) {
                             let elem = self.table.fresh();
-                            self.unify(line, &list(elem.clone()), &ty);
+                            match self.resolved_fresh(line, &ty, Some(&arg_expr)) {
+                                Type::Set(it) => {
+                                    self.unify(line, &elem, &it);
+                                }
+                                _ => {
+                                    self.unify(line, &list(elem.clone()), &ty);
+                                }
+                            }
                             self.join_sites.push((arg_expr.line, elem, true));
                         }
                     } else {
@@ -2363,11 +2435,21 @@ impl<'a> Infer<'a> {
                 self.mark_mutated(scope, recv);
                 Type::Unit
             }
-            (Type::List(item), "extend") => {
+            (rec @ (Type::List(item) | Type::Set(item)), "extend") => {
                 if self.arity(line, name, args, 1..=1, &[]) {
                     let (arg_expr, ty) = self.arg(scope, args, 0, state);
                     if !self.unchecked(&arg_expr, &ty) {
-                        self.unify_at_expr(line, &arg_expr, &list((**item).clone()), &ty);
+                        match self.resolved_fresh(line, &ty, Some(&arg_expr)) {
+                            Type::Set(other_item) => {
+                                self.unify_at_expr(line, &arg_expr, item, &other_item);
+                            }
+                            _ => {
+                                self.unify_at_expr(line, &arg_expr, &list((**item).clone()), &ty);
+                            }
+                        }
+                        if matches!(rec, Type::Set(_)) {
+                            self.key_sites.push((line, (**item).clone()));
+                        }
                     }
                 }
                 self.mark_mutated(scope, recv);
@@ -2407,7 +2489,7 @@ impl<'a> Infer<'a> {
                 self.mark_mutated(scope, recv);
                 Type::Unit
             }
-            (Type::List(item), "index" | "count") => {
+            (Type::List(item), "index") | (Type::List(item) | Type::Set(item), "count") => {
                 self.cmp_sites.push((line, (**item).clone()));
                 if self.arity(line, name, args, 1..=1, &[]) {
                     let (arg_expr, ty) = self.arg(scope, args, 0, state);
@@ -2425,7 +2507,7 @@ impl<'a> Infer<'a> {
                 self.mark_mutated(scope, recv);
                 Type::Unit
             }
-            (Type::List(item), "sorted" | "sorted!") => {
+            (Type::List(item), "sorted!") | (Type::List(item) | Type::Set(item), "sorted") => {
                 self.need_element(line, item, name);
                 if self.arity(line, name, args, 0..=0, &["key", "reverse", "first"]) {
                     self.sort_options(line, scope, args, item, state);
@@ -2504,7 +2586,7 @@ impl<'a> Infer<'a> {
                 }
                 list((**item).clone())
             }
-            (Type::List(item), "map") => {
+            (Type::List(item) | Type::Set(item), "map") => {
                 if self.arity(line, name, args, 1..=1, &[]) {
                     let arg_expr = self.pos_arg(args, 0);
                     let ret = self.table.fresh();
@@ -2522,14 +2604,18 @@ impl<'a> Infer<'a> {
                 }
                 Type::Error
             }
-            (Type::List(item), "filter") => {
+            (rec @ (Type::List(item) | Type::Set(item)), "filter") => {
                 if self.arity(line, name, args, 1..=1, &[]) {
                     let arg_expr = self.pos_arg(args, 0);
                     self.func_arg(scope, arg_expr, vec![(**item).clone()], Type::Bool, state);
                 }
-                list((**item).clone())
+                if matches!(rec, Type::Set(_)) {
+                    Type::Set(item.clone())
+                } else {
+                    list((**item).clone())
+                }
             }
-            (Type::List(item), "reduce") => {
+            (Type::List(item) | Type::Set(item), "reduce") => {
                 if self.arity(line, name, args, 2..=2, &[]) {
                     let func_expr = self.pos_arg(args, 0);
                     let (init_expr, init) = self.arg(scope, args, 1, state);
@@ -2548,7 +2634,7 @@ impl<'a> Infer<'a> {
                 }
                 Type::Error
             }
-            (Type::List(item), "fold" | "scan") => {
+            (Type::List(item) | Type::Set(item), "fold" | "scan") => {
                 if self.arity(line, name, args, 2..=2, &[]) {
                     let (init_expr, init) = self.arg(scope, args, 0, state);
                     let func_expr = self.pos_arg(args, 1);
@@ -2584,7 +2670,7 @@ impl<'a> Infer<'a> {
                 }
                 Type::Error
             }
-            (Type::List(item), "windows" | "chunks") => {
+            (Type::List(item) | Type::Set(item), "windows" | "chunks") => {
                 self.need_element(line, item, name);
                 if self.arity(line, name, args, 1..=1, &[]) {
                     let (arg_expr, ty) = self.arg(scope, args, 0, state);
@@ -2592,7 +2678,7 @@ impl<'a> Infer<'a> {
                 }
                 list(list((**item).clone()))
             }
-            (Type::List(item), "take" | "drop") => {
+            (Type::List(item) | Type::Set(item), "take" | "drop") => {
                 self.need_element(line, item, name);
                 if self.arity(line, name, args, 1..=1, &[]) {
                     let (arg_expr, ty) = self.arg(scope, args, 0, state);
@@ -2600,7 +2686,7 @@ impl<'a> Infer<'a> {
                 }
                 list((**item).clone())
             }
-            (Type::List(item), "enumerate") => {
+            (Type::List(item) | Type::Set(item), "enumerate") => {
                 self.need_element(line, item, name);
                 self.arity(line, name, args, 0..=0, &[]);
                 list(Type::Tuple(vec![Type::Int, (**item).clone()]))
@@ -2609,22 +2695,36 @@ impl<'a> Infer<'a> {
                 self.arity(line, name, args, 0..=0, &[]);
                 list(Type::Int)
             }
-            (Type::List(item), "flat_map") => {
+            (Type::List(item) | Type::Set(item), "flat_map") => {
                 if self.arity(line, name, args, 1..=1, &[]) {
                     let arg_expr = self.pos_arg(args, 0);
-                    let ret_elem = self.table.fresh();
+                    let raw_ret = self.table.fresh();
                     self.func_arg(
                         scope,
                         arg_expr,
                         vec![(**item).clone()],
-                        list(ret_elem.clone()),
+                        raw_ret.clone(),
                         state,
                     );
-                    return list(ret_elem);
+                    return match self.resolved_fresh(arg_expr.line, &raw_ret, Some(arg_expr)) {
+                        Type::List(inner) | Type::Set(inner) => list(*inner),
+                        Type::Var(_) => list(self.table.fresh()),
+                        Type::Error => Type::Error,
+                        _ => {
+                            let ret_elem = self.table.fresh();
+                            self.unify_at_expr(
+                                arg_expr.line,
+                                arg_expr,
+                                &list(ret_elem.clone()),
+                                &raw_ret,
+                            );
+                            list(ret_elem)
+                        }
+                    };
                 }
                 Type::Error
             }
-            (Type::List(item), "filter_map") => {
+            (Type::List(item) | Type::Set(item), "filter_map") => {
                 if self.arity(line, name, args, 1..=1, &[]) {
                     let arg_expr = self.pos_arg(args, 0);
                     let raw_ret = self.table.fresh();
@@ -2652,27 +2752,31 @@ impl<'a> Infer<'a> {
                 }
                 Type::Error
             }
-            (Type::List(item), "find") => {
+            (Type::List(item) | Type::Set(item), "find") => {
                 if self.arity(line, name, args, 1..=1, &[]) {
                     let arg_expr = self.pos_arg(args, 0);
                     self.func_arg(scope, arg_expr, vec![(**item).clone()], Type::Bool, state);
                 }
                 Type::Opt(Box::new((**item).clone()))
             }
-            (Type::List(item), "partition") => {
+            (rec @ (Type::List(item) | Type::Set(item)), "partition") => {
                 if self.arity(line, name, args, 1..=1, &[]) {
                     let arg_expr = self.pos_arg(args, 0);
                     self.func_arg(scope, arg_expr, vec![(**item).clone()], Type::Bool, state);
                 }
-                Type::Tuple(vec![list((**item).clone()), list((**item).clone())])
+                if matches!(rec, Type::Set(_)) {
+                    Type::Tuple(vec![Type::Set(item.clone()), Type::Set(item.clone())])
+                } else {
+                    Type::Tuple(vec![list((**item).clone()), list((**item).clone())])
+                }
             }
-            (Type::List(item), "rle") => {
+            (Type::List(item) | Type::Set(item), "rle") => {
                 self.need_element(line, item, name);
                 self.cmp_sites.push((line, (**item).clone()));
                 self.arity(line, name, args, 0..=0, &[]);
                 list(Type::Tuple(vec![(**item).clone(), Type::Int]))
             }
-            (Type::List(item), "any" | "all" | "count_if") => {
+            (Type::List(item) | Type::Set(item), "any" | "all" | "count_if") => {
                 if self.arity(line, name, args, 1..=1, &[]) {
                     let arg_expr = self.pos_arg(args, 0);
                     self.func_arg(scope, arg_expr, vec![(**item).clone()], Type::Bool, state);
@@ -2683,7 +2787,7 @@ impl<'a> Infer<'a> {
                     Type::Bool
                 }
             }
-            (Type::List(item), "count_distinct_by") => {
+            (Type::List(item) | Type::Set(item), "count_distinct_by") => {
                 if self.arity(line, name, args, 1..=1, &[]) {
                     let arg_expr = self.pos_arg(args, 0);
                     let key = self.table.fresh();
@@ -2692,13 +2796,18 @@ impl<'a> Infer<'a> {
                 }
                 Type::Int
             }
-            (Type::List(item), "to_set") => {
+            (Type::List(item) | Type::Set(item), "to_set") => {
                 self.need_element(line, item, name);
                 self.arity(line, name, args, 0..=0, &[]);
                 self.key_sites.push((line, (**item).clone()));
                 Type::Set(item.clone())
             }
-            (Type::List(item), "join") => {
+            (Type::List(item) | Type::Set(item), "to_list") => {
+                self.need_element(line, item, name);
+                self.arity(line, name, args, 0..=0, &[]);
+                list((**item).clone())
+            }
+            (Type::List(item) | Type::Set(item), "join") => {
                 if self.arity(line, name, args, 0..=1, &[]) && !args.is_empty() {
                     let (arg_expr, ty) = self.arg(scope, args, 0, state);
                     self.expect_str(arg_expr.line, &arg_expr, &ty);
@@ -2820,7 +2929,7 @@ impl<'a> Infer<'a> {
             (Type::Grid, "bfs_multi") => {
                 if self.arity(line, name, args, 1..=1, &["passable", "diag"]) {
                     let (starts_expr, starts_ty) = self.arg(scope, args, 0, state);
-                    if let Some(elem) = self.list_element(line, name, &starts_expr, &starts_ty) {
+                    if let Some(elem) = self.seq_element(line, name, &starts_expr, &starts_ty) {
                         self.unify(starts_expr.line, &point(), &elem);
                     }
                     self.passable_option(scope, args, state);
@@ -2940,7 +3049,7 @@ impl<'a> Infer<'a> {
                 _,
             ) => self.geom_method(scope, expr, other, name, args, state),
             // ---- множества
-            (Type::Set(item), "add" | "discard") => {
+            (Type::Set(item), "add" | "discard" | "remove") => {
                 if self.arity(line, name, args, 1..=1, &[]) {
                     let (arg_expr, ty) = self.arg(scope, args, 0, state);
                     if !self.unchecked(&arg_expr, &ty) {
@@ -2994,6 +3103,17 @@ impl<'a> Infer<'a> {
                 }
                 self.need_element(expr.line, &item, name);
                 list(element)
+            }
+            Type::Set(item) => {
+                if !self.numeric_element(expr.line, &item) {
+                    return Type::Error;
+                }
+                self.need_element(expr.line, &item, name);
+                if element == Type::Int {
+                    Type::Set(Box::new(element))
+                } else {
+                    list(element)
+                }
             }
             other => self.error(
                 expr.line,
@@ -3067,13 +3187,20 @@ impl<'a> Infer<'a> {
                 Some(item) if self.numeric_element(line, &item) => list(item),
                 _ => Type::Error,
             },
-            "find" => match self.element_arg(line, name, args, state, scope).1 {
-                Some(item) => {
-                    self.unify(line, &Type::Bool, &item);
-                    list(Type::Int)
+            "find" => {
+                if !self.arity(line, name, args, 1..=1, &[]) {
+                    Type::Error
+                } else {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    match self.list_element(line, name, &arg_expr, &ty) {
+                        Some(item) => {
+                            self.unify(line, &Type::Bool, &item);
+                            list(Type::Int)
+                        }
+                        None => Type::Error,
+                    }
                 }
-                None => Type::Error,
-            },
+            }
             "all" | "any" => match self.element_arg(line, name, args, state, scope).1 {
                 Some(item) => {
                     self.unify(line, &Type::Bool, &item);
@@ -3086,7 +3213,12 @@ impl<'a> Infer<'a> {
                     Type::Error
                 } else {
                     let (arg_expr, ty) = self.arg(scope, args, 0, state);
-                    match self.list_element(line, name, &arg_expr, &ty) {
+                    let elem = if name == "sorted!" {
+                        self.list_element(line, name, &arg_expr, &ty)
+                    } else {
+                        self.seq_element(line, name, &arg_expr, &ty)
+                    };
+                    match elem {
                         Some(item) => {
                             self.sort_options(line, scope, args, &item, state);
                             if let Some(first_arg) =
@@ -3116,7 +3248,7 @@ impl<'a> Infer<'a> {
                     Type::Error
                 } else {
                     match self.resolved_fresh(line, &ty, Some(&arg.value)) {
-                        Type::List(item) => {
+                        Type::List(item) | Type::Set(item) => {
                             self.need_element(line, &item, name);
                             list(*item)
                         }
@@ -3125,7 +3257,7 @@ impl<'a> Infer<'a> {
                         other => self.error(
                             line,
                             format!(
-                                "в reversed(…) ожидается список или строка, а это {}",
+                                "в reversed(…) ожидается список, множество или строка, а это {}",
                                 self.type_name(&other)
                             ),
                         ),
@@ -3337,7 +3469,7 @@ impl<'a> Infer<'a> {
                     let mut items = Vec::new();
                     for arg in args {
                         let ty = self.expr(scope, &arg.value, state);
-                        match self.list_element(line, name, &arg.value, &ty) {
+                        match self.seq_element(line, name, &arg.value, &ty) {
                             Some(item) => items.push(item),
                             None => return Some(Type::Error),
                         }
@@ -3364,7 +3496,7 @@ impl<'a> Infer<'a> {
                     Type::Error
                 } else {
                     let (list_expr, list_ty) = self.arg(scope, args, 0, state);
-                    match self.list_element(line, name, &list_expr, &list_ty) {
+                    match self.seq_element(line, name, &list_expr, &list_ty) {
                         Some(item) => {
                             let func_expr = self.pos_arg(args, 1);
                             let key = self.table.fresh();
@@ -3383,17 +3515,34 @@ impl<'a> Infer<'a> {
                 }
                 None => Type::Error,
             },
-            "transpose" | "flatten" => match self.element_arg(line, name, args, state, scope).1 {
-                Some(item) => {
-                    // список строк -> список столбцов того же типа; список списков -> список
-                    let inner = self.table.fresh();
-                    self.unify(line, &list(inner.clone()), &item);
-                    self.need_element(line, &inner, name);
-                    if name == "transpose" {
-                        list(list(inner))
-                    } else {
-                        list(inner)
+            "transpose" => {
+                if !self.arity(line, name, args, 1..=1, &[]) {
+                    Type::Error
+                } else {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    match self.list_element(line, name, &arg_expr, &ty) {
+                        Some(item) => {
+                            let inner = self.table.fresh();
+                            self.unify(line, &list(inner.clone()), &item);
+                            self.need_element(line, &inner, name);
+                            list(list(inner))
+                        }
+                        None => Type::Error,
                     }
+                }
+            }
+            "flatten" => match self.element_arg(line, name, args, state, scope).1 {
+                Some(item) => {
+                    let inner = match self.table.resolve(&item) {
+                        Type::Set(sub) => *sub,
+                        _ => {
+                            let inner = self.table.fresh();
+                            self.unify(line, &list(inner.clone()), &item);
+                            inner
+                        }
+                    };
+                    self.need_element(line, &inner, name);
+                    list(inner)
                 }
                 None => Type::Error,
             },
@@ -3441,6 +3590,34 @@ impl<'a> Infer<'a> {
                             Type::Set(Box::new(item))
                         }
                         None => Type::Error,
+                    }
+                }
+            }
+            "list" => {
+                if !self.arity(line, name, args, 0..=1, &[]) {
+                    Type::Error
+                } else if args.is_empty() {
+                    list(self.table.fresh())
+                } else {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    if self.unchecked(&arg_expr, &ty) {
+                        Type::Error
+                    } else {
+                        match self.resolved_fresh(line, &ty, Some(&arg_expr)) {
+                            Type::List(item) | Type::Set(item) => {
+                                self.need_element(line, &item, name);
+                                list(*item)
+                            }
+                            Type::Str => list(Type::Char),
+                            Type::Var(_) => self.silent(),
+                            other => self.error(
+                                line,
+                                format!(
+                                    "в list(…) ожидается список, множество или строка, а это {}",
+                                    self.type_name(&other)
+                                ),
+                            ),
+                        }
                     }
                 }
             }
@@ -3604,7 +3781,7 @@ impl<'a> Infer<'a> {
                 } else {
                     let (starts, starts_ty) = self.arg(scope, args, 0, state);
                     let step = self.pos_arg(args, 1);
-                    if let Some(node) = self.list_element(line, name, &starts, &starts_ty) {
+                    if let Some(node) = self.seq_element(line, name, &starts, &starts_ty) {
                         self.key_sites.push((line, node.clone()));
                         self.func_arg(scope, step, vec![node.clone()], list(node.clone()), state);
                         Type::Dict(Box::new(node), Box::new(Type::Int))
@@ -3671,7 +3848,7 @@ impl<'a> Infer<'a> {
                     Type::Error
                 } else {
                     let (edges, edges_ty) = self.arg(scope, args, 0, state);
-                    if let Some(edge) = self.list_element(line, name, &edges, &edges_ty) {
+                    if let Some(edge) = self.seq_element(line, name, &edges, &edges_ty) {
                         let v = self.table.fresh();
                         self.unify(edges.line, &edge, &Type::Tuple(vec![v.clone(), v.clone()]));
                         self.need_element(line, &v, name);
@@ -3687,7 +3864,7 @@ impl<'a> Infer<'a> {
                     Type::Error
                 } else {
                     let (edges, edges_ty) = self.arg(scope, args, 0, state);
-                    if let Some(edge) = self.list_element(line, name, &edges, &edges_ty) {
+                    if let Some(edge) = self.seq_element(line, name, &edges, &edges_ty) {
                         let v = self.table.fresh();
                         self.unify(
                             edges.line,
@@ -3762,7 +3939,7 @@ impl<'a> Infer<'a> {
                     Type::Error
                 } else {
                     let (ivs, ivs_ty) = self.arg(scope, args, 0, state);
-                    if let Some(item) = self.list_element(line, name, &ivs, &ivs_ty) {
+                    if let Some(item) = self.seq_element(line, name, &ivs, &ivs_ty) {
                         self.unify(ivs.line, &point(), &item);
                         list(point())
                     } else {
@@ -3776,8 +3953,8 @@ impl<'a> Infer<'a> {
                 } else {
                     let (from, from_ty) = self.arg(scope, args, 0, state);
                     let (what, what_ty) = self.arg(scope, args, 1, state);
-                    let a = self.list_element(line, name, &from, &from_ty);
-                    let b = self.list_element(line, name, &what, &what_ty);
+                    let a = self.seq_element(line, name, &from, &from_ty);
+                    let b = self.seq_element(line, name, &what, &what_ty);
                     if let (Some(ai), Some(bi)) = (a, b) {
                         self.unify(from.line, &point(), &ai);
                         self.unify(what.line, &point(), &bi);
@@ -3792,7 +3969,7 @@ impl<'a> Infer<'a> {
                     Type::Error
                 } else {
                     let (ivs, ivs_ty) = self.arg(scope, args, 0, state);
-                    if let Some(item) = self.list_element(line, name, &ivs, &ivs_ty) {
+                    if let Some(item) = self.seq_element(line, name, &ivs, &ivs_ty) {
                         self.unify(ivs.line, &point(), &item);
                         Type::Int
                     } else {
@@ -3867,7 +4044,7 @@ impl<'a> Infer<'a> {
                         let (k, k_ty) = self.arg(scope, args, 1, state);
                         self.expect_int(k.line, &k, &k_ty);
                     }
-                    match self.list_element(line, name, &xs, &xs_ty) {
+                    match self.seq_element(line, name, &xs, &xs_ty) {
                         Some(item) => {
                             self.need_element(line, &item, name);
                             list(list(item))
@@ -3883,7 +4060,7 @@ impl<'a> Infer<'a> {
                     let (xs, xs_ty) = self.arg(scope, args, 0, state);
                     let (k, k_ty) = self.arg(scope, args, 1, state);
                     self.expect_int(k.line, &k, &k_ty);
-                    match self.list_element(line, name, &xs, &xs_ty) {
+                    match self.seq_element(line, name, &xs, &xs_ty) {
                         Some(item) => {
                             self.need_element(line, &item, name);
                             list(list(item))
@@ -3899,7 +4076,7 @@ impl<'a> Infer<'a> {
                     let mut items = Vec::new();
                     for arg in args {
                         let ty = self.expr(scope, &arg.value, state);
-                        match self.list_element(line, name, &arg.value, &ty) {
+                        match self.seq_element(line, name, &arg.value, &ty) {
                             Some(item) => {
                                 self.need_element(line, &item, name);
                                 items.push(item);
@@ -4031,7 +4208,7 @@ impl<'a> Infer<'a> {
                     let (xs, xs_ty) = self.arg(scope, args, 0, state);
                     let (k, k_ty) = self.arg(scope, args, 1, state);
                     self.expect_int(k.line, &k, &k_ty);
-                    match self.list_element(line, name, &xs, &xs_ty) {
+                    match self.seq_element(line, name, &xs, &xs_ty) {
                         Some(item) => {
                             self.need_element(line, &item, name);
                             list(list(item))
@@ -4047,7 +4224,7 @@ impl<'a> Infer<'a> {
                     let (xs, xs_ty) = self.arg(scope, args, 0, state);
                     let (n, n_ty) = self.arg(scope, args, 1, state);
                     self.expect_int(n.line, &n, &n_ty);
-                    match self.list_element(line, name, &xs, &xs_ty) {
+                    match self.seq_element(line, name, &xs, &xs_ty) {
                         Some(item) => {
                             self.need_element(line, &item, name);
                             list(item)
@@ -4072,7 +4249,7 @@ impl<'a> Infer<'a> {
                     Type::Error
                 } else if args.len() == 1 {
                     let (arg_expr, ty) = self.arg(scope, args, 0, state);
-                    if let Some(item) = self.list_element(line, name, &arg_expr, &ty) {
+                    if let Some(item) = self.seq_element(line, name, &arg_expr, &ty) {
                         self.need_element(line, &item, name);
                         self.unify(line, &Type::Bool, &item);
                     }
@@ -4080,7 +4257,7 @@ impl<'a> Infer<'a> {
                 } else {
                     let (xs, xs_ty) = self.arg(scope, args, 0, state);
                     let pred = self.pos_arg(args, 1);
-                    if let Some(item) = self.list_element(line, name, &xs, &xs_ty) {
+                    if let Some(item) = self.seq_element(line, name, &xs, &xs_ty) {
                         self.func_arg(scope, pred, vec![item], Type::Bool, state);
                     }
                     Type::Int
@@ -4099,7 +4276,7 @@ impl<'a> Infer<'a> {
                         Type::Error
                     } else {
                         match self.resolved_fresh(line, &src_ty, Some(&src)) {
-                            Type::List(item) => {
+                            Type::List(item) | Type::Set(item) => {
                                 self.need_element(line, &item, name);
                                 self.key_sites.push((line, (*item).clone()));
                                 list(Type::Tuple(vec![*item, Type::Int]))
@@ -4247,7 +4424,7 @@ impl<'a> Infer<'a> {
             return (dummy_expr(), None);
         }
         let (arg_expr, ty) = self.arg(scope, args, 0, state);
-        let item = self.list_element(line, name, &arg_expr, &ty);
+        let item = self.seq_element(line, name, &arg_expr, &ty);
         (arg_expr, item)
     }
 }

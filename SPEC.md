@@ -205,9 +205,9 @@ match line:
 
 Четыре левоассоциативных оператора конвейера образуют матрицу 2×2:
 
-| Режим `null` | Ко всему значению целиком | К каждому элементу `List<T>` |
+| Режим `null` | Ко всему значению целиком | К каждому элементу `List<T>` / `Set<T>` |
 |---|---|---|
-| Обычный шаг | `lhs \|> rhs` — передаёт `lhs` в шаг `rhs` | `lhs \|>> rhs` — поэлементное преобразование (`map`); шаг, возвращающий `Opt<U>` или `Unit`, является ошибкой компиляции (добавьте `!` или используйте `\|?>>`) |
+| Обычный шаг | `lhs \|> rhs` — передаёт `lhs` в шаг `rhs` | `lhs \|>> rhs` — поэлементное преобразование (`map`) в `List<U>`; шаг, возвращающий `Opt<U>` или `Unit`, является ошибкой компиляции (добавьте `!` или используйте `\|?>>`) |
 | Пропуск `null` | `lhs \|?> rhs` — для `Opt<T>`: при `null` пропускает `rhs`; для `Unit`-шага (`opt \|?> print`) работает как `if opt != null:`, иначе возвращает плоский `Opt<U>`. Ошибка на не-`Opt` | `lhs \|?>> rhs` — поэлементное преобразование с отбрасыванием `null` (`filter_map`); шаг обязан возвращать `Opt<U>`, результат — `List<U>` |
 
 Многострочные конвейеры не требуют внешних скобок: логическая строка продолжается как при ведущем
@@ -406,7 +406,7 @@ find(xs == 1)                  // [1, 3]
   `find(mask)`, `all(mask)`, `any(mask)`, `count(mask)` (число истинных), `count(xs, pred)` (число
   элементов по условию), `sorted(xs, key=, reverse=, first=n)` / `xs.sorted(…)` (`first=n` — первые `n` элементов
   устойчиво; при `first=0` функция `key` не вызывается), `reversed`, `zip(a, b[, c[, d]])`, `pairs`,
-  `triples`, `unique`, `transpose`, `flatten`, `repeat(x, n)`, `set(xs)`.
+  `triples`, `unique`, `transpose`, `flatten`, `repeat(x, n)`, `set(xs)`, `list([xs_or_str])`.
 - Окна и серии (функции и одноимённые методы списка): `windows(xs, k)` / `xs.windows(k)`,
   `chunks(xs, k)` / `xs.chunks(k)`, `take(xs, n)` / `xs.take(n)`, `drop(xs, n)` / `xs.drop(n)`,
   `enumerate(xs)` / `xs.enumerate()`, `rle(xs)` / `xs.rle()` (пары `(элемент, длина серии)`).
@@ -433,7 +433,7 @@ find(xs == 1)                  // [1, 3]
   `find(p)` (первый элемент или `null`), `reduce(f, init)` (аккумулятор произвольного типа),
   `fold(init, f)` (сначала начальное значение, затем функция `(acc, x) => …`), `scan(init, f)`
   (список промежуточных аккумуляторов после каждого элемента), `partition(p)` → `(подходящие, остальные)`,
-  `any(p)`, `all(p)`, `count_if(p)`, `count_distinct_by(key)`, `to_set()`.
+  `any(p)`, `all(p)`, `count_if(p)`, `count_distinct_by(key)`, `to_set()`, `to_list()`, `join([sep])`.
 
 `min(xs, n)`/`max(xs, n)` — поэлементное ограничение; `min(xs, key=f)`/`max(xs, key=f)` — элемент с
 наименьшим/наибольшим ключом. `min`/`max` на пустом списке останавливают программу. `sort` и
@@ -449,8 +449,18 @@ find(xs == 1)                  // [1, 3]
   `len(m)`, `m.keys()`, `m.values()`, `m.items()` (пары `(ключ, значение)`), `m.pop(k)`,
   `m.update(m2)`, `m.most_common([n])` / `m.least_common([n])` (для словаря с целыми значениями; при
   равенстве — по возрастанию ключей), `for k in m`, `for k, v in m`.
-- Множества: `set(xs)`, `set()`, `{a, b}`, `{expr for …}`, `s.add(x)`, `s.discard(x)`, `x in s`,
-  `for x in s`, операции `-- & | ^`.
+- Множества (`Set<T>`, элементы хранятся и обходятся по возрастанию): `set(xs)`, `set()`, `{a, b}`,
+  `{expr for …}`, `list(s)` / `s.to_list()`, `s.to_set()`, `s.add(x)`, `s.extend(xs)`, `s.discard(x)`
+  (без ошибки при отсутствии), `s.remove(x)` (при отсутствии — остановка), `x in s`, `for x in s`,
+  операции `-- & | ^`; методы `s.filter(p)` → `Set<T>`, `s.partition(p)` → `(Set<T>, Set<T>)`,
+  `s.map(f)`, `s.flat_map(f)` (`List` или `Set`), `s.filter_map(f)`, `s.find(p)`, `s.fold(init, f)`,
+  `s.reduce(f, init)`, `s.scan(init, f)`, `s.sorted(…)`, `s.windows(k)`, `s.chunks(k)`, `s.take(n)`,
+  `s.drop(n)`, `s.enumerate()`, `s.rle()`, `s.any(p)`, `s.all(p)`, `s.count(x)`, `s.count_if(p)`,
+  `s.count_distinct_by(key)`, `s.join([sep])`, `s.nums()` (для `Set<Str>`), конвейеры `|>>` / `|?>>`,
+  агрегаты (`sum`, `prod`, `min`, `max`, `mean`, `median`, `cumsum`, `diff`, `lcm`, `abs`, `sign`, `sqrt`),
+  комбинаторика (`permutations`, `combinations`, `comb_rep`, `choices`, `subsets`, `product`, `all_pairs`)
+  и графовые/интервальные функции (`graph`, `digraph`, `wgraph`, `wdigraph`, `bfs_multi`, `components`,
+  `merge_intervals`, `subtract_intervals`, `covered_len`).
 
 Изменяющий метод и вложенная запись через результат `m[k, default=expr]` дают ошибку компиляции.
 
@@ -459,7 +469,7 @@ find(xs == 1)                  // [1, 3]
 ### Строки
 
 `s + t`, `s * n`, `s[i]` (символ), `s[a:b]`, `s[a:b:step]`, `len(s)`, `sub in s`, `strip`, `replace(a, b)`,
-`upper`, `lower`, `starts(p)`, `ends(p)`, `find(sub)` (позиция в символах или `-1`), `sep.join(xs)` (`xs` — `List<Str>` или `List<Char>`),
+`upper`, `lower`, `starts(p)`, `ends(p)`, `find(sub)` (позиция в символах или `-1`), `sep.join(xs)` (`xs` — `List` или `Set` из `Str` либо `Char`),
 `s.chars()`, `s.parse(tpl)`, `s.scan(tpl)`, `s.matches(tpl)`, `for c in s`, `reversed(s)`, `s.rotate(k[, dir=])`, `s.rotate!(k[, dir=])`, `s.rotate_to(c[, dir=])`, `s.rotate_to!(c[, dir=])` (и синонимы `roll*`), `s.repeat_to(n)`, `s.period_len([wild=])`, `s.period([wild=, fill=])`. Пустой разделитель в `"ab".split("")` даёт `["", "a", "b", ""]`.
 
 ### Комбинаторика

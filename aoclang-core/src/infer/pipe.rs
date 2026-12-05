@@ -482,6 +482,7 @@ fn has_method_for_type(ty: &Type, name: &str, extra_args: usize) -> bool {
                     | "count_if"
                     | "count_distinct_by"
                     | "to_set"
+                    | "to_list"
                     | "join"
             )
         }
@@ -496,7 +497,42 @@ fn has_method_for_type(ty: &Type, name: &str, extra_args: usize) -> bool {
                 | "most_common"
                 | "least_common"
         ),
-        Type::Set(_) => matches!(name, "add" | "discard"),
+        Type::Set(item) => {
+            if name == "nums" {
+                return matches!(**item, Type::Str | Type::Var(_));
+            }
+            matches!(
+                name,
+                "add"
+                    | "discard"
+                    | "remove"
+                    | "extend"
+                    | "count"
+                    | "sorted"
+                    | "map"
+                    | "filter"
+                    | "reduce"
+                    | "windows"
+                    | "chunks"
+                    | "take"
+                    | "drop"
+                    | "enumerate"
+                    | "flat_map"
+                    | "filter_map"
+                    | "find"
+                    | "fold"
+                    | "scan"
+                    | "partition"
+                    | "rle"
+                    | "any"
+                    | "all"
+                    | "count_if"
+                    | "count_distinct_by"
+                    | "to_set"
+                    | "to_list"
+                    | "join"
+            )
+        }
         Type::Grid => matches!(
             name,
             "find"
@@ -1149,7 +1185,7 @@ impl<'a> Infer<'a> {
 
                     // Особый случай `xs |> count(pred)` vs `xs |> count(val)`:
                     if head == "count"
-                        && matches!(recv_kind, Type::List(_))
+                        && matches!(recv_kind, Type::List(_) | Type::Set(_))
                         && args.len() == 1
                         && args[0].name.is_none()
                     {
@@ -1412,7 +1448,7 @@ impl<'a> Infer<'a> {
                     return Type::Error;
                 }
                 let elem_ty = match self.resolved_fresh(lhs.line, &lhs_ty, Some(lhs)) {
-                    Type::List(item) => *item,
+                    Type::List(item) | Type::Set(item) => *item,
                     Type::Var(_) => {
                         let item = self.table.fresh();
                         self.unify(lhs.line, &lhs_ty, &Type::List(Box::new(item.clone())));
@@ -1431,7 +1467,9 @@ impl<'a> Infer<'a> {
                         let what = self.type_name(&other);
                         return self.error_expr(
                             lhs,
-                            format!("оператор «{op_str}» применяется к списку, а получено {what}"),
+                            format!(
+                                "оператор «{op_str}» применяется к списку или множеству, а получено {what}"
+                            ),
                         );
                     }
                 };

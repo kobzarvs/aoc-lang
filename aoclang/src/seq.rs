@@ -507,6 +507,145 @@ pub fn set_union<T: Ord + Clone>(a: &BTreeSet<T>, b: &BTreeSet<T>) -> BTreeSet<T
     a.union(b).cloned().collect()
 }
 
+pub fn set_to_vec<T: Clone>(s: &BTreeSet<T>) -> Vec<T> {
+    s.iter().cloned().collect()
+}
+
+pub fn sum_set_int(s: &BTreeSet<i64>) -> i64 {
+    s.iter().copied().sum()
+}
+
+pub fn sum_set_bool(s: &BTreeSet<bool>) -> i64 {
+    s.iter().filter(|b| **b).count() as i64
+}
+
+pub fn prod_set_int(s: &BTreeSet<i64>) -> i64 {
+    s.iter().copied().product()
+}
+
+pub fn min_of_set<T: Clone>(s: &BTreeSet<T>, line: u32) -> T {
+    s.iter()
+        .next()
+        .cloned()
+        .unwrap_or_else(|| fail(line, "min от пустого множества"))
+}
+
+pub fn max_of_set<T: Clone>(s: &BTreeSet<T>, line: u32) -> T {
+    s.iter()
+        .next_back()
+        .cloned()
+        .unwrap_or_else(|| fail(line, "max от пустого множества"))
+}
+
+pub fn set_remove<T: Ord>(s: &mut BTreeSet<T>, value: &T, line: u32) {
+    if !s.remove(value) {
+        fail(line, "remove: значения в множестве нет");
+    }
+}
+
+pub fn set_count<T: Ord>(s: &BTreeSet<T>, value: &T) -> i64 {
+    i64::from(s.contains(value))
+}
+
+pub fn set_map<T, R>(s: &BTreeSet<T>, f: impl FnMut(&T) -> R) -> Vec<R> {
+    s.iter().map(f).collect()
+}
+
+pub fn set_filter<T: Ord + Clone>(s: &BTreeSet<T>, mut keep: impl FnMut(&T) -> bool) -> BTreeSet<T> {
+    s.iter().filter(|x| keep(x)).cloned().collect()
+}
+
+pub fn set_reduce<T, S>(s: &BTreeSet<T>, mut acc: S, mut step: impl FnMut(&S, &T) -> S) -> S {
+    for x in s {
+        acc = step(&acc, x);
+    }
+    acc
+}
+
+pub fn set_fold<T, S>(s: &BTreeSet<T>, init: S, step: impl FnMut(&S, &T) -> S) -> S {
+    set_reduce(s, init, step)
+}
+
+pub fn set_scan<T, S: Clone>(
+    s: &BTreeSet<T>,
+    mut acc: S,
+    mut step: impl FnMut(&S, &T) -> S,
+) -> Vec<S> {
+    let mut out = Vec::with_capacity(s.len());
+    for x in s {
+        acc = step(&acc, x);
+        out.push(acc.clone());
+    }
+    out
+}
+
+pub fn set_flat_map<T, R, C: IntoIterator<Item = R>>(
+    s: &BTreeSet<T>,
+    mut f: impl FnMut(&T) -> C,
+) -> Vec<R> {
+    let mut out = Vec::new();
+    for x in s {
+        out.extend(f(x));
+    }
+    out
+}
+
+pub fn set_filter_map<T, R>(s: &BTreeSet<T>, f: impl FnMut(&T) -> Option<R>) -> Vec<R> {
+    s.iter().filter_map(f).collect()
+}
+
+pub fn set_find_first<T: Clone>(s: &BTreeSet<T>, mut pred: impl FnMut(&T) -> bool) -> Option<T> {
+    s.iter().find(|x| pred(x)).cloned()
+}
+
+pub fn set_partition<T: Ord + Clone>(
+    s: &BTreeSet<T>,
+    mut pred: impl FnMut(&T) -> bool,
+) -> (BTreeSet<T>, BTreeSet<T>) {
+    let mut yes = BTreeSet::new();
+    let mut no = BTreeSet::new();
+    for x in s {
+        if pred(x) {
+            yes.insert(x.clone());
+        } else {
+            no.insert(x.clone());
+        }
+    }
+    (yes, no)
+}
+
+pub fn set_count_if<T>(s: &BTreeSet<T>, mut pred: impl FnMut(&T) -> bool) -> i64 {
+    s.iter().filter(|x| pred(x)).count() as i64
+}
+
+pub fn set_count_distinct_by<T, K: Ord>(s: &BTreeSet<T>, mut key: impl FnMut(&T) -> K) -> i64 {
+    let mut seen = BTreeSet::new();
+    for x in s {
+        seen.insert(key(x));
+    }
+    seen.len() as i64
+}
+
+pub fn set_any_by<T>(s: &BTreeSet<T>, pred: impl FnMut(&T) -> bool) -> bool {
+    s.iter().any(pred)
+}
+
+pub fn set_all_by<T>(s: &BTreeSet<T>, pred: impl FnMut(&T) -> bool) -> bool {
+    s.iter().all(pred)
+}
+
+pub fn flatten_iter<'a, C, T>(xss: &'a [C]) -> Vec<T>
+where
+    &'a C: IntoIterator<Item = &'a T>,
+    T: Clone + 'a,
+{
+    let mut out = Vec::new();
+    for xs in xss {
+        out.extend(xs.into_iter().cloned());
+    }
+    out
+}
+
 pub fn set_symdiff<T: Ord + Clone>(a: &BTreeSet<T>, b: &BTreeSet<T>) -> BTreeSet<T> {
     a.symmetric_difference(b).cloned().collect()
 }
@@ -686,8 +825,8 @@ pub fn indices<T>(xs: &[T]) -> Vec<i64> {
     (0..xs.len() as i64).collect()
 }
 
-/// Преобразование каждого элемента в список с последующим разворачиванием.
-pub fn flat_map<T, R>(xs: &[T], mut f: impl FnMut(&T) -> Vec<R>) -> Vec<R> {
+/// Преобразование каждого элемента в последовательность с последующим разворачиванием.
+pub fn flat_map<T, R, C: IntoIterator<Item = R>>(xs: &[T], mut f: impl FnMut(&T) -> C) -> Vec<R> {
     let mut out = Vec::new();
     for x in xs {
         out.extend(f(x));

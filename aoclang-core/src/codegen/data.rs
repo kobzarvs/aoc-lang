@@ -1693,6 +1693,11 @@ impl<'a> Gen<'a> {
             (Type::List(_), "nums") => {
                 format!("aoclang::rt::nums(&({place}.join(\"\n\")), {line})")
             }
+            (Type::Set(_), "nums") => {
+                format!(
+                    "aoclang::rt::nums(&(aoclang::seq::set_to_vec({refer}).join(\"\n\")), {line})"
+                )
+            }
             (Type::Str, "split") => {
                 if positional.is_empty() {
                     format!("{place}.split_whitespace().map(String::from).collect::<Vec<String>>()")
@@ -1718,6 +1723,15 @@ impl<'a> Gen<'a> {
                 Type::List(elem) if **elem == Type::Char => format!(
                     "aoclang::seq::join_chars({}, {refer})",
                     positional[0].refer()
+                ),
+                Type::Set(elem) if **elem == Type::Char => format!(
+                    "aoclang::seq::join_chars(&aoclang::seq::set_to_vec({}), {refer})",
+                    positional[0].refer()
+                ),
+                Type::Set(_) => format!(
+                    "aoclang::seq::set_to_vec({}).join(({}).as_str())",
+                    positional[0].refer(),
+                    r.place()
                 ),
                 _ => format!("({}).join(({}).as_str())", positional[0].place(), r.place()),
             },
@@ -1774,7 +1788,9 @@ impl<'a> Gen<'a> {
             (Type::List(elem_ty), "append") => {
                 format!("{place}.push({})", self.stored(elem_ty, &positional[0]))
             }
-            (Type::List(_), "extend") => format!("{place}.extend({}.iter().cloned())", arg(0)),
+            (Type::List(_) | Type::Set(_), "extend") => {
+                format!("{place}.extend({}.iter().cloned())", arg(0))
+            }
             (Type::List(_), "pop") => {
                 if positional.is_empty() {
                     format!(
@@ -2018,6 +2034,7 @@ impl<'a> Gen<'a> {
                 callback(&positional[0])
             ),
             (Type::List(_), "to_set") => format!("aoclang::seq::to_set({refer})"),
+            (Type::List(_), "to_list") => format!("({place}).clone()"),
             (Type::List(elem), "join") => {
                 let sep_expr = if positional.is_empty() {
                     "\"\"".to_string()
@@ -2094,6 +2111,166 @@ impl<'a> Gen<'a> {
                 };
                 format!("{place}.remove({target_ref})")
             }
+            (Type::Set(elem_ty), "remove") => {
+                let target_ref = if is_optional(elem_ty)
+                    && (positional[0].ty == Type::Null || !is_optional(&positional[0].ty))
+                {
+                    format!("&({})", self.stored(elem_ty, &positional[0]))
+                } else {
+                    arg_ref(0)
+                };
+                format!("aoclang::seq::set_remove(&mut {place}, {target_ref}, {line})")
+            }
+            (Type::Set(elem_ty), "count") => {
+                let target_ref = if is_optional(elem_ty)
+                    && (positional[0].ty == Type::Null || !is_optional(&positional[0].ty))
+                {
+                    format!("&({})", self.stored(elem_ty, &positional[0]))
+                } else {
+                    arg_ref(0)
+                };
+                format!("aoclang::seq::set_count({refer}, {target_ref})")
+            }
+            (Type::Set(_), "sorted") => {
+                let reverse = named_text("reverse", "false");
+                let vec_ref = format!("&aoclang::seq::set_to_vec({refer})");
+                match (named_code("key"), named_code("first")) {
+                    (Some(key), Some(n)) => format!(
+                        "aoclang::seq::sorted_by_first({vec_ref}, {}, {}, {reverse}, {line})",
+                        callback(&key),
+                        n.value()
+                    ),
+                    (None, Some(n)) => format!(
+                        "aoclang::seq::sorted_first({vec_ref}, {}, {reverse}, {line})",
+                        n.value()
+                    ),
+                    (Some(key), None) => format!(
+                        "aoclang::seq::sorted_by({vec_ref}, {}, {reverse})",
+                        callback(&key)
+                    ),
+                    (None, None) => format!("aoclang::seq::sorted({vec_ref}, {reverse})"),
+                }
+            }
+            (Type::Set(_), "map") => {
+                format!(
+                    "aoclang::seq::set_map({refer}, {})",
+                    callback(&positional[0])
+                )
+            }
+            (Type::Set(_), "filter") => {
+                format!(
+                    "aoclang::seq::set_filter({refer}, {})",
+                    callback(&positional[0])
+                )
+            }
+            (Type::Set(_), "reduce") => format!(
+                "aoclang::seq::set_reduce({refer}, {}, {})",
+                arg(1),
+                callback(&positional[0])
+            ),
+            (Type::Set(_), "fold") => format!(
+                "aoclang::seq::set_fold({refer}, {}, {})",
+                arg(0),
+                callback(&positional[1])
+            ),
+            (Type::Set(_), "scan") => format!(
+                "aoclang::seq::set_scan({refer}, {}, {})",
+                arg(0),
+                callback(&positional[1])
+            ),
+            (Type::Set(_), "windows") => format!(
+                "aoclang::seq::windows(&aoclang::seq::set_to_vec({refer}), {}, {line})",
+                arg(0)
+            ),
+            (Type::Set(_), "chunks") => format!(
+                "aoclang::seq::chunks(&aoclang::seq::set_to_vec({refer}), {}, {line})",
+                arg(0)
+            ),
+            (Type::Set(_), "take") => format!(
+                "aoclang::seq::take(&aoclang::seq::set_to_vec({refer}), {}, {line})",
+                arg(0)
+            ),
+            (Type::Set(_), "drop") => format!(
+                "aoclang::seq::drop(&aoclang::seq::set_to_vec({refer}), {}, {line})",
+                arg(0)
+            ),
+            (Type::Set(_), "enumerate") => {
+                format!("aoclang::seq::enumerate(&aoclang::seq::set_to_vec({refer}))")
+            }
+            (Type::Set(_), "flat_map") => format!(
+                "aoclang::seq::set_flat_map({refer}, {})",
+                callback(&positional[0])
+            ),
+            (Type::Set(_), "filter_map") => {
+                let is_null_ret = matches!(
+                    &positional[0].ty,
+                    Type::Func(_, ret) if matches!(**ret, Type::Null)
+                );
+                if is_null_ret {
+                    let elem = match &ty {
+                        Type::List(item) => rust_type(item),
+                        _ => "()".to_string(),
+                    };
+                    let cb = self.fresh();
+                    pre.push(stmt_line(format!(
+                        "let mut {cb} = {};",
+                        callback(&positional[0])
+                    )));
+                    format!(
+                        "aoclang::seq::set_filter_map({refer}, |__x| {{ let _ = ({cb})(__x); None::<{elem}> }})"
+                    )
+                } else {
+                    format!(
+                        "aoclang::seq::set_filter_map({refer}, {})",
+                        callback(&positional[0])
+                    )
+                }
+            }
+            (Type::Set(_), "find") => format!(
+                "aoclang::seq::set_find_first({refer}, {})",
+                callback(&positional[0])
+            ),
+            (Type::Set(_), "partition") => format!(
+                "aoclang::seq::set_partition({refer}, {})",
+                callback(&positional[0])
+            ),
+            (Type::Set(_), "rle") => {
+                format!("aoclang::seq::rle(&aoclang::seq::set_to_vec({refer}))")
+            }
+            (Type::Set(_), "any") => format!(
+                "aoclang::seq::set_any_by({refer}, {})",
+                callback(&positional[0])
+            ),
+            (Type::Set(_), "all") => format!(
+                "aoclang::seq::set_all_by({refer}, {})",
+                callback(&positional[0])
+            ),
+            (Type::Set(_), "count_if") => format!(
+                "aoclang::seq::set_count_if({refer}, {})",
+                callback(&positional[0])
+            ),
+            (Type::Set(_), "count_distinct_by") => format!(
+                "aoclang::seq::set_count_distinct_by({refer}, {})",
+                callback(&positional[0])
+            ),
+            (Type::Set(_), "to_set") => format!("({place}).clone()"),
+            (Type::Set(_), "to_list") => format!("aoclang::seq::set_to_vec({refer})"),
+            (Type::Set(elem), "join") => {
+                let sep_expr = if positional.is_empty() {
+                    "\"\"".to_string()
+                } else {
+                    format!("({}).as_str()", positional[0].place())
+                };
+                match elem.as_ref() {
+                    Type::Str => format!("aoclang::seq::set_to_vec({refer}).join({sep_expr})"),
+                    Type::Char => format!(
+                        "aoclang::seq::join_chars(&aoclang::seq::set_to_vec({refer}), {sep_expr})"
+                    ),
+                    _ => format!(
+                        "aoclang::seq::join_any(&aoclang::seq::set_to_vec({refer}), {sep_expr})"
+                    ),
+                }
+            }
             (Type::Str, "code") => format!("aoclang::rt::code_str({refer}, {line})"),
             (Type::Char, "code") => format!("({} as u32 as i64)", arg_of(&r)),
             (Type::Int, "chr") => format!("aoclang::rt::chr({}, {line})", arg_of(&r)),
@@ -2132,7 +2309,12 @@ impl<'a> Gen<'a> {
             (Type::Grid, "bfs_multi") => {
                 let passable = passable_text(&named_code("passable"));
                 let diag = named_text("diag", "false");
-                format!("{place}.bfs_multi({}, {passable}, {diag})", arg_ref(0))
+                let starts_arg = if matches!(positional[0].ty, Type::Set(_)) {
+                    format!("&aoclang::seq::set_to_vec({})", arg_ref(0))
+                } else {
+                    arg_ref(0)
+                };
+                format!("{place}.bfs_multi({starts_arg}, {passable}, {diag})")
             }
             (Type::Grid, "dijkstra") => {
                 let diag = named_text("diag", "false");
@@ -2260,7 +2442,7 @@ impl<'a> Gen<'a> {
         }
         let element = |index: usize| -> Type {
             match &codes[index].ty {
-                Type::List(item) => (**item).clone(),
+                Type::List(item) | Type::Set(item) => (**item).clone(),
                 other => other.clone(),
             }
         };
@@ -2273,6 +2455,12 @@ impl<'a> Gen<'a> {
         };
         let value = |index: usize| codes[index].value();
         let refer = |index: usize| codes[index].refer();
+        let slice_ref = |index: usize| -> String {
+            match &codes[index].ty {
+                Type::Set(_) => format!("&aoclang::seq::set_to_vec({})", codes[index].refer()),
+                _ => codes[index].refer(),
+            }
+        };
         let text = match name {
             "len" => match &codes[0].ty {
                 Type::Grid => format!("(({}.w * {}.h) as i64)", codes[0].place(), codes[0].place()),
@@ -2280,44 +2468,57 @@ impl<'a> Gen<'a> {
                 Type::Str => format!("({}.chars().count() as i64)", codes[0].place()),
                 _ => format!("({}.len() as i64)", codes[0].place()),
             },
-            "sum" => {
-                let kind = if element(0) == Type::Bool {
-                    "bool"
-                } else {
-                    suffix(0)
-                };
-                format!("aoclang::seq::sum_{kind}({})", refer(0))
-            }
-            "prod" => format!("aoclang::seq::prod_{}({})", suffix(0), refer(0)),
-            "mean" => format!("aoclang::seq::mean_{}({}, {line})", suffix(0), refer(0)),
+            "sum" => match &codes[0].ty {
+                Type::Set(_) => {
+                    let kind = if element(0) == Type::Bool {
+                        "bool"
+                    } else {
+                        "int"
+                    };
+                    format!("aoclang::seq::sum_set_{kind}({})", refer(0))
+                }
+                _ => {
+                    let kind = if element(0) == Type::Bool {
+                        "bool"
+                    } else {
+                        suffix(0)
+                    };
+                    format!("aoclang::seq::sum_{kind}({})", refer(0))
+                }
+            },
+            "prod" => match &codes[0].ty {
+                Type::Set(_) => format!("aoclang::seq::prod_set_int({})", refer(0)),
+                _ => format!("aoclang::seq::prod_{}({})", suffix(0), refer(0)),
+            },
+            "mean" => format!("aoclang::seq::mean_{}({}, {line})", suffix(0), slice_ref(0)),
             "median" => {
                 if element(0) == Type::Float {
-                    format!("aoclang::seq::median_float({}, {line})", refer(0))
+                    format!("aoclang::seq::median_float({}, {line})", slice_ref(0))
                 } else {
-                    format!("aoclang::seq::median({}, {line})", refer(0))
+                    format!("aoclang::seq::median({}, {line})", slice_ref(0))
                 }
             }
-            "cumsum" | "diff" => format!("aoclang::seq::{name}_{}({})", suffix(0), refer(0)),
+            "cumsum" | "diff" => format!("aoclang::seq::{name}_{}({})", suffix(0), slice_ref(0)),
             "find" => format!("aoclang::seq::find({})", refer(0)),
             "all" | "any" => format!("({}).iter().{name}(|b| *b)", codes[0].place()),
             "sorted" => match (&key, &first) {
                 (Some(key), Some(n)) => format!(
                     "aoclang::seq::sorted_by_first({}, {}, {}, {reverse}, {line})",
-                    refer(0),
+                    slice_ref(0),
                     callback(key),
                     n.value()
                 ),
                 (None, Some(n)) => format!(
                     "aoclang::seq::sorted_first({}, {}, {reverse}, {line})",
-                    refer(0),
+                    slice_ref(0),
                     n.value()
                 ),
                 (Some(key), None) => format!(
                     "aoclang::seq::sorted_by({}, {}, {reverse})",
-                    refer(0),
+                    slice_ref(0),
                     callback(key)
                 ),
-                (None, None) => format!("aoclang::seq::sorted({}, {reverse})", refer(0)),
+                (None, None) => format!("aoclang::seq::sorted({}, {reverse})", slice_ref(0)),
             },
             "sorted!" => {
                 let place0 = match &codes[0].val {
@@ -2343,6 +2544,7 @@ impl<'a> Gen<'a> {
             }
             "reversed" => match &codes[0].ty {
                 Type::Str => format!("{}.chars().rev().collect::<String>()", codes[0].place()),
+                Type::Set(_) => format!("({}).iter().rev().cloned().collect::<Vec<_>>()", codes[0].place()),
                 _ => format!("aoclang::seq::reversed({})", refer(0)),
             },
             "repeat_to" => match &codes[0].ty {
@@ -2467,28 +2669,31 @@ impl<'a> Gen<'a> {
             }
             "zip" => {
                 let count = codes.len();
-                let refs = (0..count).map(refer).collect::<Vec<_>>();
+                let refs = (0..count).map(slice_ref).collect::<Vec<_>>();
                 format!("aoclang::seq::zip{count}({})", refs.join(", "))
             }
-            "pairs" => format!("aoclang::seq::pairs({})", refer(0)),
-            "triples" => format!("aoclang::seq::triples({})", refer(0)),
-            "windows" => format!("aoclang::seq::windows({}, {}, {line})", refer(0), value(1)),
-            "chunks" => format!("aoclang::seq::chunks({}, {}, {line})", refer(0), value(1)),
-            "take" => format!("aoclang::seq::take({}, {}, {line})", refer(0), value(1)),
-            "drop" => format!("aoclang::seq::drop({}, {}, {line})", refer(0), value(1)),
-            "enumerate" => format!("aoclang::seq::enumerate({})", refer(0)),
-            "rle" => format!("aoclang::seq::rle({})", refer(0)),
-            "count" => {
-                if codes.len() == 1 {
-                    format!("aoclang::seq::sum_bool({})", refer(0))
-                } else {
-                    format!(
-                        "aoclang::seq::count_if({}, {})",
-                        refer(0),
-                        callback(&codes[1])
-                    )
-                }
-            }
+            "pairs" => format!("aoclang::seq::pairs({})", slice_ref(0)),
+            "triples" => format!("aoclang::seq::triples({})", slice_ref(0)),
+            "windows" => format!("aoclang::seq::windows({}, {}, {line})", slice_ref(0), value(1)),
+            "chunks" => format!("aoclang::seq::chunks({}, {}, {line})", slice_ref(0), value(1)),
+            "take" => format!("aoclang::seq::take({}, {}, {line})", slice_ref(0), value(1)),
+            "drop" => format!("aoclang::seq::drop({}, {}, {line})", slice_ref(0), value(1)),
+            "enumerate" => format!("aoclang::seq::enumerate({})", slice_ref(0)),
+            "rle" => format!("aoclang::seq::rle({})", slice_ref(0)),
+            "count" => match (&codes[0].ty, codes.len()) {
+                (Type::Set(_), 1) => format!("aoclang::seq::sum_set_bool({})", refer(0)),
+                (Type::Set(_), _) => format!(
+                    "aoclang::seq::set_count_if({}, {})",
+                    refer(0),
+                    callback(&codes[1])
+                ),
+                (_, 1) => format!("aoclang::seq::sum_bool({})", refer(0)),
+                _ => format!(
+                    "aoclang::seq::count_if({}, {})",
+                    refer(0),
+                    callback(&codes[1])
+                ),
+            },
             "most_common" | "least_common" => {
                 let limit = if codes.len() == 2 {
                     format!("Some({})", value(1))
@@ -2499,18 +2704,26 @@ impl<'a> Gen<'a> {
                     Type::Dict(..) => {
                         format!("aoclang::seq::{name}_dict({}, {limit}, {line})", refer(0))
                     }
-                    _ => format!("aoclang::seq::{name}_list({}, {limit}, {line})", refer(0)),
+                    _ => format!(
+                        "aoclang::seq::{name}_list({}, {limit}, {line})",
+                        slice_ref(0)
+                    ),
                 }
             }
-            "count_by" => format!("aoclang::seq::count_by({})", refer(0)),
+            "count_by" => format!("aoclang::seq::count_by({})", slice_ref(0)),
             "group_by" => format!(
                 "aoclang::seq::group_by({}, {})",
-                refer(0),
+                slice_ref(0),
                 callback(&codes[1])
             ),
-            "unique" => format!("aoclang::seq::unique({})", refer(0)),
+            "unique" => format!("aoclang::seq::unique({})", slice_ref(0)),
             "transpose" => format!("aoclang::seq::transpose({}, {line})", refer(0)),
-            "flatten" => format!("({}).concat()", codes[0].place()),
+            "flatten" => match &codes[0].ty {
+                Type::List(inner) if matches!(**inner, Type::List(_)) => {
+                    format!("({}).concat()", codes[0].place())
+                }
+                _ => format!("aoclang::seq::flatten_iter({})", slice_ref(0)),
+            },
             "repeat" if codes.len() == 3 => format!(
                 "aoclang::sim::repeat({}, {}, {})",
                 value(0),
@@ -2525,47 +2738,72 @@ impl<'a> Gen<'a> {
                         _ => "()".to_string(),
                     };
                     format!("std::collections::BTreeSet::<{elem_ty}>::new()")
+                } else if matches!(codes[0].ty, Type::Set(_)) {
+                    format!("({}).clone()", codes[0].place())
                 } else {
                     format!("aoclang::seq::to_set({})", refer(0))
+                }
+            }
+            "list" => {
+                if codes.is_empty() {
+                    let elem_ty = match &ty {
+                        Type::List(item) => rust_type(item),
+                        _ => "()".to_string(),
+                    };
+                    format!("Vec::<{elem_ty}>::new()")
+                } else {
+                    match &codes[0].ty {
+                        Type::Str => format!("({}).chars().collect::<Vec<char>>()", codes[0].place()),
+                        Type::Set(_) => format!("aoclang::seq::set_to_vec({})", refer(0)),
+                        _ => format!("({}).clone()", codes[0].place()),
+                    }
                 }
             }
             // ---- комбинаторика
             "permutations" => {
                 if codes.len() == 1 {
-                    format!("aoclang::comb::permutations({})", refer(0))
+                    format!("aoclang::comb::permutations({})", slice_ref(0))
                 } else {
                     format!(
                         "aoclang::comb::permutations_k({}, {}, {line})",
-                        refer(0),
+                        slice_ref(0),
                         value(1)
                     )
                 }
             }
             "combinations" => format!(
                 "aoclang::comb::combinations({}, {}, {line})",
-                refer(0),
+                slice_ref(0),
                 value(1)
             ),
             "comb_rep" => format!(
                 "aoclang::comb::comb_rep({}, {}, {line})",
-                refer(0),
+                slice_ref(0),
                 value(1)
             ),
             "product" => {
                 if codes.len() == 2 {
-                    format!("aoclang::comb::product2({}, {})", refer(0), refer(1))
+                    format!(
+                        "aoclang::comb::product2({}, {})",
+                        slice_ref(0),
+                        slice_ref(1)
+                    )
                 } else {
                     format!(
                         "aoclang::comb::product3({}, {}, {})",
-                        refer(0),
-                        refer(1),
-                        refer(2)
+                        slice_ref(0),
+                        slice_ref(1),
+                        slice_ref(2)
                     )
                 }
             }
-            "choices" => format!("aoclang::comb::choices({}, {}, {line})", refer(0), value(1)),
-            "subsets" => format!("aoclang::comb::subsets({}, {line})", refer(0)),
-            "all_pairs" => format!("aoclang::comb::all_pairs({})", refer(0)),
+            "choices" => format!(
+                "aoclang::comb::choices({}, {}, {line})",
+                slice_ref(0),
+                value(1)
+            ),
+            "subsets" => format!("aoclang::comb::subsets({}, {line})", slice_ref(0)),
+            "all_pairs" => format!("aoclang::comb::all_pairs({})", slice_ref(0)),
             "choose" => format!("aoclang::comb::choose({}, {}, {line})", value(0), value(1)),
             "factorial" => format!("aoclang::comb::factorial({}, {line})", value(0)),
             // ---- математика и направления
@@ -2761,7 +2999,7 @@ impl<'a> Gen<'a> {
             "bfs" => format!("aoclang::algo::bfs({}, {})", value(0), callback(&codes[1])),
             "bfs_multi" => format!(
                 "aoclang::algo::bfs_multi({}, {})",
-                refer(0),
+                slice_ref(0),
                 callback(&codes[1])
             ),
             "dfs" => format!("aoclang::algo::dfs({}, {})", value(0), callback(&codes[1])),
@@ -2817,7 +3055,7 @@ impl<'a> Gen<'a> {
                 )
             }
             "graph" | "digraph" | "wgraph" | "wdigraph" => {
-                format!("aoclang::algo::{name}({})", refer(0))
+                format!("aoclang::algo::{name}({})", slice_ref(0))
             }
             "count_paths" => format!(
                 "aoclang::algo::count_paths({}, {}, {}, {line})",
@@ -2838,16 +3076,16 @@ impl<'a> Gen<'a> {
                     value(1)
                 )
             }
-            "merge_intervals" => format!("aoclang::algo::merge_intervals({})", refer(0)),
+            "merge_intervals" => format!("aoclang::algo::merge_intervals({})", slice_ref(0)),
             "subtract_intervals" => format!(
                 "aoclang::algo::subtract_intervals({}, {})",
-                refer(0),
-                refer(1)
+                slice_ref(0),
+                slice_ref(1)
             ),
-            "covered_len" => format!("aoclang::algo::covered_len({})", refer(0)),
+            "covered_len" => format!("aoclang::algo::covered_len({})", slice_ref(0)),
             "components" => format!(
                 "aoclang::algo::components({}, {})",
-                refer(0),
+                slice_ref(0),
                 callback(&codes[1])
             ),
             "toposort" => format!("aoclang::algo::toposort({}, {})", refer(0), refer(1)),
@@ -2877,7 +3115,7 @@ impl<'a> Gen<'a> {
                 )
             }
             "gcd" => format!("aoclang::seq::gcd_at({}, {}, {line})", value(0), value(1)),
-            "lcm" => format!("aoclang::seq::lcm_at({}, {line})", refer(0)),
+            "lcm" => format!("aoclang::seq::lcm_at({}, {line})", slice_ref(0)),
             _ => geom::geom_builtin_text(
                 name,
                 &codes,
@@ -2913,6 +3151,21 @@ impl<'a> Gen<'a> {
                     code.place(),
                     scalar("x", item)
                 )
+            }
+            Type::Set(item) => {
+                if name == "sqrt" {
+                    format!(
+                        "({}).iter().copied().map(|x| {}).collect::<Vec<_>>()",
+                        code.place(),
+                        scalar("x", item)
+                    )
+                } else {
+                    format!(
+                        "({}).iter().copied().map(|x| {}).collect::<std::collections::BTreeSet<_>>()",
+                        code.place(),
+                        scalar("x", item)
+                    )
+                }
             }
             _ => scalar(&code.value(), &code.ty),
         }

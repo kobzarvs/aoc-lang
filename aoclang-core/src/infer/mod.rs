@@ -251,6 +251,7 @@ const BUILTINS: &[&str] = &[
     "flatten",
     "repeat",
     "set",
+    "list",
     "find",
     "all",
     "any",
@@ -3789,7 +3790,9 @@ impl<'a> Infer<'a> {
                 match args.first() {
                     // список: модуль каждого элемента
                     Some(arg) => match self.resolved(&ty, Some(&arg.value)) {
-                        Type::List(item) if self.numeric_element(arg.value.line, &item) => {
+                        Type::List(item) | Type::Set(item)
+                            if self.numeric_element(arg.value.line, &item) =>
+                        {
                             self.need_element(expr.line, &item, fname);
                             ty
                         }
@@ -3816,7 +3819,7 @@ impl<'a> Infer<'a> {
                         return Type::Error;
                     }
                     let (list_expr, ty) = self.arg(scope, args, 0, state);
-                    let item = self.list_element(expr.line, fname, &list_expr, &ty);
+                    let item = self.seq_element(expr.line, fname, &list_expr, &ty);
                     let key_type = self.table.fresh();
                     if let Some(item) = item {
                         self.func_arg(
@@ -3831,23 +3834,25 @@ impl<'a> Infer<'a> {
                     }
                     return Type::Error;
                 }
-                // один аргумент-список: минимум или максимум его элементов
+                // один аргумент — список или множество: минимум или максимум его элементов
                 if let [arg] = args {
                     let ty = self.expr(scope, &arg.value, state);
                     if !self.unchecked(&arg.value, &ty)
-                        && let Type::List(item) = self.resolved(&ty, Some(&arg.value))
+                        && let Type::List(item) | Type::Set(item) =
+                            self.resolved(&ty, Some(&arg.value))
                     {
                         self.need_element(expr.line, &item, fname);
                         self.cmp_sites.push((expr.line, (*item).clone()));
                         return *item;
                     }
-                    if matches!(self.resolved(&ty, Some(&arg.value)), Type::List(_))
-                        || matches!(self.resolved(&ty, Some(&arg.value)), Type::Error)
-                    {
+                    if matches!(
+                        self.resolved(&ty, Some(&arg.value)),
+                        Type::List(_) | Type::Set(_) | Type::Error
+                    ) {
                         return Type::Error;
                     }
                 }
-                // список и число: минимум или максимум каждого элемента с числом
+                // список/множество и число: минимум или максимум каждого элемента с числом
                 let kinds: Vec<Type> = args
                     .iter()
                     .map(|arg| self.expr(scope, &arg.value, state))
@@ -3857,19 +3862,27 @@ impl<'a> Infer<'a> {
                     let right_kind = self.resolved_fresh(expr.line, right, Some(&args[1].value));
                     let numeric = |t: &Type| matches!(t, Type::Int | Type::Float | Type::Var(_));
                     let pair = match (&left_kind, &right_kind) {
-                        (Type::List(item), other) if numeric(other) => Some((item.clone(), 0)),
-                        (other, Type::List(item)) if numeric(other) => Some((item.clone(), 1)),
+                        (Type::List(item), other) if numeric(other) => {
+                            Some((item.clone(), 0, false))
+                        }
+                        (other, Type::List(item)) if numeric(other) => {
+                            Some((item.clone(), 1, false))
+                        }
+                        (Type::Set(item), other) if numeric(other) => Some((item.clone(), 0, true)),
+                        (other, Type::Set(item)) if numeric(other) => Some((item.clone(), 1, true)),
                         _ => None,
                     };
                     if pair.is_none()
-                        && (matches!(left_kind, Type::List(_))
-                            || matches!(right_kind, Type::List(_)))
+                        && (matches!(left_kind, Type::List(_) | Type::Set(_))
+                            || matches!(right_kind, Type::List(_) | Type::Set(_)))
                     {
-                        let what = self.type_name(if matches!(left_kind, Type::List(_)) {
-                            right
-                        } else {
-                            left
-                        });
+                        let what = self.type_name(
+                            if matches!(left_kind, Type::List(_) | Type::Set(_)) {
+                                right
+                            } else {
+                                left
+                            },
+                        );
                         return self.error(
                             expr.line,
                             format!(
@@ -3877,7 +3890,7 @@ impl<'a> Infer<'a> {
                             ),
                         );
                     }
-                    if let Some((item, list_at)) = pair {
+                    if let Some((item, list_at, is_set)) = pair {
                         if self.unchecked(&args[0].value, left)
                             || self.unchecked(&args[1].value, right)
                         {
@@ -3889,6 +3902,10 @@ impl<'a> Infer<'a> {
                         }
                         let scalar = if list_at == 0 { right } else { left };
                         self.unify(line, &item, scalar);
+                        if is_set {
+                            self.key_sites.push((line, (*item).clone()));
+                            return Type::Set(item);
+                        }
                         return Type::List(item);
                     }
                 }

@@ -586,9 +586,16 @@ pub fn chr(code: i64, line: u32) -> char {
 }
 
 pub fn parse_int(text: &str, line: u32) -> i64 {
-    text.trim()
-        .parse::<i64>()
-        .unwrap_or_else(|_| fail(line, format!("«{text}» не целое число")))
+    let trimmed = text.trim();
+    trimmed.parse::<i64>().unwrap_or_else(|err| {
+        use std::num::IntErrorKind;
+        match err.kind() {
+            IntErrorKind::PosOverflow | IntErrorKind::NegOverflow => {
+                fail(line, format!("число не помещается в 64 бита: {trimmed}"))
+            }
+            _ => fail(line, format!("«{text}» не целое число")),
+        }
+    })
 }
 
 pub fn parse_float(text: &str, line: u32) -> f64 {

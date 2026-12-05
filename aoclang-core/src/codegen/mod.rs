@@ -2857,39 +2857,64 @@ impl<'a> Gen<'a> {
                         _ => {}
                     }
                 }
-                // min(xs, key=f): элемент с наименьшим ключом
+                // min(xs, key=f) / min(xs): элемент с наименьшим или наибольшим значением/ключом
                 if let [code] = values.as_slice()
-                    && let Type::List(item) = &code.ty
+                    && let Type::List(item) | Type::Set(item) = &code.ty
                 {
+                    let is_set = matches!(&code.ty, Type::Set(_));
                     if let Some(key_code) = key {
                         let pick = if name == "min" { "min_by" } else { "max_by" };
+                        let slice_arg = if is_set {
+                            format!("&aoclang::seq::set_to_vec({})", code.refer())
+                        } else {
+                            code.refer()
+                        };
                         let text = format!(
-                            "aoclang::seq::{pick}({}, {line}, {})",
-                            code.refer(),
+                            "aoclang::seq::{pick}({slice_arg}, {line}, {})",
                             data::callback(&key_code)
                         );
                         return self.result(text, (**item).clone(), pre);
                     }
-                    let pick = if name == "min" { "min_of" } else { "max_of" };
-                    let text = format!("aoclang::seq::{pick}({}, {line})", code.refer());
+                    let text = if is_set {
+                        let pick = if name == "min" {
+                            "min_of_set"
+                        } else {
+                            "max_of_set"
+                        };
+                        format!("aoclang::seq::{pick}({}, {line})", code.refer())
+                    } else {
+                        let pick = if name == "min" { "min_of" } else { "max_of" };
+                        format!("aoclang::seq::{pick}({}, {line})", code.refer())
+                    };
                     return self.result(text, (**item).clone(), pre);
                 }
-                // список и число: ограничение каждого элемента
+                // список/множество и число: ограничение каждого элемента
                 if let [left, right] = values.as_slice()
-                    && (matches!(left.ty, Type::List(_)) || matches!(right.ty, Type::List(_)))
+                    && (matches!(left.ty, Type::List(_) | Type::Set(_))
+                        || matches!(right.ty, Type::List(_) | Type::Set(_)))
                 {
-                    let (list, scalar, item) = match (&left.ty, &right.ty) {
-                        (Type::List(item), _) => (left, right, item),
-                        (_, Type::List(item)) => (right, left, item),
-                        _ => unreachable!("два аргумента min/max — список и число"),
+                    let (container, scalar, item, is_set) = match (&left.ty, &right.ty) {
+                        (Type::List(item), _) => (left, right, item, false),
+                        (_, Type::List(item)) => (right, left, item, false),
+                        (Type::Set(item), _) => (left, right, item, true),
+                        (_, Type::Set(item)) => (right, left, item, true),
+                        _ => unreachable!("два аргумента min/max — список/множество и число"),
                     };
                     let item_ty = rust_type(item);
                     let pick = if name == "min" { "min_val" } else { "max_val" };
-                    let text = format!(
-                        "aoclang::seq::map({}, |v_x: &{item_ty}| aoclang::rt::{pick}(*v_x, {}))",
-                        list.refer(),
-                        scalar.value()
-                    );
+                    let text = if is_set {
+                        format!(
+                            "({}).iter().copied().map(|v_x: {item_ty}| aoclang::rt::{pick}(v_x, {})).collect::<std::collections::BTreeSet<_>>()",
+                            container.place(),
+                            scalar.value()
+                        )
+                    } else {
+                        format!(
+                            "aoclang::seq::map({}, |v_x: &{item_ty}| aoclang::rt::{pick}(*v_x, {}))",
+                            container.refer(),
+                            scalar.value()
+                        )
+                    };
                     return self.result(text, ty, pre);
                 }
                 let pick = if name == "min" { "min_val" } else { "max_val" };
@@ -2919,6 +2944,11 @@ impl<'a> Gen<'a> {
         match arg_ty {
             Type::List(item) => format!(
                 "({}).iter().copied().map(|x| {}).collect::<Vec<_>>()",
+                code.place(),
+                abs("x", item)
+            ),
+            Type::Set(item) => format!(
+                "({}).iter().copied().map(|x| {}).collect::<std::collections::BTreeSet<_>>()",
                 code.place(),
                 abs("x", item)
             ),

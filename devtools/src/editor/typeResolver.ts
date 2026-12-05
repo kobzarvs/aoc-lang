@@ -934,6 +934,8 @@ function inferMethodReturnType(
           return T_BOOL;
         case 'to_set':
           return tSet(type.item);
+        case 'to_list':
+          return type;
         case 'join':
           return T_STR;
         default:
@@ -961,7 +963,52 @@ function inferMethodReturnType(
       }
 
     case 'Set':
-      return methodName === 'add' || methodName === 'discard' ? T_UNIT : T_UNKNOWN;
+      switch (methodName) {
+        case 'add':
+        case 'discard':
+        case 'remove':
+        case 'extend':
+          return T_UNIT;
+        case 'count':
+        case 'count_if':
+        case 'count_distinct_by':
+          return T_INT;
+        case 'filter':
+        case 'to_set':
+          return type;
+        case 'partition':
+          return tTuple([type, type]);
+        case 'sorted':
+        case 'take':
+        case 'drop':
+        case 'to_list':
+          return tList(type.item);
+        case 'map':
+        case 'flat_map':
+        case 'filter_map':
+        case 'scan':
+          return tList(T_UNKNOWN);
+        case 'windows':
+        case 'chunks':
+          return tList(tList(type.item));
+        case 'enumerate':
+          return tList(tTuple([T_INT, type.item]));
+        case 'nums':
+          return tList(T_INT);
+        case 'find':
+          return tOpt(type.item);
+        case 'rle':
+          return tList(tTuple([type.item, T_INT]));
+        case 'any':
+        case 'all':
+          return T_BOOL;
+        case 'join':
+          return T_STR;
+        case 'fold':
+          return firstArgTy;
+        default:
+          return T_UNKNOWN;
+      }
 
     case 'Grid':
       switch (methodName) {
@@ -1264,6 +1311,8 @@ function inferBuiltinCallReturnType(
       return argType(0);
     case 'set':
       return argExprs.length === 0 ? tSet(T_UNKNOWN) : tSet(listItemOf(argType(0)));
+    case 'list':
+      return argExprs.length === 0 ? tList(T_UNKNOWN) : tList(listItemOf(argType(0)));
     case 'digits':
     case 'divisors':
     case 'find':
@@ -1290,9 +1339,15 @@ function inferBuiltinCallReturnType(
     case 'cumsum':
     case 'diff': {
       const a0 = unwrapOpt(argType(0)).type;
-      return a0.kind === 'List' ? a0 : tList(T_UNKNOWN);
+      if (a0.kind === 'List') return a0;
+      if (a0.kind === 'Set') return tList(a0.item);
+      return tList(T_UNKNOWN);
     }
-    case 'reversed':
+    case 'reversed': {
+      const a0 = unwrapOpt(argType(0)).type;
+      if (a0.kind === 'Set') return tList(a0.item);
+      return a0.kind === 'Str' || a0.kind === 'List' ? a0 : T_UNKNOWN;
+    }
     case 'rotate':
     case 'roll':
     case 'repeat_to':
@@ -1384,8 +1439,17 @@ function inferBuiltinCallReturnType(
     case 'min':
     case 'max': {
       const a0 = unwrapOpt(argType(0)).type;
-      if ((fname === 'min' || fname === 'max') && argExprs.length === 1 && a0.kind === 'List') {
+      if (
+        (fname === 'min' || fname === 'max') &&
+        argExprs.length === 1 &&
+        (a0.kind === 'List' || a0.kind === 'Set')
+      ) {
         return a0.item;
+      }
+      if ((fname === 'min' || fname === 'max') && argExprs.length === 2) {
+        if (a0.kind === 'List' || a0.kind === 'Set') return a0;
+        const a1 = unwrapOpt(argType(1)).type;
+        if (a1.kind === 'List' || a1.kind === 'Set') return a1;
       }
       return a0;
     }
@@ -1400,11 +1464,12 @@ function inferBuiltinCallReturnType(
     case 'ceil':
     case 'round': {
       const a0 = unwrapOpt(argType(0)).type;
+      if (a0.kind === 'Set') return tSet(T_INT);
       return a0.kind === 'List' ? tList(T_INT) : T_INT;
     }
     case 'sqrt': {
       const a0 = unwrapOpt(argType(0)).type;
-      return a0.kind === 'List' ? tList(T_FLOAT) : T_FLOAT;
+      return a0.kind === 'List' || a0.kind === 'Set' ? tList(T_FLOAT) : T_FLOAT;
     }
     case 'Rectangle':
     case 'Rect':
@@ -1826,8 +1891,9 @@ function inferPipeStepOutput(
       const unwrappedIn = unwrapOpt(stepIn).type;
       const isZeroArgMaskBuiltin =
         !hasParens &&
-        (head === 'find' || head === 'any' || head === 'all' || head === 'count') &&
-        unwrappedIn.kind === 'List';
+        ((head === 'find' && unwrappedIn.kind === 'List') ||
+          ((head === 'any' || head === 'all' || head === 'count') &&
+            (unwrappedIn.kind === 'List' || unwrappedIn.kind === 'Set')));
 
       if (!hasParens) {
         const attrTy = inferAttrType(stepIn, head);
@@ -1853,7 +1919,7 @@ function inferPipeStepOutput(
             baseTy.item.kind === 'Unknown' &&
             (head === 'map' || head === 'filter_map' || head === 'flat_map') &&
             argExprs.length === 1 &&
-            unwrappedIn.kind === 'List'
+            (unwrappedIn.kind === 'List' || unwrappedIn.kind === 'Set')
           ) {
             const mapped = inferPipeStepOutput(unwrappedIn.item, argExprs[0]!, env, fnEnv, depth + 1);
             baseTy = tList(
@@ -2183,7 +2249,7 @@ function inferExprTypeInternal(
         }
         const baseTy = inferExprTypeInternal(recvRaw, env, fnEnv, depth + 1);
         const firstArgTy =
-          methodName === 'intersect' && argExprs[0]
+          (methodName === 'intersect' || methodName === 'fold') && argExprs[0]
             ? inferExprTypeInternal(
                 argExprs[0].replace(/^[A-Za-z_][A-Za-z0-9_]*\s*=(?!=)\s*/, ''),
                 env,
@@ -2192,7 +2258,7 @@ function inferExprTypeInternal(
               )
             : T_UNKNOWN;
         const inferred = inferMethodReturnType(baseTy, methodName, firstArgTy, argExprs);
-        // Refine `list.map(...)`, `list.filter_map(...)`, and `list.flat_map(...)` return type for lambdas and UFCS
+        // Refine `list/set.map(...)`, `filter_map(...)`, and `flat_map(...)` return type for lambdas and UFCS
         if (
           inferred.kind === 'List' &&
           inferred.item.kind === 'Unknown' &&
@@ -2200,7 +2266,7 @@ function inferExprTypeInternal(
           argExprs.length === 1
         ) {
           const unwrappedBase = unwrapOpt(baseTy).type;
-          if (unwrappedBase.kind === 'List') {
+          if (unwrappedBase.kind === 'List' || unwrappedBase.kind === 'Set') {
             const mapped = inferPipeStepOutput(unwrappedBase.item, argExprs[0]!, env, fnEnv, depth + 1);
             if (mapped.kind !== 'Unknown') {
               return tList(
@@ -2532,7 +2598,7 @@ function bindInlineLambdaParams(
     }
     const unwrapped = unwrapOpt(firstArgTy).type;
     if (
-      unwrapped.kind === 'List' &&
+      (unwrapped.kind === 'List' || unwrapped.kind === 'Set') &&
       [
         'map',
         'filter',
@@ -2563,7 +2629,7 @@ function bindInlineLambdaParams(
   if (!recvExtracted) return;
 
   const recvTy = unwrapOpt(inferExprTypeInternal(recvExtracted.receiverExpr, env, fnEnv, 0)).type;
-  if (recvTy.kind === 'List') {
+  if (recvTy.kind === 'List' || recvTy.kind === 'Set') {
     if (
       [
         'map',
@@ -2986,7 +3052,7 @@ export function getMembersForType(receiverType: AocType): {
     const rawMembers = MEMBERS_BY_RECEIVER.get(type.kind) ?? [];
     const filtered = rawMembers.filter((member) => {
       if (!member.itemConstraint) return true;
-      if (type.kind === 'List' && member.itemConstraint === 'Str') {
+      if ((type.kind === 'List' || type.kind === 'Set') && member.itemConstraint === 'Str') {
         return type.item.kind === 'Str' || type.item.kind === 'Unknown';
       }
       if (type.kind === 'Dict' && member.itemConstraint === 'Int') {

@@ -156,7 +156,11 @@ describe('Context-aware aoc-lang completion, hover & WASM symbol recovery', () =
 
     // Set
     const setRes = completeAt('part1:\n    seen = set()\n    seen.|', []);
-    expect(optionLabels(setRes)).toEqual(['add', 'discard']);
+    expect(optionLabels(setRes)).toEqual(
+      expect.arrayContaining(['add', 'discard', 'remove', 'extend', 'to_list', 'map', 'filter', 'sorted']),
+    );
+    expect(optionLabels(setRes)).not.toContain('append');
+    expect(optionLabels(setRes)).not.toContain('pop');
 
     // Char via Grid indexing
     const charRes = completeAt('common:\n    g = Grid(input())\npart1:\n    g[0, 0].|', []);
@@ -723,5 +727,68 @@ describe('Context-aware aoc-lang completion, hover & WASM symbol recovery', () =
 
     const sumIdx = deepPipeDoc.indexOf('|> sum') + 4;
     expect(resolveHoverInfo(deepPipeDoc, sumIdx, lintRes.symbols)?.signature).toContain('sum(');
+  });
+
+  it('supports Set<T> sequence methods, list() builtin, and |>> pipelines in completion, hover, and WASM lint', () => {
+    const CARET = '¦';
+    const completeWithCaret = (src: string, explicit = false) => {
+      const pos = src.indexOf(CARET);
+      const doc = src.slice(0, pos) + src.slice(pos + 1);
+      return aoclangCompletionSource(
+        new CompletionContext(EditorState.create({ doc }), pos, explicit),
+        () => [],
+      );
+    };
+
+    const intSetDot = completeWithCaret('part1:\n    s = {3, 1, 2}\n    s.¦');
+    expect(optionLabels(intSetDot)).toEqual(
+      expect.arrayContaining([
+        'add',
+        'discard',
+        'remove',
+        'extend',
+        'to_list',
+        'map',
+        'filter',
+        'sorted',
+        'partition',
+        'join',
+      ]),
+    );
+    expect(optionLabels(intSetDot)).not.toContain('nums');
+
+    const strSetDot = completeWithCaret('part1:\n    s = {"10 20", "30"}\n    s.¦');
+    expect(optionLabels(strSetDot)).toContain('nums');
+
+    // `Set.filter` keeps `Set<T>` while `Set |>> ...` produces `List<U>`
+    const afterSetFilter = completeWithCaret('part1:\n    {1, 2, 3} |> filter(x => x > 1) |> ¦', true);
+    expect(optionLabels(afterSetFilter)).toEqual(expect.arrayContaining(['to_list', 'discard', 'sum']));
+    expect(optionLabels(afterSetFilter)).not.toContain('append');
+
+    const afterSetMapPipe = completeWithCaret('part1:\n    {1, 2, 3} |>> it * 10 |> ¦', true);
+    expect(optionLabels(afterSetMapPipe)).toEqual(expect.arrayContaining(['append', 'reverse', 'sum']));
+
+    const setDoc = [
+      'part1:',
+      '    s = {3, 1, 2}',
+      '    xs = list(s)',
+      '    ev = s.filter(x => x > 1)',
+      '    tot = s |>> it * 2 |> sum',
+    ].join('\n');
+    const lintRes = LintResultSchema.parse(JSON.parse(lint_program('day_set_parity', setDoc)));
+    expect(lintRes.ok).toBe(true);
+    expect(lintRes.symbols).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: 's', scope: 'part1', detail: 'Set<Int>' }),
+        expect.objectContaining({ name: 'xs', scope: 'part1', detail: 'List<Int>' }),
+        expect.objectContaining({ name: 'ev', scope: 'part1', detail: 'Set<Int>' }),
+        expect.objectContaining({ name: 'tot', scope: 'part1', detail: 'Int' }),
+      ]),
+    );
+
+    const filterHoverIdx = setDoc.indexOf('.filter') + 3;
+    expect(resolveHoverInfo(setDoc, filterHoverIdx, lintRes.symbols)?.signature).toBe(
+      'Set<Int>.filter(pred) -> Set<Int>',
+    );
   });
 });

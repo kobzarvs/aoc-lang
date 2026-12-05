@@ -3859,6 +3859,22 @@ impl<'a> Evaluator<'a> {
                 self.eval_math_unary(name, &pos[0], line)
             }
             "sum" => {
+                if let Value::Set(s) = &pos[0] {
+                    let mut total = 0i64;
+                    for item in s.iter() {
+                        match &item.0 {
+                            Value::Int(n) => total = total.wrapping_add(*n),
+                            Value::Bool(b) => total += i64::from(*b),
+                            _ => {
+                                return Err(EvalError::runtime(
+                                    line,
+                                    "sum ожидает числа или маски",
+                                ));
+                            }
+                        }
+                    }
+                    return Ok(Value::Int(total));
+                }
                 let xs = expect_list_ref(&pos[0], line)?;
                 let ty = self.expr_type(expr);
                 if ty == Type::Float {
@@ -3888,6 +3904,13 @@ impl<'a> Evaluator<'a> {
                 }
             }
             "prod" => {
+                if let Value::Set(s) = &pos[0] {
+                    let mut total = 1i64;
+                    for item in s.iter() {
+                        total = total.wrapping_mul(item.0.as_int(line)?);
+                    }
+                    return Ok(Value::Int(total));
+                }
                 let xs = expect_list_ref(&pos[0], line)?;
                 let ty = self.expr_type(expr);
                 if ty == Type::Float {
@@ -3905,7 +3928,8 @@ impl<'a> Evaluator<'a> {
                 }
             }
             "mean" => {
-                let xs = expect_list_ref(&pos[0], line)?;
+                let xs_cow = expect_seq_cow(&pos[0], line)?;
+                let xs = xs_cow.as_ref();
                 if xs.is_empty() {
                     return Err(EvalError::runtime(line, "среднее пустого списка"));
                 }
@@ -3924,7 +3948,8 @@ impl<'a> Evaluator<'a> {
                 }
             }
             "median" => {
-                let xs = expect_list_ref(&pos[0], line)?;
+                let xs_cow = expect_seq_cow(&pos[0], line)?;
+                let xs = xs_cow.as_ref();
                 if xs.is_empty() {
                     return Err(EvalError::runtime(line, "медиана пустого списка"));
                 }
@@ -3947,7 +3972,8 @@ impl<'a> Evaluator<'a> {
                 }
             }
             "cumsum" => {
-                let xs = expect_list_ref(&pos[0], line)?;
+                let xs_cow = expect_seq_cow(&pos[0], line)?;
+                let xs = xs_cow.as_ref();
                 self.reserve_bytes(
                     xs.len().saturating_mul(size_of::<Value>()),
                     "cumsum",
@@ -3976,7 +4002,8 @@ impl<'a> Evaluator<'a> {
                 }
             }
             "diff" => {
-                let xs = expect_list_ref(&pos[0], line)?;
+                let xs_cow = expect_seq_cow(&pos[0], line)?;
+                let xs = xs_cow.as_ref();
                 if xs.len() < 2 {
                     return Ok(Value::list(Vec::new()));
                 }
@@ -4006,6 +4033,43 @@ impl<'a> Evaluator<'a> {
                     .cloned()
                     .map(|v| expect_closure(v, line))
                     .transpose()?;
+                if pos.len() == 1
+                    && let Value::Set(s) = &pos[0]
+                {
+                    if s.is_empty() {
+                        let msg = if key_cl.is_some() {
+                            format!("{name} от пустого списка")
+                        } else {
+                            format!("{name} от пустого множества")
+                        };
+                        return Err(EvalError::runtime(line, msg));
+                    }
+                    if let Some(kf) = key_cl {
+                        let xs_rc = expect_seq_rc(pos[0].clone(), line)?;
+                        let mut best_idx = 0;
+                        let mut best_key =
+                            self.call_closure(&kf, std::slice::from_ref(&xs_rc[0]), line)?;
+                        for (i, item) in xs_rc.iter().enumerate().skip(1) {
+                            let cand = self.call_closure(&kf, std::slice::from_ref(item), line)?;
+                            let better = if is_min {
+                                cand.aoc_cmp(&best_key).is_lt()
+                            } else {
+                                cand.aoc_cmp(&best_key).is_gt()
+                            };
+                            if better {
+                                best_idx = i;
+                                best_key = cand;
+                            }
+                        }
+                        return Ok(xs_rc[best_idx].clone());
+                    }
+                    let chosen = if is_min {
+                        s.iter().next()
+                    } else {
+                        s.iter().next_back()
+                    };
+                    return Ok(chosen.expect("non-empty").0.clone());
+                }
                 if pos.len() == 1
                     && let Value::List(xs) = &pos[0]
                 {
@@ -4046,6 +4110,35 @@ impl<'a> Evaluator<'a> {
                         }
                     }
                     return Ok(best);
+                }
+                if pos.len() == 2
+                    && (matches!(pos[0], Value::Set(_)) || matches!(pos[1], Value::Set(_)))
+                {
+                    let (set, scalar) = match (&pos[0], &pos[1]) {
+                        (Value::Set(s), sc) => (s, sc),
+                        (sc, Value::Set(s)) => (s, sc),
+                        _ => unreachable!(),
+                    };
+                    let mut out = BTreeSet::new();
+                    for item in set.iter() {
+                        let x = &item.0;
+                        let pick_scalar = if is_min {
+                            scalar.aoc_partial_cmp(x) == Some(std::cmp::Ordering::Less)
+                        } else {
+                            scalar.aoc_partial_cmp(x) == Some(std::cmp::Ordering::Greater)
+                        };
+                        out.insert(OrdValue(if pick_scalar {
+                            scalar.clone()
+                        } else {
+                            x.clone()
+                        }));
+                    }
+                    self.reserve_bytes(
+                        out.len().saturating_mul(BTREE_SET_ENTRY_BYTES),
+                        name,
+                        line,
+                    )?;
+                    return Ok(Value::set(out));
                 }
                 if pos.len() == 2
                     && (matches!(pos[0], Value::List(_)) || matches!(pos[1], Value::List(_)))
@@ -4106,8 +4199,8 @@ impl<'a> Evaluator<'a> {
                 Ok(Value::list(out))
             }
             "all" => {
-                let xs = expect_list_ref(&pos[0], line)?;
-                for x in xs {
+                let xs = expect_seq_cow(&pos[0], line)?;
+                for x in xs.iter() {
                     if !x.as_bool(line)? {
                         return Ok(Value::Bool(false));
                     }
@@ -4115,8 +4208,8 @@ impl<'a> Evaluator<'a> {
                 Ok(Value::Bool(true))
             }
             "any" => {
-                let xs = expect_list_ref(&pos[0], line)?;
-                for x in xs {
+                let xs = expect_seq_cow(&pos[0], line)?;
+                for x in xs.iter() {
                     if x.as_bool(line)? {
                         return Ok(Value::Bool(true));
                     }
@@ -4125,16 +4218,16 @@ impl<'a> Evaluator<'a> {
             }
             "count" => {
                 if pos.len() == 1 {
-                    let xs = expect_list_ref(&pos[0], line)?;
+                    let xs = expect_seq_cow(&pos[0], line)?;
                     let mut n = 0i64;
-                    for x in xs {
+                    for x in xs.iter() {
                         if x.as_bool(line)? {
                             n += 1;
                         }
                     }
                     Ok(Value::Int(n))
                 } else {
-                    let xs = expect_list_rc(pos[0].clone(), line)?;
+                    let xs = expect_seq_rc(pos[0].clone(), line)?;
                     let pred = expect_closure(pos[1].clone(), line)?;
                     let mut n = 0i64;
                     for x in xs.iter() {
@@ -4146,7 +4239,7 @@ impl<'a> Evaluator<'a> {
                 }
             }
             "sorted" => {
-                let xs = expect_list_rc(pos.into_iter().next().unwrap(), line)?;
+                let xs = expect_seq_rc(pos.into_iter().next().unwrap(), line)?;
                 let opts = parse_sort_opts(&named, true, line)?;
                 let out = self.sort_list(&xs, &opts, line)?;
                 self.reserve_bytes(
@@ -4167,11 +4260,22 @@ impl<'a> Evaluator<'a> {
                     xs.reverse();
                     Ok(Value::list(xs))
                 }
+                Value::Set(s) => {
+                    self.reserve_bytes(
+                        s.len().saturating_mul(size_of::<Value>()),
+                        "reversed",
+                        line,
+                    )?;
+                    Ok(Value::list(s.iter().rev().map(|o| o.0.clone()).collect()))
+                }
                 Value::Str(s) => {
                     self.reserve_bytes(s.len(), "reversed", line)?;
                     Ok(Value::str(s.chars().rev().collect::<String>()))
                 }
-                _ => Err(EvalError::runtime(line, "reversed требует список или строку")),
+                _ => Err(EvalError::runtime(
+                    line,
+                    "reversed требует список, множество или строку",
+                )),
             },
             "repeat_to" => {
                 let n = pos[1].as_int(line)?;
@@ -4200,9 +4304,9 @@ impl<'a> Evaluator<'a> {
                 stdlib::rotate_to_val(seq, &target, dir, line)
             }
             "zip" => {
-                let lists: Vec<&[Value]> = pos
+                let lists: Vec<std::borrow::Cow<'_, [Value]>> = pos
                     .iter()
-                    .map(|v| expect_list_ref(v, line))
+                    .map(|v| expect_seq_cow(v, line))
                     .collect::<EvalResult<_>>()?;
                 let min_len = lists.iter().map(|l| l.len()).min().unwrap_or(0);
                 let tuple_cells = min_len
@@ -4217,7 +4321,7 @@ impl<'a> Evaluator<'a> {
                 Ok(Value::list(out))
             }
             "pairs" => {
-                let xs = expect_list_ref(&pos[0], line)?;
+                let xs = expect_seq_cow(&pos[0], line)?;
                 let n = xs.len().saturating_sub(1);
                 self.reserve_bytes(n.saturating_mul(3 * size_of::<Value>()), "pairs", line)?;
                 Ok(Value::list(
@@ -4227,7 +4331,7 @@ impl<'a> Evaluator<'a> {
                 ))
             }
             "triples" => {
-                let xs = expect_list_ref(&pos[0], line)?;
+                let xs = expect_seq_cow(&pos[0], line)?;
                 let n = xs.len().saturating_sub(2);
                 self.reserve_bytes(n.saturating_mul(4 * size_of::<Value>()), "triples", line)?;
                 Ok(Value::list(
@@ -4237,27 +4341,27 @@ impl<'a> Evaluator<'a> {
                 ))
             }
             "windows" => {
-                let xs = expect_list_rc(pos[0].clone(), line)?;
+                let xs = expect_seq_rc(pos[0].clone(), line)?;
                 let k = pos[1].as_int(line)?;
                 self.list_windows(&xs, k, line)
             }
             "chunks" => {
-                let xs = expect_list_rc(pos[0].clone(), line)?;
+                let xs = expect_seq_rc(pos[0].clone(), line)?;
                 let k = pos[1].as_int(line)?;
                 self.list_chunks(&xs, k, line)
             }
             "take" => {
-                let xs = expect_list_rc(pos[0].clone(), line)?;
+                let xs = expect_seq_rc(pos[0].clone(), line)?;
                 let n = pos[1].as_int(line)?;
                 self.list_take(&xs, n, line)
             }
             "drop" => {
-                let xs = expect_list_rc(pos[0].clone(), line)?;
+                let xs = expect_seq_rc(pos[0].clone(), line)?;
                 let n = pos[1].as_int(line)?;
                 self.list_drop(&xs, n, line)
             }
             "enumerate" => {
-                let xs = expect_list_ref(&pos[0], line)?;
+                let xs = expect_seq_cow(&pos[0], line)?;
                 self.reserve_bytes(
                     xs.len().saturating_mul(3 * size_of::<Value>()),
                     "enumerate",
@@ -4271,8 +4375,8 @@ impl<'a> Evaluator<'a> {
                 ))
             }
             "rle" => {
-                let xs = expect_list_ref(&pos[0], line)?;
-                let out = list_rle(xs);
+                let xs = expect_seq_cow(&pos[0], line)?;
+                let out = list_rle(&xs);
                 self.reserve_bytes(
                     out.len().saturating_mul(3 * size_of::<Value>()),
                     "rle",
@@ -4281,9 +4385,9 @@ impl<'a> Evaluator<'a> {
                 Ok(Value::list(out))
             }
             "count_by" => {
-                let xs = expect_list_ref(&pos[0], line)?;
+                let xs = expect_seq_cow(&pos[0], line)?;
                 let mut map: BTreeMap<OrdValue, i64> = BTreeMap::new();
-                for x in xs {
+                for x in xs.iter() {
                     *map.entry(OrdValue(x.clone())).or_insert(0) += 1;
                 }
                 self.reserve_bytes(
@@ -4296,7 +4400,7 @@ impl<'a> Evaluator<'a> {
                 ))
             }
             "group_by" => {
-                let xs = expect_list_rc(pos[0].clone(), line)?;
+                let xs = expect_seq_rc(pos[0].clone(), line)?;
                 let key_fn = expect_closure(pos[1].clone(), line)?;
                 let mut groups: BTreeMap<OrdValue, Vec<Value>> = BTreeMap::new();
                 for x in xs.iter() {
@@ -4323,18 +4427,24 @@ impl<'a> Evaluator<'a> {
                     Value::List(xs) => Ok(Value::list(stdlib::most_or_least_common_list(
                         xs, limit, desc, name, line,
                     )?)),
+                    Value::Set(s) => {
+                        let xs: Vec<Value> = s.iter().map(|o| o.0.clone()).collect();
+                        Ok(Value::list(stdlib::most_or_least_common_list(
+                            &xs, limit, desc, name, line,
+                        )?))
+                    }
                     Value::Dict(map) => Ok(Value::list(stdlib::most_or_least_common_dict(
                         map, limit, desc, name, line,
                     )?)),
                     _ => Err(EvalError::runtime(
                         line,
-                        format!("{name} требует список или словарь"),
+                        format!("{name} требует список, множество или словарь"),
                     )),
                 }
             }
             "unique" => {
-                let xs = expect_list_ref(&pos[0], line)?;
-                let out = stdlib::list_unique(xs);
+                let xs = expect_seq_cow(&pos[0], line)?;
+                let out = stdlib::list_unique(&xs);
                 self.reserve_bytes(
                     out.len().saturating_mul(size_of::<Value>()),
                     "unique",
@@ -4376,11 +4486,20 @@ impl<'a> Evaluator<'a> {
                 Ok(Value::list(out.into_iter().map(Value::list).collect()))
             }
             "flatten" => {
-                let xss = expect_list_rc(pos.into_iter().next().unwrap(), line)?;
+                let xss = expect_seq_rc(pos.into_iter().next().unwrap(), line)?;
                 let mut total_len = 0usize;
                 for xs in xss.iter() {
-                    let sub = expect_list_ref(xs, line)?;
-                    total_len = total_len.checked_add(sub.len()).unwrap_or(usize::MAX);
+                    let sub_len = match xs {
+                        Value::List(sub) => sub.len(),
+                        Value::Set(sub) => sub.len(),
+                        _ => {
+                            return Err(EvalError::runtime(
+                                line,
+                                "flatten ожидает список или множество",
+                            ));
+                        }
+                    };
+                    total_len = total_len.checked_add(sub_len).unwrap_or(usize::MAX);
                 }
                 let bytes = total_len
                     .checked_mul(size_of::<Value>())
@@ -4389,8 +4508,11 @@ impl<'a> Evaluator<'a> {
                 let mut out = Vec::with_capacity(total_len);
                 for xs in xss.iter() {
                     self.tick()?;
-                    let sub = expect_list_ref(xs, line)?;
-                    out.extend_from_slice(sub);
+                    match xs {
+                        Value::List(sub) => out.extend_from_slice(sub),
+                        Value::Set(sub) => out.extend(sub.iter().map(|o| o.0.clone())),
+                        _ => unreachable!(),
+                    }
                 }
                 Ok(Value::list(out))
             }
@@ -4420,8 +4542,10 @@ impl<'a> Evaluator<'a> {
             "set" => {
                 if pos.is_empty() {
                     Ok(Value::set(BTreeSet::new()))
+                } else if let Value::Set(s) = &pos[0] {
+                    Ok(Value::Set(Rc::clone(s)))
                 } else {
-                    let xs = expect_list_ref(&pos[0], line)?;
+                    let xs = expect_seq_cow(&pos[0], line)?;
                     let out: BTreeSet<OrdValue> = xs.iter().cloned().map(OrdValue).collect();
                     self.reserve_bytes(
                         out.len().saturating_mul(BTREE_SET_ENTRY_BYTES),
@@ -4431,9 +4555,39 @@ impl<'a> Evaluator<'a> {
                     Ok(Value::set(out))
                 }
             }
+            "list" => {
+                if pos.is_empty() {
+                    Ok(Value::list(Vec::new()))
+                } else {
+                    match &pos[0] {
+                        Value::List(xs) => Ok(Value::List(Rc::clone(xs))),
+                        Value::Set(s) => {
+                            self.reserve_bytes(
+                                s.len().saturating_mul(size_of::<Value>()),
+                                "list",
+                                line,
+                            )?;
+                            Ok(Value::list(s.iter().map(|o| o.0.clone()).collect()))
+                        }
+                        Value::Str(st) => {
+                            let chars: Vec<Value> = st.chars().map(Value::Char).collect();
+                            self.reserve_bytes(
+                                chars.len().saturating_mul(size_of::<Value>()),
+                                "list",
+                                line,
+                            )?;
+                            Ok(Value::list(chars))
+                        }
+                        _ => Err(EvalError::runtime(
+                            line,
+                            "list ожидает список, множество или строку",
+                        )),
+                    }
+                }
+            }
             // ---- Combinatorics
             "permutations" => {
-                let xs = expect_list_rc(pos[0].clone(), line)?;
+                let xs = expect_seq_rc(pos[0].clone(), line)?;
                 let k = pos.get(1).map(|v| v.as_int(line)).transpose()?;
                 if self.alloc_bytes > MAX_PART_ALLOC_BYTES / 2 {
                     self.alloc_bytes = self.recount_live_bytes();
@@ -4470,7 +4624,7 @@ impl<'a> Evaluator<'a> {
                 Ok(Value::list(res?))
             }
             "combinations" => {
-                let xs = expect_list_rc(pos[0].clone(), line)?;
+                let xs = expect_seq_rc(pos[0].clone(), line)?;
                 let k = pos[1].as_int(line)?;
                 if self.alloc_bytes > MAX_PART_ALLOC_BYTES / 2 {
                     self.alloc_bytes = self.recount_live_bytes();
@@ -4507,7 +4661,7 @@ impl<'a> Evaluator<'a> {
                 Ok(Value::list(res?))
             }
             "comb_rep" => {
-                let xs = expect_list_rc(pos[0].clone(), line)?;
+                let xs = expect_seq_rc(pos[0].clone(), line)?;
                 let k = pos[1].as_int(line)?;
                 if self.alloc_bytes > MAX_PART_ALLOC_BYTES / 2 {
                     self.alloc_bytes = self.recount_live_bytes();
@@ -4545,8 +4699,8 @@ impl<'a> Evaluator<'a> {
             }
             "product" => {
                 if pos.len() == 2 {
-                    let a = expect_list_rc(pos[0].clone(), line)?;
-                    let b = expect_list_rc(pos[1].clone(), line)?;
+                    let a = expect_seq_rc(pos[0].clone(), line)?;
+                    let b = expect_seq_rc(pos[1].clone(), line)?;
                     let count = a.len().checked_mul(b.len());
                     let bytes = count
                         .and_then(|c| c.checked_mul(3 * size_of::<Value>()))
@@ -4561,9 +4715,9 @@ impl<'a> Evaluator<'a> {
                     }
                     Ok(Value::list(out))
                 } else {
-                    let a = expect_list_rc(pos[0].clone(), line)?;
-                    let b = expect_list_rc(pos[1].clone(), line)?;
-                    let c = expect_list_rc(pos[2].clone(), line)?;
+                    let a = expect_seq_rc(pos[0].clone(), line)?;
+                    let b = expect_seq_rc(pos[1].clone(), line)?;
+                    let c = expect_seq_rc(pos[2].clone(), line)?;
                     let count = a
                         .len()
                         .checked_mul(b.len())
@@ -4585,7 +4739,7 @@ impl<'a> Evaluator<'a> {
                 }
             }
             "choices" => {
-                let xs = expect_list_rc(pos[0].clone(), line)?;
+                let xs = expect_seq_rc(pos[0].clone(), line)?;
                 let k = pos[1].as_int(line)?;
                 if self.alloc_bytes > MAX_PART_ALLOC_BYTES / 2 {
                     self.alloc_bytes = self.recount_live_bytes();
@@ -4622,7 +4776,7 @@ impl<'a> Evaluator<'a> {
                 Ok(Value::list(res?))
             }
             "subsets" => {
-                let xs = expect_list_rc(pos[0].clone(), line)?;
+                let xs = expect_seq_rc(pos[0].clone(), line)?;
                 if self.alloc_bytes > MAX_PART_ALLOC_BYTES / 2 {
                     self.alloc_bytes = self.recount_live_bytes();
                 }
@@ -4657,7 +4811,7 @@ impl<'a> Evaluator<'a> {
                 Ok(Value::list(res?))
             }
             "all_pairs" => {
-                let xs = expect_list_rc(pos[0].clone(), line)?;
+                let xs = expect_seq_rc(pos[0].clone(), line)?;
                 let n = xs.len();
                 let count = n.checked_mul(n.saturating_sub(1)).map(|p| p / 2);
                 let bytes = count
@@ -4686,7 +4840,7 @@ impl<'a> Evaluator<'a> {
                 line,
             )?)),
             "lcm" => {
-                let xs = expect_list_ref(&pos[0], line)?;
+                let xs = expect_seq_cow(&pos[0], line)?;
                 let nums: Vec<i64> = xs
                     .iter()
                     .map(|v| v.as_int(line))
@@ -4861,9 +5015,9 @@ impl<'a> Evaluator<'a> {
             }
             // ---- Graphs, search, intervals, simulation
             "graph" | "digraph" => {
-                let xs = expect_list_ref(&pos[0], line)?;
+                let xs = expect_seq_cow(&pos[0], line)?;
                 let mut edges = Vec::with_capacity(xs.len());
-                for e in xs {
+                for e in xs.iter() {
                     match e {
                         Value::Tuple(t) if t.len() == 2 => {
                             edges.push((OrdValue(t[0].clone()), OrdValue(t[1].clone())));
@@ -4880,9 +5034,9 @@ impl<'a> Evaluator<'a> {
                 Ok(Value::dict(built))
             }
             "wgraph" | "wdigraph" => {
-                let xs = expect_list_ref(&pos[0], line)?;
+                let xs = expect_seq_cow(&pos[0], line)?;
                 let mut edges = Vec::with_capacity(xs.len());
-                for e in xs {
+                for e in xs.iter() {
                     match e {
                         Value::Tuple(t) if t.len() == 3 => {
                             let w = t[2].as_int(line)?;
@@ -4929,11 +5083,11 @@ impl<'a> Evaluator<'a> {
                 ))
             }
             "bfs_multi" => {
-                let starts = expect_list_ref(&pos[0], line)?;
+                let starts = expect_seq_cow(&pos[0], line)?;
                 let nb_cl = expect_closure(pos[1].clone(), line)?;
                 let mut dist: BTreeMap<OrdValue, i64> = BTreeMap::new();
                 let mut queue = VecDeque::new();
-                for s in starts {
+                for s in starts.iter() {
                     let sk = OrdValue(s.clone());
                     if !dist.contains_key(&sk) {
                         dist.insert(sk.clone(), 0);
@@ -5263,7 +5417,7 @@ impl<'a> Evaluator<'a> {
                 Ok(Value::Null)
             }
             "components" => {
-                let nodes: Vec<OrdValue> = expect_list_ref(&pos[0], line)?
+                let nodes: Vec<OrdValue> = expect_seq_cow(&pos[0], line)?
                     .iter()
                     .cloned()
                     .map(OrdValue)
@@ -5534,6 +5688,31 @@ impl<'a> Evaluator<'a> {
                         .map(apply_scalar)
                         .collect::<EvalResult<Vec<_>>>()?,
                 ))
+            }
+            Value::Set(s) => {
+                if name == "sqrt" {
+                    self.reserve_bytes(
+                        s.len().saturating_mul(size_of::<Value>()),
+                        name,
+                        line,
+                    )?;
+                    Ok(Value::list(
+                        s.iter()
+                            .map(|o| apply_scalar(&o.0))
+                            .collect::<EvalResult<Vec<_>>>()?,
+                    ))
+                } else {
+                    let mut out = BTreeSet::new();
+                    for o in s.iter() {
+                        out.insert(OrdValue(apply_scalar(&o.0)?));
+                    }
+                    self.reserve_bytes(
+                        out.len().saturating_mul(BTREE_SET_ENTRY_BYTES),
+                        name,
+                        line,
+                    )?;
+                    Ok(Value::set(out))
+                }
             }
             scalar => apply_scalar(scalar),
         }
@@ -5943,8 +6122,8 @@ impl<'a> Evaluator<'a> {
             (Value::Str(s), "ends") => Ok(Value::Bool(s.ends_with(pos[0].as_str(line)?))),
             (Value::Str(s), "find") => Ok(Value::Int(stdlib::find_str(&s, pos[0].as_str(line)?))),
             (Value::Str(sep), "join") => {
-                let xs = expect_list_ref(&pos[0], line)?;
-                self.eval_join(xs, &sep, line)
+                let xs = expect_seq_cow(&pos[0], line)?;
+                self.eval_join(&xs, &sep, line)
             }
             (Value::Str(s), "code") => Ok(Value::Int(stdlib::code_str(&s, line)?)),
             (s @ Value::Str(_), "repeat_to") => {
@@ -6117,6 +6296,7 @@ impl<'a> Evaluator<'a> {
                 )?;
                 Ok(Value::set(out))
             }
+            (Value::List(xs), "to_list") => Ok(Value::List(xs)),
             (Value::List(xs), "join") => {
                 let sep = if let Some(arg) = pos.first() {
                     arg.as_str(line)?
@@ -6141,6 +6321,152 @@ impl<'a> Evaluator<'a> {
                 | "count_if"
                 | "count_distinct_by",
             ) => self.eval_list_hof_method(xs, name, pos, line),
+            // ---- Set methods (non-mutating)
+            (Value::Set(s), "to_set") => Ok(Value::Set(s)),
+            (Value::Set(s), "to_list") => {
+                self.reserve_bytes(
+                    s.len().saturating_mul(size_of::<Value>()),
+                    "to_list",
+                    line,
+                )?;
+                Ok(Value::list(s.iter().map(|o| o.0.clone()).collect()))
+            }
+            (Value::Set(s), "count") => {
+                Ok(Value::Int(i64::from(s.contains(&OrdValue(pos[0].clone())))))
+            }
+            (Value::Set(s), "nums") => {
+                let mut total_bytes = s.len();
+                let mut refs: Vec<&str> = Vec::with_capacity(s.len());
+                for v in s.iter() {
+                    let st = v.0.as_str(line)?;
+                    total_bytes = total_bytes.saturating_add(st.len());
+                    refs.push(st);
+                }
+                self.reserve_bytes(total_bytes, "nums", line)?;
+                let joined = refs.join("\n");
+                let parsed = stdlib::nums(&joined, line)?;
+                self.reserve_bytes(
+                    parsed.len().saturating_mul(size_of::<Value>()),
+                    "nums",
+                    line,
+                )?;
+                Ok(Value::list(parsed.into_iter().map(Value::Int).collect()))
+            }
+            (Value::Set(s), "sorted") => {
+                let xs: Vec<Value> = s.iter().map(|o| o.0.clone()).collect();
+                let opts = parse_sort_opts(&named, true, line)?;
+                let out = self.sort_list(&xs, &opts, line)?;
+                self.reserve_bytes(
+                    out.len().saturating_mul(size_of::<Value>()),
+                    "sorted",
+                    line,
+                )?;
+                Ok(Value::list(out))
+            }
+            (Value::Set(s), "windows") => {
+                let xs: Vec<Value> = s.iter().map(|o| o.0.clone()).collect();
+                self.list_windows(&xs, pos[0].as_int(line)?, line)
+            }
+            (Value::Set(s), "chunks") => {
+                let xs: Vec<Value> = s.iter().map(|o| o.0.clone()).collect();
+                self.list_chunks(&xs, pos[0].as_int(line)?, line)
+            }
+            (Value::Set(s), "take") => {
+                let xs: Vec<Value> = s.iter().map(|o| o.0.clone()).collect();
+                self.list_take(&xs, pos[0].as_int(line)?, line)
+            }
+            (Value::Set(s), "drop") => {
+                let xs: Vec<Value> = s.iter().map(|o| o.0.clone()).collect();
+                self.list_drop(&xs, pos[0].as_int(line)?, line)
+            }
+            (Value::Set(s), "enumerate") => {
+                self.reserve_bytes(
+                    s.len().saturating_mul(3 * size_of::<Value>()),
+                    "enumerate",
+                    line,
+                )?;
+                Ok(Value::list(
+                    s.iter()
+                        .enumerate()
+                        .map(|(i, x)| Value::tuple(vec![Value::Int(i as i64), x.0.clone()]))
+                        .collect(),
+                ))
+            }
+            (Value::Set(s), "rle") => {
+                let xs: Vec<Value> = s.iter().map(|o| o.0.clone()).collect();
+                let out = list_rle(&xs);
+                self.reserve_bytes(
+                    out.len().saturating_mul(3 * size_of::<Value>()),
+                    "rle",
+                    line,
+                )?;
+                Ok(Value::list(out))
+            }
+            (Value::Set(s), "join") => {
+                let sep = if let Some(arg) = pos.first() {
+                    arg.as_str(line)?
+                } else {
+                    ""
+                };
+                let xs: Vec<Value> = s.iter().map(|o| o.0.clone()).collect();
+                self.eval_join(&xs, sep, line)
+            }
+            (Value::Set(s), "filter") => {
+                let f = expect_closure(pos.into_iter().next().unwrap(), line)?;
+                let mut out = BTreeSet::new();
+                for o in s.iter() {
+                    if self
+                        .call_closure(&f, std::slice::from_ref(&o.0), line)?
+                        .as_bool(line)?
+                    {
+                        out.insert(o.clone());
+                    }
+                }
+                self.reserve_bytes(
+                    out.len().saturating_mul(BTREE_SET_ENTRY_BYTES),
+                    "filter",
+                    line,
+                )?;
+                Ok(Value::set(out))
+            }
+            (Value::Set(s), "partition") => {
+                let f = expect_closure(pos.into_iter().next().unwrap(), line)?;
+                self.reserve_bytes(
+                    s.len().saturating_mul(BTREE_SET_ENTRY_BYTES),
+                    "partition",
+                    line,
+                )?;
+                let mut yes = BTreeSet::new();
+                let mut no = BTreeSet::new();
+                for o in s.iter() {
+                    if self
+                        .call_closure(&f, std::slice::from_ref(&o.0), line)?
+                        .as_bool(line)?
+                    {
+                        yes.insert(o.clone());
+                    } else {
+                        no.insert(o.clone());
+                    }
+                }
+                Ok(Value::tuple(vec![Value::set(yes), Value::set(no)]))
+            }
+            (
+                Value::Set(s),
+                "map"
+                | "flat_map"
+                | "filter_map"
+                | "find"
+                | "reduce"
+                | "fold"
+                | "scan"
+                | "any"
+                | "all"
+                | "count_if"
+                | "count_distinct_by",
+            ) => {
+                let xs = Rc::new(s.iter().map(|o| o.0.clone()).collect());
+                self.eval_list_hof_method(xs, name, pos, line)
+            }
             // ---- Dict methods (non-mutating — borrow without cloning BTreeMap!)
             (Value::Dict(map), "get") => Ok(map
                 .get(&OrdValue(pos[0].clone()))
@@ -6553,19 +6879,33 @@ impl<'a> Evaluator<'a> {
         let f = expect_closure(pos.into_iter().next().unwrap(), line)?;
         let mut out = Vec::new();
         for x in xs.iter() {
-            let sub = expect_list_rc(self.call_closure(&f, std::slice::from_ref(x), line)?, line)?;
+            let sub_val = self.call_closure(&f, std::slice::from_ref(x), line)?;
+            let sub_len = match &sub_val {
+                Value::List(sub) => sub.len(),
+                Value::Set(sub) => sub.len(),
+                _ => {
+                    return Err(EvalError::runtime(
+                        line,
+                        "flat_map ожидает список или множество",
+                    ));
+                }
+            };
             let next_bytes = out
                 .len()
-                .checked_add(sub.len())
+                .checked_add(sub_len)
                 .and_then(|n| n.checked_mul(size_of::<Value>()))
                 .unwrap_or(usize::MAX);
             check_single_alloc(next_bytes, "flat_map", line)?;
             self.reserve_bytes(
-                sub.len().saturating_mul(size_of::<Value>()),
+                sub_len.saturating_mul(size_of::<Value>()),
                 "flat_map",
                 line,
             )?;
-            out.extend(sub.iter().cloned());
+            match sub_val {
+                Value::List(sub) => out.extend(sub.iter().cloned()),
+                Value::Set(sub) => out.extend(sub.iter().map(|o| o.0.clone())),
+                _ => unreachable!(),
+            }
         }
         Ok(Value::list(out))
     }
@@ -7097,7 +7437,8 @@ fn apply_mut_method_direct(
             Ok(Value::Unit)
         }
         (Value::List(rc), "extend") => {
-            let other = expect_list_rc(pos.into_iter().next().unwrap(), line)?;
+            let arg_val = pos.into_iter().next().unwrap();
+            let other = expect_seq_cow(&arg_val, line)?;
             let new_len = rc.len().checked_add(other.len()).unwrap_or(usize::MAX);
             let new_bytes = new_len.checked_mul(size_of::<Value>()).unwrap_or(usize::MAX);
             check_single_alloc(new_bytes, "extend", line)?;
@@ -7194,6 +7535,30 @@ fn apply_mut_method_direct(
             if rc.contains(&item) {
                 Rc::make_mut(rc).remove(&item);
             }
+            Ok(Value::Unit)
+        }
+        (Value::Set(rc), "remove") => {
+            let item = OrdValue(pos.into_iter().next().unwrap());
+            if !rc.contains(&item) {
+                return Err(EvalError::runtime(line, "remove: значения в множестве нет"));
+            }
+            Rc::make_mut(rc).remove(&item);
+            Ok(Value::Unit)
+        }
+        (Value::Set(rc), "extend") => {
+            let arg_val = pos.into_iter().next().unwrap();
+            let other = expect_seq_cow(&arg_val, line)?;
+            let new_len = rc.len().checked_add(other.len()).unwrap_or(usize::MAX);
+            let new_bytes = new_len
+                .checked_mul(BTREE_SET_ENTRY_BYTES)
+                .unwrap_or(usize::MAX);
+            check_single_alloc(new_bytes, "extend", line)?;
+            *added_bytes = if Rc::strong_count(rc) == 1 {
+                other.len().saturating_mul(BTREE_SET_ENTRY_BYTES)
+            } else {
+                new_bytes
+            };
+            Rc::make_mut(rc).extend(other.iter().cloned().map(OrdValue));
             Ok(Value::Unit)
         }
         _ => Err(EvalError::runtime(
@@ -7472,6 +7837,24 @@ fn expect_list_rc(v: Value, line: u32) -> EvalResult<Rc<Vec<Value>>> {
     }
 }
 
+fn expect_seq_cow<'v>(v: &'v Value, line: u32) -> EvalResult<std::borrow::Cow<'v, [Value]>> {
+    match v {
+        Value::List(xs) => Ok(std::borrow::Cow::Borrowed(xs.as_slice())),
+        Value::Set(s) => Ok(std::borrow::Cow::Owned(
+            s.iter().map(|o| o.0.clone()).collect(),
+        )),
+        _ => Err(EvalError::runtime(line, "ожидался список или множество")),
+    }
+}
+
+fn expect_seq_rc(v: Value, line: u32) -> EvalResult<Rc<Vec<Value>>> {
+    match v {
+        Value::List(xs) => Ok(xs),
+        Value::Set(s) => Ok(Rc::new(s.iter().map(|o| o.0.clone()).collect())),
+        _ => Err(EvalError::runtime(line, "ожидался список или множество")),
+    }
+}
+
 fn expect_closure(v: Value, line: u32) -> EvalResult<Rc<Closure>> {
     match v {
         Value::Closure(cl) => Ok(cl),
@@ -7480,7 +7863,7 @@ fn expect_closure(v: Value, line: u32) -> EvalResult<Rc<Closure>> {
 }
 
 fn expect_pairs_i64(v: &Value, line: u32) -> EvalResult<Vec<(i64, i64)>> {
-    let xs = expect_list_ref(v, line)?;
+    let xs = expect_seq_cow(v, line)?;
     xs.iter().map(|item| item.as_pair_i64(line)).collect()
 }
 

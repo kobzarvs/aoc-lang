@@ -836,7 +836,10 @@ impl<'a> Infer<'a> {
                         ),
                     ),
                 },
-                _ => self.error(expr.line, "элемент кортежа выбирается номером: t[0]"),
+                _ => self.error(
+                    expr.line,
+                    "элемент кортежа выбирается номером: t[0] (или X, Y, Z)",
+                ),
             },
             Type::Grid => self.grid_index(index, &index_ty),
             Type::Var(_) => {

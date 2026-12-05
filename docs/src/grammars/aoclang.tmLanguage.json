@@ -132,6 +132,10 @@
         {
           "name": "constant.language.direction.aoclang",
           "match": "(?<!\\.)\\b(NORTH|EAST|SOUTH|WEST|DIRS4|DIRS8|LEFT|RIGHT|FORWARD|BACK)\\b"
+        },
+        {
+          "name": "constant.language.axis.aoclang",
+          "match": "(?<!\\.)\\b(X|Y|Z)\\b"
         }
       ]
     },

@@ -447,6 +447,9 @@ export const AOCLANG_BUILTINS: BuiltinDoc[] = [
   { name: 'false', kind: 'keyword', signature: 'Bool = false', summaryRu: 'Ложное булево значение.' },
   { name: 'null', kind: 'keyword', signature: 'Opt<T> = null', summaryRu: 'Отсутствующее значение (требует проверки != null, ! или ?? перед использованием).' },
   { name: 'it', kind: 'keyword', signature: 'lhs |> expr(it)', summaryRu: 'Текущее значение шага конвейера (|>, |?>, |>>, |?>>); вычисляется строго один раз.' },
+  { name: 'X', kind: 'const', signature: 'Int = 0', summaryRu: 'Ключевое слово-константа оси X (= 0); подходит для индексации кортежей p[X], списков, диапазонов и шаблонов match.' },
+  { name: 'Y', kind: 'const', signature: 'Int = 1', summaryRu: 'Ключевое слово-константа оси Y (= 1); подходит для индексации кортежей p[Y], списков, диапазонов и шаблонов match.' },
+  { name: 'Z', kind: 'const', signature: 'Int = 2', summaryRu: 'Ключевое слово-константа оси Z (= 2); подходит для индексации кортежей p[Z], списков, диапазонов и шаблонов match.' },
 
   // Productivity Snippets
   {

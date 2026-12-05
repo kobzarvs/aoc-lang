@@ -27,7 +27,7 @@ pub struct Token {
 const KEYWORDS: &[&str] = &[
     "if", "elif", "else", "while", "for", "in", "fn", "return", "break", "continue", "pass",
     "assert", "and", "or", "not", "null", "true", "false", "const", "common", "part1", "part2",
-    "match", "case", "it",
+    "match", "case", "it", "X", "Y", "Z",
 ];
 
 /// Многосимвольные операторы стоят раньше коротких префиксов: `..=` раньше `..` и `.`,
@@ -727,6 +727,25 @@ mod tests {
         assert_eq!(
             bad.message,
             "отступ продолжения конвейера меньше отступа текущего блока"
+        );
+    }
+
+    #[test]
+    fn axis_constant_keywords() {
+        assert_eq!(
+            kinds("X Y Z x y z X1 XY\n"),
+            vec![
+                Tok::Kw("X"),
+                Tok::Kw("Y"),
+                Tok::Kw("Z"),
+                Tok::Ident("x".into()),
+                Tok::Ident("y".into()),
+                Tok::Ident("z".into()),
+                Tok::Ident("X1".into()),
+                Tok::Ident("XY".into()),
+                Tok::Newline,
+                Tok::Eof,
+            ]
         );
     }
 }

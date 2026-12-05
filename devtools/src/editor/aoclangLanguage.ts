@@ -37,6 +37,9 @@ const ATOMS = new Set([
   'RIGHT',
   'FORWARD',
   'BACK',
+  'X',
+  'Y',
+  'Z',
 ]);
 
 interface AocLangState {

@@ -528,8 +528,8 @@ part1:
     },
     Broken {
         name: "postfix_if_const_not_always_defined",
-        source: "const:\n    X = 1 if true\npart1:\n    print(X)\n",
-        messages: &["строка 4: переменная «X» может быть не задана в этом месте"],
+        source: "const:\n    VAL = 1 if true\npart1:\n    print(VAL)\n",
+        messages: &["строка 4: переменная «VAL» может быть не задана в этом месте"],
     },
     Broken {
         name: "postfix_if_assign_not_defined_in_all_branches",

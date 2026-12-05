@@ -46,6 +46,9 @@ const AOC_KW_CONST = new Set([
   'RIGHT',
   'FORWARD',
   'BACK',
+  'X',
+  'Y',
+  'Z',
 ]);
 
 const RUST_KEYWORDS = new Set([

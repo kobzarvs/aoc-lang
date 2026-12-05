@@ -103,16 +103,85 @@ part1:
     .stops_with("строка 2: gcd: результат не помещается"),
     Program::new(
         "const_in_while_declared_once",
-        "const:\n    while true:\n        X = 5\n        break\npart1:\n    print(X)\n",
+        "const:\n    while true:\n        VAL = 5\n        break\npart1:\n    print(VAL)\n",
         "5\n",
+    ),
+    Program::new(
+        "axis_constant_keywords_usage",
+        r#"part1:
+    print(X, Y, Z, X + Y + Z)
+    p2 = (10, 20)
+    p3 = (10, 20, 30)
+    het = ("ok", 42, true)
+    print(p2[X], p2[Y], p3[X], p3[Y], p3[Z])
+    print(het[X].upper(), het[Y] + 1, het[Z])
+    xs = [100, 200, 300]
+    xs[X] += 5
+    xs[Z] = 333
+    print(xs[X], xs[Y], xs[Z], "abc"[Z])
+    g = Grid("ab\ncd")
+    print(g[X, Y], g[Y, X])
+    b = Box((1, 2, 3), (4, 5, 6))
+    print(b.lo[X], b.lo[Y], b.hi[Z])
+    pts = [(3, 1), (1, 9), (2, 4)]
+    print(pts.sorted(key=p => p[X]), pts |>> it[Y])
+    print([a for a in X..=Z], 1.5 + Y)
+    labels = []
+    for v in [-1, 0, 1, 2, 3]:
+        match v:
+            case -Y => labels.append("neg")
+            case X => labels.append("x")
+            case Y..=Z => labels.append("yz")
+            case _ => labels.append("other")
+    print(labels)
+    hit = match "axis=2" {
+        parse("axis={int}", Z) => "z",
+        _ => "no",
+    }
+    x = 7
+    y = 8
+    z = 9
+    print(hit, x + y + z)
+"#,
+        "0 1 2 3\n10 20 10 20 30\nOK 43 true\n105 200 333 c\nc b\n1 2 6\n[(1, 9), (2, 4), (3, 1)] [1, 9, 4]\n[0, 1, 2] 2.5\n[\"neg\", \"x\", \"yz\", \"yz\", \"other\"]\nz 24\n",
     ),
 ];
 
 pub const BROKEN: &[Broken] = &[
     Broken {
         name: "distinct_const_declarations",
-        source: "const:\n    while true:\n        X = 5\n        break\n    X = 6\npart1:\n    print(X)\n",
-        messages: &["строка 5: константа «X» уже определена"],
+        source: "const:\n    while true:\n        VAL = 5\n        break\n    VAL = 6\npart1:\n    print(VAL)\n",
+        messages: &["строка 5: константа «VAL» уже определена"],
+    },
+    Broken {
+        name: "axis_const_tuple_out_of_bounds",
+        source: "part1:\n    print((10, 20)[Z])\n",
+        messages: &["строка 2: в кортеже из 2 элементов нет элемента с номером 2"],
+    },
+    Broken {
+        name: "axis_const_assign_rejected",
+        source: "part1:\n    X = 5\n",
+        messages: &["строка 2: слева от «=» может стоять только имя, элемент контейнера или кортеж имён"],
+    },
+    Broken {
+        name: "axis_const_const_section_rejected",
+        source: "const:\n    Y = 1\npart1:\n    print(Y)\n",
+        messages: &["строка 2: слева от «=» может стоять только имя, элемент контейнера или кортеж имён"],
+    },
+    Broken {
+        name: "axis_const_for_var_rejected",
+        source: "part1:\n    for Z in 0..3:\n        pass\n",
+        messages: &["строка 2: ожидался имя или кортеж имён, а найден «Z»"],
+    },
+    Broken {
+        name: "axis_const_fn_param_rejected",
+        source: "part1:\n    fn f(Y):\n        return Y\n",
+        messages: &["строка 2: ожидался имя, а найден «Y»"],
+    },
+    Broken {
+        name: "axis_const_if_let_rejected",
+        source: "part1:\n    if X = [1].find(v => v > 0):\n        print(X)\n",
+        messages: &["строка 2: ожидался имя или кортеж имён, а найден «X»"],
     },
     Broken {
         name: "empty_rotate_needs_element_type",

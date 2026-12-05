@@ -558,7 +558,9 @@ impl<'a> Parser<'a> {
                 self.bump();
                 Ok(MatchPat::Str(text))
             }
-            Tok::Int(_) | Tok::Punct("-") => self.match_pat_number_or_range(),
+            Tok::Int(_) | Tok::Punct("-") | Tok::Kw("X") | Tok::Kw("Y") | Tok::Kw("Z") => {
+                self.match_pat_number_or_range()
+            }
             Tok::Float(text) => {
                 self.bump();
                 let value: f64 = text
@@ -648,6 +650,19 @@ impl<'a> Parser<'a> {
     fn match_pat_number_or_range(&mut self) -> PResult<MatchPat> {
         let line = self.peek().line;
         let neg = self.eat_punct("-");
+        if let Some(val) = const_int_kw(&self.peek().tok) {
+            self.bump();
+            let lo = if neg { -val } else { val };
+            let inclusive = if self.eat_punct("..") {
+                false
+            } else if self.eat_punct("..=") {
+                true
+            } else {
+                return Ok(MatchPat::Int(lo));
+            };
+            let hi = self.parse_signed_int_bound()?;
+            return Ok(MatchPat::Range { lo, hi, inclusive });
+        }
         match self.peek().tok.clone() {
             Tok::Int(text) => {
                 self.bump();
@@ -683,6 +698,10 @@ impl<'a> Parser<'a> {
     fn parse_signed_int_bound(&mut self) -> PResult<i64> {
         let line = self.peek().line;
         let neg = self.eat_punct("-");
+        if let Some(val) = const_int_kw(&self.peek().tok) {
+            self.bump();
+            return Ok(if neg { -val } else { val });
+        }
         match self.peek().tok.clone() {
             Tok::Int(text) => {
                 self.bump();
@@ -1788,6 +1807,18 @@ impl<'a> Parser<'a> {
                 self.bump();
                 ExprKind::It
             }
+            Tok::Kw("X") => {
+                self.bump();
+                ExprKind::Int(0)
+            }
+            Tok::Kw("Y") => {
+                self.bump();
+                ExprKind::Int(1)
+            }
+            Tok::Kw("Z") => {
+                self.bump();
+                ExprKind::Int(2)
+            }
             Tok::Kw("match") => {
                 self.bump();
                 if self.starts_match_arms(self.pos) {
@@ -1929,6 +1960,15 @@ fn parse_i64_literal(text: &str, neg: bool, line: u32) -> PResult<i64> {
     let raw = if neg { format!("-{digits}") } else { digits };
     raw.parse::<i64>()
         .map_err(|_| CompileError::new(line, "целое не помещается в 64 бита"))
+}
+
+fn const_int_kw(tok: &Tok) -> Option<i64> {
+    match tok {
+        Tok::Kw("X") => Some(0),
+        Tok::Kw("Y") => Some(1),
+        Tok::Kw("Z") => Some(2),
+        _ => None,
+    }
 }
 
 fn push_or_alt(alts: &mut Vec<MatchPat>, pat: MatchPat) {
@@ -3051,6 +3091,36 @@ mod tests {
             "part1:\n    a, it = (1, 2)\n",
             "part1:\n    fn f(it):\n        return 1\n",
             "part1:\n    for it in [1, 2]:\n        pass\n",
+        ] {
+            assert!(
+                parse_src(bad).is_err(),
+                "ожидалась ошибка разбора для:\n{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn axis_constant_keywords_parse_and_reject_bindings() {
+        assert_eq!(shown("X"), "0");
+        assert_eq!(shown("Y"), "1");
+        assert_eq!(shown("Z"), "2");
+        assert_eq!(shown("p[X] + p[Y] + p[Z]"), "(+ (+ (index p 0) (index p 1)) (index p 2))");
+        assert_eq!(shown("X..=Z"), "(..= 0 2)");
+        assert_eq!(
+            shown("match a { X => 10, Y..=Z => 20, -Y => 30, _ => 0 }"),
+            "(match a (0 => 10) (1..=2 => 20) (-1 => 30) (_ => 0))"
+        );
+
+        for bad in [
+            "part1:\n    X = 1\n",
+            "part1:\n    Y += 1\n",
+            "part1:\n    a, Z = (1, 2)\n",
+            "const:\n    X = 5\npart1:\n    print(X)\n",
+            "part1:\n    fn X():\n        return 1\n",
+            "part1:\n    fn f(Y):\n        return 1\n",
+            "part1:\n    for Z in 0..3:\n        pass\n",
+            "part1:\n    if X = [1].find(v => v > 0):\n        pass\n",
+            "part1:\n    f = X => X + 1\n",
         ] {
             assert!(
                 parse_src(bad).is_err(),

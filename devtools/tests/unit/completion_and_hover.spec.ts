@@ -571,4 +571,51 @@ describe('Context-aware aoc-lang completion, hover & WASM symbol recovery', () =
       ]),
     );
   });
+
+  it('supports axis constant keywords X=0, Y=1, Z=2 in completion, hover, and tuple indexing', () => {
+    // 1. Standalone completion and hover for X, Y, Z
+    const compX = completeAt('part1:\n    p = (1, 2, 3)\n    a = p[X|]', []);
+    expect(compX?.options).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ label: 'X', type: 'constant', detail: 'Int = 0' }),
+      ]),
+    );
+
+    const doc = 'part1:\n    p = ("hi", [1, 2], Grid("ab"))\n    a = p[X]\n    b = p[Y]\n    c = p[Z]\n';
+    expect(resolveHoverInfo(doc, doc.indexOf('p[X]') + 2, [])?.signature).toBe('Int = 0');
+    expect(resolveHoverInfo(doc, doc.indexOf('p[Y]') + 2, [])?.signature).toBe('Int = 1');
+    expect(resolveHoverInfo(doc, doc.indexOf('p[Z]') + 2, [])?.signature).toBe('Int = 2');
+
+    // 2. Heterogeneous tuple indexing `p[X].`, `p[Y].`, `p[Z].` resolves exact slot types
+    const slotX = completeAt(
+      'part1:\n    p = ("hi", [1, 2], Grid("ab"))\n    p[X].|',
+      [],
+    );
+    expect(optionLabels(slotX)).toEqual(expect.arrayContaining(['upper', 'strip', 'split']));
+    expect(optionLabels(slotX)).not.toContain('append');
+
+    const slotY = completeAt(
+      'part1:\n    p = ("hi", [1, 2], Grid("ab"))\n    p[Y].|',
+      [],
+    );
+    expect(optionLabels(slotY)).toEqual(expect.arrayContaining(['append', 'sorted', 'pop']));
+    expect(optionLabels(slotY)).not.toContain('find_all');
+
+    const slotZ = completeAt(
+      'part1:\n    p = ("hi", [1, 2], Grid("ab"))\n    p[Z].|',
+      [],
+    );
+    expect(optionLabels(slotZ)).toEqual(expect.arrayContaining(['find_all', 'neighbors', 'rows']));
+
+    // 3. Pipeline tuple indexing `pts |>> it[X]` resolves List<Str>
+    const CARET = '¦';
+    const pipeSrc = 'part1:\n    pts = [("a", 1), ("b", 2)]\n    names = pts |>> it[X]\n    names.¦';
+    const pos = pipeSrc.indexOf(CARET);
+    const pipeDoc = pipeSrc.slice(0, pos) + pipeSrc.slice(pos + 1);
+    const pipeRes = aoclangCompletionSource(
+      new CompletionContext(EditorState.create({ doc: pipeDoc }), pos, false),
+      () => [],
+    );
+    expect(pipeRes?.options.find((o) => o.label === 'pop')?.detail).toBe('([idx]) -> Str');
+  });
 });

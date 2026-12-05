@@ -125,11 +125,25 @@ const BUILTIN_CONST_TYPES: Record<string, AocType> = {
   RIGHT: T_INT,
   FORWARD: T_INT,
   BACK: T_INT,
+  X: T_INT,
+  Y: T_INT,
+  Z: T_INT,
   true: T_BOOL,
   false: T_BOOL,
   null: T_NULL,
   None: T_NULL,
 };
+
+const RESERVED_CONST_KEYWORDS = new Set(['it', 'true', 'false', 'null', 'X', 'Y', 'Z']);
+
+function parseTupleIndexConst(raw: string): number | null {
+  const s = raw.trim();
+  if (s === 'X') return 0;
+  if (s === 'Y') return 1;
+  if (s === 'Z') return 2;
+  if (/^\d+$/.test(s)) return Number.parseInt(s, 10);
+  return null;
+}
 
 function tList(item: AocType): AocType {
   return { kind: 'List', item };
@@ -1796,8 +1810,9 @@ function inferPipeStepOutput(
         baseTy = T_CHAR;
       } else if (u.kind === 'Dict') {
         baseTy = u.value;
-      } else if (u.kind === 'Tuple' && /^\d+$/.test(pf.content)) {
-        baseTy = u.items[Number.parseInt(pf.content, 10)] ?? T_UNKNOWN;
+      } else if (u.kind === 'Tuple') {
+        const tupleIdx = parseTupleIndexConst(pf.content);
+        baseTy = tupleIdx !== null ? (u.items[tupleIdx] ?? T_UNKNOWN) : T_UNKNOWN;
       } else {
         baseTy = T_UNKNOWN;
       }
@@ -2041,9 +2056,9 @@ function inferExprTypeInternal(
       if (baseTy.kind === 'Str' || baseTy.kind === 'Grid') return T_CHAR;
       if (baseTy.kind === 'Dict') return baseTy.value;
       if (baseTy.kind === 'Tuple') {
-        if (/^\d+$/.test(idxContent)) {
-          const n = Number.parseInt(idxContent, 10);
-          return baseTy.items[n] ?? T_UNKNOWN;
+        const tupleIdx = parseTupleIndexConst(idxContent);
+        if (tupleIdx !== null) {
+          return baseTy.items[tupleIdx] ?? T_UNKNOWN;
         }
       }
       return T_UNKNOWN;
@@ -2745,7 +2760,7 @@ export function buildTypeEnvironment(
           break;
         }
       }
-      if (lhs !== 'it' && !NON_RECEIVER_KEYWORDS.has(lhs.split(/\s+/)[0] ?? '')) {
+      if (!RESERVED_CONST_KEYWORDS.has(lhs) && !NON_RECEIVER_KEYWORDS.has(lhs.split(/\s+/)[0] ?? '')) {
         const rhsTy = inferExprTypeInternal(rhs, env, fnEnv, 0);
         if (rhsTy.kind !== 'Unknown') {
           const temp = new Map<string, AocType>();

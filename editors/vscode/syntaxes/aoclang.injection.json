@@ -134,6 +134,11 @@
           "comment": "null literal",
           "name": "constant.language.null.aoclang",
           "match": "(?<!\\.)\\bnull\\b"
+        },
+        {
+          "comment": "axis constant keywords",
+          "name": "constant.language.axis.aoclang",
+          "match": "(?<!\\.)\\b(X|Y|Z)\\b"
         }
       ]
     },

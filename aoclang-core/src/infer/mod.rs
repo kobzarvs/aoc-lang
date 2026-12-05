@@ -3873,6 +3873,8 @@ impl<'a> Infer<'a> {
                         _ => None,
                     };
                     if pair.is_none()
+                        && !matches!(left_kind, Type::Error)
+                        && !matches!(right_kind, Type::Error)
                         && (matches!(left_kind, Type::List(_) | Type::Set(_))
                             || matches!(right_kind, Type::List(_) | Type::Set(_)))
                     {

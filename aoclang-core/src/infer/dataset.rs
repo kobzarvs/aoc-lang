@@ -26,6 +26,9 @@ impl<'a> Infer<'a> {
     ) -> Type {
         // тип набора ещё неизвестен (первый проход): пусть его определит вызов функции;
         // неизвестный скаляр рядом с известным списком — подвижный литерал, он подстроится
+        if matches!(left, Type::Error) || matches!(right, Type::Error) {
+            return Type::Error;
+        }
         if container_element(left).is_none() && container_element(right).is_none() {
             return self.silent();
         }
@@ -113,6 +116,9 @@ impl<'a> Infer<'a> {
     ) -> Option<Type> {
         let left = self.resolved_fresh(line, left, Some(left_expr));
         let right = self.resolved_fresh(line, right, Some(right_expr));
+        if matches!(left, Type::Error) || matches!(right, Type::Error) {
+            return Some(Type::Error);
+        }
         let a = container_element(&left);
         let b = container_element(&right);
         match (a, b) {

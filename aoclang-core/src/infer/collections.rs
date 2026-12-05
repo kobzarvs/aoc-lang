@@ -746,6 +746,7 @@ impl<'a> Infer<'a> {
                 Some(*item)
             }
             Type::Var(_) => Some(self.table.fresh()),
+            Type::Error => None,
             other => {
                 self.error(
                     line,
@@ -772,6 +773,7 @@ impl<'a> Infer<'a> {
                 Some(*item)
             }
             Type::Var(_) => Some(self.table.fresh()),
+            Type::Error => None,
             other => {
                 self.error(
                     line,
@@ -940,6 +942,7 @@ impl<'a> Infer<'a> {
                 expr.line,
                 "элементы множества не выбираются по индексу: переберите их в цикле for",
             ),
+            Type::Error => Type::Error,
             other => self.error(
                 expr.line,
                 format!(
@@ -992,6 +995,7 @@ impl<'a> Infer<'a> {
                 (**value).clone()
             }
             Type::Var(_) => self.table.fresh(),
+            Type::Error => Type::Error,
             other => self.error(
                 expr.line,
                 format!(
@@ -1051,6 +1055,7 @@ impl<'a> Infer<'a> {
             Type::Var(_) => {
                 self.mark_mutated(scope, recv);
             }
+            Type::Error => {}
             other => {
                 self.error(
                     target.line,
@@ -1087,6 +1092,7 @@ impl<'a> Infer<'a> {
             Type::List(item) => list(*item),
             Type::Str => Type::Str,
             Type::Var(_) => self.silent(),
+            Type::Error => Type::Error,
             other => self.error(
                 expr.line,
                 format!(
@@ -1150,7 +1156,7 @@ impl<'a> Infer<'a> {
             | Type::Ball(d) => {
                 self.expect_geom_point(item.line, item, &item_ty, d);
             }
-            Type::Var(_) => {}
+            Type::Var(_) | Type::Error => {}
             other => {
                 let what = self.type_name(&other);
                 self.error(expr.line, format!("операция in определена для списка, словаря, множества и строки, а это {what}"));
@@ -1271,7 +1277,7 @@ impl<'a> Infer<'a> {
             Type::Set(item) => Some(Iterable::Set(*item)),
             Type::Grid => Some(Iterable::Grid),
             Type::AABox(2) => Some(Iterable::Box2),
-            Type::Var(_) => None,
+            Type::Var(_) | Type::Error => None,
             other => {
                 let what = self.type_name(&other);
                 self.error(iter.line, format!("{what} нельзя перебрать в цикле: ожидается список, строка, словарь, множество или range(…)"));
@@ -1350,6 +1356,10 @@ impl<'a> Infer<'a> {
                 if let Some(items) = parts_of {
                     for (part, ty) in parts.iter().zip(items) {
                         self.bind_pattern(scope, line, part, &ty, &Iterable::Range, out);
+                    }
+                } else if matches!(element, Type::Error) {
+                    for part in parts {
+                        self.bind_pattern(scope, line, part, &Type::Error, &Iterable::Range, out);
                     }
                 } else if *paren {
                     let what = self.type_name(element);
@@ -1504,6 +1514,14 @@ impl<'a> Infer<'a> {
 
     // ---------------------------------------------------------------- включения
 
+    fn pattern_binds_name(pat: &Pattern, target: &str) -> bool {
+        match pat {
+            Pattern::Wild => false,
+            Pattern::Name(n) => n == target,
+            Pattern::Tuple { parts, .. } => parts.iter().any(|p| Self::pattern_binds_name(p, target)),
+        }
+    }
+
     fn with_comp_clauses<R>(
         &mut self,
         scope: &Scope,
@@ -1516,7 +1534,22 @@ impl<'a> Infer<'a> {
         let mut pushed: Vec<String> = Vec::new();
         let mut meta: Vec<(Vec<String>, Type)> = Vec::new();
         let mut ok = true;
-        for clause in clauses {
+        for (idx, clause) in clauses.iter().enumerate() {
+            if let ExprKind::Name(n) = &clause.iter.kind
+                && self.find_var(scope, n).is_none()
+                && clauses[idx + 1..]
+                    .iter()
+                    .any(|later| Self::pattern_binds_name(&later.pattern, n))
+            {
+                self.error_expr(
+                    &clause.iter,
+                    format!(
+                        "неизвестное имя «{n}»: во вложенном включении внешний цикл пишется первым (сначала «for {n} in …», затем «for … in {n}»)"
+                    ),
+                );
+                ok = false;
+                break;
+            }
             let Some(kind) = self.iterable_kind(scope, &clause.iter, &inner) else {
                 ok = false;
                 break;
@@ -2194,6 +2227,7 @@ impl<'a> Infer<'a> {
             | Type::Line(_)
             | Type::Ball(_)) => self.geom_attr(expr.line, &other, name),
             Type::Var(_) => self.silent(),
+            Type::Error => Type::Error,
             other => self.error(expr.line, format!("у {} нет полей", self.type_name(&other))),
         }
     }
@@ -2222,6 +2256,11 @@ impl<'a> Infer<'a> {
                 }
             }
             Type::Var(_) => {}
+            Type::Error => {
+                for part in parts {
+                    self.bind_target(scope, part, &Type::Error, value_expr, state);
+                }
+            }
             other => {
                 let what = self.type_name(&other);
                 self.error(
@@ -3115,6 +3154,7 @@ impl<'a> Infer<'a> {
                     list(element)
                 }
             }
+            Type::Error => Type::Error,
             other => self.error(
                 expr.line,
                 format!(
@@ -3155,6 +3195,7 @@ impl<'a> Infer<'a> {
                         | Type::RectIndex
                         | Type::AABox(_) => Type::Int,
                         Type::Var(_) => self.silent(),
+                        Type::Error => Type::Error,
                         other => self.error(line, format!("в len(…) ожидается список, строка, словарь, множество, сетка или RectIndex, а это {}", self.type_name(&other))),
                     }
                 }
@@ -3254,6 +3295,7 @@ impl<'a> Infer<'a> {
                         }
                         Type::Str => Type::Str,
                         Type::Var(_) => self.silent(),
+                        Type::Error => Type::Error,
                         other => self.error(
                             line,
                             format!(
@@ -3281,6 +3323,7 @@ impl<'a> Infer<'a> {
                             }
                             Type::Str => Type::Str,
                             Type::Var(_) => self.silent(),
+                            Type::Error => Type::Error,
                             other => self.error(
                                 line,
                                 format!(
@@ -3319,6 +3362,7 @@ impl<'a> Infer<'a> {
                                 }
                                 Type::Int
                             }
+                            Type::Error => Type::Error,
                             other => self.error(
                                 line,
                                 format!(
@@ -3362,6 +3406,7 @@ impl<'a> Infer<'a> {
                                 }
                                 self.silent()
                             }
+                            Type::Error => Type::Error,
                             other => self.error(
                                 line,
                                 format!(
@@ -3405,6 +3450,7 @@ impl<'a> Infer<'a> {
                                 }
                             }
                             Type::Var(_) => self.silent(),
+                            Type::Error => Type::Error,
                             other => self.error(
                                 line,
                                 format!(
@@ -3451,6 +3497,7 @@ impl<'a> Infer<'a> {
                                 }
                             }
                             Type::Var(_) => self.silent(),
+                            Type::Error => Type::Error,
                             other => self.error(
                                 line,
                                 format!(
@@ -3610,6 +3657,7 @@ impl<'a> Infer<'a> {
                             }
                             Type::Str => list(Type::Char),
                             Type::Var(_) => self.silent(),
+                            Type::Error => Type::Error,
                             other => self.error(
                                 line,
                                 format!(
@@ -3634,6 +3682,7 @@ impl<'a> Infer<'a> {
                             Type::Grid
                         }
                         Type::Var(_) => self.silent(),
+                        Type::Error => Type::Error,
                         other => self.error(
                             line,
                             format!(
@@ -3658,6 +3707,7 @@ impl<'a> Infer<'a> {
                                 Type::RectIndex
                             }
                             Type::Var(_) => Type::RectIndex,
+                            Type::Error => Type::Error,
                             other => self.error(
                                 line,
                                 format!(
@@ -4287,6 +4337,7 @@ impl<'a> Infer<'a> {
                                 list(Type::Tuple(vec![*key, Type::Int]))
                             }
                             Type::Var(_) => self.silent(),
+                            Type::Error => Type::Error,
                             other => self.error(
                                 line,
                                 format!(

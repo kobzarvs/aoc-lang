@@ -1133,4 +1133,16 @@ pub const BROKEN: &[Broken] = &[
         source: "part1:\n    print(\"abcd\"[0:3:\"x\"])\n",
         messages: &["строка 2: строковый литерал не может быть целое число"],
     },
+    Broken {
+        name: "ravel_comp_reversed_clauses_hint",
+        source: "part1:\n    xss = [[1, 2], [3]]\n    print({x for x in xs for xs in xss})\n",
+        messages: &[
+            "строка 3: неизвестное имя «xs»: во вложенном включении внешний цикл пишется первым (сначала «for xs in …», затем «for … in xs»)",
+        ],
+    },
+    Broken {
+        name: "ravel_for_unknown_iter_no_cascade",
+        source: "part1:\n    for x in missing_seq:\n        print(x)\n",
+        messages: &["строка 2: неизвестное имя «missing_seq»"],
+    },
 ];

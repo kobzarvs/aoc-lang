@@ -1536,7 +1536,10 @@ function findTopLevelBinaryOp(expr: string, ops: readonly string[]): { idx: numb
         const next = expr[i + 1] ?? '';
         if (prev === op || next === op || next === '=' || next === '>') continue;
         const leftTrim = expr.slice(0, start).trimEnd();
-        if (!leftTrim || /[(\[{,=+\-*/%<>!&|^:]/.test(leftTrim[leftTrim.length - 1]!)) continue;
+        if (!leftTrim || /[(\[{,=+\-*/%<>!&|^:.]/.test(leftTrim[leftTrim.length - 1]!)) continue;
+      }
+      if (op === '..' && expr[i + 1] === '=') {
+        continue;
       }
       if (op === '*' || op === '/') {
         const prev = expr[start - 1] ?? '';
@@ -1922,8 +1925,22 @@ function inferExprTypeInternal(
     );
   }
 
-  // Concatenation `++`, arithmetic `+`/`-`, set operators `|`/`&`, multiplicative `*`/`/`/`%`/`**`
-  const arithOp = findTopLevelBinaryOp(expr, ['++', '+', '-', '|', '&', '**', '*', '/', '%']);
+  // Concatenation/exclude `++`/`--`, arithmetic `+`/`-`, set/bitwise `|`/`^`/`&`/`<<`/`>>`, multiplicative `*`/`/`/`%`
+  const arithOp = findTopLevelBinaryOp(expr, [
+    '|',
+    '^',
+    '&',
+    '<<',
+    '>>',
+    '++',
+    '--',
+    '+',
+    '-',
+    '*',
+    '/',
+    '%',
+    '**',
+  ]);
   if (arithOp) {
     const lhs = inferExprTypeInternal(expr.slice(0, arithOp.idx), env, fnEnv, depth + 1);
     const rhs = inferExprTypeInternal(
@@ -1932,7 +1949,7 @@ function inferExprTypeInternal(
       fnEnv,
       depth + 1,
     );
-    if (arithOp.op === '++') return moreSpecificType(lhs, rhs);
+    if (arithOp.op === '++' || arithOp.op === '--') return moreSpecificType(lhs, rhs);
     if (arithOp.op === '&') {
       const lu = unwrapOpt(lhs).type;
       const ru = unwrapOpt(rhs).type;
@@ -1957,6 +1974,12 @@ function inferExprTypeInternal(
     if (lhs.kind === 'Float' || rhs.kind === 'Float') return T_FLOAT;
     if (lhs.kind === 'Int' || rhs.kind === 'Int') return T_INT;
     return moreSpecificType(lhs, rhs);
+  }
+
+  // Ranges `a..b` and `a..=b` bind tighter than binary arithmetic / set ops (`1..=len(s) -- it`)
+  const rangeOp = findTopLevelBinaryOp(expr, ['..=', '..']);
+  if (rangeOp) {
+    return tList(T_INT);
   }
 
   // Unary minus `-v` on vector or number
@@ -2148,10 +2171,14 @@ function inferIterableType(
   depth: number,
 ): { kind: 'Range' } | { kind: 'Type'; ty: AocType } {
   const trimmed = rawIter.trim();
-  if (/^range\s*\(/.test(trimmed) || splitTopLevel(trimmed, '..').length > 1) {
+  if (/^range\s*\(/.test(trimmed)) {
     return { kind: 'Range' };
   }
-  return { kind: 'Type', ty: unwrapOpt(inferExprTypeInternal(trimmed, env, fnEnv, depth)).type };
+  const ty = unwrapOpt(inferExprTypeInternal(trimmed, env, fnEnv, depth)).type;
+  if (ty.kind === 'Unknown' && splitTopLevel(trimmed, '..').length > 1) {
+    return { kind: 'Range' };
+  }
+  return { kind: 'Type', ty };
 }
 
 function bindUnpackNames(env: Map<string, AocType>, rawPat: string, ty: AocType): void {

@@ -1271,7 +1271,7 @@ impl<'a> Parser<'a> {
     }
 
     fn pipe_expr(&mut self) -> PResult<Expr> {
-        let mut lhs = self.range_expr()?;
+        let mut lhs = self.binary(0)?;
         let mut seen_pipe = false;
         loop {
             if seen_pipe && self.eat_punct("??") {
@@ -1318,7 +1318,7 @@ impl<'a> Parser<'a> {
     }
 
     fn pipe_coalesce_rhs(&mut self) -> PResult<Expr> {
-        let lhs = self.range_expr()?;
+        let lhs = self.binary(0)?;
         if self.eat_punct("??") {
             let rhs = self.nested(Self::pipe_coalesce_rhs)?;
             let line = lhs.line;
@@ -1359,10 +1359,10 @@ impl<'a> Parser<'a> {
             self.pos = saved_pos;
             self.depths.truncate(saved_depths);
         }
-        Ok((self.range_expr()?, false))
+        Ok((self.binary(0)?, false))
     }
 
-    /// Нескобочная стрелочная функция прямо на шаге конвейера: тело ограничено `range_expr`,
+    /// Нескобочная стрелочная функция прямо на шаге конвейера: тело ограничено `binary(0)`,
     /// чтобы не поглощать следующий оператор `|>`.
     fn try_pipe_lambda(&mut self) -> PResult<Option<Expr>> {
         let line = self.peek().line;
@@ -1371,7 +1371,7 @@ impl<'a> Parser<'a> {
             if *self.after() == Tok::Punct("=>") {
                 let params = vec![self.ident()?];
                 self.bump();
-                let body = self.range_expr()?;
+                let body = self.binary(0)?;
                 return Ok(Some(self.mk(
                     line,
                     col,
@@ -1402,7 +1402,7 @@ impl<'a> Parser<'a> {
             self.bump();
             if self.at_punct("=>") {
                 self.bump();
-                let body = self.range_expr()?;
+                let body = self.binary(0)?;
                 return Ok(Some(self.mk(
                     line,
                     col,
@@ -1417,32 +1417,9 @@ impl<'a> Parser<'a> {
         Ok(None)
     }
 
-    fn range_expr(&mut self) -> PResult<Expr> {
-        let start = self.binary(0)?;
-        let inclusive = if self.eat_punct("..") {
-            false
-        } else if self.eat_punct("..=") {
-            true
-        } else {
-            return Ok(start);
-        };
-        let stop = self.binary(0)?;
-        let line = start.line;
-        let col = start.col;
-        self.mk(
-            line,
-            col,
-            ExprKind::Range {
-                start: Box::new(start),
-                stop: Box::new(stop),
-                inclusive,
-            },
-        )
-    }
-
     fn binary(&mut self, level: usize) -> PResult<Expr> {
         if level == BINARY_LEVELS.len() {
-            return self.factor();
+            return self.range_expr();
         }
         let mut lhs = self.binary(level + 1)?;
         loop {
@@ -1466,6 +1443,29 @@ impl<'a> Parser<'a> {
             )?;
         }
         Ok(lhs)
+    }
+
+    fn range_expr(&mut self) -> PResult<Expr> {
+        let start = self.factor()?;
+        let inclusive = if self.eat_punct("..") {
+            false
+        } else if self.eat_punct("..=") {
+            true
+        } else {
+            return Ok(start);
+        };
+        let stop = self.factor()?;
+        let line = start.line;
+        let col = start.col;
+        self.mk(
+            line,
+            col,
+            ExprKind::Range {
+                start: Box::new(start),
+                stop: Box::new(stop),
+                inclusive,
+            },
+        )
     }
 
     fn factor(&mut self) -> PResult<Expr> {
@@ -2687,10 +2687,11 @@ mod tests {
         assert_eq!(shown("1 << 3 | 1 << 5"), "(| (<< 1 3) (<< 1 5))");
         assert_eq!(shown("a << 1 << 2"), "(<< (<< a 1) 2)");
 
-        // диапазоны выше сравнений и ниже бинарных
+        // диапазоны выше бинарной арифметики/наборов и ниже унарного минуса
         assert_eq!(shown("0..10"), "(.. 0 10)");
         assert_eq!(shown("0..=10"), "(..= 0 10)");
-        assert_eq!(shown("a + 1..b * 2"), "(.. (+ a 1) (* b 2))");
+        assert_eq!(shown("a + 1..b * 2"), "(+ a (* (.. 1 b) 2))");
+        assert_eq!(shown("(a + 1)..(b * 2)"), "(.. (+ a 1) (* b 2))");
         assert_eq!(shown("x in 0..10"), "x In (.. 0 10)");
         assert_eq!(shown("x in 0..=10"), "x In (..= 0 10)");
 
@@ -3087,6 +3088,15 @@ mod tests {
     #[test]
     fn pipe_precedence_lambdas_and_it_validation() {
         assert_eq!(shown("1..=10 |> sum"), "(|> (..= 1 10) sum)");
+        assert_eq!(shown("1..=len(s) -- ys"), "(-- (..= 1 (call len s)) ys)");
+        assert_eq!(shown("1..=3 * 2 + 1"), "(+ (* (..= 1 3) 2) 1)");
+        assert_eq!(shown("1..=3 ++ 7..=9"), "(++ (..= 1 3) (..= 7 9))");
+        assert_eq!(shown("1..=(len(s) - 1)"), "(..= 1 (- (call len s) 1))");
+        assert_eq!(shown("-5..=-1"), "(..= (- 5) (- 1))");
+        assert_eq!(
+            shown("xs |> (1..=len(s) -- it)[0]"),
+            "(|> xs (index (-- (..= 1 (call len s)) it) 0))"
+        );
         assert_eq!(shown("a ++ b |> unique"), "(|> (++ a b) unique)");
         assert_eq!(
             shown("a |> f == b |> g"),

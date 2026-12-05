@@ -861,6 +861,15 @@ pub const PROGRAMS: &[Program] = &[
             "    print(p4, p4.repeat_to(8), p6.repeat_to(3), \"vr\".repeat_to(3), repeat_to(\"rgb\", 0))\n",
             "    nums = [1, 0, 2, 0, 1, 2]\n",
             "    print(nums.period_len(wild=0), nums.period(wild=0), [1, 2].repeat_to(5))\n",
+            "    bar = \"o??v???y\"\n",
+            "    k_pipe = [(i, c) for i, c in bar if c != \"?\"]\n",
+            "        |> all_pairs\n",
+            "        |> filter((p, q) => p[1] != q[1])\n",
+            "        |>> (p, q) => q[0] - p[0]\n",
+            "        |> unique\n",
+            "        |> flat_map(divisors)\n",
+            "        |> (1..=len(bar) -- it)[0]\n",
+            "    print(k_pipe, 1..=3 * 2 + 1, 1..=2 ++ 5..=6)\n",
         ),
         concat!(
             "rrrr ggg rbgrbgrbgr gbr\n",
@@ -873,6 +882,7 @@ pub const PROGRAMS: &[Program] = &[
             "rgb vr o?yv?\n",
             "bvbg bvbgbvbg rrr vrv \n",
             "3 [1, 1, 2] [1, 2, 1, 2, 1]\n",
+            "5 [3, 5, 7] [1, 2, 5, 6]\n",
         ),
     ),
     Program::new(

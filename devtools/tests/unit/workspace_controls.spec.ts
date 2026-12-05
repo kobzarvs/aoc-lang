@@ -1,10 +1,12 @@
 import { flushPromises, mount } from '@vue/test-utils';
+import { types as nodeTypes } from 'node:util';
+import { ref } from 'vue';
 import { describe, expect, it, vi } from 'vitest';
-import { InMemoryStorageVault } from '@/adapters/chromeStorageVault';
+import { ChromeStorageVault, InMemoryStorageVault } from '@/adapters/chromeStorageVault';
 import { MockAocPageClient } from '@/adapters/mockAocPageClient';
 import StudioApp from '@/components/StudioApp.vue';
 import { OfflineAlgorithmAdvisor } from '@/core/advisor/archetypes';
-import type { SuiteTestCaseInput } from '@/core/domain/schemas';
+import type { SuiteTestCaseInput, TestCase } from '@/core/domain/schemas';
 import { classifyAocSubmitResponse, DomPuzzleExtractor } from '@/core/extractor/domExtractor';
 import { DeterministicBriefPurifier } from '@/core/extractor/testExtractor';
 import type { IWasmRunner, SuiteRunHandlers } from '@/core/ports';
@@ -457,6 +459,98 @@ describe('Submit Button, VS Code Collapsible Left Sidebar & Full-Window Editor',
     mockClient.selectScenario('2026-day1');
     await flushPromises();
     expect(wrapper.find('[data-testid="layout-wide"] [data-testid="example-output-pane"]').exists()).toBe(false);
+
+    wrapper.unmount();
+  });
+
+  it('strips Vue reactive Proxy(Array) in ChromeStorageVault and recovers +Тест from object-corrupted storage', async () => {
+    const rawChromeStore: Record<string, unknown> = {};
+    const setSpy = vi.fn(async (items: Record<string, unknown>) => {
+      Object.assign(rawChromeStore, items);
+    });
+    const getSpy = vi.fn(async (key: string) => ({ [key]: rawChromeStore[key] }));
+    const prevChrome = (globalThis as Record<string, unknown>).chrome;
+    (globalThis as Record<string, unknown>).chrome = {
+      storage: { local: { set: setSpy, get: getSpy } },
+    };
+
+    try {
+      const chromeVault = new ChromeStorageVault();
+      const reactiveTests = ref<TestCase[]>([
+        {
+          id: 'custom-1',
+          part: 1,
+          label: 'Свой тест #1',
+          input: '1 2 3',
+          expectedAnswer: '6',
+          confidence: 'custom',
+          source: 'custom',
+          contextSnippet: 'Пользовательский тест',
+          isCustom: true,
+        },
+      ]);
+      expect(nodeTypes.isProxy(reactiveTests.value)).toBe(true);
+
+      await chromeVault.set('customTestsByDay', { '2026-05': reactiveTests.value });
+      const storedMap = rawChromeStore.customTestsByDay as Record<string, unknown>;
+      expect(Array.isArray(storedMap['2026-05'])).toBe(true);
+      expect(nodeTypes.isProxy(storedMap['2026-05'])).toBe(false);
+    } finally {
+      (globalThis as Record<string, unknown>).chrome = prevChrome;
+    }
+
+    // Also simulate already-corrupted {"0": {...}} entry from prior chrome.storage Proxy serialization
+    const vault = new InMemoryStorageVault();
+    await vault.set('customTestsByDay', {
+      '2026-03': {
+        '0': {
+          id: 'custom-legacy',
+          part: 1,
+          label: 'Свой тест #1',
+          input: '99\n',
+          expectedAnswer: '1',
+          confidence: 'custom',
+          source: 'custom',
+          contextSnippet: 'Пользовательский тест',
+          isCustom: true,
+        },
+      } as unknown as TestCase[],
+    });
+
+    const mockClient = new MockAocPageClient('2026-day3');
+    const fakeWasm = makeStubWasm({ part1: '1', part2: '' });
+    const wrapper = mount(StudioApp, {
+      global: {
+        provide: {
+          [EXTRACTOR_KEY as symbol]: new DomPuzzleExtractor(),
+          [PURIFIER_KEY as symbol]: new DeterministicBriefPurifier(),
+          [TRANSLATOR_KEY as symbol]: new FallbackGlossaryTranslator(),
+          [ADVISOR_KEY as symbol]: new OfflineAlgorithmAdvisor(),
+          [WASM_RUNNER_KEY as symbol]: fakeWasm,
+          [PAGE_CLIENT_KEY as symbol]: mockClient,
+          [VAULT_KEY as symbol]: vault,
+          [HARNESS_CLIENT_KEY as symbol]: mockClient,
+        },
+      },
+    });
+    await flushPromises();
+
+    // Recovered legacy custom test renders without `S.value is not iterable`
+    expect(
+      wrapper.find('[data-testid="layout-wide"] [data-testid="test-card-custom-legacy"]').exists(),
+    ).toBe(true);
+
+    // Clicking `+ Тест` appends a second custom test without `S.value.push is not a function`
+    await wrapper
+      .get('[data-testid="layout-wide"] [data-testid="add-custom-test-btn"]')
+      .trigger('click');
+    await flushPromises();
+
+    const healed = await vault.get('customTestsByDay');
+    expect(Array.isArray(healed?.['2026-03'])).toBe(true);
+    expect(healed?.['2026-03']).toHaveLength(2);
+    expect(healed?.['2026-03']?.[0]?.id).toBe('custom-legacy');
+    expect(healed?.['2026-03']?.[1]?.label).toBe('Свой тест #2');
 
     wrapper.unmount();
   });

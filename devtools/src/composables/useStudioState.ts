@@ -78,6 +78,21 @@ function clampExampleOutputSplitPct(pct: number): number {
   );
 }
 
+/**
+ * Recovers stored array values even if `chrome.storage.local.set` previously serialized
+ * a Vue 3 reactive `Proxy(Array)` into a numeric-keyed plain object `{"0": ..., "1": ...}`.
+ */
+export function normalizeStoredArray<T>(raw: unknown): T[] {
+  if (Array.isArray(raw)) return raw as T[];
+  if (raw && typeof raw === 'object') {
+    return Object.entries(raw as Record<string, unknown>)
+      .filter(([k]) => /^\d+$/.test(k))
+      .sort((a, b) => Number(a[0]) - Number(b[0]))
+      .map(([, v]) => v as T);
+  }
+  return [];
+}
+
 export function useStudioState() {
   const purifier = usePort(PURIFIER_KEY);
   const translator = usePort(TRANSLATOR_KEY);
@@ -421,7 +436,7 @@ export function useStudioState() {
 
     const savedCustom = (await vault.get('customTestsByDay')) ?? {};
     if (seq !== snapshotSeq) return;
-    customTests.value = savedCustom[key] ?? [];
+    customTests.value = normalizeStoredArray<TestCase>(savedCustom[key]).map((tc) => ({ ...tc }));
 
     // Check if personal input is already cached locally & load past submitted answers
     if (snap.year !== null && snap.day !== null) {
@@ -437,8 +452,8 @@ export function useStudioState() {
       const p1Key = `${snap.userHash}:${snap.year}:${snap.day}:p1`;
       const p2Key = `${snap.userHash}:${snap.year}:${snap.day}:p2`;
       submittedAnswers.value = {
-        part1: savedSubmits[p1Key] ?? [],
-        part2: savedSubmits[p2Key] ?? [],
+        part1: normalizeStoredArray<SubmittedAnswerRecord>(savedSubmits[p1Key]),
+        part2: normalizeStoredArray<SubmittedAnswerRecord>(savedSubmits[p2Key]),
       };
     } else {
       submittedAnswers.value = { part1: [], part2: [] };
@@ -640,7 +655,12 @@ export function useStudioState() {
 
   async function persistCustomTests(): Promise<void> {
     const saved = (await vault.get('customTestsByDay')) ?? {};
-    await vault.set('customTestsByDay', { ...saved, [dayKey.value]: customTests.value });
+    const normalizedSaved: Record<string, TestCase[]> = {};
+    for (const [k, v] of Object.entries(saved)) {
+      normalizedSaved[k] = normalizeStoredArray<TestCase>(v);
+    }
+    normalizedSaved[dayKey.value] = customTests.value.map((tc) => ({ ...tc }));
+    await vault.set('customTestsByDay', normalizedSaved);
   }
 
   async function runExampleSuite(onlyCaseId?: string): Promise<void> {
@@ -886,9 +906,14 @@ export function useStudioState() {
           submittedAt: Date.now(),
         };
         const allSaved = (await vault.get('submittedAnswersByKey')) ?? {};
-        const filtered = (allSaved[key] ?? []).filter((r) => r.value !== trimmed);
+        const normalizedSaved: Record<string, SubmittedAnswerRecord[]> = {};
+        for (const [k, v] of Object.entries(allSaved)) {
+          normalizedSaved[k] = normalizeStoredArray<SubmittedAnswerRecord>(v);
+        }
+        const filtered = (normalizedSaved[key] ?? []).filter((r) => r.value !== trimmed);
         const nextList = [...filtered, record];
-        await vault.set('submittedAnswersByKey', { ...allSaved, [key]: nextList });
+        normalizedSaved[key] = nextList;
+        await vault.set('submittedAnswersByKey', normalizedSaved);
 
         if (
           snapshot.value &&

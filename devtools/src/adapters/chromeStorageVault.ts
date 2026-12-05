@@ -11,6 +11,11 @@ function hasChromeStorage(): boolean {
   );
 }
 
+function toPlainJson<T>(value: T): T {
+  if (value === undefined) return value;
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
 export class ChromeStorageVault implements IStorageVault {
   async get<K extends keyof VaultSchema>(key: K): Promise<VaultSchema[K] | undefined> {
     if (hasChromeStorage()) {
@@ -26,12 +31,13 @@ export class ChromeStorageVault implements IStorageVault {
   }
 
   async set<K extends keyof VaultSchema>(key: K, value: VaultSchema[K]): Promise<void> {
+    const plain = toPlainJson(value);
     if (hasChromeStorage()) {
-      await chrome.storage.local.set({ [key]: value });
+      await chrome.storage.local.set({ [key]: plain });
       return;
     }
     try {
-      globalThis.localStorage?.setItem(`${LOCAL_PREFIX}${String(key)}`, JSON.stringify(value));
+      globalThis.localStorage?.setItem(`${LOCAL_PREFIX}${String(key)}`, JSON.stringify(plain));
     } catch {
       // Ignore quota errors in sandboxed/private tabs
     }
@@ -46,6 +52,6 @@ export class InMemoryStorageVault implements IStorageVault {
   }
 
   async set<K extends keyof VaultSchema>(key: K, value: VaultSchema[K]): Promise<void> {
-    this.store.set(String(key), structuredClone(value));
+    this.store.set(String(key), toPlainJson(value));
   }
 }

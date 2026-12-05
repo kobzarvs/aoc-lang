@@ -10,7 +10,11 @@ import WasmWorker from './workers/wasm.worker?worker';
 
 function resolveWasmUrl(): string {
   if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.getURL === 'function') {
-    return chrome.runtime.getURL('wasm/aoclang_wasm_bg.wasm');
+    const ver =
+      typeof chrome.runtime.getManifest === 'function'
+        ? chrome.runtime.getManifest().version
+        : '0.2.0';
+    return `${chrome.runtime.getURL('wasm/aoclang_wasm_bg.wasm')}?v=${encodeURIComponent(ver)}`;
   }
   return '/wasm/aoclang_wasm_bg.wasm';
 }
@@ -40,7 +44,7 @@ export class WasmWorkerRunner implements IWasmRunner {
   private async bootstrap(): Promise<void> {
     if (!this.compiledModule) {
       const wasmUrl = resolveWasmUrl();
-      const response = await fetch(wasmUrl);
+      const response = await fetch(wasmUrl, { cache: 'no-store' });
       if (!response.ok) {
         throw new Error(`Не удалось загрузить WASM (${response.status}): ${wasmUrl}`);
       }

@@ -24,14 +24,34 @@ export default defineBackground(() => {
     });
   });
 
+  async function sendToAocTab(tabId: number, payload: unknown): Promise<unknown> {
+    try {
+      return await chrome.tabs.sendMessage(tabId, payload);
+    } catch (firstErr) {
+      // After clicking Reload on chrome://extensions, existing AoC tabs lose their content script;
+      // re-inject `content-scripts/aoc.js` on demand so the user does not even have to refresh the tab.
+      if (chrome.scripting?.executeScript) {
+        try {
+          await chrome.scripting.executeScript({
+            target: { tabId },
+            files: ['content-scripts/aoc.js'],
+          });
+          return await chrome.tabs.sendMessage(tabId, payload);
+        } catch {
+          // Fall through to original error
+        }
+      }
+      throw firstErr;
+    }
+  }
+
   chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
     if (!message || typeof message !== 'object') return false;
     const msg = message as Record<string, unknown>;
 
     // 1. Strict DevTools Gatekeeper check: ping content script on inspected tab
     if (msg.type === 'AOC_TAB_CHECK' && typeof msg.tabId === 'number') {
-      chrome.tabs
-        .sendMessage(msg.tabId, { type: 'AOC_PING' })
+      sendToAocTab(msg.tabId, { type: 'AOC_PING' })
         .then((resp) => {
           sendResponse({ isAoc: Boolean((resp as { ok?: boolean } | undefined)?.ok) });
         })
@@ -43,8 +63,7 @@ export default defineBackground(() => {
 
     // 2. Relay Panel -> Content Script RPC
     if (msg.type === 'PANEL_RELAY' && typeof msg.tabId === 'number' && msg.payload) {
-      chrome.tabs
-        .sendMessage(msg.tabId, msg.payload)
+      sendToAocTab(msg.tabId, msg.payload)
         .then((resp) => {
           sendResponse(resp ?? { ok: false, error: 'Пустой ответ от страницы AoC' });
         })

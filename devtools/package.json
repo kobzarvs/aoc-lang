@@ -1,6 +1,6 @@
 {
   "name": "aoc-studio-devtools",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "Chrome MV3 DevTools Studio for Advent of Code & aoc-lang (Vue 3.5 + WXT + WASM)",
@@ -11,7 +11,7 @@
     "build": "wxt build",
     "build:harness": "vite build --config vite.harness.config.ts",
     "preview:harness": "vite preview --config vite.harness.config.ts --host 127.0.0.1 --port 4173 --strictPort",
-    "sync:wasm": "cp ../docs/public/wasm/aoclang_wasm_bg.wasm public/wasm/ && cp ../docs/public/wasm/aoclang_wasm.js ../docs/public/wasm/aoclang_wasm.d.ts src/adapters/wasm-pkg/",
+    "sync:wasm": "cp ../docs/public/wasm/aoclang_wasm_bg.wasm ../docs/public/wasm/aoclang_wasm.js ../docs/public/wasm/aoclang_wasm.d.ts public/wasm/ && cp ../docs/public/wasm/aoclang_wasm.js ../docs/public/wasm/aoclang_wasm.d.ts src/adapters/wasm-pkg/",
     "typecheck": "vue-tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",

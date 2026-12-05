@@ -11,8 +11,8 @@ export default defineConfig({
     short_name: 'AoC Studio',
     description:
       'Advent of Code DevTools Studio: очистка условий от сюжетного лора, перевод, подбор алгоритмов и WASM-песочница aoc-lang.',
-    version: '0.1.0',
-    permissions: ['storage'],
+    version: '0.2.0',
+    permissions: ['storage', 'scripting'],
     host_permissions: ['https://adventofcode.com/*'],
     icons: {
       16: 'icons/icon-16.png',

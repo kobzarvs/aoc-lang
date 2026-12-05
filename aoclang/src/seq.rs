@@ -1370,6 +1370,21 @@ pub fn join_chars(xs: &[char], sep: &str) -> String {
     out
 }
 
+/// Склейка списка любых отображаемых значений через разделитель `sep` (как `str(x)` для каждого элемента).
+pub fn join_any<T: crate::show::Show>(xs: &[T], sep: &str) -> String {
+    if xs.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for (i, item) in xs.iter().enumerate() {
+        if i > 0 {
+            out.push_str(sep);
+        }
+        item.show_top(&mut out);
+    }
+    out
+}
+
 /// Все положительные делители числа `n > 0` по возрастанию.
 pub fn divisors(n: i64, line: u32) -> Vec<i64> {
     try_divisors(n).unwrap_or_else(|message| fail(line, message))
@@ -2100,6 +2115,10 @@ mod tests {
     fn periods_repeat_to_join_chars_and_divisors() {
         assert_eq!(join_chars(&['r', 'g', 'b'], "-"), "r-g-b");
         assert_eq!(join_chars(&[], "-"), "");
+        assert_eq!(join_any(&[1i64, 2, 3], ""), "123");
+        assert_eq!(join_any(&[1i64, 2, 3], ","), "1,2,3");
+        assert_eq!(join_any(&[(1i64, 2i64), (3, 4)], "; "), "(1, 2); (3, 4)");
+        assert_eq!(join_any::<i64>(&[], ","), "");
         assert_eq!(divisors(1, 1), vec![1]);
         assert_eq!(divisors(12, 1), vec![1, 2, 3, 4, 6, 12]);
         assert_eq!(divisors(25, 1), vec![1, 5, 25]);

@@ -332,6 +332,64 @@ fn has_attr_for_type(ty: &Type, name: &str) -> bool {
     }
 }
 
+/// Известное имя поля (атрибута) одного из встроенных типов языка.
+fn is_known_attr_name(name: &str) -> bool {
+    matches!(
+        name,
+        "w" | "h"
+            | "rows"
+            | "cols"
+            | "lo"
+            | "hi"
+            | "size"
+            | "left"
+            | "top"
+            | "right"
+            | "bottom"
+            | "area"
+            | "perimeter"
+            | "cells"
+            | "center"
+            | "empty"
+            | "volume"
+            | "surface"
+            | "a"
+            | "b"
+            | "dir"
+            | "mid"
+            | "len"
+            | "len2"
+            | "origin"
+            | "r"
+    )
+}
+
+/// Встроенная константа-значение (не функция).
+fn is_builtin_constant(name: &str) -> bool {
+    matches!(
+        name,
+        "DIRS4"
+            | "DIRS8"
+            | "NORTH"
+            | "EAST"
+            | "SOUTH"
+            | "WEST"
+            | "LEFT"
+            | "RIGHT"
+            | "FORWARD"
+            | "BACK"
+    )
+}
+
+/// Связанный метод в шаге конвейера или коллбэке (`"".join`, `sep.join`, `g.find!`, `"".join[:2]`).
+struct BoundMethodStep {
+    target: Expr,
+    method_name: String,
+    attr_line: u32,
+    attr_col: u32,
+    outer_steps: Vec<PostfixStep>,
+}
+
 /// Есть ли у типа метод с указанным именем (с учётом числа дополнительных аргументов).
 fn has_method_for_type(ty: &Type, name: &str, extra_args: usize) -> bool {
     // `find`, `any`, `all`, `count` без доп. аргументов — всегда свободные функции масок.
@@ -424,6 +482,7 @@ fn has_method_for_type(ty: &Type, name: &str, extra_args: usize) -> bool {
                     | "count_if"
                     | "count_distinct_by"
                     | "to_set"
+                    | "join"
             )
         }
         Type::Dict(_, _) => matches!(
@@ -743,6 +802,63 @@ impl<'a> Infer<'a> {
         true
     }
 
+    /// Распознаёт ссылку на связанный метод `<target>.<method>` (возможно, с внешними постфиксами
+    /// вроде `!`, `[:k]`, `.upper()`), чтобы передать значение конвейера или элемента аргументом:
+    /// `digits(9, 8) |>> str |> "".join`, `chars |?>> g.find`, `rows.map(sep.join)`.
+    fn try_extract_bound_method(
+        &self,
+        scope: &Scope,
+        rhs: &Expr,
+        recv_kind: Option<&Type>,
+    ) -> Option<BoundMethodStep> {
+        let (root, steps) = peel_postfix(rhs);
+        let bound_idx = steps.iter().rposition(|step| {
+            matches!(step, PostfixStep::Attr { name, .. } if !is_known_attr_name(name))
+        })?;
+        let PostfixStep::Attr {
+            line: attr_line,
+            col: attr_col,
+            name: method_name,
+            ..
+        } = &steps[bound_idx]
+        else {
+            unreachable!();
+        };
+        let method_name = method_name.clone();
+        let attr_line = *attr_line;
+        let attr_col = *attr_col;
+
+        // Если корень — голое имя, проверяем, что это не функция / встроенный вызов / UFCS-метод
+        // левой части конвейера (например, `lines.foo` при отсутствии переменной `lines`).
+        if let ExprKind::Name(head) = &root.kind {
+            let is_value_root = self.find_var(scope, head).is_some()
+                || is_builtin_constant(head)
+                || (bound_idx + 1 == steps.len() && head == "Ray" && method_name == "through");
+            if !is_value_root {
+                let is_callable_or_ufcs = self.function_key(scope, head).is_some()
+                    || BUILTINS.contains(&head.as_str())
+                    || recv_kind.is_some_and(|rk| {
+                        has_attr_for_type(rk, head) || has_method_for_type(rk, head, 0)
+                    });
+                if is_callable_or_ufcs {
+                    return None;
+                }
+            }
+        }
+
+        let mut outer_steps = steps;
+        let mut tail = outer_steps.split_off(bound_idx);
+        let inner_steps = tail.split_off(1);
+        let target = rewrap_postfix(root.clone(), inner_steps);
+        Some(BoundMethodStep {
+            target,
+            method_name,
+            attr_line,
+            attr_col,
+            outer_steps,
+        })
+    }
+
     /// Строит пониженное выражение одного шага конвейера `recv_expr |> rhs`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn build_pipe_step(
@@ -784,8 +900,8 @@ impl<'a> Infer<'a> {
             };
         }
 
-        // 2. Явно взятое в скобки выражение `(expr)` или литеральная лямбда / `match`: вызов от 1 аргумента.
-        if rhs_paren || matches!(rhs.kind, ExprKind::Lambda { .. } | ExprKind::Match { .. }) {
+        // 2. Литеральная лямбда или бессубъектный `match`: вызов от 1 аргумента.
+        if matches!(rhs.kind, ExprKind::Lambda { .. } | ExprKind::Match { .. }) {
             return Expr {
                 id: self.synth_id(owner_id, slot_base),
                 line,
@@ -800,9 +916,96 @@ impl<'a> Infer<'a> {
             };
         }
 
-        // 3. Постфиксная цепочка от имени или вызова (`blocks`, `sorted(reverse=true)[:3]`, `parse("…")!`).
-        let (root, steps) = peel_postfix(rhs);
         let recv_kind = self.resolved_fresh(line, recv_ty, Some(&recv_expr));
+
+        // 3. Связанный метод `<target>.<method>` (например `"".join`, `sep.join`, `g.find!`, `"".join[:2]`):
+        //    вычисляем левую часть строго до `<target>` (если `<target>` не чистый литерал и значение
+        //    ещё не связано во временной переменной конвейера).
+        if let Some(bound) = self.try_extract_bound_method(scope, rhs, Some(&recv_kind)) {
+            let already_bound = matches!(
+                &recv_expr.kind,
+                ExprKind::Name(vname)
+                    if vname == PIPE_VAR_SOURCE
+                        || vname.starts_with("__pipe_el_")
+                        || vname.starts_with("__ufcs_")
+            );
+            let target_is_pure_literal = matches!(
+                bound.target.kind,
+                ExprKind::Str(_)
+                    | ExprKind::Int(_)
+                    | ExprKind::Float(_)
+                    | ExprKind::Bool(_)
+                    | ExprKind::Null
+            );
+            if already_bound || target_is_pure_literal {
+                let method = Expr {
+                    id: self.synth_id(owner_id, slot_base),
+                    line: bound.attr_line,
+                    col: bound.attr_col,
+                    kind: ExprKind::Method {
+                        recv: Box::new(bound.target),
+                        name: bound.method_name,
+                        args: vec![Arg {
+                            name: None,
+                            value: recv_expr,
+                        }],
+                    },
+                };
+                return rewrap_postfix(method, bound.outer_steps);
+            }
+            let internal = format!("{PIPE_VAR_SOURCE}#{owner_id}");
+            let arg_var = Expr {
+                id: self.synth_id(owner_id, slot_base + 1),
+                line: bound.attr_line,
+                col: bound.attr_col,
+                kind: ExprKind::Name(PIPE_VAR_SOURCE.to_string()),
+            };
+            let method = Expr {
+                id: self.synth_id(owner_id, slot_base + 2),
+                line: bound.attr_line,
+                col: bound.attr_col,
+                kind: ExprKind::Method {
+                    recv: Box::new(bound.target),
+                    name: bound.method_name,
+                    args: vec![Arg {
+                        name: None,
+                        value: arg_var,
+                    }],
+                },
+            };
+            let body = rewrap_postfix(method, bound.outer_steps);
+            return Expr {
+                id: self.synth_id(owner_id, slot_base),
+                line,
+                col,
+                kind: ExprKind::PipeBind(Box::new(PipeBind {
+                    input: recv_expr,
+                    optional: false,
+                    var: PIPE_VAR_SOURCE.to_string(),
+                    internal,
+                    body,
+                })),
+            };
+        }
+
+        // 4. Явно взятое в скобки выражение `(expr)`: вызов от 1 аргумента.
+        if rhs_paren {
+            return Expr {
+                id: self.synth_id(owner_id, slot_base),
+                line,
+                col,
+                kind: ExprKind::Call {
+                    func: Box::new(rhs.clone()),
+                    args: vec![Arg {
+                        name: None,
+                        value: recv_expr,
+                    }],
+                },
+            };
+        }
+
+        // 5. Постфиксная цепочка от имени или вызова (`blocks`, `sorted(reverse=true)[:3]`, `parse("…")!`).
+        let (root, steps) = peel_postfix(rhs);
 
         match &root.kind {
             ExprKind::Name(head) => {
@@ -1504,7 +1707,12 @@ impl<'a> Infer<'a> {
                     return;
                 }
             }
-        } else if params.len() == 1 && self.is_partial_ufcs_call(scope, arg_expr) {
+        } else if params.len() == 1
+            && (self.is_partial_ufcs_call(scope, arg_expr)
+                || self
+                    .try_extract_bound_method(scope, arg_expr, Some(&params[0]))
+                    .is_some())
+        {
             if contains_pipe_it(arg_expr) {
                 self.error_expr(
                     arg_expr,
@@ -1552,7 +1760,8 @@ impl<'a> Infer<'a> {
     }
 
     /// Проверяет `goal` в `path` / `dijkstra_path` / `dijkstra_best` / `astar`:
-    /// узел `T`, предикат `T => Bool` или имя функции-предиката `fn is_goal(v):`.
+    /// узел `T`, предикат `T => Bool`, имя функции-предиката `fn is_goal(v):`
+    /// или связанный метод-предикат (например, `box.contains`).
     pub(super) fn goal_arg(
         &mut self,
         scope: &Scope,
@@ -1563,6 +1772,13 @@ impl<'a> Infer<'a> {
         if let ExprKind::Name(fname) = &goal.kind
             && self.find_var(scope, fname).is_none()
             && self.function_key(scope, fname).is_some()
+        {
+            self.func_arg(scope, goal, vec![node.clone()], Type::Bool, state);
+            return;
+        }
+        if self
+            .try_extract_bound_method(scope, goal, Some(node))
+            .is_some()
         {
             self.func_arg(scope, goal, vec![node.clone()], Type::Bool, state);
             return;

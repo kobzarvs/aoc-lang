@@ -934,6 +934,8 @@ function inferMethodReturnType(
           return T_BOOL;
         case 'to_set':
           return tSet(type.item);
+        case 'join':
+          return T_STR;
         default:
           return T_UNKNOWN;
       }
@@ -1681,6 +1683,61 @@ function bindLambdaParamsForInput(
   }
 }
 
+function inferBoundMethodStepType(
+  stepIn: AocType,
+  exprRaw: string,
+  env: ReadonlyMap<string, AocType>,
+  fnEnv: ReadonlyMap<string, AocType>,
+  depth: number,
+): AocType {
+  if (depth > 16) return T_UNKNOWN;
+  const expr = exprRaw.trim();
+  if (!expr) return T_UNKNOWN;
+
+  if (expr.startsWith('(') && expr.endsWith(')') && findMatchingClose(expr, 0) === expr.length - 1) {
+    return inferBoundMethodStepType(stepIn, expr.slice(1, -1), env, fnEnv, depth + 1);
+  }
+
+  // Chained postfix method call after a bound method: `"".join.upper()`, `"-".join.split("-")`
+  if (expr.endsWith(')')) {
+    const openIdx = findMatchingOpen(expr, expr.length - 1);
+    if (openIdx > 0) {
+      const callee = expr.slice(0, openIdx).trim();
+      const postMatch = callee.match(/^([\s\S]+)\.([A-Za-z_][A-Za-z0-9_]*!?)$/);
+      if (postMatch && !postMatch[1]!.endsWith('.')) {
+        const innerTy = inferBoundMethodStepType(stepIn, postMatch[1]!, env, fnEnv, depth + 1);
+        if (innerTy.kind !== 'Unknown') {
+          const argsRaw = expr.slice(openIdx + 1, -1).trim();
+          const argExprs = argsRaw.length === 0 ? [] : splitTopLevel(argsRaw, ',').map((a) => a.trim());
+          const firstArgTy =
+            argExprs[0] !== undefined
+              ? inferExprTypeInternal(
+                  argExprs[0].replace(/^[A-Za-z_][A-Za-z0-9_]*\s*=(?!=)\s*/, ''),
+                  env,
+                  fnEnv,
+                  depth + 1,
+                )
+              : T_UNKNOWN;
+          return inferMethodReturnType(innerTy, postMatch[2]!, firstArgTy, argExprs);
+        }
+      }
+    }
+  }
+
+  // Bound method reference `<target>.<method>` (where `<method>` is not an attribute on `<target>`)
+  const boundMatch = expr.match(/^([\s\S]+)\.([A-Za-z_][A-Za-z0-9_]*)$/);
+  if (boundMatch && !boundMatch[1]!.endsWith('.')) {
+    const targetRaw = boundMatch[1]!.trim();
+    const methodName = boundMatch[2]!;
+    const targetTy = inferExprTypeInternal(targetRaw, env, fnEnv, depth + 1);
+    if (targetTy.kind !== 'Unknown' && inferAttrType(targetTy, methodName).kind === 'Unknown') {
+      return inferMethodReturnType(targetTy, methodName, stepIn, []);
+    }
+  }
+
+  return T_UNKNOWN;
+}
+
 function inferPipeStepOutput(
   stepIn: AocType,
   rhsRaw: string,
@@ -1706,10 +1763,12 @@ function inferPipeStepOutput(
     return inferExprTypeInternal(lam.body, lamEnv, fnEnv, depth + 1);
   }
 
-  // 3. Explicitly parenthesized expression `(expr)` -> callable
+  // 3. Explicitly parenthesized expression `(expr)` -> callable or parenthesized bound method
   if (rhs.startsWith('(') && rhs.endsWith(')') && findMatchingClose(rhs, 0) === rhs.length - 1) {
-    const calleeTy = inferExprTypeInternal(rhs.slice(1, -1), env, fnEnv, depth + 1);
-    return calleeTy.kind === 'Func' ? calleeTy.ret : T_UNKNOWN;
+    const inner = rhs.slice(1, -1).trim();
+    const calleeTy = inferExprTypeInternal(inner, env, fnEnv, depth + 1);
+    if (calleeTy.kind === 'Func') return calleeTy.ret;
+    return inferBoundMethodStepType(stepIn, inner, env, fnEnv, depth + 1);
   }
 
   // 4. Peel trailing `!` and `[...]` postfixes
@@ -1805,6 +1864,8 @@ function inferPipeStepOutput(
         baseTy = inferBuiltinCallReturnType(head, [SYNTH, ...argExprs], synthEnv, fnEnv, depth + 1);
       }
     }
+  } else {
+    baseTy = inferBoundMethodStepType(stepIn, core, env, fnEnv, depth + 1);
   }
 
   for (let i = postfixes.length - 1; i >= 0; i -= 1) {

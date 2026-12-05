@@ -79,6 +79,7 @@ const METHODS: &[(&str, &[&str])] = &[
             "count_if",
             "count_distinct_by",
             "to_set",
+            "join",
         ],
     ),
     (
@@ -2234,7 +2235,7 @@ impl<'a> Infer<'a> {
                         if !self.unchecked(&arg_expr, &ty) {
                             let elem = self.table.fresh();
                             self.unify(line, &list(elem.clone()), &ty);
-                            self.join_sites.push((arg_expr.line, elem));
+                            self.join_sites.push((arg_expr.line, elem, true));
                         }
                     } else {
                         self.expect_str(arg_expr.line, &arg_expr, &ty);
@@ -2674,6 +2675,14 @@ impl<'a> Infer<'a> {
                 self.arity(line, name, args, 0..=0, &[]);
                 self.key_sites.push((line, (**item).clone()));
                 Type::Set(item.clone())
+            }
+            (Type::List(item), "join") => {
+                if self.arity(line, name, args, 0..=1, &[]) && !args.is_empty() {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    self.expect_str(arg_expr.line, &arg_expr, &ty);
+                }
+                self.join_sites.push((line, (**item).clone(), false));
+                Type::Str
             }
             // ---- словари
             (Type::Dict(key, value), "get") => {

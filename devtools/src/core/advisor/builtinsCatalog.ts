@@ -14,6 +14,7 @@ export const AOCLANG_MEMBERS: readonly MemberDoc[] = [
   { name: 'extend', receiver: 'List', kind: 'method', params: '(xs)', returnType: 'Unit', takesArgs: 'required', mutates: true, boost: 16, summaryRu: 'Добавляет все элементы списка xs в конец текущего списка на месте.' },
   { name: 'sorted', receiver: 'List', kind: 'method', params: '([key=...], [reverse=false], [first=k])', returnType: 'List<T>', takesArgs: 'optional', boost: 15, summaryRu: 'Возвращает отсортированную копию списка (first=k берёт k лучших).' },
   { name: 'to_set', receiver: 'List', kind: 'method', params: '()', returnType: 'Set<T>', takesArgs: 'none', boost: 15, summaryRu: 'Преобразует список в множество уникальных элементов Set<T>.' },
+  { name: 'join', receiver: 'List', kind: 'method', params: '([sep=""])', returnType: 'Str', takesArgs: 'optional', boost: 16, summaryRu: 'Соединяет элементы списка в строку через разделитель sep (по умолчанию ""); поддерживает любые отображаемые типы.' },
   { name: 'count', receiver: 'List', kind: 'method', params: '(x)', returnType: 'Int', takesArgs: 'required', boost: 14, summaryRu: 'Подсчитывает количество вхождений значения x в список.' },
   { name: 'any', receiver: 'List', kind: 'method', params: '(pred)', returnType: 'Bool', takesArgs: 'required', boost: 14, summaryRu: 'Истинно, если хотя бы для одного элемента pred(x) == true.' },
   { name: 'all', receiver: 'List', kind: 'method', params: '(pred)', returnType: 'Bool', takesArgs: 'required', boost: 14, summaryRu: 'Истинно, если для всех элементов pred(x) == true.' },

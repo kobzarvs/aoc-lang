@@ -251,6 +251,112 @@ part2:
 "#,
         "[1, 2, 3]\nafter sort: [1, 2, 3]\n[1, 2, 3]\nlen = 3\nsum = 6\nsome: 7\nnone: null\nnull\n7 -1 true\n",
     ),
+    // 8. Связанные методы в конвейерах (`"".join`, `sep.join`, `g.find!`) и коллбэках (`map`, `filter`, `path`)
+    Program::new(
+        "pipe_bound_methods_and_callbacks",
+        r##"const:
+    CONST_JOINED = digits(9, 8) |>> str |> "".join
+
+common:
+    dyn_sep = [","]
+    fn get_sep():
+        return "::"
+    fn make_parts():
+        dyn_sep[0] = "-"
+        return ["a", "b"]
+    fn join_with(s, xs):
+        return xs |> s.join
+
+part1:
+    print(CONST_JOINED, digits(9, 8) |>> str |> "".join |> int)
+    sep = "-"
+    seps = [":", "/"]
+    g = Grid("S.\n.#")
+    print(["a", "b", "c"] |> ",".join, ["a", "b"] |> sep.join, ["a", "b"] |> ("".join))
+    print(["x", "y"] |> seps[0].join, ["a", "b"] |> ("<" + ">").join, ["x", "y"] |> g.rows[0].join)
+    print(["a", "b"] |> get_sep().join, ["a", "b"] |> str(1).join)
+    print(["x", "y"] |> (["a", "b"] |> "".join).join, NORTH |> DIRS4.index)
+
+    print(digits(9, 8) |>> str |> "".join[:1], ["hi", "yo"] |> "-".join.upper(), "S" |> g.find!)
+    print([["a", "b"], ["c", "d"]] |>> "".join)
+    print(["S", "#"] |>> g.find!, ["S", "?", "#"] |?>> g.find)
+
+    opt_words = ["x", "y"] if true else null
+    no_words = ["x", "y"] if false else null
+    print(opt_words |?> "".join ?? "none", no_words |?> "".join ?? "none")
+    opt_ch = "S" if true else null
+    print(opt_ch |?> g.find, "S" |> g.find |?> it[X])
+    acc = []
+    opt_v = 7 if true else null
+    no_v = 7 if false else null
+    opt_v |?> acc.append
+    no_v |?> acc.append
+    print(acc)
+
+part2:
+    print(make_parts() |> dyn_sep[0].join)
+    xs = [1, 2]
+    xs |> xs.extend
+    print(xs, join_with("/", ["p", "q"]), [] |> "".join == "")
+
+    opt_s = "," if true else null
+    if opt_s != null:
+        print(["u", "v"] |> opt_s.join)
+    opt_xs = ["m", "n"] if true else null
+    if opt_xs != null:
+        print(opt_xs |> "".join)
+
+    ops = {"+": x => x + 1}
+    print(5 |> ops.get("+", x => x), "S.\n.#" |> Grid.w, 42 |> str.upper())
+
+    box = Rectangle((0, 0), (2, 2))
+    g = Grid("S..\n...\n..#")
+    print([["a", "b"], ["c", "d"]].map("".join))
+    print("," |> [["a", "b"], ["c", "d"]].map(it.join))
+    print([(0, 0), (5, 5), (1, 1)].filter(box.contains))
+    print([(0, 0), (5, 5), (1, 1)].filter(Rectangle((0, 0), (2, 2)).contains))
+    print(["S", "?", "#"].filter_map(g.find), ["S", "#"].map(g.find!))
+    log = []
+    res = 42 |> tap(log.append)
+    print(res, log)
+    target = Rectangle((2, 2), (2, 2))
+    print(len(path((0, 0), target.contains, g.neighbors)!))
+"##,
+        "11 11\na,b,c a-b ab\nx:y a<>b xS.y\na::b a1b\nxaby 0\n1 HI-YO (0, 0)\n[\"ab\", \"cd\"]\n[(0, 0), (1, 1)] [(0, 0), (1, 1)]\nxy none\n(0, 0) 0\n[7]\na-b\n[1, 2, 1, 2] p/q true\nu,v\nmn\n6 2 42\n[\"ab\", \"cd\"]\n[\"a,b\", \"c,d\"]\n[(0, 0), (1, 1)]\n[(0, 0), (1, 1)]\n[(0, 0), (2, 2)] [(0, 0), (2, 2)]\n42 [42]\n5\n",
+    ),
+    // 9. Метод списка `list.join([sep=""])` для всех отображаемых типов, в конвейерах и коллбэках
+    Program::new(
+        "list_join_all_types_and_pipes",
+        r#"const:
+    CONST_DIGITS = digits(9, 8) |> join
+
+common:
+    fn fmt_csv(xs):
+        return xs.join(",")
+
+part1:
+    print(CONST_DIGITS, digits(9, 8).join(), digits(9, 8).join("-"), digits(9, 8) |> join(","))
+    print(["a", "b", "c"].join(), ["a", "b", "c"].join(","))
+    print("xyz".chars().join(), "xyz".chars().join("-"))
+    print([true, false].join(","), [1.5, 2.0].join(" "))
+    print([(1, 2), (3, 4)].join("; "), [[1, 2], [3, 4]].join(" | "))
+    print([{"a": 1}, {"b": 2}].join(", "))
+    box = Rectangle((0, 0), (1, 1))
+    print([box].join() == str(box))
+    print([].join() == "", [].join(",") == "", [] |> join == "")
+    print(fmt_csv([10, 20, 30]))
+
+part2:
+    print([[1, 2], [3, 4]] |>> join, [[1, 2], [3, 4]] |>> join("-"))
+    print([[1, 2], [3, 4]].map(join), [[1, 2], [3, 4]].map(join(":")))
+    opt_nums = [4, 5, 6] if true else null
+    no_nums = [4, 5, 6] if false else null
+    print(opt_nums |?> join("-") ?? "empty", no_nums |?> join("-") ?? "empty")
+    // Совместимость со строковым `sep.join(xs)` и конвейерным `sep |> join(xs)`
+    print(",".join(["p", "q"]), "," |> join(["p", "q"]))
+"#,
+        "11 11 1-1 1,1\nabc a,b,c\nxyz x-y-z\ntrue,false 1.5 2.0\n(1, 2); (3, 4) [1, 2] | [3, 4]\n{\"a\": 1}, {\"b\": 2}\ntrue\ntrue true true\n10,20,30\n[\"12\", \"34\"] [\"1-2\", \"3-4\"]\n[\"12\", \"34\"] [\"1:2\", \"3:4\"]\n4-5-6 empty\np,q p,q\n",
+    ),
 ];
 
 pub const BROKEN: &[Broken] = &[
@@ -323,5 +429,45 @@ pub const BROKEN: &[Broken] = &[
         name: "bare_user_fn_outside_callback_still_error",
         source: "part1:\n    fn f(x):\n        return x + 1\n    print(f)\n",
         messages: &["строка 4: «f» — функция: для вызова нужны скобки, f(…)"],
+    },
+    Broken {
+        name: "bound_method_typo_suggests_method",
+        source: "part1:\n    print(digits(9, 8) |>> str |> \"\".jion)\n",
+        messages: &["строка 2: у строки нет метода «jion»; может, «join»?"],
+    },
+    Broken {
+        name: "bound_method_const_mutation_rejected",
+        source: "const:\n    OUT = [1]\npart1:\n    2 |> OUT.append\n",
+        messages: &["строка 4: константу «OUT» нельзя изменять"],
+    },
+    Broken {
+        name: "bound_method_join_type_error",
+        source: "part1:\n    print([1, 2] |> \"\".join)\n",
+        messages: &["строка 2: в join(…) ожидается список строк или символов, а здесь список целое число"],
+    },
+    Broken {
+        name: "bound_method_known_attr_not_treated_as_method",
+        source: "part1:\n    g = Grid(\"a\")\n    print(5 |> g.w)\n",
+        messages: &["строка 3: это значение — не функция: вызвать его нельзя"],
+    },
+    Broken {
+        name: "bound_method_it_outside_pipe_in_callback",
+        source: "part1:\n    print([[\"a\"]].map(it.join))\n",
+        messages: &["строка 2: внутри функции элемента укажите стрелочную запись «x => …»; «it» используется только после конвейера «|>»"],
+    },
+    Broken {
+        name: "list_join_func_element_rejected",
+        source: "part1:\n    print([x => x + 1].join(\",\"))\n",
+        messages: &["строка 2: функцию-значение нельзя преобразовать в строку в join"],
+    },
+    Broken {
+        name: "list_join_nested_func_element_rejected",
+        source: "part1:\n    print([(1, x => x + 1)].join(\",\"))\n",
+        messages: &["строка 2: функцию-значение нельзя преобразовать в строку в join"],
+    },
+    Broken {
+        name: "list_join_typo_suggests_join",
+        source: "part1:\n    print([1, 2].jion(\",\"))\n",
+        messages: &["строка 2: у списка нет метода «jion»; может, «join»?"],
     },
 ];

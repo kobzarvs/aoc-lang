@@ -2018,6 +2018,18 @@ impl<'a> Gen<'a> {
                 callback(&positional[0])
             ),
             (Type::List(_), "to_set") => format!("aoclang::seq::to_set({refer})"),
+            (Type::List(elem), "join") => {
+                let sep_expr = if positional.is_empty() {
+                    "\"\"".to_string()
+                } else {
+                    format!("({}).as_str()", positional[0].place())
+                };
+                match elem.as_ref() {
+                    Type::Str => format!("({place}).join({sep_expr})"),
+                    Type::Char => format!("aoclang::seq::join_chars({refer}, {sep_expr})"),
+                    _ => format!("aoclang::seq::join_any({refer}, {sep_expr})"),
+                }
+            }
             // ---- словари
             (Type::Dict(_, val_ty), "get") => {
                 let default_ref = if is_optional(val_ty)

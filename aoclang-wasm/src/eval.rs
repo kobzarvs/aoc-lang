@@ -5822,20 +5822,7 @@ impl<'a> Evaluator<'a> {
             (Value::Str(s), "find") => Ok(Value::Int(stdlib::find_str(&s, pos[0].as_str(line)?))),
             (Value::Str(sep), "join") => {
                 let xs = expect_list_ref(&pos[0], line)?;
-                let mut parts: Vec<String> = Vec::with_capacity(xs.len());
-                let mut total_bytes = xs.len().saturating_sub(1).saturating_mul(sep.len());
-                for v in xs {
-                    let part = match v {
-                        Value::Str(st) => (**st).clone(),
-                        Value::Char(c) => c.to_string(),
-                        other => other.try_to_str(line)?,
-                    };
-                    total_bytes = total_bytes.checked_add(part.len()).unwrap_or(usize::MAX);
-                    check_single_alloc(total_bytes, "join", line)?;
-                    parts.push(part);
-                }
-                self.reserve_bytes(total_bytes, "join", line)?;
-                Ok(Value::str(parts.join(&sep)))
+                self.eval_join(xs, &sep, line)
             }
             (Value::Str(s), "code") => Ok(Value::Int(stdlib::code_str(&s, line)?)),
             (s @ Value::Str(_), "repeat_to") => {
@@ -6007,6 +5994,14 @@ impl<'a> Evaluator<'a> {
                     line,
                 )?;
                 Ok(Value::set(out))
+            }
+            (Value::List(xs), "join") => {
+                let sep = if let Some(arg) = pos.first() {
+                    arg.as_str(line)?
+                } else {
+                    ""
+                };
+                self.eval_join(&xs, sep, line)
             }
             (
                 Value::List(xs),
@@ -6229,6 +6224,24 @@ impl<'a> Evaluator<'a> {
                 format!("неизвестный метод «{name}»"),
             )),
         }
+    }
+
+    fn eval_join(&mut self, xs: &[Value], sep: &str, line: u32) -> EvalResult<Value> {
+        let mut parts: Vec<String> = Vec::with_capacity(xs.len());
+        let mut total_bytes = xs.len().saturating_sub(1).saturating_mul(sep.len());
+        check_single_alloc(total_bytes, "join", line)?;
+        for v in xs {
+            let part = match v {
+                Value::Str(st) => (**st).clone(),
+                Value::Char(c) => c.to_string(),
+                other => other.try_to_str(line)?,
+            };
+            total_bytes = total_bytes.checked_add(part.len()).unwrap_or(usize::MAX);
+            check_single_alloc(total_bytes, "join", line)?;
+            parts.push(part);
+        }
+        self.reserve_bytes(total_bytes, "join", line)?;
+        Ok(Value::str(parts.join(sep)))
     }
 
     fn eval_repeat_to(&mut self, seq: &Value, n: i64, line: u32) -> EvalResult<Value> {

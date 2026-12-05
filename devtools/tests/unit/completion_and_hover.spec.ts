@@ -618,4 +618,78 @@ describe('Context-aware aoc-lang completion, hover & WASM symbol recovery', () =
     );
     expect(pipeRes?.options.find((o) => o.label === 'pop')?.detail).toBe('([idx]) -> Str');
   });
+
+  it('resolves bound method steps in pipelines and callbacks ("".join, g.find!) for completion, hover, and WASM lint', () => {
+    const CARET = '¦';
+    const completeWithCaret = (src: string, explicit = false) => {
+      const pos = src.indexOf(CARET);
+      const doc = src.slice(0, pos) + src.slice(pos + 1);
+      return aoclangCompletionSource(
+        new CompletionContext(EditorState.create({ doc }), pos, explicit),
+        () => [],
+      );
+    };
+
+    // 1. `digits(9, 8) |>> str |> "".join |> ` infers Str
+    const afterJoin = completeWithCaret('part1:\n    digits(9, 8) |>> str |> "".join |> ¦', true);
+    expect(optionLabels(afterJoin)).toEqual(expect.arrayContaining(['int', 'upper', 'strip']));
+    expect(optionLabels(afterJoin)).not.toContain('append');
+
+    // 2. `rows.map("".join)` infers List<Str>, `chars |>> g.find!` infers List<(Int, Int)>
+    const mappedJoin = completeWithCaret(
+      'part1:\n    rows = [["a", "b"]]\n    joined = rows.map("".join)\n    joined.¦',
+    );
+    expect(mappedJoin?.options.find((o) => o.label === 'pop')?.detail).toBe('([idx]) -> Str');
+
+    const gridFindBang = completeWithCaret(
+      'part1:\n    g = Grid("S#")\n    pts = ["S", "#"] |>> g.find!\n    pts.¦',
+    );
+    expect(gridFindBang?.options.find((o) => o.label === 'pop')?.detail).toBe('([idx]) -> (Int, Int)');
+
+    // 3. Hover on `"".join` and `g.find!`
+    const hoverDoc = [
+      'part1:',
+      '    g = Grid("S#")',
+      '    s = digits(9, 8) |>> str |> "".join',
+      '    pts = ["S"] |>> g.find!',
+    ].join('\n');
+    const joinIdx = hoverDoc.indexOf('"".join') + 4;
+    expect(resolveHoverInfo(hoverDoc, joinIdx, [])?.signature).toContain('join(');
+    const findIdx = hoverDoc.indexOf('g.find!') + 3;
+    expect(resolveHoverInfo(hoverDoc, findIdx, [])?.signature).toContain('find(');
+
+    // 4. Real WASM lint_program accepts bound method pipelines and infers exact symbol types
+    const lintRes = LintResultSchema.parse(JSON.parse(lint_program('day_bound', hoverDoc)));
+    expect(lintRes.ok).toBe(true);
+    expect(lintRes.symbols).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: 's', scope: 'part1', detail: 'Str' }),
+        expect.objectContaining({ name: 'pts', scope: 'part1', detail: 'List<(Int, Int)>' }),
+      ]),
+    );
+
+    // 5. `List.join([sep=""])` completion, pipe UFCS inference, hover, and WASM lint
+    const listDotJoin = completeWithCaret('part1:\n    xs = digits(9, 8)\n    xs.jo¦');
+    expect(optionLabels(listDotJoin)).toContain('join');
+
+    const afterListJoinPipe = completeWithCaret('part1:\n    digits(9, 8) |> join |> ¦', true);
+    expect(optionLabels(afterListJoinPipe)).toEqual(expect.arrayContaining(['int', 'upper', 'strip']));
+    expect(optionLabels(afterListJoinPipe)).not.toContain('append');
+
+    const listJoinHoverDoc = 'part1:\n    a = digits(9, 8).join(",")\n    b = digits(9, 8) |> join\n';
+    expect(resolveHoverInfo(listJoinHoverDoc, listJoinHoverDoc.indexOf('.join') + 2, [])?.signature).toBe(
+      'List<Int>.join([sep=""]) -> Str',
+    );
+    expect(resolveHoverInfo(listJoinHoverDoc, listJoinHoverDoc.indexOf('|> join') + 4, [])?.signature).toBe(
+      'List<Int>.join([sep=""]) -> Str',
+    );
+    const listJoinLint = LintResultSchema.parse(JSON.parse(lint_program('day_list_join', listJoinHoverDoc)));
+    expect(listJoinLint.ok).toBe(true);
+    expect(listJoinLint.symbols).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: 'a', scope: 'part1', detail: 'Str' }),
+        expect.objectContaining({ name: 'b', scope: 'part1', detail: 'Str' }),
+      ]),
+    );
+  });
 });

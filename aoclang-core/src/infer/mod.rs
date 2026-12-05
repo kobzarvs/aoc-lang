@@ -441,8 +441,9 @@ struct Infer<'a> {
     key_sites: Vec<(u32, Type)>,
     /// Места, где значения типа сравниваются на равенство или порядок.
     pub(super) cmp_sites: Vec<(u32, Type)>,
-    /// Элементы списков в вызовах `sep.join(xs)`: допустимы `Str` и `Char` (пустой список по умолчанию `Str`).
-    pub(super) join_sites: Vec<(u32, Type)>,
+    /// Элементы списков в вызовах `join`: при `strict = true` (`sep.join(xs)`) допустимы только `Str` и `Char`,
+    /// при `strict = false` (`xs.join([sep])`) допустимы любые отображаемые типы (кроме функций); пустой список по умолчанию `Str`.
+    pub(super) join_sites: Vec<(u32, Type, bool)>,
     /// Функции, в которых есть `return` со значением: остальные возвращают «отсутствие значения».
     value_returns: HashSet<(Scope, String)>,
     /// Отложенные ограничения «тип использования равен типу без „может отсутствовать"».
@@ -979,19 +980,31 @@ impl<'a> Infer<'a> {
             }
         }
         let mut join_errors = Vec::new();
-        for (line, item) in std::mem::take(&mut self.join_sites) {
-            match self.table.resolve(&item) {
-                Type::Var(_) => {
-                    let _ = self.table.unify(&item, &Type::Str);
+        for (line, item, strict) in std::mem::take(&mut self.join_sites) {
+            if strict {
+                match self.table.resolve(&item) {
+                    Type::Var(_) => {
+                        let _ = self.table.unify(&item, &Type::Str);
+                    }
+                    Type::Str | Type::Char | Type::Error => {}
+                    other => {
+                        join_errors.push(CompileError::new(
+                            line,
+                            format!(
+                                "в join(…) ожидается список строк или символов, а здесь список {}",
+                                name(&other)
+                            ),
+                        ));
+                    }
                 }
-                Type::Str | Type::Char | Type::Error => {}
-                other => {
+            } else {
+                let resolved = self.table.resolve_default(&item);
+                if matches!(resolved, Type::Var(_)) {
+                    let _ = self.table.unify(&item, &Type::Str);
+                } else if contains_func(&resolved) {
                     join_errors.push(CompileError::new(
                         line,
-                        format!(
-                            "в join(…) ожидается список строк или символов, а здесь список {}",
-                            name(&other)
-                        ),
+                        "функцию-значение нельзя преобразовать в строку в join",
                     ));
                 }
             }

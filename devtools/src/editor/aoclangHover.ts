@@ -63,11 +63,16 @@ export function resolveHoverInfo(
           description: 'Создаёт луч из точки a, проходящий через точку b (dir = b - a).',
         };
       }
-      const member = findMemberDocForType(receiverType, token);
+      const exactMember = findMemberDocForType(receiverType, token);
+      const unwrappedMember =
+        !exactMember && token.endsWith('!')
+          ? findMemberDocForType(receiverType, token.slice(0, -1))
+          : null;
+      const member = exactMember ?? unwrappedMember;
       if (member) {
         return {
           from: lineStart + start,
-          to: lineStart + end,
+          to: lineStart + (unwrappedMember ? end - 1 : end),
           signature: member.signature,
           description: member.doc.mutates
             ? `${member.doc.summaryRu} (изменяет на месте)`

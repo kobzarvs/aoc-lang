@@ -51,3 +51,6 @@ input.txt
 !/examples/y2021d0[126].txt
 !/examples/y2022d01.txt
 !/examples/y2022d12.txt
+
+# Локальные отчёты код-ревью
+/review/

@@ -844,6 +844,7 @@ function inferMethodReturnType(
         case 'code':
         case 'rotate_to!':
         case 'roll_to!':
+        case 'period_len':
           return T_INT;
         case 'float':
           return T_FLOAT;
@@ -854,6 +855,8 @@ function inferMethodReturnType(
         case 'join':
         case 'rotate':
         case 'roll':
+        case 'repeat_to':
+        case 'period':
           return T_STR;
         case 'starts':
         case 'ends':
@@ -893,10 +896,13 @@ function inferMethodReturnType(
         case 'count_distinct_by':
         case 'rotate_to!':
         case 'roll_to!':
+        case 'period_len':
           return T_INT;
         case 'sorted':
         case 'rotate':
         case 'roll':
+        case 'repeat_to':
+        case 'period':
         case 'filter':
         case 'take':
         case 'drop':
@@ -1235,6 +1241,7 @@ function inferBuiltinCallReturnType(
     case 'shoelace2':
     case 'rotate_to!':
     case 'roll_to!':
+    case 'period_len':
       return T_INT;
     case 'float':
     case 'mean':
@@ -1256,6 +1263,7 @@ function inferBuiltinCallReturnType(
     case 'set':
       return argExprs.length === 0 ? tSet(T_UNKNOWN) : tSet(listItemOf(argType(0)));
     case 'digits':
+    case 'divisors':
     case 'find':
       return tList(T_INT);
     case 'merge_intervals':
@@ -1284,7 +1292,9 @@ function inferBuiltinCallReturnType(
     }
     case 'reversed':
     case 'rotate':
-    case 'roll': {
+    case 'roll':
+    case 'repeat_to':
+    case 'period': {
       const a0 = unwrapOpt(argType(0)).type;
       return a0.kind === 'Str' || a0.kind === 'List' ? a0 : T_UNKNOWN;
     }

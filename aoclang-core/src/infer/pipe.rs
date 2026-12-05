@@ -195,10 +195,16 @@ pub(super) fn replace_pipe_it(expr: &Expr, var_name: &str) -> Expr {
             index: Box::new(replace_pipe_it(index, var_name)),
             default: Box::new(replace_pipe_it(default, var_name)),
         },
-        ExprKind::Slice { recv, start, stop } => ExprKind::Slice {
+        ExprKind::Slice {
+            recv,
+            start,
+            stop,
+            step,
+        } => ExprKind::Slice {
             recv: Box::new(replace_pipe_it(recv, var_name)),
             start: start.as_ref().map(|e| Box::new(replace_pipe_it(e, var_name))),
             stop: stop.as_ref().map(|e| Box::new(replace_pipe_it(e, var_name))),
+            step: step.as_ref().map(|e| Box::new(replace_pipe_it(e, var_name))),
         },
         ExprKind::Tuple(items) => {
             ExprKind::Tuple(items.iter().map(|e| replace_pipe_it(e, var_name)).collect())
@@ -362,6 +368,9 @@ fn has_method_for_type(ty: &Type, name: &str, extra_args: usize) -> bool {
                 | "roll_to"
                 | "rotate_to!"
                 | "roll_to!"
+                | "repeat_to"
+                | "period"
+                | "period_len"
                 | "code"
         ),
         Type::Char => name == "code",
@@ -391,6 +400,9 @@ fn has_method_for_type(ty: &Type, name: &str, extra_args: usize) -> bool {
                     | "roll_to"
                     | "rotate_to!"
                     | "roll_to!"
+                    | "repeat_to"
+                    | "period"
+                    | "period_len"
                     | "map"
                     | "filter"
                     | "reduce"
@@ -500,6 +512,7 @@ enum PostfixStep {
         col: u32,
         start: Option<Box<Expr>>,
         stop: Option<Box<Expr>>,
+        step: Option<Box<Expr>>,
     },
     Attr {
         id: usize,
@@ -552,13 +565,19 @@ fn peel_postfix<'a>(mut expr: &'a Expr) -> (&'a Expr, Vec<PostfixStep>) {
                 });
                 expr = recv;
             }
-            ExprKind::Slice { recv, start, stop } => {
+            ExprKind::Slice {
+                recv,
+                start,
+                stop,
+                step,
+            } => {
                 steps.push(PostfixStep::Slice {
                     id: expr.id,
                     line: expr.line,
                     col: expr.col,
                     start: start.clone(),
                     stop: stop.clone(),
+                    step: step.clone(),
                 });
                 expr = recv;
             }
@@ -632,6 +651,7 @@ fn rewrap_postfix(mut expr: Expr, steps: Vec<PostfixStep>) -> Expr {
                 col,
                 start,
                 stop,
+                step,
             } => Expr {
                 id,
                 line,
@@ -640,6 +660,7 @@ fn rewrap_postfix(mut expr: Expr, steps: Vec<PostfixStep>) -> Expr {
                     recv: Box::new(expr),
                     start,
                     stop,
+                    step,
                 },
             },
             PostfixStep::Attr {

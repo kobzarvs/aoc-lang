@@ -1602,6 +1602,11 @@ impl<'a> Parser<'a> {
         if self.at_punct(":") {
             self.bump();
             let stop = self.slice_bound()?;
+            let step = if self.eat_punct(":") {
+                self.slice_step_bound()?
+            } else {
+                None
+            };
             self.expect_punct("]")?;
             return self.mk(
                 line,
@@ -1610,6 +1615,7 @@ impl<'a> Parser<'a> {
                     recv: Box::new(recv),
                     start: None,
                     stop,
+                    step,
                 },
             );
         }
@@ -1617,6 +1623,11 @@ impl<'a> Parser<'a> {
         if self.at_punct(":") {
             self.bump();
             let stop = self.slice_bound()?;
+            let step = if self.eat_punct(":") {
+                self.slice_step_bound()?
+            } else {
+                None
+            };
             self.expect_punct("]")?;
             return self.mk(
                 line,
@@ -1625,6 +1636,7 @@ impl<'a> Parser<'a> {
                     recv: Box::new(recv),
                     start: Some(Box::new(first)),
                     stop,
+                    step,
                 },
             );
         }
@@ -1674,6 +1686,14 @@ impl<'a> Parser<'a> {
     }
 
     fn slice_bound(&mut self) -> PResult<Option<Box<Expr>>> {
+        if self.at_punct("]") || self.at_punct(":") {
+            Ok(None)
+        } else {
+            Ok(Some(Box::new(self.expression()?)))
+        }
+    }
+
+    fn slice_step_bound(&mut self) -> PResult<Option<Box<Expr>>> {
         if self.at_punct("]") {
             Ok(None)
         } else {
@@ -2156,12 +2176,26 @@ mod tests {
                 show(index),
                 show(default)
             ),
-            Slice { recv, start, stop } => format!(
-                "(slice {} {} {})",
-                show(recv),
-                start.as_ref().map(|e| show(e)).unwrap_or_default(),
-                stop.as_ref().map(|e| show(e)).unwrap_or_default()
-            ),
+            Slice {
+                recv,
+                start,
+                stop,
+                step,
+            } => match step {
+                Some(s) => format!(
+                    "(slice {} {} {} {})",
+                    show(recv),
+                    start.as_ref().map(|e| show(e)).unwrap_or_default(),
+                    stop.as_ref().map(|e| show(e)).unwrap_or_default(),
+                    show(s)
+                ),
+                None => format!(
+                    "(slice {} {} {})",
+                    show(recv),
+                    start.as_ref().map(|e| show(e)).unwrap_or_default(),
+                    stop.as_ref().map(|e| show(e)).unwrap_or_default()
+                ),
+            },
             Range {
                 start,
                 stop,

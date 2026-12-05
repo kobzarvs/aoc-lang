@@ -30,7 +30,7 @@ const METHODS: &[(&str, &[&str])] = &[
             "lines", "nums", "blocks", "words", "split", "int", "float", "strip", "replace",
             "upper", "lower", "starts", "ends", "find", "join", "chars", "parse", "scan",
             "matches", "rotate", "roll", "rotate!", "roll!", "rotate_to", "roll_to",
-            "rotate_to!", "roll_to!",
+            "rotate_to!", "roll_to!", "repeat_to", "period", "period_len",
         ],
     ),
     (
@@ -55,6 +55,9 @@ const METHODS: &[(&str, &[&str])] = &[
             "roll_to",
             "rotate_to!",
             "roll_to!",
+            "repeat_to",
+            "period",
+            "period_len",
             "map",
             "filter",
             "reduce",
@@ -438,6 +441,29 @@ impl<'a> Infer<'a> {
             return;
         }
         self.unify_at_expr(line, expr, &Type::Char, ty);
+    }
+
+    fn char_option(&mut self, scope: &Scope, args: &[Arg], name: &str, state: &FlowState) {
+        if let Some(arg) = args.iter().find(|arg| arg.name.as_deref() == Some(name)) {
+            let ty = self.expr(scope, &arg.value, state);
+            self.expect_char(arg.value.line, &arg.value, &ty);
+        }
+    }
+
+    fn item_option(
+        &mut self,
+        scope: &Scope,
+        args: &[Arg],
+        name: &str,
+        item: &Type,
+        state: &FlowState,
+    ) {
+        if let Some(arg) = args.iter().find(|arg| arg.name.as_deref() == Some(name)) {
+            let ty = self.expr(scope, &arg.value, state);
+            if !self.unchecked(&arg.value, &ty) {
+                self.unify_at_expr(arg.value.line, &arg.value, item, &ty);
+            }
+        }
     }
 
     /// Аргумент должен быть парой целых — позицией сетки.
@@ -980,13 +1006,14 @@ impl<'a> Infer<'a> {
         recv: &Expr,
         start: Option<&Expr>,
         stop: Option<&Expr>,
+        step: Option<&Expr>,
         state: &FlowState,
     ) -> Type {
         let recv_ty = self.expr(scope, recv, state);
         if self.unchecked(recv, &recv_ty) {
             return Type::Error;
         }
-        for bound in start.into_iter().chain(stop) {
+        for bound in start.into_iter().chain(stop).chain(step) {
             let ty = self.expr(scope, bound, state);
             if self.unchecked(bound, &ty) || !self.integer_index(bound, &ty) {
                 return Type::Error;
@@ -1156,8 +1183,11 @@ impl<'a> Infer<'a> {
         if let ExprKind::Call { func, args } = &iter.kind
             && let ExprKind::Name(n) = &func.kind
             && n == "range"
-            && (1..=2).contains(&args.len())
+            && self.find_var(scope, "range").is_none()
         {
+            if !self.arity(iter.line, "range", args, 1..=3, &[]) {
+                return Some(Iterable::Range);
+            }
             for arg in args {
                 let ty = self.expr(scope, &arg.value, state);
                 if self.numeric(&arg.value, &ty) {
@@ -1341,6 +1371,7 @@ impl<'a> Infer<'a> {
                 self.unwrapped.len(),
                 self.pending_strip.len(),
                 self.element_uses.len(),
+                self.join_sites.len(),
             );
             let mut probe = current.clone();
             for (source, internal, ty) in &names {
@@ -1358,6 +1389,7 @@ impl<'a> Infer<'a> {
             self.unwrapped.truncate(marks.0);
             self.pending_strip.truncate(marks.1);
             self.element_uses.truncate(marks.2);
+            self.join_sites.truncate(marks.3);
             let iter_end = (!diverged)
                 .then_some(probe)
                 .into_iter()
@@ -2200,7 +2232,9 @@ impl<'a> Infer<'a> {
                     let (arg_expr, ty) = self.arg(scope, args, 0, state);
                     if name == "join" {
                         if !self.unchecked(&arg_expr, &ty) {
-                            self.unify(line, &list(Type::Str), &ty);
+                            let elem = self.table.fresh();
+                            self.unify(line, &list(elem.clone()), &ty);
+                            self.join_sites.push((arg_expr.line, elem));
                         }
                     } else {
                         self.expect_str(arg_expr.line, &arg_expr, &ty);
@@ -2271,6 +2305,26 @@ impl<'a> Infer<'a> {
                 } else {
                     Type::Tuple(vec![Type::Str, Type::Int])
                 }
+            }
+            (Type::Str, "repeat_to") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    self.expect_int(arg_expr.line, &arg_expr, &ty);
+                }
+                Type::Str
+            }
+            (Type::Str, "period_len") => {
+                if self.arity(line, name, args, 0..=0, &["wild"]) {
+                    self.char_option(scope, args, "wild", state);
+                }
+                Type::Int
+            }
+            (Type::Str, "period") => {
+                if self.arity(line, name, args, 0..=0, &["wild", "fill"]) {
+                    self.char_option(scope, args, "wild", state);
+                    self.char_option(scope, args, "fill", state);
+                }
+                Type::Str
             }
             // ---- списки
             (Type::List(item), "append") => {
@@ -2401,6 +2455,31 @@ impl<'a> Infer<'a> {
                 } else {
                     Type::Tuple(vec![list((**item).clone()), Type::Int])
                 }
+            }
+            (Type::List(item), "repeat_to") => {
+                self.need_element(line, item, name);
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    self.expect_int(arg_expr.line, &arg_expr, &ty);
+                }
+                list((**item).clone())
+            }
+            (Type::List(item), "period_len") => {
+                self.need_element(line, item, name);
+                self.cmp_sites.push((line, (**item).clone()));
+                if self.arity(line, name, args, 0..=0, &["wild"]) {
+                    self.item_option(scope, args, "wild", item, state);
+                }
+                Type::Int
+            }
+            (Type::List(item), "period") => {
+                self.need_element(line, item, name);
+                self.cmp_sites.push((line, (**item).clone()));
+                if self.arity(line, name, args, 0..=0, &["wild", "fill"]) {
+                    self.item_option(scope, args, "wild", item, state);
+                    self.item_option(scope, args, "fill", item, state);
+                }
+                list((**item).clone())
             }
             (Type::List(item), "map") => {
                 if self.arity(line, name, args, 1..=1, &[]) {
@@ -3019,6 +3098,115 @@ impl<'a> Infer<'a> {
                                 self.type_name(&other)
                             ),
                         ),
+                    }
+                }
+            }
+            "repeat_to" => {
+                if !self.arity(line, name, args, 2..=2, &[]) {
+                    Type::Error
+                } else {
+                    let (seq_expr, seq_ty) = self.arg(scope, args, 0, state);
+                    let (n_expr, n_ty) = self.arg(scope, args, 1, state);
+                    self.expect_int(n_expr.line, &n_expr, &n_ty);
+                    if self.unchecked(&seq_expr, &seq_ty) {
+                        Type::Error
+                    } else {
+                        match self.resolved_fresh(line, &seq_ty, Some(&seq_expr)) {
+                            Type::List(item) => {
+                                self.need_element(line, &item, name);
+                                list(*item)
+                            }
+                            Type::Str => Type::Str,
+                            Type::Var(_) => self.silent(),
+                            other => self.error(
+                                line,
+                                format!(
+                                    "в {name}(…) ожидается список или строка, а это {}",
+                                    self.type_name(&other)
+                                ),
+                            ),
+                        }
+                    }
+                }
+            }
+            "period_len" => {
+                if !self.arity(line, name, args, 1..=1, &["wild"]) {
+                    Type::Error
+                } else {
+                    let (seq_expr, seq_ty) = self.arg(scope, args, 0, state);
+                    if self.unchecked(&seq_expr, &seq_ty) {
+                        Type::Error
+                    } else {
+                        match self.resolved_fresh(line, &seq_ty, Some(&seq_expr)) {
+                            Type::List(item) => {
+                                self.need_element(line, &item, name);
+                                self.cmp_sites.push((line, (*item).clone()));
+                                self.item_option(scope, args, "wild", &item, state);
+                                Type::Int
+                            }
+                            Type::Str => {
+                                self.char_option(scope, args, "wild", state);
+                                Type::Int
+                            }
+                            Type::Var(_) => {
+                                if let Some(arg) =
+                                    args.iter().find(|arg| arg.name.as_deref() == Some("wild"))
+                                {
+                                    let _ = self.expr(scope, &arg.value, state);
+                                }
+                                Type::Int
+                            }
+                            other => self.error(
+                                line,
+                                format!(
+                                    "в {name}(…) ожидается список или строка, а это {}",
+                                    self.type_name(&other)
+                                ),
+                            ),
+                        }
+                    }
+                }
+            }
+            "period" => {
+                if !self.arity(line, name, args, 1..=1, &["wild", "fill"]) {
+                    Type::Error
+                } else {
+                    let (seq_expr, seq_ty) = self.arg(scope, args, 0, state);
+                    if self.unchecked(&seq_expr, &seq_ty) {
+                        Type::Error
+                    } else {
+                        match self.resolved_fresh(line, &seq_ty, Some(&seq_expr)) {
+                            Type::List(item) => {
+                                self.need_element(line, &item, name);
+                                self.cmp_sites.push((line, (*item).clone()));
+                                self.item_option(scope, args, "wild", &item, state);
+                                self.item_option(scope, args, "fill", &item, state);
+                                list(*item)
+                            }
+                            Type::Str => {
+                                self.char_option(scope, args, "wild", state);
+                                self.char_option(scope, args, "fill", state);
+                                Type::Str
+                            }
+                            Type::Var(_) => {
+                                for opt_name in ["wild", "fill"] {
+                                    if let Some(arg) = args
+                                        .iter()
+                                        .find(|arg| arg.name.as_deref() == Some(opt_name))
+                                    {
+                                        let _ = self.expr(scope, &arg.value, state);
+                                    }
+                                }
+                                self.silent()
+                            }
+                            other => self.error(
+                                line,
+                                format!(
+                                    "в {name}(…) ожидается список или строка, а это {}",
+                                    self.type_name(&other)
+                                ),
+                            ),
+                        }
                     }
                 }
             }
@@ -3714,6 +3902,13 @@ impl<'a> Infer<'a> {
                     self.expect_int(arg_expr.line, &arg_expr, &ty);
                 }
                 Type::Int
+            }
+            "divisors" => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    self.expect_int(arg_expr.line, &arg_expr, &ty);
+                }
+                list(Type::Int)
             }
             "mod_pow" => {
                 if self.arity(line, name, args, 3..=3, &[]) {

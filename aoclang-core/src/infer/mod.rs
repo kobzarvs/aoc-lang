@@ -210,6 +210,7 @@ fn run(program: &Program, previous: Option<&Analysis>) -> (Analysis, Vec<Compile
         lambda_parents: HashMap::new(),
         key_sites: Vec::new(),
         cmp_sites: Vec::new(),
+        join_sites: Vec::new(),
         value_returns: HashSet::new(),
         pending_strip: Vec::new(),
         loop_depth: 0,
@@ -318,6 +319,10 @@ const BUILTINS: &[&str] = &[
     "roll_to",
     "rotate_to!",
     "roll_to!",
+    "repeat_to",
+    "period",
+    "period_len",
+    "divisors",
     "permutations",
     "combinations",
     "comb_rep",
@@ -436,6 +441,8 @@ struct Infer<'a> {
     key_sites: Vec<(u32, Type)>,
     /// Места, где значения типа сравниваются на равенство или порядок.
     pub(super) cmp_sites: Vec<(u32, Type)>,
+    /// Элементы списков в вызовах `sep.join(xs)`: допустимы `Str` и `Char` (пустой список по умолчанию `Str`).
+    pub(super) join_sites: Vec<(u32, Type)>,
     /// Функции, в которых есть `return` со значением: остальные возвращают «отсутствие значения».
     value_returns: HashSet<(Scope, String)>,
     /// Отложенные ограничения «тип использования равен типу без „может отсутствовать"».
@@ -971,6 +978,24 @@ impl<'a> Infer<'a> {
                 other => self.unify_at(line, col, &param, &other),
             }
         }
+        let mut join_errors = Vec::new();
+        for (line, item) in std::mem::take(&mut self.join_sites) {
+            match self.table.resolve(&item) {
+                Type::Var(_) => {
+                    let _ = self.table.unify(&item, &Type::Str);
+                }
+                Type::Str | Type::Char | Type::Error => {}
+                other => {
+                    join_errors.push(CompileError::new(
+                        line,
+                        format!(
+                            "в join(…) ожидается список строк или символов, а здесь список {}",
+                            name(&other)
+                        ),
+                    ));
+                }
+            }
+        }
         let mut null_inner = HashMap::new();
         for (key, inner) in &self.null_inner {
             null_inner.insert(key.clone(), self.table.resolve(inner));
@@ -1115,6 +1140,7 @@ impl<'a> Infer<'a> {
         errors.append(&mut key_errors);
         errors.append(&mut element_errors);
         errors.append(&mut cmp_errors);
+        errors.append(&mut join_errors);
         // одно нарушение типа может проявиться в нескольких ограничениях: оставляем одно сообщение
         // (при совпадении строки и текста предпочитаем запись с точной колонкой)
         errors.sort_by_key(|e| (e.line, e.message.clone(), e.col.is_none()));
@@ -1867,6 +1893,7 @@ impl<'a> Infer<'a> {
                         self.unwrapped.len(),
                         self.pending_strip.len(),
                         self.element_uses.len(),
+                        self.join_sites.len(),
                     );
                     let mut probe = current.clone();
                     self.continue_states.push(Vec::new());
@@ -1900,6 +1927,7 @@ impl<'a> Infer<'a> {
                     self.unwrapped.truncate(marks.0);
                     self.pending_strip.truncate(marks.1);
                     self.element_uses.truncate(marks.2);
+                    self.join_sites.truncate(marks.3);
                     let iter_end = (!diverged)
                         .then_some(probe)
                         .into_iter()
@@ -2682,9 +2710,20 @@ impl<'a> Infer<'a> {
                 index,
                 default,
             } => self.index_default(scope, expr, recv, index, default, state),
-            ExprKind::Slice { recv, start, stop } => {
-                self.slice_of(scope, expr, recv, start.as_deref(), stop.as_deref(), state)
-            }
+            ExprKind::Slice {
+                recv,
+                start,
+                stop,
+                step,
+            } => self.slice_of(
+                scope,
+                expr,
+                recv,
+                start.as_deref(),
+                stop.as_deref(),
+                step.as_deref(),
+                state,
+            ),
             ExprKind::Range { start, stop, .. } => {
                 let s_ty = self.expr(scope, start, state);
                 self.expect_int(start.line, start, &s_ty);

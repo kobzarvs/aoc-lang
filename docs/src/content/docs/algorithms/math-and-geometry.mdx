@@ -159,6 +159,7 @@ import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
 | `digits` | `digits(n[, base])` → `List<Int>` | $O(\log_b \lvert n \rvert)$ | Цифры $\lvert n \rvert$ от старших к младшим (`base >= 2`, по умолчанию `10`; `0` → `[0]`) |
 | `from_digits` | `from_digits(ds[, base])` → `Int` | $O(k)$ | Восстановление числа из списка цифр (`base >= 2`, по умолчанию `10`, проверка переполнения `i64`) |
 | `isqrt` | `isqrt(n)` → `Int` | $O(1)$ | Точный целый $\lfloor\sqrt{n}\rfloor$ без потерь `f64` (при `n < 0` — остановка) |
+| `divisors` | `divisors(n)` → `List<Int>` | $O(\sqrt{n})$ | Все положительные делители числа `n > 0` в порядке возрастания (при `n <= 0` — остановка) |
 | `divmod` | `divmod(a, b)` → `(Int, Int)` | $O(1)$ | Пара `(a / b, a % b)` с округлением вниз (как в Python; `b == 0` — остановка) |
 
 ### Векторы и примитивы 2D / 3D геометрии

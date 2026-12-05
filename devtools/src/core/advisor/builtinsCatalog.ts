@@ -47,6 +47,9 @@ export const AOCLANG_MEMBERS: readonly MemberDoc[] = [
   { name: 'roll!', receiver: 'List', kind: 'method', params: '(k, [dir=LEFT])', returnType: 'Unit', takesArgs: 'required', mutates: true, boost: 5, summaryRu: 'Синоним rotate!: циклический сдвиг списка на месте.' },
   { name: 'roll_to', receiver: 'List', kind: 'method', params: '(val, [dir=LEFT])', returnType: '(List<T>, Int)', takesArgs: 'required', boost: 5, summaryRu: 'Синоним rotate_to: сдвигает копию списка до элемента val.' },
   { name: 'roll_to!', receiver: 'List', kind: 'method', params: '(val, [dir=LEFT])', returnType: 'Int', takesArgs: 'required', mutates: true, boost: 5, summaryRu: 'Синоним rotate_to!: сдвигает список на месте до элемента val.' },
+  { name: 'repeat_to', receiver: 'List', kind: 'method', params: '(n)', returnType: 'List<T>', takesArgs: 'required', boost: 8, summaryRu: 'Повторяет элементы списка циклически до длины n.' },
+  { name: 'period_len', receiver: 'List', kind: 'method', params: '([wild=val])', returnType: 'Int', takesArgs: 'optional', boost: 8, summaryRu: 'Длина минимального периода списка (с необязательным джокером wild=).' },
+  { name: 'period', receiver: 'List', kind: 'method', params: '([wild=val], [fill=val])', returnType: 'List<T>', takesArgs: 'optional', boost: 8, summaryRu: 'Минимальный шаблон периода списка (при fill= подставляет значение в свободные позиции).' },
 
   // ---- Str
   { name: 'lines', receiver: 'Str', kind: 'method', params: '()', returnType: 'List<Str>', takesArgs: 'none', boost: 20, summaryRu: 'Разбивает текст на список строк без переводов строк.' },
@@ -64,7 +67,7 @@ export const AOCLANG_MEMBERS: readonly MemberDoc[] = [
   { name: 'ends', receiver: 'Str', kind: 'method', params: '(suffix)', returnType: 'Bool', takesArgs: 'required', boost: 14, summaryRu: 'Проверяет, заканчивается ли строка суффиксом suffix.' },
   { name: 'matches', receiver: 'Str', kind: 'method', params: '("tpl")', returnType: 'Bool', takesArgs: 'required', boost: 14, summaryRu: 'Проверяет, соответствует ли вся строка шаблону.' },
   { name: 'find', receiver: 'Str', kind: 'method', params: '(sub)', returnType: 'Int', takesArgs: 'required', boost: 13, summaryRu: 'Индекс первого вхождения подстроки sub (или -1, если не найдена).' },
-  { name: 'join', receiver: 'Str', kind: 'method', params: '(parts)', returnType: 'Str', takesArgs: 'required', boost: 13, summaryRu: 'Соединяет список строк parts через текущую строку-разделитель.' },
+  { name: 'join', receiver: 'Str', kind: 'method', params: '(parts)', returnType: 'Str', takesArgs: 'required', boost: 13, summaryRu: 'Соединяет список строк List<Str> или символов List<Char> через текущую строку-разделитель.' },
   { name: 'code', receiver: 'Str', kind: 'method', params: '()', returnType: 'Int', takesArgs: 'none', boost: 12, summaryRu: 'Unicode-код односимвольной строки (например, "0".code()).' },
   { name: 'float', receiver: 'Str', kind: 'method', params: '()', returnType: 'Float', takesArgs: 'none', boost: 10, summaryRu: 'Преобразует строку в число с плавающей точкой Float.' },
   { name: 'upper', receiver: 'Str', kind: 'method', params: '()', returnType: 'Str', takesArgs: 'none', boost: 9, summaryRu: 'Переводит строку в верхний регистр.' },
@@ -77,6 +80,9 @@ export const AOCLANG_MEMBERS: readonly MemberDoc[] = [
   { name: 'roll!', receiver: 'Str', kind: 'method', params: '(k, [dir=LEFT])', returnType: 'Unit', takesArgs: 'required', mutates: true, boost: 4, summaryRu: 'Синоним rotate!: циклический сдвиг строки на месте.' },
   { name: 'roll_to', receiver: 'Str', kind: 'method', params: '(ch, [dir=LEFT])', returnType: '(Str, Int)', takesArgs: 'required', boost: 4, summaryRu: 'Синоним rotate_to: сдвигает копию строки до символа ch.' },
   { name: 'roll_to!', receiver: 'Str', kind: 'method', params: '(ch, [dir=LEFT])', returnType: 'Int', takesArgs: 'required', mutates: true, boost: 4, summaryRu: 'Синоним rotate_to!: сдвигает строку на месте до символа ch.' },
+  { name: 'repeat_to', receiver: 'Str', kind: 'method', params: '(n)', returnType: 'Str', takesArgs: 'required', boost: 8, summaryRu: 'Циклически повторяет строку до длины n символов (например, "vr".repeat_to(3) -> "vrv").' },
+  { name: 'period_len', receiver: 'Str', kind: 'method', params: '([wild=ch])', returnType: 'Int', takesArgs: 'optional', boost: 8, summaryRu: 'Длина минимального периода строки в символах (с необязательным джокером wild=).' },
+  { name: 'period', receiver: 'Str', kind: 'method', params: '([wild=ch], [fill=ch])', returnType: 'Str', takesArgs: 'optional', boost: 8, summaryRu: 'Минимальный шаблон периода строки (при fill= заменяет оставшиеся джокеры).' },
 
   // ---- Dict<K, V>
   { name: 'get', receiver: 'Dict', kind: 'method', params: '(key, default)', returnType: 'V', takesArgs: 'required', boost: 20, summaryRu: 'Возвращает значение по ключу key или default, если ключа нет.' },
@@ -340,6 +346,7 @@ export const AOCLANG_BUILTINS: BuiltinDoc[] = [
   { name: 'crt', kind: 'fn', signature: 'crt(r1, m1, r2, m2) -> (Int, Int)?', summaryRu: 'Китайская теорема об остатках: объединяет два сравнения (или null).' },
   { name: 'gcd', kind: 'fn', signature: 'gcd(a, b) -> Int', summaryRu: 'Наибольший общий делитель.' },
   { name: 'lcm', kind: 'fn', signature: 'lcm(xs) -> Int', summaryRu: 'Наименьшее общее кратное списка целых чисел.' },
+  { name: 'divisors', kind: 'fn', signature: 'divisors(n) -> List<Int>', summaryRu: 'Все положительные делители числа n > 0 по возрастанию.' },
   { name: 'mod_pow', kind: 'fn', signature: 'mod_pow(base, exp, mod) -> Int', summaryRu: 'Быстрое возведение в степень по модулю.' },
   { name: 'mod_inv', kind: 'fn', signature: 'mod_inv(a, mod) -> Int?', summaryRu: 'Обратный элемент по модулю (или null, если gcd(a, mod) != 1).' },
   { name: 'choose', kind: 'fn', signature: 'choose(n, k) -> Int', summaryRu: 'Биномиальный коэффициент C(n, k).' },
@@ -413,6 +420,10 @@ export const AOCLANG_BUILTINS: BuiltinDoc[] = [
   { name: 'roll!', kind: 'fn', signature: 'roll!(seq, k, [dir=LEFT]) -> Unit', summaryRu: 'Синоним rotate!: циклический сдвиг на месте.' },
   { name: 'roll_to', kind: 'fn', signature: 'roll_to(seq, val, [dir=LEFT]) -> (Seq, Int)', summaryRu: 'Синоним rotate_to: сдвиг копии до элемента val.' },
   { name: 'roll_to!', kind: 'fn', signature: 'roll_to!(seq, val, [dir=LEFT]) -> Int', summaryRu: 'Синоним rotate_to!: сдвиг на месте до элемента val.' },
+  { name: 'repeat_to', kind: 'fn', signature: 'repeat_to(seq, n) -> List<T> | Str', summaryRu: 'Циклически повторяет список или строку до длины n.' },
+  { name: 'period_len', kind: 'fn', signature: 'period_len(seq, [wild=...]) -> Int', summaryRu: 'Длина минимального периода списка или строки (с джокером wild= или за O(n) без него).' },
+  { name: 'period', kind: 'fn', signature: 'period(seq, [wild=...], [fill=...]) -> List<T> | Str', summaryRu: 'Минимальный шаблон периода списка или строки (с джокером wild= и заполнителем fill=).' },
+  { name: 'range', kind: 'fn', signature: 'range(stop) | range(start, stop[, step])', summaryRu: 'Диапазон целых чисел в заголовке цикла for или включения (step != 0).' },
   { name: 'all_pairs', kind: 'fn', signature: 'all_pairs(xs) -> List<(T, T)>', summaryRu: 'Все неупорядоченные пары (xs[i], xs[j]) при i < j.' },
   { name: 'combinations', kind: 'fn', signature: 'combinations(xs, k) -> List<List<T>>', summaryRu: 'Все сочетания по k элементов без повторений.' },
   { name: 'comb_rep', kind: 'fn', signature: 'comb_rep(xs, k) -> List<List<T>>', summaryRu: 'Все сочетания по k элементов с повторениями.' },

@@ -412,12 +412,19 @@ pub(crate) fn walk_expr_scoped<'a>(
             walk_expr_scoped(default, lowered, bound_lambdas, visit);
         }
         ExprKind::Attr { recv, .. } => walk_expr_scoped(recv, lowered, bound_lambdas, visit),
-        ExprKind::Slice { recv, start, stop } => {
+        ExprKind::Slice {
+            recv,
+            start,
+            stop,
+            step,
+        } => {
             walk_expr_scoped(recv, lowered, bound_lambdas, visit);
             start
                 .iter()
                 .for_each(|e| walk_expr_scoped(e, lowered, bound_lambdas, visit));
             stop.iter()
+                .for_each(|e| walk_expr_scoped(e, lowered, bound_lambdas, visit));
+            step.iter()
                 .for_each(|e| walk_expr_scoped(e, lowered, bound_lambdas, visit));
         }
         ExprKind::List(items) | ExprKind::Set(items) | ExprKind::Tuple(items) => {
@@ -1380,12 +1387,20 @@ fn collect_loop_mods_expr(
         ExprKind::Attr { recv, .. } => {
             collect_loop_mods_expr(analysis, fn_owner, recv, out, may_touch_common);
         }
-        ExprKind::Slice { recv, start, stop } => {
+        ExprKind::Slice {
+            recv,
+            start,
+            stop,
+            step,
+        } => {
             collect_loop_mods_expr(analysis, fn_owner, recv, out, may_touch_common);
             if let Some(s) = start {
                 collect_loop_mods_expr(analysis, fn_owner, s, out, may_touch_common);
             }
             if let Some(s) = stop {
+                collect_loop_mods_expr(analysis, fn_owner, s, out, may_touch_common);
+            }
+            if let Some(s) = step {
                 collect_loop_mods_expr(analysis, fn_owner, s, out, may_touch_common);
             }
         }

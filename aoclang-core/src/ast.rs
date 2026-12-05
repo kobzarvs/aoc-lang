@@ -78,6 +78,7 @@ pub enum ExprKind {
         recv: Box<Expr>,
         start: Option<Box<Expr>>,
         stop: Option<Box<Expr>>,
+        step: Option<Box<Expr>>,
     },
     /// Диапазон `start..stop` или `start..=stop`.
     Range {
@@ -182,10 +183,16 @@ impl ExprKind {
                 visit(default);
             }
             ExprKind::Attr { recv, .. } => visit(recv),
-            ExprKind::Slice { recv, start, stop } => {
+            ExprKind::Slice {
+                recv,
+                start,
+                stop,
+                step,
+            } => {
                 visit(recv);
                 start.iter().for_each(|e| visit(e));
                 stop.iter().for_each(|e| visit(e));
+                step.iter().for_each(|e| visit(e));
             }
             ExprKind::List(items) | ExprKind::Set(items) | ExprKind::Tuple(items) => {
                 items.iter().for_each(&mut *visit);

@@ -580,13 +580,21 @@ impl<'a> Evaluator<'a> {
                     self.walk_free_captures(v, owner_section, bound, free_names, uses_common_fn);
                 }
             }
-            ExprKind::Slice { recv, start, stop } => {
+            ExprKind::Slice {
+                recv,
+                start,
+                stop,
+                step,
+            } => {
                 self.walk_free_captures(recv, owner_section, bound, free_names, uses_common_fn);
                 if let Some(s) = start {
                     self.walk_free_captures(s, owner_section, bound, free_names, uses_common_fn);
                 }
                 if let Some(e) = stop {
                     self.walk_free_captures(e, owner_section, bound, free_names, uses_common_fn);
+                }
+                if let Some(st) = step {
+                    self.walk_free_captures(st, owner_section, bound, free_names, uses_common_fn);
                 }
             }
             ExprKind::IfExp {
@@ -1541,26 +1549,35 @@ impl<'a> Evaluator<'a> {
         iter: &Expr,
         body: &[Stmt],
     ) -> EvalResult<Control> {
-        // Fast path: range `a..b`, `a..=b`, `range(n)`, `range(a, b)`
-        if let Some((start, stop, inclusive)) = self.try_eval_range_iter(iter)? {
+        // Fast path: range `a..b`, `a..=b`, `range(n)`, `range(a, b[, step])`
+        if let Some((start, stop, step, inclusive)) = self.try_eval_range_iter(iter)? {
             let mut idx: i64 = 0;
-            let mut cur = start;
+            let mut cur = i128::from(start);
+            let stop128 = i128::from(stop);
+            let step128 = i128::from(step);
             let two_names =
                 matches!(pattern, Pattern::Tuple { parts, paren: false } if parts.len() == 2);
             loop {
-                let cond = if inclusive { cur <= stop } else { cur < stop };
+                let cond = if inclusive {
+                    cur <= stop128
+                } else if step128 > 0 {
+                    cur < stop128
+                } else {
+                    cur > stop128
+                };
                 if !cond {
                     break;
                 }
                 self.tick()?;
+                let cur_i64 = cur as i64;
                 let mut scope = HashMap::new();
                 if two_names {
                     if let Pattern::Tuple { parts, .. } = pattern {
                         bind_simple_pattern(&parts[0], Value::Int(idx), &mut scope, stmt.line)?;
-                        bind_simple_pattern(&parts[1], Value::Int(cur), &mut scope, stmt.line)?;
+                        bind_simple_pattern(&parts[1], Value::Int(cur_i64), &mut scope, stmt.line)?;
                     }
                 } else {
-                    bind_simple_pattern(pattern, Value::Int(cur), &mut scope, stmt.line)?;
+                    bind_simple_pattern(pattern, Value::Int(cur_i64), &mut scope, stmt.line)?;
                 }
                 self.frames.last_mut().unwrap().scopes.push(scope);
                 let ctrl = self.exec_stmts(body);
@@ -1570,10 +1587,7 @@ impl<'a> Evaluator<'a> {
                     Control::Break => break,
                     Control::Return(v) => return Ok(Control::Return(v)),
                 }
-                if cur == i64::MAX {
-                    break;
-                }
-                cur += 1;
+                cur += step128;
                 idx += 1;
             }
             return Ok(Control::None);
@@ -1738,7 +1752,7 @@ impl<'a> Evaluator<'a> {
         Ok(Control::None)
     }
 
-    fn try_eval_range_iter(&mut self, iter: &Expr) -> EvalResult<Option<(i64, i64, bool)>> {
+    fn try_eval_range_iter(&mut self, iter: &Expr) -> EvalResult<Option<(i64, i64, i64, bool)>> {
         match &iter.kind {
             ExprKind::Range {
                 start,
@@ -1747,25 +1761,38 @@ impl<'a> Evaluator<'a> {
             } => {
                 let a = self.eval_expr(start)?.as_int(iter.line)?;
                 let b = self.eval_expr(stop)?.as_int(iter.line)?;
-                Ok(Some((a, b, *inclusive)))
+                Ok(Some((a, b, 1, *inclusive)))
             }
             ExprKind::Call { func, args }
                 if matches!(&func.kind, ExprKind::Name(n) if n == "range") =>
             {
-                let (a, b) = match args.as_slice() {
-                    [stop] => (0, self.eval_expr(&stop.value)?.as_int(iter.line)?),
+                let (a, b, step) = match args.as_slice() {
+                    [stop] => (0, self.eval_expr(&stop.value)?.as_int(iter.line)?, 1),
                     [start, stop] => (
                         self.eval_expr(&start.value)?.as_int(iter.line)?,
                         self.eval_expr(&stop.value)?.as_int(iter.line)?,
+                        1,
                     ),
+                    [start, stop, step] => {
+                        let a = self.eval_expr(&start.value)?.as_int(iter.line)?;
+                        let b = self.eval_expr(&stop.value)?.as_int(iter.line)?;
+                        let st = self.eval_expr(&step.value)?.as_int(iter.line)?;
+                        if st == 0 {
+                            return Err(EvalError::runtime(
+                                iter.line,
+                                "range: шаг не может быть равен нулю",
+                            ));
+                        }
+                        (a, b, st)
+                    }
                     _ => {
                         return Err(EvalError::runtime(
                             iter.line,
-                            "range принимает 1 или 2 аргумента",
+                            "range принимает от 1 до 3 аргументов",
                         ));
                     }
                 };
-                Ok(Some((a, b, false)))
+                Ok(Some((a, b, step, false)))
             }
             _ => Ok(None),
         }
@@ -2038,7 +2065,12 @@ impl<'a> Evaluator<'a> {
                     )),
                 }
             }
-            ExprKind::Slice { recv, start, stop } => {
+            ExprKind::Slice {
+                recv,
+                start,
+                stop,
+                step,
+            } => {
                 let r = self.eval_expr(recv)?;
                 let s = match start {
                     Some(e) => Some(self.eval_expr(e)?.as_int(line)?),
@@ -2048,22 +2080,62 @@ impl<'a> Evaluator<'a> {
                     Some(ex) => Some(self.eval_expr(ex)?.as_int(line)?),
                     None => None,
                 };
+                let st = match step {
+                    Some(st_expr) => Some(self.eval_expr(st_expr)?.as_int(line)?),
+                    None => None,
+                };
                 match r {
-                    Value::List(xs) => {
-                        let range = stdlib::slice_range(xs.len(), s, e);
-                        self.reserve_bytes(
-                            range.len().saturating_mul(size_of::<Value>()),
-                            "slice",
-                            line,
-                        )?;
-                        Ok(Value::list(xs[range].to_vec()))
-                    }
+                    Value::List(xs) => match st {
+                        None | Some(1) => {
+                            let range = stdlib::slice_range(xs.len(), s, e);
+                            self.reserve_bytes(
+                                range.len().saturating_mul(size_of::<Value>()),
+                                "slice",
+                                line,
+                            )?;
+                            Ok(Value::list(xs[range].to_vec()))
+                        }
+                        Some(step_val) => {
+                            let (mut cur, stride, count) =
+                                stdlib::stepped_slice_bounds(xs.len(), s, e, step_val, line)?;
+                            let bytes = count.saturating_mul(size_of::<Value>());
+                            check_single_alloc(bytes, "slice", line)?;
+                            self.reserve_bytes(bytes, "slice", line)?;
+                            let mut out = Vec::with_capacity(count);
+                            for _ in 0..count {
+                                out.push(xs[cur as usize].clone());
+                                cur += stride;
+                            }
+                            Ok(Value::list(out))
+                        }
+                    },
                     Value::Str(text) => {
                         let chars: Vec<char> = text.chars().collect();
-                        let range = stdlib::slice_range(chars.len(), s, e);
-                        let sliced: String = chars[range].iter().collect();
-                        self.reserve_bytes(sliced.len(), "slice", line)?;
-                        Ok(Value::str(sliced))
+                        match st {
+                            None | Some(1) => {
+                                let range = stdlib::slice_range(chars.len(), s, e);
+                                let sliced: String = chars[range].iter().collect();
+                                self.reserve_bytes(sliced.len(), "slice", line)?;
+                                Ok(Value::str(sliced))
+                            }
+                            Some(step_val) => {
+                                let (mut cur, stride, count) = stdlib::stepped_slice_bounds(
+                                    chars.len(),
+                                    s,
+                                    e,
+                                    step_val,
+                                    line,
+                                )?;
+                                let mut sliced = String::with_capacity(count);
+                                for _ in 0..count {
+                                    sliced.push(chars[cur as usize]);
+                                    cur += stride;
+                                }
+                                check_single_alloc(sliced.len(), "slice", line)?;
+                                self.reserve_bytes(sliced.len(), "slice", line)?;
+                                Ok(Value::str(sliced))
+                            }
+                        }
                     }
                     _ => Err(EvalError::runtime(
                         line,
@@ -2373,16 +2445,25 @@ impl<'a> Evaluator<'a> {
             .map(|(_, t)| t.clone())
             .unwrap_or(Type::Unit);
 
-        if let Some((start, stop, inclusive)) = self.try_eval_range_iter(&clause.iter)? {
+        if let Some((start, stop, step, inclusive)) = self.try_eval_range_iter(&clause.iter)? {
             let two_names = matches!(&clause.pattern, Pattern::Tuple { parts, paren: false } if parts.len() == 2);
             let mut idx: i64 = 0;
-            let mut cur = start;
+            let mut cur = i128::from(start);
+            let stop128 = i128::from(stop);
+            let step128 = i128::from(step);
             loop {
-                let cond = if inclusive { cur <= stop } else { cur < stop };
+                let cond = if inclusive {
+                    cur <= stop128
+                } else if step128 > 0 {
+                    cur < stop128
+                } else {
+                    cur > stop128
+                };
                 if !cond {
                     break;
                 }
                 self.tick()?;
+                let cur_i64 = cur as i64;
                 let mut scope = HashMap::new();
                 if two_names {
                     if let Pattern::Tuple { parts, .. } = &clause.pattern {
@@ -2394,7 +2475,7 @@ impl<'a> Evaluator<'a> {
                         )?;
                         bind_simple_pattern(
                             &parts[1],
-                            Value::Int(cur),
+                            Value::Int(cur_i64),
                             &mut scope,
                             clause.iter.line,
                         )?;
@@ -2402,7 +2483,7 @@ impl<'a> Evaluator<'a> {
                 } else {
                     bind_simple_pattern(
                         &clause.pattern,
-                        Value::Int(cur),
+                        Value::Int(cur_i64),
                         &mut scope,
                         clause.iter.line,
                     )?;
@@ -2412,17 +2493,14 @@ impl<'a> Evaluator<'a> {
                     Some(c) => self.eval_truth(c),
                     None => Ok(true),
                 };
-                let step = match ok {
+                let step_res = match ok {
                     Ok(true) => self.eval_comp_clauses(clauses, meta, depth + 1, emit),
                     Ok(false) => Ok(()),
                     Err(e) => Err(e),
                 };
                 self.frames.last_mut().unwrap().scopes.pop();
-                step?;
-                if cur == i64::MAX {
-                    break;
-                }
-                cur += 1;
+                step_res?;
+                cur += step128;
                 idx += 1;
             }
             return Ok(());
@@ -3991,6 +4069,12 @@ impl<'a> Evaluator<'a> {
                 }
                 _ => Err(EvalError::runtime(line, "reversed требует список или строку")),
             },
+            "repeat_to" => {
+                let n = pos[1].as_int(line)?;
+                self.eval_repeat_to(&pos[0], n, line)
+            }
+            "period_len" => self.eval_period_len(&pos[0], named.get("wild"), line),
+            "period" => self.eval_period(&pos[0], named.get("wild"), named.get("fill"), line),
             "rotate" | "roll" => {
                 let dir = named
                     .get("dir")
@@ -4528,6 +4612,25 @@ impl<'a> Evaluator<'a> {
                 Ok(Value::Int(stdlib::from_digits(&ds, base, line)?))
             }
             "isqrt" => Ok(Value::Int(stdlib::isqrt(pos[0].as_int(line)?, line)?)),
+            "divisors" => {
+                let n = pos[0].as_int(line)?;
+                let mut steps = self.steps;
+                let max_steps = self.max_steps;
+                let res = stdlib::divisors(n, line, &mut || {
+                    steps = steps.saturating_add(1);
+                    if steps > max_steps {
+                        Err(EvalError::StepLimit { max_steps })
+                    } else {
+                        Ok(())
+                    }
+                });
+                self.steps = steps;
+                let ds = res?;
+                let bytes = ds.len().saturating_mul(size_of::<Value>());
+                check_single_alloc(bytes, "divisors", line)?;
+                self.reserve_bytes(bytes, "divisors", line)?;
+                Ok(Value::list(ds.into_iter().map(Value::Int).collect()))
+            }
             "divmod" => {
                 let a = pos[0].as_int(line)?;
                 let b = pos[1].as_int(line)?;
@@ -5735,6 +5838,14 @@ impl<'a> Evaluator<'a> {
                 Ok(Value::str(parts.join(&sep)))
             }
             (Value::Str(s), "code") => Ok(Value::Int(stdlib::code_str(&s, line)?)),
+            (s @ Value::Str(_), "repeat_to") => {
+                let n = pos[0].as_int(line)?;
+                self.eval_repeat_to(&s, n, line)
+            }
+            (s @ Value::Str(_), "period_len") => self.eval_period_len(&s, named.get("wild"), line),
+            (s @ Value::Str(_), "period") => {
+                self.eval_period(&s, named.get("wild"), named.get("fill"), line)
+            }
             (s @ Value::Str(_), "rotate" | "roll") => {
                 let dir = named
                     .get("dir")
@@ -5834,6 +5945,16 @@ impl<'a> Evaluator<'a> {
                     line,
                 )?;
                 Ok(Value::list(out))
+            }
+            (xs @ Value::List(_), "repeat_to") => {
+                let n = pos[0].as_int(line)?;
+                self.eval_repeat_to(&xs, n, line)
+            }
+            (xs @ Value::List(_), "period_len") => {
+                self.eval_period_len(&xs, named.get("wild"), line)
+            }
+            (xs @ Value::List(_), "period") => {
+                self.eval_period(&xs, named.get("wild"), named.get("fill"), line)
             }
             (xs @ Value::List(_), "rotate" | "roll") => {
                 let dir = named
@@ -6108,6 +6229,137 @@ impl<'a> Evaluator<'a> {
                 format!("неизвестный метод «{name}»"),
             )),
         }
+    }
+
+    fn eval_repeat_to(&mut self, seq: &Value, n: i64, line: u32) -> EvalResult<Value> {
+        if n < 0 {
+            return Err(EvalError::runtime(
+                line,
+                format!("repeat_to: длина не может быть отрицательной: {n}"),
+            ));
+        }
+        match seq {
+            Value::List(xs) => {
+                if n == 0 {
+                    return Ok(Value::list(Vec::new()));
+                }
+                if xs.is_empty() {
+                    return Err(EvalError::runtime(
+                        line,
+                        format!("repeat_to: нельзя повторить пустую последовательность до длины {n}"),
+                    ));
+                }
+                let target = usize::try_from(n).map_err(|_| {
+                    EvalError::runtime(line, format!("repeat_to: длина слишком велика: {n}"))
+                })?;
+                let bytes = target.checked_mul(size_of::<Value>()).unwrap_or(usize::MAX);
+                check_single_alloc(bytes, "repeat_to", line)?;
+                self.reserve_bytes(bytes, "repeat_to", line)?;
+                let mut out = Vec::with_capacity(target);
+                let full = target / xs.len();
+                let rem = target % xs.len();
+                for _ in 0..full {
+                    self.tick()?;
+                    out.extend(xs.iter().cloned());
+                }
+                if rem > 0 {
+                    out.extend(xs[..rem].iter().cloned());
+                }
+                Ok(Value::list(out))
+            }
+            Value::Str(s) => {
+                if n == 0 {
+                    return Ok(Value::str(String::new()));
+                }
+                let char_len = s.chars().count();
+                if char_len == 0 {
+                    return Err(EvalError::runtime(
+                        line,
+                        format!("repeat_to: нельзя повторить пустую последовательность до длины {n}"),
+                    ));
+                }
+                let target = usize::try_from(n).map_err(|_| {
+                    EvalError::runtime(line, format!("repeat_to: длина слишком велика: {n}"))
+                })?;
+                let full = target / char_len;
+                let rem = target % char_len;
+                let rem_bytes = if rem == 0 {
+                    0
+                } else {
+                    s.char_indices().nth(rem).map_or(s.len(), |(idx, _)| idx)
+                };
+                let total_bytes = full
+                    .checked_mul(s.len())
+                    .and_then(|b| b.checked_add(rem_bytes))
+                    .unwrap_or(usize::MAX);
+                check_single_alloc(total_bytes, "repeat_to", line)?;
+                self.reserve_bytes(total_bytes, "repeat_to", line)?;
+                let mut out = String::with_capacity(total_bytes);
+                for _ in 0..full {
+                    self.tick()?;
+                    out.push_str(s);
+                }
+                if rem_bytes > 0 {
+                    out.push_str(&s[..rem_bytes]);
+                }
+                Ok(Value::str(out))
+            }
+            _ => Err(EvalError::runtime(
+                line,
+                "repeat_to требует список или строку",
+            )),
+        }
+    }
+
+    fn eval_period_len(
+        &mut self,
+        seq: &Value,
+        wild: Option<&Value>,
+        line: u32,
+    ) -> EvalResult<Value> {
+        let mut steps = self.steps;
+        let max_steps = self.max_steps;
+        let res = stdlib::period_len_val(seq, wild, line, &mut || {
+            steps = steps.saturating_add(1);
+            if steps > max_steps {
+                Err(EvalError::StepLimit { max_steps })
+            } else {
+                Ok(())
+            }
+        });
+        self.steps = steps;
+        Ok(Value::Int(res?))
+    }
+
+    fn eval_period(
+        &mut self,
+        seq: &Value,
+        wild: Option<&Value>,
+        fill: Option<&Value>,
+        line: u32,
+    ) -> EvalResult<Value> {
+        let mut steps = self.steps;
+        let max_steps = self.max_steps;
+        let res = stdlib::period_val(seq, wild, fill, line, &mut || {
+            steps = steps.saturating_add(1);
+            if steps > max_steps {
+                Err(EvalError::StepLimit { max_steps })
+            } else {
+                Ok(())
+            }
+        });
+        self.steps = steps;
+        let val = res?;
+        let bytes = match &val {
+            Value::List(xs) => xs.len().saturating_mul(size_of::<Value>()),
+            Value::Str(s) => s.len(),
+            _ => 0,
+        };
+        if bytes > 0 {
+            check_single_alloc(bytes, "period", line)?;
+            self.reserve_bytes(bytes, "period", line)?;
+        }
+        Ok(val)
     }
 
     fn eval_list_hof_method(

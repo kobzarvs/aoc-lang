@@ -397,14 +397,19 @@ impl<'a> Gen<'a> {
         recv: &Expr,
         start: Option<&Expr>,
         stop: Option<&Expr>,
+        step: Option<&Expr>,
     ) -> Code {
         let ty = self.ty(expr);
+        let line = expr.line;
         let mut raw = vec![self.expr(recv)];
         if let Some(s) = start {
             raw.push(self.expr(s));
         }
         if let Some(e) = stop {
             raw.push(self.expr(e));
+        }
+        if let Some(st) = step {
+            raw.push(self.expr(st));
         }
         let (pre, codes) = self.materialize(raw);
         let deferred_effect = codes.iter().any(|c| c.deferred_effect);
@@ -418,14 +423,31 @@ impl<'a> Gen<'a> {
             Some(_) => format!("Some({})", iter.next().expect("конец среза").value()),
             None => "None".to_string(),
         };
-        let helper = match self.ty(recv) {
-            Type::List(_) => "slice_list",
-            Type::Str => "slice_str",
-            _ => unreachable!("срез у списка или строки"),
+        let val_str = match step {
+            None => {
+                let helper = match self.ty(recv) {
+                    Type::List(_) => "slice_list",
+                    Type::Str => "slice_str",
+                    _ => unreachable!("срез у списка или строки"),
+                };
+                format!("aoclang::rt::{helper}({}, {a}, {b})", r.refer())
+            }
+            Some(_) => {
+                let st = iter.next().expect("шаг среза").value();
+                let helper = match self.ty(recv) {
+                    Type::List(_) => "slice_list_step",
+                    Type::Str => "slice_str_step",
+                    _ => unreachable!("срез у списка или строки"),
+                };
+                format!(
+                    "aoclang::rt::{helper}({}, {a}, {b}, {st}, {line})",
+                    r.refer()
+                )
+            }
         };
         Code {
             pre,
-            val: Val::Owned(format!("aoclang::rt::{helper}({}, {a}, {b})", r.refer())),
+            val: Val::Owned(val_str),
             ty,
             deferred_effect,
         }
@@ -867,27 +889,52 @@ impl<'a> Gen<'a> {
     /// Обе записи диапазона используют итератор Rust. Только образец с двумя
     /// именами добавляет нумерацию, которая всегда начинается с нуля.
     fn range_loop(&mut self, iter: &Expr, targets: &[String]) -> Option<Vec<Line>> {
-        let (start, stop, inclusive) = match &iter.kind {
+        let line = iter.line;
+        let (start, stop, step, inclusive) = match &iter.kind {
             ExprKind::Range { start, stop, inclusive } => {
-                (self.expr(start), self.expr(stop), *inclusive)
+                (self.expr(start), self.expr(stop), None, *inclusive)
             }
             ExprKind::Call { func, args } if matches!(&func.kind, ExprKind::Name(n) if n == "range") => {
-                let (start, stop) = match args.as_slice() {
-                    [stop] => (Code::owned("0i64", Type::Int), self.expr(&stop.value)),
-                    [start, stop] => (self.expr(&start.value), self.expr(&stop.value)),
-                    _ => unreachable!("range принимает один или два аргумента"),
+                let (start, stop, step) = match args.as_slice() {
+                    [stop] => (Code::owned("0i64", Type::Int), self.expr(&stop.value), None),
+                    [start, stop] => (self.expr(&start.value), self.expr(&stop.value), None),
+                    [start, stop, step] => (
+                        self.expr(&start.value),
+                        self.expr(&stop.value),
+                        Some(self.expr(&step.value)),
+                    ),
+                    _ => unreachable!("range принимает от одного до трёх аргументов"),
                 };
-                (start, stop, false)
+                (start, stop, step, false)
             }
             _ => return None,
         };
-        let (mut pre, [start, stop]) = self.materialize_pair(start, stop);
-        let first = self.fresh();
-        let last = self.fresh();
-        pre.push(stmt_line(format!("let {first} = {};", start.value())));
-        pre.push(stmt_line(format!("let {last} = {};", stop.value())));
-        let dots = if inclusive { "..=" } else { ".." };
-        let range = format!("({first}{dots}{last})");
+        let range = if let Some(step) = step {
+            let (mut pre, materialized) = self.materialize(vec![start, stop, step]);
+            let mut it = materialized.into_iter();
+            let s_val = it.next().expect("начало range").value();
+            let e_val = it.next().expect("конец range").value();
+            let st_val = it.next().expect("шаг range").value();
+            let first = self.fresh();
+            let last = self.fresh();
+            let stride = self.fresh();
+            pre.push(stmt_line(format!("let {first} = {s_val};")));
+            pre.push(stmt_line(format!("let {last} = {e_val};")));
+            pre.push(stmt_line(format!("let {stride} = {st_val};")));
+            (
+                pre,
+                format!("aoclang::rt::step_range({first}, {last}, {stride}, {line})"),
+            )
+        } else {
+            let (mut pre, [start, stop]) = self.materialize_pair(start, stop);
+            let first = self.fresh();
+            let last = self.fresh();
+            pre.push(stmt_line(format!("let {first} = {};", start.value())));
+            pre.push(stmt_line(format!("let {last} = {};", stop.value())));
+            let dots = if inclusive { "..=" } else { ".." };
+            (pre, format!("({first}{dots}{last})"))
+        };
+        let (mut pre, range) = range;
         let (element, index) = targets.split_last().expect("диапазон имеет образец");
         let value = if element == "_" { "_".to_owned() } else { self.fresh() };
         if let [key] = index {
@@ -1421,13 +1468,21 @@ impl<'a> Gen<'a> {
             ExprKind::Attr { recv, .. } => {
                 self.collect_free_captures(recv, bound, out, uses_common_fn);
             }
-            ExprKind::Slice { recv, start, stop } => {
+            ExprKind::Slice {
+                recv,
+                start,
+                stop,
+                step,
+            } => {
                 self.collect_free_captures(recv, bound, out, uses_common_fn);
                 if let Some(s) = start {
                     self.collect_free_captures(s, bound, out, uses_common_fn);
                 }
                 if let Some(e) = stop {
                     self.collect_free_captures(e, bound, out, uses_common_fn);
+                }
+                if let Some(st) = step {
+                    self.collect_free_captures(st, bound, out, uses_common_fn);
                 }
             }
             ExprKind::Range { start, stop, .. } => {
@@ -1554,6 +1609,19 @@ impl<'a> Gen<'a> {
         }
     }
 
+    fn opt_elem_arg(&self, code: Option<&Code>, elem_ty: &Type) -> String {
+        match code {
+            None => "None".to_string(),
+            Some(c) => {
+                if is_optional(elem_ty) && (c.ty == Type::Null || !is_optional(&c.ty)) {
+                    format!("Some(&({}))", self.stored(elem_ty, c))
+                } else {
+                    format!("Some({})", c.refer())
+                }
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- методы
 
     pub(super) fn method(&mut self, expr: &Expr, recv: &Expr, name: &str, args: &[Arg]) -> Code {
@@ -1646,7 +1714,25 @@ impl<'a> Gen<'a> {
             (Type::Str, "starts") => format!("{place}.starts_with({}.as_str())", arg(0)),
             (Type::Str, "ends") => format!("{place}.ends_with({}.as_str())", arg(0)),
             (Type::Str, "find") => format!("aoclang::rt::find_str({refer}, &({}))", arg(0)),
-            (Type::Str, "join") => format!("({}).join(({}).as_str())", positional[0].place(), r.place()),
+            (Type::Str, "join") => match &positional[0].ty {
+                Type::List(elem) if **elem == Type::Char => format!(
+                    "aoclang::seq::join_chars({}, {refer})",
+                    positional[0].refer()
+                ),
+                _ => format!("({}).join(({}).as_str())", positional[0].place(), r.place()),
+            },
+            (Type::Str, "repeat_to") => {
+                format!("aoclang::seq::repeat_to_str({refer}, {}, {line})", arg(0))
+            }
+            (Type::Str, "period_len") => {
+                let wild = opt_char_arg(named_code("wild").as_ref());
+                format!("aoclang::seq::period_len_str({refer}, {wild})")
+            }
+            (Type::Str, "period") => {
+                let wild = opt_char_arg(named_code("wild").as_ref());
+                let fill = opt_char_arg(named_code("fill").as_ref());
+                format!("aoclang::seq::period_str({refer}, {wild}, {fill})")
+            }
             (Type::Str, "rotate" | "roll") => {
                 let dir = named_text("dir", "aoclang::seq::DIR_LEFT");
                 format!("aoclang::seq::rotate_str({refer}, {}, {dir}, {line})", arg(0))
@@ -1785,6 +1871,18 @@ impl<'a> Gen<'a> {
                 }
             }
             (Type::List(_), "reverse") => format!("{place}.reverse()"),
+            (Type::List(_), "repeat_to") => {
+                format!("aoclang::seq::repeat_to_list({refer}, {}, {line})", arg(0))
+            }
+            (Type::List(elem_ty), "period_len") => {
+                let wild = self.opt_elem_arg(named_code("wild").as_ref(), elem_ty);
+                format!("aoclang::seq::period_len_list({refer}, {wild})")
+            }
+            (Type::List(elem_ty), "period") => {
+                let wild = self.opt_elem_arg(named_code("wild").as_ref(), elem_ty);
+                let fill = self.opt_elem_arg(named_code("fill").as_ref(), elem_ty);
+                format!("aoclang::seq::period_list({refer}, {wild}, {fill})")
+            }
             (Type::List(_), "rotate" | "roll") => {
                 let dir = named_text("dir", "aoclang::seq::DIR_LEFT");
                 format!(
@@ -2122,6 +2220,8 @@ impl<'a> Gen<'a> {
         let mut dir = "aoclang::seq::DIR_LEFT".to_string();
         let mut dir_code: Option<Code> = None;
         let mut through_code: Option<Code> = None;
+        let mut wild_code: Option<Code> = None;
+        let mut fill_code: Option<Code> = None;
         let mut border = "true".to_string();
         for (arg, code) in args.iter().zip(materialized) {
             match arg.name.as_deref() {
@@ -2140,6 +2240,8 @@ impl<'a> Gen<'a> {
                     }
                 }
                 Some("through") => through_code = Some(code),
+                Some("wild") => wild_code = Some(code),
+                Some("fill") => fill_code = Some(code),
                 Some("border") => border = code.value(),
                 _ => {}
             }
@@ -2230,6 +2332,45 @@ impl<'a> Gen<'a> {
             "reversed" => match &codes[0].ty {
                 Type::Str => format!("{}.chars().rev().collect::<String>()", codes[0].place()),
                 _ => format!("aoclang::seq::reversed({})", refer(0)),
+            },
+            "repeat_to" => match &codes[0].ty {
+                Type::Str => format!(
+                    "aoclang::seq::repeat_to_str({}, {}, {line})",
+                    refer(0),
+                    value(1)
+                ),
+                _ => format!(
+                    "aoclang::seq::repeat_to_list({}, {}, {line})",
+                    refer(0),
+                    value(1)
+                ),
+            },
+            "period_len" => match &codes[0].ty {
+                Type::Str => {
+                    let wild = opt_char_arg(wild_code.as_ref());
+                    format!("aoclang::seq::period_len_str({}, {wild})", refer(0))
+                }
+                Type::List(elem_ty) => {
+                    let wild = self.opt_elem_arg(wild_code.as_ref(), elem_ty);
+                    format!("aoclang::seq::period_len_list({}, {wild})", refer(0))
+                }
+                _ => unreachable!("period_len у списка или строки"),
+            },
+            "period" => match &codes[0].ty {
+                Type::Str => {
+                    let wild = opt_char_arg(wild_code.as_ref());
+                    let fill = opt_char_arg(fill_code.as_ref());
+                    format!("aoclang::seq::period_str({}, {wild}, {fill})", refer(0))
+                }
+                Type::List(elem_ty) => {
+                    let wild = self.opt_elem_arg(wild_code.as_ref(), elem_ty);
+                    let fill = self.opt_elem_arg(fill_code.as_ref(), elem_ty);
+                    format!(
+                        "aoclang::seq::period_list({}, {wild}, {fill})",
+                        refer(0)
+                    )
+                }
+                _ => unreachable!("period у списка или строки"),
             },
             "rotate" | "roll" => match &codes[0].ty {
                 Type::Str => format!(
@@ -2441,6 +2582,7 @@ impl<'a> Gen<'a> {
                 format!("aoclang::seq::from_digits({}, {base}, {line})", refer(0))
             }
             "isqrt" => format!("aoclang::seq::isqrt({}, {line})", value(0)),
+            "divisors" => format!("aoclang::seq::divisors({}, {line})", value(0)),
             "divmod" => format!("aoclang::seq::divmod({}, {}, {line})", value(0), value(1)),
             "clamp" => {
                 let helper = if ty == Type::Float {
@@ -2776,6 +2918,13 @@ fn char_arg(code: &Code) -> String {
         code.value()
     } else {
         format!("{}.chars().next().expect(\"символ\")", code.value())
+    }
+}
+
+fn opt_char_arg(code: Option<&Code>) -> String {
+    match code {
+        Some(c) => format!("Some({})", char_arg(c)),
+        None => "None".to_string(),
     }
 }
 

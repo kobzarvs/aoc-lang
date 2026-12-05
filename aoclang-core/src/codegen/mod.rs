@@ -2103,9 +2103,18 @@ impl<'a> Gen<'a> {
                 index,
                 default,
             } => self.index_default(expr, recv, index, default),
-            ExprKind::Slice { recv, start, stop } => {
-                self.slice_of(expr, recv, start.as_deref(), stop.as_deref())
-            }
+            ExprKind::Slice {
+                recv,
+                start,
+                stop,
+                step,
+            } => self.slice_of(
+                expr,
+                recv,
+                start.as_deref(),
+                stop.as_deref(),
+                step.as_deref(),
+            ),
             ExprKind::Range {
                 start,
                 stop,

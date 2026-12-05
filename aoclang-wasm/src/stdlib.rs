@@ -167,6 +167,78 @@ pub fn slice_range(len: usize, start: Option<i64>, stop: Option<i64>) -> std::op
     a.min(b)..b
 }
 
+pub fn stepped_slice_bounds(
+    len: usize,
+    start: Option<i64>,
+    stop: Option<i64>,
+    step: i64,
+    line: u32,
+) -> EvalResult<(i128, i128, usize)> {
+    if step == 0 {
+        return Err(EvalError::runtime(
+            line,
+            "срез: шаг не может быть равен нулю",
+        ));
+    }
+    let len128 = len as i128;
+    let stride = i128::from(step);
+    if stride > 0 {
+        let s = match start {
+            Some(v) => {
+                let mut x = i128::from(v);
+                if x < 0 {
+                    x += len128;
+                }
+                x.clamp(0, len128)
+            }
+            None => 0,
+        };
+        let e = match stop {
+            Some(v) => {
+                let mut x = i128::from(v);
+                if x < 0 {
+                    x += len128;
+                }
+                x.clamp(0, len128)
+            }
+            None => len128,
+        };
+        let count = if s < e {
+            (((e - s - 1) / stride) + 1) as usize
+        } else {
+            0
+        };
+        Ok((s, stride, count))
+    } else {
+        let s = match start {
+            Some(v) => {
+                let mut x = i128::from(v);
+                if x < 0 {
+                    x += len128;
+                }
+                x.clamp(-1, len128 - 1)
+            }
+            None => len128 - 1,
+        };
+        let e = match stop {
+            Some(v) => {
+                let mut x = i128::from(v);
+                if x < 0 {
+                    x += len128;
+                }
+                x.clamp(-1, len128 - 1)
+            }
+            None => -1,
+        };
+        let count = if s > e {
+            (((s - e - 1) / (-stride)) + 1) as usize
+        } else {
+            0
+        };
+        Ok((s, stride, count))
+    }
+}
+
 pub fn char_at(text: &str, index: i64, line: u32) -> EvalResult<char> {
     let found = if index < 0 {
         usize::try_from(index.unsigned_abs() - 1)
@@ -1525,4 +1597,288 @@ pub fn result_distances(
         .into_iter()
         .map(|(v, d)| Ok((v, Value::Int(result_cost(d, algorithm, line)?))))
         .collect()
+}
+
+pub fn divisors(
+    n: i64,
+    line: u32,
+    tick: &mut impl FnMut() -> EvalResult<()>,
+) -> EvalResult<Vec<i64>> {
+    if n <= 0 {
+        return Err(EvalError::runtime(
+            line,
+            format!("divisors: число должно быть положительным, получено {n}"),
+        ));
+    }
+    let val = n as u64;
+    let root = val.isqrt();
+    let mut small = Vec::new();
+    let mut large = Vec::new();
+    for d in 1..=root {
+        if d & 0xfff == 0 {
+            tick()?;
+        }
+        if val.is_multiple_of(d) {
+            small.push(d as i64);
+            let q = val / d;
+            if q != d {
+                large.push(q as i64);
+            }
+        }
+    }
+    small.extend(large.into_iter().rev());
+    Ok(small)
+}
+
+fn kmp_period_len_val(xs: &[Value]) -> usize {
+    let n = xs.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut pi = vec![0usize; n];
+    for i in 1..n {
+        let mut j = pi[i - 1];
+        while j > 0 && !xs[i].aoc_eq(&xs[j]) {
+            j = pi[j - 1];
+        }
+        if xs[i].aoc_eq(&xs[j]) {
+            j += 1;
+        }
+        pi[i] = j;
+    }
+    n - pi[n - 1]
+}
+
+fn kmp_period_len_char(xs: &[char]) -> usize {
+    let n = xs.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut pi = vec![0usize; n];
+    for i in 1..n {
+        let mut j = pi[i - 1];
+        while j > 0 && xs[i] != xs[j] {
+            j = pi[j - 1];
+        }
+        if xs[i] == xs[j] {
+            j += 1;
+        }
+        pi[i] = j;
+    }
+    n - pi[n - 1]
+}
+
+pub fn period_len_val(
+    seq: &Value,
+    wild: Option<&Value>,
+    line: u32,
+    tick: &mut impl FnMut() -> EvalResult<()>,
+) -> EvalResult<i64> {
+    match seq {
+        Value::List(xs) => match wild {
+            None => Ok(kmp_period_len_val(xs) as i64),
+            Some(w) => {
+                let n = xs.len();
+                if n == 0 {
+                    return Ok(0);
+                }
+                let known: Vec<usize> = xs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, x)| !x.aoc_eq(w))
+                    .map(|(i, _)| i)
+                    .collect();
+                if known.is_empty() {
+                    return Ok(1);
+                }
+                let mut stamp = vec![(0usize, 0usize); n];
+                for k in 1..=n {
+                    if k & 0x3ff == 0 {
+                        tick()?;
+                    }
+                    let mut ok = true;
+                    for &idx in &known {
+                        let r = idx % k;
+                        if stamp[r].0 != k {
+                            stamp[r] = (k, idx);
+                        } else if !xs[stamp[r].1].aoc_eq(&xs[idx]) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        return Ok(k as i64);
+                    }
+                }
+                Ok(n as i64)
+            }
+        },
+        Value::Str(s) => {
+            let chars: Vec<char> = s.chars().collect();
+            match wild {
+                None => Ok(kmp_period_len_char(&chars) as i64),
+                Some(w_val) => {
+                    let w = w_val.as_char(line)?;
+                    let n = chars.len();
+                    if n == 0 {
+                        return Ok(0);
+                    }
+                    let known: Vec<usize> = chars
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| **c != w)
+                        .map(|(i, _)| i)
+                        .collect();
+                    if known.is_empty() {
+                        return Ok(1);
+                    }
+                    let mut stamp = vec![(0usize, 0usize); n];
+                    for k in 1..=n {
+                        if k & 0x3ff == 0 {
+                            tick()?;
+                        }
+                        let mut ok = true;
+                        for &idx in &known {
+                            let r = idx % k;
+                            if stamp[r].0 != k {
+                                stamp[r] = (k, idx);
+                            } else if chars[stamp[r].1] != chars[idx] {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            return Ok(k as i64);
+                        }
+                    }
+                    Ok(n as i64)
+                }
+            }
+        }
+        _ => Err(EvalError::runtime(
+            line,
+            "period_len требует список или строку",
+        )),
+    }
+}
+
+pub fn period_val(
+    seq: &Value,
+    wild: Option<&Value>,
+    fill: Option<&Value>,
+    line: u32,
+    tick: &mut impl FnMut() -> EvalResult<()>,
+) -> EvalResult<Value> {
+    match seq {
+        Value::List(xs) => match wild {
+            None => {
+                let k = kmp_period_len_val(xs);
+                Ok(Value::list(xs[..k].to_vec()))
+            }
+            Some(w) => {
+                let n = xs.len();
+                if n == 0 {
+                    return Ok(Value::list(Vec::new()));
+                }
+                let fallback = fill.unwrap_or(w);
+                let known: Vec<usize> = xs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, x)| !x.aoc_eq(w))
+                    .map(|(i, _)| i)
+                    .collect();
+                if known.is_empty() {
+                    return Ok(Value::list(vec![fallback.clone()]));
+                }
+                let mut stamp = vec![(0usize, 0usize); n];
+                for k in 1..=n {
+                    if k & 0x3ff == 0 {
+                        tick()?;
+                    }
+                    let mut ok = true;
+                    for &idx in &known {
+                        let r = idx % k;
+                        if stamp[r].0 != k {
+                            stamp[r] = (k, idx);
+                        } else if !xs[stamp[r].1].aoc_eq(&xs[idx]) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        let pat = (0..k)
+                            .map(|r| {
+                                if stamp[r].0 == k {
+                                    xs[stamp[r].1].clone()
+                                } else {
+                                    fallback.clone()
+                                }
+                            })
+                            .collect();
+                        return Ok(Value::list(pat));
+                    }
+                }
+                Ok(Value::list(xs.to_vec()))
+            }
+        },
+        Value::Str(s) => {
+            let chars: Vec<char> = s.chars().collect();
+            match wild {
+                None => {
+                    let k = kmp_period_len_char(&chars);
+                    Ok(Value::str(chars[..k].iter().collect::<String>()))
+                }
+                Some(w_val) => {
+                    let w = w_val.as_char(line)?;
+                    let fallback = match fill {
+                        Some(f_val) => f_val.as_char(line)?,
+                        None => w,
+                    };
+                    let n = chars.len();
+                    if n == 0 {
+                        return Ok(Value::str(String::new()));
+                    }
+                    let known: Vec<usize> = chars
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| **c != w)
+                        .map(|(i, _)| i)
+                        .collect();
+                    if known.is_empty() {
+                        return Ok(Value::str(fallback.to_string()));
+                    }
+                    let mut stamp = vec![(0usize, 0usize); n];
+                    for k in 1..=n {
+                        if k & 0x3ff == 0 {
+                            tick()?;
+                        }
+                        let mut ok = true;
+                        for &idx in &known {
+                            let r = idx % k;
+                            if stamp[r].0 != k {
+                                stamp[r] = (k, idx);
+                            } else if chars[stamp[r].1] != chars[idx] {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            let pat: String = (0..k)
+                                .map(|r| {
+                                    if stamp[r].0 == k {
+                                        chars[stamp[r].1]
+                                    } else {
+                                        fallback
+                                    }
+                                })
+                                .collect();
+                            return Ok(Value::str(pat));
+                        }
+                    }
+                    Ok(Value::str((**s).clone()))
+                }
+            }
+        }
+        _ => Err(EvalError::runtime(line, "period требует список или строку")),
+    }
 }

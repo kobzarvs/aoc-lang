@@ -830,6 +830,75 @@ pub const PROGRAMS: &[Program] = &[
         ),
         "37 6 5 7\n0 5\n55 r\n",
     ),
+    Program::new(
+        "ravel_periods_stepped_slices_and_divisors",
+        concat!(
+            "common:\n",
+            "    fn glue(cs):\n",
+            "        return \"-\".join(cs)\n",
+            "\n",
+            "part1:\n",
+            "    s = \"rgbrgbrgbr\"\n",
+            "    print(s[0::3], s[1::3], s[::-1], s[7:1:-2])\n",
+            "    xs = [10, 20, 30, 40, 50]\n",
+            "    print(xs[::2], xs[1::2], xs[::-1], xs |> it[4:0:-2])\n",
+            "    r1 = [x for x in range(1, 10, 3)]\n",
+            "    r2 = [(idx, x) for idx, x in range(6, 0, -2)]\n",
+            "    acc = []\n",
+            "    for idx, x in range(5, -1, -2):\n",
+            "        acc.append((idx, x))\n",
+            "    print(r1, r2, acc)\n",
+            "    print(glue(\"abc\".chars()), \"\".join([]), \":\".join([\"x\", \"y\"]), \"\".join([\"q\", s[0]]))\n",
+            "    print(divisors(1), divisors(12), divisors(25))\n",
+            "\n",
+            "part2:\n",
+            "    codes = [\"rgbrgbrgbr\", \"?rv\", \"o??v???y\", \"??bg?v??\", \"??b?????\", \"???\"]\n",
+            "    print([c.period_len(wild=\"?\") for c in codes])\n",
+            "    print([period_len(c, wild=\"?\") for c in codes])\n",
+            "    print(\"rgbrgbrgbr\".period(), \"?rv\".period(wild=\"?\"), \"o??v???y\".period(wild=\"?\"))\n",
+            "    p4 = \"??bg?v??\" |> period(wild=\"?\", fill=\"b\")\n",
+            "    p6 = period(\"???\", wild=\"?\", fill=\"r\")\n",
+            "    print(p4, p4.repeat_to(8), p6.repeat_to(3), \"vr\".repeat_to(3), repeat_to(\"rgb\", 0))\n",
+            "    nums = [1, 0, 2, 0, 1, 2]\n",
+            "    print(nums.period_len(wild=0), nums.period(wild=0), [1, 2].repeat_to(5))\n",
+        ),
+        concat!(
+            "rrrr ggg rbgrbgrbgr gbr\n",
+            "[10, 30, 50] [20, 40] [50, 40, 30, 20, 10] [50, 30]\n",
+            "[1, 4, 7] [(0, 6), (1, 4), (2, 2)] [(0, 5), (1, 3), (2, 1)]\n",
+            "a-b-c  x:y qr\n",
+            "[1] [1, 2, 3, 4, 6, 12] [1, 5, 25]\n",
+            "[3, 2, 5, 4, 1, 1]\n",
+            "[3, 2, 5, 4, 1, 1]\n",
+            "rgb vr o?yv?\n",
+            "bvbg bvbgbvbg rrr vrv \n",
+            "3 [1, 1, 2] [1, 2, 1, 2, 1]\n",
+        ),
+    ),
+    Program::new(
+        "ravel_slice_zero_step_stops",
+        "part1:\n    print([1, 2, 3][::0])\n",
+        "",
+    )
+    .stops_with("строка 2: срез: шаг не может быть равен нулю"),
+    Program::new(
+        "ravel_range_zero_step_stops",
+        "part1:\n    for i in range(0, 5, 0):\n        print(i)\n",
+        "",
+    )
+    .stops_with("строка 2: range: шаг не может быть равен нулю"),
+    Program::new(
+        "ravel_repeat_to_empty_stops",
+        "part1:\n    print(\"\".repeat_to(3))\n",
+        "",
+    )
+    .stops_with("строка 2: repeat_to: нельзя повторить пустую последовательность до длины 3"),
+    Program::new(
+        "ravel_divisors_nonpositive_stops",
+        "part1:\n    print(divisors(0))\n",
+        "",
+    )
+    .stops_with("строка 2: divisors: число должно быть положительным, получено 0"),
 ];
 
 pub const BROKEN: &[Broken] = &[
@@ -955,5 +1024,15 @@ pub const BROKEN: &[Broken] = &[
         name: "ravel_const_after_common",
         source: "common:\n    x = 1\nconst:\n    N = 2\npart1:\n    print(x, N)\n",
         messages: &["секция const должна стоять первой"],
+    },
+    Broken {
+        name: "ravel_join_int_list",
+        source: "part1:\n    print(\",\".join([1, 2]))\n",
+        messages: &["строка 2: в join(…) ожидается список строк или символов, а здесь список целое число"],
+    },
+    Broken {
+        name: "ravel_slice_bad_step_type",
+        source: "part1:\n    print(\"abcd\"[0:3:\"x\"])\n",
+        messages: &["строка 2: строковый литерал не может быть целое число"],
     },
 ];

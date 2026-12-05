@@ -1352,6 +1352,229 @@ pub fn rotate_to_str_mut(s: &mut String, target: char, dir: i64, line: u32) -> i
     }
 }
 
+/// Склейка списка символов через разделитель `sep`.
+pub fn join_chars(xs: &[char], sep: &str) -> String {
+    if xs.is_empty() {
+        return String::new();
+    }
+    let cap = xs
+        .len()
+        .saturating_add(xs.len().saturating_sub(1).saturating_mul(sep.len()));
+    let mut out = String::with_capacity(cap);
+    for (i, &c) in xs.iter().enumerate() {
+        if i > 0 {
+            out.push_str(sep);
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Все положительные делители числа `n > 0` по возрастанию.
+pub fn divisors(n: i64, line: u32) -> Vec<i64> {
+    try_divisors(n).unwrap_or_else(|message| fail(line, message))
+}
+
+fn try_divisors(n: i64) -> Result<Vec<i64>, String> {
+    if n <= 0 {
+        return Err(format!(
+            "divisors: число должно быть положительным, получено {n}"
+        ));
+    }
+    let val = n as u64;
+    let root = val.isqrt();
+    let mut small = Vec::new();
+    let mut large = Vec::new();
+    for d in 1..=root {
+        if val.is_multiple_of(d) {
+            small.push(d as i64);
+            let q = val / d;
+            if q != d {
+                large.push(q as i64);
+            }
+        }
+    }
+    small.extend(large.into_iter().rev());
+    Ok(small)
+}
+
+/// Повторение списка `xs` циклически до длины `n`.
+pub fn repeat_to_list<T: Clone>(xs: &[T], n: i64, line: u32) -> Vec<T> {
+    try_repeat_to_list(xs, n).unwrap_or_else(|message| fail(line, message))
+}
+
+fn try_repeat_to_list<T: Clone>(xs: &[T], n: i64) -> Result<Vec<T>, String> {
+    if n < 0 {
+        return Err(format!("repeat_to: длина не может быть отрицательной: {n}"));
+    }
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    if xs.is_empty() {
+        return Err(format!(
+            "repeat_to: нельзя повторить пустую последовательность до длины {n}"
+        ));
+    }
+    let target =
+        usize::try_from(n).map_err(|_| format!("repeat_to: длина слишком велика: {n}"))?;
+    let mut out = Vec::with_capacity(target);
+    let full = target / xs.len();
+    let rem = target % xs.len();
+    for _ in 0..full {
+        out.extend_from_slice(xs);
+    }
+    if rem > 0 {
+        out.extend_from_slice(&xs[..rem]);
+    }
+    Ok(out)
+}
+
+/// Повторение строки `s` циклически до длины `n` символов.
+pub fn repeat_to_str(s: &str, n: i64, line: u32) -> String {
+    try_repeat_to_str(s, n).unwrap_or_else(|message| fail(line, message))
+}
+
+fn try_repeat_to_str(s: &str, n: i64) -> Result<String, String> {
+    if n < 0 {
+        return Err(format!("repeat_to: длина не может быть отрицательной: {n}"));
+    }
+    if n == 0 {
+        return Ok(String::new());
+    }
+    let char_len = s.chars().count();
+    if char_len == 0 {
+        return Err(format!(
+            "repeat_to: нельзя повторить пустую последовательность до длины {n}"
+        ));
+    }
+    let target =
+        usize::try_from(n).map_err(|_| format!("repeat_to: длина слишком велика: {n}"))?;
+    let full = target / char_len;
+    let rem = target % char_len;
+    let rem_bytes = if rem == 0 {
+        0
+    } else {
+        s.char_indices().nth(rem).map_or(s.len(), |(idx, _)| idx)
+    };
+    let cap = full
+        .checked_mul(s.len())
+        .and_then(|b| b.checked_add(rem_bytes))
+        .ok_or_else(|| format!("repeat_to: длина слишком велика: {n}"))?;
+    let mut out = String::with_capacity(cap);
+    for _ in 0..full {
+        out.push_str(s);
+    }
+    if rem_bytes > 0 {
+        out.push_str(&s[..rem_bytes]);
+    }
+    Ok(out)
+}
+
+/// Минимальная длина периода среза без джокеров за `O(n)` через префикс-функцию Кнута–Морриса–Пратта.
+fn kmp_period_len<T: PartialEq>(xs: &[T]) -> usize {
+    let n = xs.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut pi = vec![0usize; n];
+    for i in 1..n {
+        let mut j = pi[i - 1];
+        while j > 0 && xs[i] != xs[j] {
+            j = pi[j - 1];
+        }
+        if xs[i] == xs[j] {
+            j += 1;
+        }
+        pi[i] = j;
+    }
+    n - pi[n - 1]
+}
+
+/// Минимальный период среза с джокером `wild` (и подстановкой `fill` на свободных позициях).
+fn wildcard_period<T: PartialEq + Clone>(
+    xs: &[T],
+    wild: &T,
+    fill: Option<&T>,
+) -> (usize, Option<Vec<T>>) {
+    let n = xs.len();
+    if n == 0 {
+        return (0, Some(Vec::new()));
+    }
+    let known: Vec<(usize, usize)> = xs
+        .iter()
+        .enumerate()
+        .filter(|(_, x)| *x != wild)
+        .map(|(i, _)| (i, i))
+        .collect();
+    let fallback = fill.unwrap_or(wild);
+    if known.is_empty() {
+        return (1, Some(vec![fallback.clone()]));
+    }
+    let mut stamp = vec![(0usize, 0usize); n];
+    for k in 1..=n {
+        let mut ok = true;
+        for &(idx, val_idx) in &known {
+            let r = idx % k;
+            if stamp[r].0 != k {
+                stamp[r] = (k, val_idx);
+            } else if xs[stamp[r].1] != xs[val_idx] {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            let pat = (0..k)
+                .map(|r| {
+                    if stamp[r].0 == k {
+                        xs[stamp[r].1].clone()
+                    } else {
+                        fallback.clone()
+                    }
+                })
+                .collect();
+            return (k, Some(pat));
+        }
+    }
+    unreachable!("k = n всегда подходит")
+}
+
+/// Минимальная длина периода списка `xs` (с необязательным джокером `wild`).
+pub fn period_len_list<T: PartialEq + Clone>(xs: &[T], wild: Option<&T>) -> i64 {
+    match wild {
+        None => kmp_period_len(xs) as i64,
+        Some(w) => wildcard_period(xs, w, None).0 as i64,
+    }
+}
+
+/// Минимальный шаблон периода списка `xs` (с необязательными `wild` и `fill`).
+pub fn period_list<T: PartialEq + Clone>(
+    xs: &[T],
+    wild: Option<&T>,
+    fill: Option<&T>,
+) -> Vec<T> {
+    match wild {
+        None => {
+            let k = kmp_period_len(xs);
+            xs[..k].to_vec()
+        }
+        Some(w) => wildcard_period(xs, w, fill).1.unwrap_or_default(),
+    }
+}
+
+/// Минимальная длина периода строки `s` (в символах, с необязательным джокером `wild`).
+pub fn period_len_str(s: &str, wild: Option<char>) -> i64 {
+    let chars: Vec<char> = s.chars().collect();
+    period_len_list(&chars, wild.as_ref())
+}
+
+/// Минимальный шаблон периода строки `s` (с необязательными `wild` и `fill`).
+pub fn period_str(s: &str, wild: Option<char>, fill: Option<char>) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    period_list(&chars, wild.as_ref(), fill.as_ref())
+        .into_iter()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1871,5 +2094,35 @@ mod tests {
         assert_eq!(ys, vec![0, 0, 5, 3, 2, 1]);
         assert_eq!(rotate_to_list_mut(&mut ys, &99, DIR_LEFT, 1), 0);
         assert!(ys.is_empty());
+    }
+
+    #[test]
+    fn periods_repeat_to_join_chars_and_divisors() {
+        assert_eq!(join_chars(&['r', 'g', 'b'], "-"), "r-g-b");
+        assert_eq!(join_chars(&[], "-"), "");
+        assert_eq!(divisors(1, 1), vec![1]);
+        assert_eq!(divisors(12, 1), vec![1, 2, 3, 4, 6, 12]);
+        assert_eq!(divisors(25, 1), vec![1, 5, 25]);
+
+        assert_eq!(repeat_to_str("vr", 3, 1), "vrv");
+        assert_eq!(repeat_to_str("rgb", 10, 1), "rgbrgbrgbr");
+        assert_eq!(repeat_to_str("rgb", 0, 1), "");
+        assert_eq!(repeat_to_list(&[1, 2], 5, 1), vec![1, 2, 1, 2, 1]);
+
+        assert_eq!(period_len_str("", None), 0);
+        assert_eq!(period_str("", None, None), "");
+        assert_eq!(period_len_str("rgbrgbrgbr", None), 3);
+        assert_eq!(period_str("rgbrgbrgbr", None, None), "rgb");
+
+        assert_eq!(period_len_str("rgbrgbrgbr", Some('?')), 3);
+        assert_eq!(period_len_str("?rv", Some('?')), 2);
+        assert_eq!(period_str("?rv", Some('?'), None), "vr");
+        assert_eq!(period_len_str("o??v???y", Some('?')), 5);
+        assert_eq!(period_str("o??v???y", Some('?'), None), "o?yv?");
+        assert_eq!(period_str("??bg?v??", Some('?'), Some('b')), "bvbg");
+        assert_eq!(period_len_str("??b?????", Some('?')), 1);
+        assert_eq!(period_str("??b?????", Some('?'), None), "b");
+        assert_eq!(period_len_str("???", Some('?')), 1);
+        assert_eq!(period_str("???", Some('?'), Some('b')), "b");
     }
 }

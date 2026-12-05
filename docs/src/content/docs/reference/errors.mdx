@@ -85,7 +85,7 @@ aoc! day12, строка 14: разыменование null через «!»
 - **Сетки:** координаты вне сетки при `g[x, y]`, непрямоугольная сетка в `Grid(...)`, `g.only(c)` при `0` или `> 1` вхождениях.
 - **Арифметика и символы:** деление или остаток на ноль, целое возведение в степень `**` (переполнение `i64` или отрицательная степень для основания, отличного от `1` и `-1`), битовый сдвиг `<<` / `>>` вне `0..64`, `chr` / `code` с неподходящим значением, выход за пределы `i64` в `round`, `floor`, `ceil`, целом `abs`, `gcd`, `lcm`, делении и `shoelace2`.
 - **Графы и поиск:** отрицательный вес ребра в `dijkstra`, `dijkstra_path`, `dijkstra_best`, `astar` и `g.dijkstra`; переполнение `i64` в возвращаемой стоимости кратчайшего пути; достижимый цикл в `count_paths` (в том числе через целевую вершину).
-- **Параметры и переполнение в stdlib:** недопустимые аргументы или переполнение в `windows`, `chunks`, `take`, `drop`, `rotate` / `rotate_to` (недопустимый `dir`), `most_common`, `least_common`, `sorted(first=)`, `permutations`, `combinations`, `comb_rep`, `choices`, `subsets` (плюс лимит 64 МиБ на заголовки и ячейки результата), `choose`, `factorial`, `mod_pow`, `digits`, `from_digits`, `isqrt`, `clamp` (`lo > hi`).
+- **Параметры и переполнение в stdlib:** нулевой шаг в срезе `xs[a:b:0]` или `range(a, b, 0)`, недопустимые аргументы или переполнение в `windows`, `chunks`, `take`, `drop`, `repeat_to`, `rotate` / `rotate_to` (недопустимый `dir`), `most_common`, `least_common`, `sorted(first=)`, `permutations`, `combinations`, `comb_rep`, `choices`, `subsets` (плюс лимит 64 МиБ на заголовки и ячейки результата), `choose`, `factorial`, `mod_pow`, `digits`, `from_digits`, `isqrt`, `divisors` (`n <= 0`), `clamp` (`lo > hi`).
 
 ---
 

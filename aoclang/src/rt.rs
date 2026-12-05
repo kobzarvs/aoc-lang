@@ -296,6 +296,42 @@ pub fn match_failed(line: u32) -> ! {
     fail(line, "ни один вариант match не подошёл")
 }
 
+/// Итератор диапазона `range(start, stop, step)` с произвольным ненулевым шагом.
+pub struct StepRange {
+    cur: i128,
+    stop: i128,
+    step: i128,
+}
+
+impl Iterator for StepRange {
+    type Item = i64;
+
+    fn next(&mut self) -> Option<i64> {
+        let active = if self.step > 0 {
+            self.cur < self.stop
+        } else {
+            self.cur > self.stop
+        };
+        if !active {
+            return None;
+        }
+        let out = self.cur as i64;
+        self.cur += self.step;
+        Some(out)
+    }
+}
+
+pub fn step_range(start: i64, stop: i64, step: i64, line: u32) -> StepRange {
+    if step == 0 {
+        fail(line, "range: шаг не может быть равен нулю");
+    }
+    StepRange {
+        cur: i128::from(start),
+        stop: i128::from(stop),
+        step: i128::from(step),
+    }
+}
+
 pub fn slice_list<T: Clone>(xs: &[T], start: Option<i64>, stop: Option<i64>) -> Vec<T> {
     xs[range(xs.len(), start, stop)].to_vec()
 }
@@ -303,6 +339,116 @@ pub fn slice_list<T: Clone>(xs: &[T], start: Option<i64>, stop: Option<i64>) -> 
 pub fn slice_str(text: &str, start: Option<i64>, stop: Option<i64>) -> String {
     let chars: Vec<char> = text.chars().collect();
     chars[range(chars.len(), start, stop)].iter().collect()
+}
+
+pub fn slice_list_step<T: Clone>(
+    xs: &[T],
+    start: Option<i64>,
+    stop: Option<i64>,
+    step: i64,
+    line: u32,
+) -> Vec<T> {
+    if step == 0 {
+        fail(line, "срез: шаг не может быть равен нулю");
+    }
+    if step == 1 {
+        return slice_list(xs, start, stop);
+    }
+    let (mut cur, _end, stride, count) = stepped_bounds(xs.len(), start, stop, step);
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(xs[cur as usize].clone());
+        cur += stride;
+    }
+    out
+}
+
+pub fn slice_str_step(
+    text: &str,
+    start: Option<i64>,
+    stop: Option<i64>,
+    step: i64,
+    line: u32,
+) -> String {
+    if step == 0 {
+        fail(line, "срез: шаг не может быть равен нулю");
+    }
+    let chars: Vec<char> = text.chars().collect();
+    if step == 1 {
+        return chars[range(chars.len(), start, stop)].iter().collect();
+    }
+    let (mut cur, _end, stride, count) = stepped_bounds(chars.len(), start, stop, step);
+    let mut out = String::with_capacity(count);
+    for _ in 0..count {
+        out.push(chars[cur as usize]);
+        cur += stride;
+    }
+    out
+}
+
+fn stepped_bounds(
+    len: usize,
+    start: Option<i64>,
+    stop: Option<i64>,
+    step: i64,
+) -> (i128, i128, i128, usize) {
+    let len128 = len as i128;
+    let stride = i128::from(step);
+    if stride > 0 {
+        let s = match start {
+            Some(v) => {
+                let mut x = i128::from(v);
+                if x < 0 {
+                    x += len128;
+                }
+                x.clamp(0, len128)
+            }
+            None => 0,
+        };
+        let e = match stop {
+            Some(v) => {
+                let mut x = i128::from(v);
+                if x < 0 {
+                    x += len128;
+                }
+                x.clamp(0, len128)
+            }
+            None => len128,
+        };
+        let count = if s < e {
+            (((e - s - 1) / stride) + 1) as usize
+        } else {
+            0
+        };
+        (s, e, stride, count)
+    } else {
+        let s = match start {
+            Some(v) => {
+                let mut x = i128::from(v);
+                if x < 0 {
+                    x += len128;
+                }
+                x.clamp(-1, len128 - 1)
+            }
+            None => len128 - 1,
+        };
+        let e = match stop {
+            Some(v) => {
+                let mut x = i128::from(v);
+                if x < 0 {
+                    x += len128;
+                }
+                x.clamp(-1, len128 - 1)
+            }
+            None => -1,
+        };
+        let count = if s > e {
+            (((s - e - 1) / (-stride)) + 1) as usize
+        } else {
+            0
+        };
+        (s, e, stride, count)
+    }
 }
 
 /// Диапазон среза по правилам языка: границы могут быть отрицательными и выходить за пределы.
@@ -816,6 +962,20 @@ mod tests {
         assert_eq!(repeat_count(-1), 0);
         assert_eq!(repeat_count(i64::MIN), 0);
         assert_eq!(repeat_count(7), 7);
+    }
+
+    #[test]
+    fn stepped_slices_and_step_ranges() {
+        let xs = vec![10, 20, 30, 40, 50];
+        assert_eq!(slice_list_step(&xs, None, None, 2, 1), vec![10, 30, 50]);
+        assert_eq!(slice_list_step(&xs, Some(1), None, 2, 1), vec![20, 40]);
+        assert_eq!(slice_list_step(&xs, None, None, -1, 1), vec![50, 40, 30, 20, 10]);
+        assert_eq!(slice_list_step(&xs, Some(3), Some(0), -2, 1), vec![40, 20]);
+        assert_eq!(slice_str_step("rgbrgbrgbr", Some(0), None, 3, 1), "rrrr");
+        assert_eq!(slice_str_step("привет", None, None, -1, 1), "тевирп");
+        assert_eq!(step_range(1, 10, 3, 1).collect::<Vec<_>>(), vec![1, 4, 7]);
+        assert_eq!(step_range(5, 0, -2, 1).collect::<Vec<_>>(), vec![5, 3, 1]);
+        assert_eq!(step_range(5, 5, -1, 1).collect::<Vec<_>>(), Vec::<i64>::new());
     }
 
     #[cfg(target_pointer_width = "32")]

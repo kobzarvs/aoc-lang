@@ -1,0 +1,1615 @@
+//! Вывод типов и понижение конвейеров (`|>`, `|?>`, `|>>`, `|?>>`), ключевого слова `it`
+//! и единого разрешения функций/методов (UFCS) в функциональных аргументах.
+
+use super::*;
+use crate::infer::collections::plural;
+
+/// Внутреннее имя источника привязки `it` для `PipeBind` (без `#`, чтобы `common_reads`
+/// не принимал его за общую переменную `AocCommon`).
+pub(super) const PIPE_VAR_SOURCE: &str = "__pipe";
+
+/// Максимальное число синтетических `Expr::id`, выделяемых на один узел исходного AST.
+pub(super) const SYNTH_STRIDE: usize = 16;
+
+/// Ищет максимальный `Expr::id` в программе для детерминированной выдачи синтетических ID.
+pub(super) fn max_expr_id_in_program(program: &Program) -> usize {
+    let mut max_id = 0usize;
+    for section in &program.sections {
+        walk_stmts_max_id(&section.body, &mut max_id);
+    }
+    max_id
+}
+
+fn walk_stmts_max_id(stmts: &[Stmt], max_id: &mut usize) {
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::Assign { targets, value } => {
+                for t in targets {
+                    walk_expr_max_id(t, max_id);
+                }
+                walk_expr_max_id(value, max_id);
+            }
+            StmtKind::AugAssign { target, value, .. } => {
+                walk_expr_max_id(target, max_id);
+                walk_expr_max_id(value, max_id);
+            }
+            StmtKind::Expr(e) | StmtKind::Assert(e) => walk_expr_max_id(e, max_id),
+            StmtKind::If { arms, otherwise } => {
+                for (cond, body) in arms {
+                    walk_expr_max_id(cond.expr(), max_id);
+                    walk_stmts_max_id(body, max_id);
+                }
+                if let Some(body) = otherwise {
+                    walk_stmts_max_id(body, max_id);
+                }
+            }
+            StmtKind::Match { subject, arms } => {
+                walk_expr_max_id(subject, max_id);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        walk_expr_max_id(g, max_id);
+                    }
+                    walk_stmts_max_id(&arm.body, max_id);
+                }
+            }
+            StmtKind::While { cond, body } => {
+                walk_expr_max_id(cond.expr(), max_id);
+                walk_stmts_max_id(body, max_id);
+            }
+            StmtKind::For { iter, body, .. } => {
+                walk_expr_max_id(iter, max_id);
+                walk_stmts_max_id(body, max_id);
+            }
+            StmtKind::FnDef { body, .. } => walk_stmts_max_id(body, max_id),
+            StmtKind::Return(val) => {
+                if let Some(e) = val {
+                    walk_expr_max_id(e, max_id);
+                }
+            }
+            StmtKind::Break | StmtKind::Continue | StmtKind::Pass => {}
+        }
+    }
+}
+
+fn walk_expr_max_id(expr: &Expr, max_id: &mut usize) {
+    if expr.id > *max_id {
+        *max_id = expr.id;
+    }
+    expr.kind
+        .for_each_child(&mut |child| walk_expr_max_id(child, max_id));
+}
+
+/// Содержит ли выражение `it` на текущем уровне конвейера (не заходя в правую часть вложенных `|>`).
+pub(super) fn contains_pipe_it(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::It => true,
+        ExprKind::Pipe { lhs, .. } => contains_pipe_it(lhs),
+        _ => {
+            let mut found = false;
+            expr.kind.for_each_child(&mut |child| {
+                if !found && contains_pipe_it(child) {
+                    found = true;
+                }
+            });
+            found
+        }
+    }
+}
+
+/// Заменяет все `ExprKind::It` на текущем уровне конвейера (входя в `Pipe.lhs`, но не в `Pipe.rhs`)
+/// на `ExprKind::Name(var_name)`, сохраняя исходные `id`, `line`, `col`.
+pub(super) fn replace_pipe_it(expr: &Expr, var_name: &str) -> Expr {
+    let kind = match &expr.kind {
+        ExprKind::It => ExprKind::Name(var_name.to_string()),
+        ExprKind::Pipe {
+            op,
+            lhs,
+            rhs,
+            rhs_paren,
+        } => ExprKind::Pipe {
+            op: *op,
+            lhs: Box::new(replace_pipe_it(lhs, var_name)),
+            rhs: rhs.clone(),
+            rhs_paren: *rhs_paren,
+        },
+        ExprKind::PipeBind(pb) => ExprKind::PipeBind(Box::new(PipeBind {
+            input: replace_pipe_it(&pb.input, var_name),
+            optional: pb.optional,
+            var: pb.var.clone(),
+            internal: pb.internal.clone(),
+            body: pb.body.clone(),
+        })),
+        ExprKind::Unary { op, operand } => ExprKind::Unary {
+            op: *op,
+            operand: Box::new(replace_pipe_it(operand, var_name)),
+        },
+        ExprKind::Not(operand) => ExprKind::Not(Box::new(replace_pipe_it(operand, var_name))),
+        ExprKind::Unwrap(operand) => ExprKind::Unwrap(Box::new(replace_pipe_it(operand, var_name))),
+        ExprKind::Binary { op, lhs, rhs } => ExprKind::Binary {
+            op: *op,
+            lhs: Box::new(replace_pipe_it(lhs, var_name)),
+            rhs: Box::new(replace_pipe_it(rhs, var_name)),
+        },
+        ExprKind::Coalesce { lhs, rhs } => ExprKind::Coalesce {
+            lhs: Box::new(replace_pipe_it(lhs, var_name)),
+            rhs: Box::new(replace_pipe_it(rhs, var_name)),
+        },
+        ExprKind::Range {
+            start,
+            stop,
+            inclusive,
+        } => ExprKind::Range {
+            start: Box::new(replace_pipe_it(start, var_name)),
+            stop: Box::new(replace_pipe_it(stop, var_name)),
+            inclusive: *inclusive,
+        },
+        ExprKind::Compare { first, rest } => ExprKind::Compare {
+            first: Box::new(replace_pipe_it(first, var_name)),
+            rest: rest
+                .iter()
+                .map(|(op, e)| (*op, replace_pipe_it(e, var_name)))
+                .collect(),
+        },
+        ExprKind::Boolean { op, operands } => ExprKind::Boolean {
+            op: *op,
+            operands: operands
+                .iter()
+                .map(|e| replace_pipe_it(e, var_name))
+                .collect(),
+        },
+        ExprKind::Call { func, args } => ExprKind::Call {
+            func: Box::new(replace_pipe_it(func, var_name)),
+            args: args
+                .iter()
+                .map(|a| Arg {
+                    name: a.name.clone(),
+                    value: replace_pipe_it(&a.value, var_name),
+                })
+                .collect(),
+        },
+        ExprKind::Method { recv, name, args } => ExprKind::Method {
+            recv: Box::new(replace_pipe_it(recv, var_name)),
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|a| Arg {
+                    name: a.name.clone(),
+                    value: replace_pipe_it(&a.value, var_name),
+                })
+                .collect(),
+        },
+        ExprKind::Attr { recv, name } => ExprKind::Attr {
+            recv: Box::new(replace_pipe_it(recv, var_name)),
+            name: name.clone(),
+        },
+        ExprKind::Index { recv, index } => ExprKind::Index {
+            recv: Box::new(replace_pipe_it(recv, var_name)),
+            index: Box::new(replace_pipe_it(index, var_name)),
+        },
+        ExprKind::IndexDefault {
+            recv,
+            index,
+            default,
+        } => ExprKind::IndexDefault {
+            recv: Box::new(replace_pipe_it(recv, var_name)),
+            index: Box::new(replace_pipe_it(index, var_name)),
+            default: Box::new(replace_pipe_it(default, var_name)),
+        },
+        ExprKind::Slice { recv, start, stop } => ExprKind::Slice {
+            recv: Box::new(replace_pipe_it(recv, var_name)),
+            start: start.as_ref().map(|e| Box::new(replace_pipe_it(e, var_name))),
+            stop: stop.as_ref().map(|e| Box::new(replace_pipe_it(e, var_name))),
+        },
+        ExprKind::Tuple(items) => {
+            ExprKind::Tuple(items.iter().map(|e| replace_pipe_it(e, var_name)).collect())
+        }
+        ExprKind::List(items) => {
+            ExprKind::List(items.iter().map(|e| replace_pipe_it(e, var_name)).collect())
+        }
+        ExprKind::Set(items) => {
+            ExprKind::Set(items.iter().map(|e| replace_pipe_it(e, var_name)).collect())
+        }
+        ExprKind::Dict(pairs) => ExprKind::Dict(
+            pairs
+                .iter()
+                .map(|(k, v)| (replace_pipe_it(k, var_name), replace_pipe_it(v, var_name)))
+                .collect(),
+        ),
+        ExprKind::Lambda { params, body } => ExprKind::Lambda {
+            params: params.clone(),
+            body: Box::new(replace_pipe_it(body, var_name)),
+        },
+        ExprKind::IfExp {
+            cond,
+            then,
+            otherwise,
+        } => ExprKind::IfExp {
+            cond: Box::new(replace_pipe_it(cond, var_name)),
+            then: Box::new(replace_pipe_it(then, var_name)),
+            otherwise: Box::new(replace_pipe_it(otherwise, var_name)),
+        },
+        ExprKind::Match { subject, arms } => ExprKind::Match {
+            subject: Box::new(replace_pipe_it(subject, var_name)),
+            arms: arms
+                .iter()
+                .map(|arm| MatchExprArm {
+                    line: arm.line,
+                    pat: arm.pat.clone(),
+                    guard: arm.guard.as_ref().map(|g| replace_pipe_it(g, var_name)),
+                    body: replace_pipe_it(&arm.body, var_name),
+                })
+                .collect(),
+        },
+        ExprKind::Comprehension { expr: item, clauses } => ExprKind::Comprehension {
+            expr: Box::new(replace_pipe_it(item, var_name)),
+            clauses: clauses
+                .iter()
+                .map(|c| CompClause {
+                    pattern: c.pattern.clone(),
+                    iter: replace_pipe_it(&c.iter, var_name),
+                    cond: c.cond.as_ref().map(|g| replace_pipe_it(g, var_name)),
+                })
+                .collect(),
+        },
+        ExprKind::SetComp { expr: item, clauses } => ExprKind::SetComp {
+            expr: Box::new(replace_pipe_it(item, var_name)),
+            clauses: clauses
+                .iter()
+                .map(|c| CompClause {
+                    pattern: c.pattern.clone(),
+                    iter: replace_pipe_it(&c.iter, var_name),
+                    cond: c.cond.as_ref().map(|g| replace_pipe_it(g, var_name)),
+                })
+                .collect(),
+        },
+        ExprKind::DictComp {
+            key,
+            value,
+            clauses,
+        } => ExprKind::DictComp {
+            key: Box::new(replace_pipe_it(key, var_name)),
+            value: Box::new(replace_pipe_it(value, var_name)),
+            clauses: clauses
+                .iter()
+                .map(|c| CompClause {
+                    pattern: c.pattern.clone(),
+                    iter: replace_pipe_it(&c.iter, var_name),
+                    cond: c.cond.as_ref().map(|g| replace_pipe_it(g, var_name)),
+                })
+                .collect(),
+        },
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Str(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Null
+        | ExprKind::Name(_) => expr.kind.clone(),
+    };
+    Expr {
+        id: expr.id,
+        line: expr.line,
+        col: expr.col,
+        kind,
+    }
+}
+
+/// Есть ли у типа поле (атрибут без скобок) с указанным именем.
+fn has_attr_for_type(ty: &Type, name: &str) -> bool {
+    match ty {
+        Type::Grid => matches!(name, "w" | "h" | "rows" | "cols"),
+        Type::AABox(2) => matches!(
+            name,
+            "lo" | "hi"
+                | "size"
+                | "left"
+                | "top"
+                | "right"
+                | "bottom"
+                | "w"
+                | "h"
+                | "area"
+                | "perimeter"
+                | "cells"
+                | "center"
+                | "empty"
+        ),
+        Type::AABox(3) => matches!(
+            name,
+            "lo" | "hi" | "size" | "volume" | "surface" | "cells" | "center" | "empty"
+        ),
+        Type::Segment(_) => matches!(name, "a" | "b" | "dir" | "mid" | "len" | "len2"),
+        Type::Ray(_) => matches!(name, "origin" | "dir"),
+        Type::Line(_) => matches!(name, "a" | "dir"),
+        Type::Ball(2) => matches!(name, "center" | "r" | "area" | "perimeter"),
+        Type::Ball(3) => matches!(name, "center" | "r" | "volume" | "surface"),
+        _ => false,
+    }
+}
+
+/// Есть ли у типа метод с указанным именем (с учётом числа дополнительных аргументов).
+fn has_method_for_type(ty: &Type, name: &str, extra_args: usize) -> bool {
+    // `find`, `any`, `all`, `count` без доп. аргументов — всегда свободные функции масок.
+    if extra_args == 0 && matches!(name, "find" | "any" | "all" | "count") {
+        return false;
+    }
+    match ty {
+        Type::Str => matches!(
+            name,
+            "lines"
+                | "nums"
+                | "blocks"
+                | "words"
+                | "split"
+                | "int"
+                | "float"
+                | "strip"
+                | "replace"
+                | "upper"
+                | "lower"
+                | "starts"
+                | "ends"
+                | "find"
+                | "join"
+                | "chars"
+                | "parse"
+                | "scan"
+                | "matches"
+                | "rotate"
+                | "roll"
+                | "rotate!"
+                | "roll!"
+                | "rotate_to"
+                | "roll_to"
+                | "rotate_to!"
+                | "roll_to!"
+                | "code"
+        ),
+        Type::Char => name == "code",
+        Type::Int => name == "chr",
+        Type::List(item) => {
+            if name == "nums" {
+                return matches!(**item, Type::Str | Type::Var(_));
+            }
+            matches!(
+                name,
+                "append"
+                    | "extend"
+                    | "pop"
+                    | "insert"
+                    | "remove"
+                    | "index"
+                    | "count"
+                    | "sort"
+                    | "sorted"
+                    | "sorted!"
+                    | "reverse"
+                    | "rotate"
+                    | "roll"
+                    | "rotate!"
+                    | "roll!"
+                    | "rotate_to"
+                    | "roll_to"
+                    | "rotate_to!"
+                    | "roll_to!"
+                    | "map"
+                    | "filter"
+                    | "reduce"
+                    | "windows"
+                    | "chunks"
+                    | "take"
+                    | "drop"
+                    | "enumerate"
+                    | "indices"
+                    | "flat_map"
+                    | "filter_map"
+                    | "find"
+                    | "fold"
+                    | "scan"
+                    | "partition"
+                    | "rle"
+                    | "any"
+                    | "all"
+                    | "count_if"
+                    | "count_distinct_by"
+                    | "to_set"
+            )
+        }
+        Type::Dict(_, _) => matches!(
+            name,
+            "get"
+                | "keys"
+                | "values"
+                | "items"
+                | "pop"
+                | "update"
+                | "most_common"
+                | "least_common"
+        ),
+        Type::Set(_) => matches!(name, "add" | "discard"),
+        Type::Grid => matches!(
+            name,
+            "find"
+                | "find_all"
+                | "only"
+                | "get"
+                | "count"
+                | "neighbors"
+                | "show"
+                | "rotate"
+                | "flip"
+                | "transpose"
+                | "bfs"
+                | "bfs_multi"
+                | "dijkstra"
+                | "path"
+                | "regions"
+        ),
+        Type::RectIndex => matches!(name, "any" | "count"),
+        Type::AABox(_) => matches!(
+            name,
+            "resize" | "shift" | "contains" | "overlaps" | "intersects" | "intersect" | "corners"
+        ),
+        Type::Segment(2) => matches!(
+            name,
+            "at" | "contains"
+                | "project"
+                | "dist"
+                | "perp_at"
+                | "lattice_points"
+                | "intersects"
+                | "intersect"
+        ),
+        Type::Segment(3) => matches!(name, "at" | "contains" | "project" | "dist"),
+        Type::Ray(2) | Type::Line(2) => matches!(
+            name,
+            "at" | "contains" | "project" | "dist" | "perp_at" | "intersects" | "intersect"
+        ),
+        Type::Ray(3) | Type::Line(3) => matches!(name, "at" | "contains" | "project" | "dist"),
+        Type::Ball(2) => matches!(
+            name,
+            "contains" | "tangents_from" | "tangent_lines" | "intersects" | "intersect"
+        ),
+        Type::Ball(3) => matches!(name, "contains" | "intersects"),
+        _ => false,
+    }
+}
+
+/// Единственный шаг постфиксной цепочки (от корня кнаружи).
+enum PostfixStep {
+    Unwrap {
+        id: usize,
+        line: u32,
+        col: u32,
+    },
+    Index {
+        id: usize,
+        line: u32,
+        col: u32,
+        index: Expr,
+    },
+    IndexDefault {
+        id: usize,
+        line: u32,
+        col: u32,
+        index: Expr,
+        default: Expr,
+    },
+    Slice {
+        id: usize,
+        line: u32,
+        col: u32,
+        start: Option<Box<Expr>>,
+        stop: Option<Box<Expr>>,
+    },
+    Attr {
+        id: usize,
+        line: u32,
+        col: u32,
+        name: String,
+    },
+    Method {
+        id: usize,
+        line: u32,
+        col: u32,
+        name: String,
+        args: Vec<Arg>,
+    },
+}
+
+/// Разбирает выражение на корневой узел и стек постфиксных обёрток (в порядке от внешнего к внутреннему).
+fn peel_postfix<'a>(mut expr: &'a Expr) -> (&'a Expr, Vec<PostfixStep>) {
+    let mut steps = Vec::new();
+    loop {
+        match &expr.kind {
+            ExprKind::Unwrap(inner) => {
+                steps.push(PostfixStep::Unwrap {
+                    id: expr.id,
+                    line: expr.line,
+                    col: expr.col,
+                });
+                expr = inner;
+            }
+            ExprKind::Index { recv, index } => {
+                steps.push(PostfixStep::Index {
+                    id: expr.id,
+                    line: expr.line,
+                    col: expr.col,
+                    index: (**index).clone(),
+                });
+                expr = recv;
+            }
+            ExprKind::IndexDefault {
+                recv,
+                index,
+                default,
+            } => {
+                steps.push(PostfixStep::IndexDefault {
+                    id: expr.id,
+                    line: expr.line,
+                    col: expr.col,
+                    index: (**index).clone(),
+                    default: (**default).clone(),
+                });
+                expr = recv;
+            }
+            ExprKind::Slice { recv, start, stop } => {
+                steps.push(PostfixStep::Slice {
+                    id: expr.id,
+                    line: expr.line,
+                    col: expr.col,
+                    start: start.clone(),
+                    stop: stop.clone(),
+                });
+                expr = recv;
+            }
+            ExprKind::Attr { recv, name } => {
+                steps.push(PostfixStep::Attr {
+                    id: expr.id,
+                    line: expr.line,
+                    col: expr.col,
+                    name: name.clone(),
+                });
+                expr = recv;
+            }
+            ExprKind::Method { recv, name, args } => {
+                steps.push(PostfixStep::Method {
+                    id: expr.id,
+                    line: expr.line,
+                    col: expr.col,
+                    name: name.clone(),
+                    args: args.clone(),
+                });
+                expr = recv;
+            }
+            _ => break,
+        }
+    }
+    (expr, steps)
+}
+
+fn rewrap_postfix(mut expr: Expr, steps: Vec<PostfixStep>) -> Expr {
+    for step in steps.into_iter().rev() {
+        expr = match step {
+            PostfixStep::Unwrap { id, line, col } => Expr {
+                id,
+                line,
+                col,
+                kind: ExprKind::Unwrap(Box::new(expr)),
+            },
+            PostfixStep::Index {
+                id,
+                line,
+                col,
+                index,
+            } => Expr {
+                id,
+                line,
+                col,
+                kind: ExprKind::Index {
+                    recv: Box::new(expr),
+                    index: Box::new(index),
+                },
+            },
+            PostfixStep::IndexDefault {
+                id,
+                line,
+                col,
+                index,
+                default,
+            } => Expr {
+                id,
+                line,
+                col,
+                kind: ExprKind::IndexDefault {
+                    recv: Box::new(expr),
+                    index: Box::new(index),
+                    default: Box::new(default),
+                },
+            },
+            PostfixStep::Slice {
+                id,
+                line,
+                col,
+                start,
+                stop,
+            } => Expr {
+                id,
+                line,
+                col,
+                kind: ExprKind::Slice {
+                    recv: Box::new(expr),
+                    start,
+                    stop,
+                },
+            },
+            PostfixStep::Attr {
+                id,
+                line,
+                col,
+                name,
+            } => Expr {
+                id,
+                line,
+                col,
+                kind: ExprKind::Attr {
+                    recv: Box::new(expr),
+                    name,
+                },
+            },
+            PostfixStep::Method {
+                id,
+                line,
+                col,
+                name,
+                args,
+            } => Expr {
+                id,
+                line,
+                col,
+                kind: ExprKind::Method {
+                    recv: Box::new(expr),
+                    name,
+                    args,
+                },
+            },
+        };
+    }
+    expr
+}
+
+impl<'a> Infer<'a> {
+    pub(super) fn synth_id(&self, owner_id: usize, slot: usize) -> usize {
+        debug_assert!(slot < SYNTH_STRIDE);
+        self.synth_base + owner_id * SYNTH_STRIDE + slot
+    }
+
+    fn is_callable_hint(&self, scope: &Scope, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Lambda { .. } => true,
+            ExprKind::Name(name) => {
+                if let Some((_, _, vty)) = self.find_var(scope, name) {
+                    return matches!(self.table.resolve_default(&vty), Type::Func(..));
+                }
+                self.function_key(scope, name).is_some() || BUILTINS.contains(&name.as_str())
+            }
+            _ => false,
+        }
+    }
+
+    /// Проверяет, является ли аргумент частичным UFCS-шагом в одноаргументном функциональном слоте
+    /// (например, `split(",")`, `parse("{int},{int}")`, `parse("{int}")!`, `take(3)`), а не
+    /// готовым вызовом, возвращающим функцию (вроде `with_offset(3)`).
+    fn is_partial_ufcs_call(&self, scope: &Scope, expr: &Expr) -> bool {
+        let (root, _) = peel_postfix(expr);
+        let ExprKind::Call { func, args } = &root.kind else {
+            return false;
+        };
+        let ExprKind::Name(fname) = &func.kind else {
+            return false;
+        };
+        // Переменная-функция высшего порядка (`with_offset(3)`): обычный вызов, возвращающий функцию.
+        if let Some((_, _, vty)) = self.find_var(scope, fname)
+            && matches!(self.table.resolve_default(&vty), Type::Func(..) | Type::Var(_))
+        {
+            return false;
+        }
+        // Пользовательская `fn` с точным совпадением арности: обычный вызов (`make_adder(3)`).
+        if let Some(key) = self.function_key(scope, fname)
+            && self.functions[&key].params.len() == args.len()
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Строит пониженное выражение одного шага конвейера `recv_expr |> rhs`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build_pipe_step(
+        &mut self,
+        scope: &Scope,
+        owner_id: usize,
+        slot_base: usize,
+        recv_expr: Expr,
+        recv_ty: &Type,
+        rhs: &Expr,
+        rhs_paren: bool,
+        state: &FlowState,
+    ) -> Expr {
+        let line = rhs.line;
+        let col = rhs.col;
+
+        // 1. В шаге присутствует `it`: подставляем значение конвейера.
+        if contains_pipe_it(rhs) {
+            if let ExprKind::Name(vname) = &recv_expr.kind
+                && (vname == PIPE_VAR_SOURCE
+                    || vname.starts_with("__pipe_el_")
+                    || vname.starts_with("__ufcs_"))
+            {
+                return replace_pipe_it(rhs, vname);
+            }
+            let internal = format!("{PIPE_VAR_SOURCE}#{owner_id}");
+            let body = replace_pipe_it(rhs, PIPE_VAR_SOURCE);
+            return Expr {
+                id: self.synth_id(owner_id, slot_base),
+                line,
+                col,
+                kind: ExprKind::PipeBind(Box::new(PipeBind {
+                    input: recv_expr,
+                    optional: false,
+                    var: PIPE_VAR_SOURCE.to_string(),
+                    internal,
+                    body,
+                })),
+            };
+        }
+
+        // 2. Явно взятое в скобки выражение `(expr)` или литеральная лямбда / `match`: вызов от 1 аргумента.
+        if rhs_paren || matches!(rhs.kind, ExprKind::Lambda { .. } | ExprKind::Match { .. }) {
+            return Expr {
+                id: self.synth_id(owner_id, slot_base),
+                line,
+                col,
+                kind: ExprKind::Call {
+                    func: Box::new(rhs.clone()),
+                    args: vec![Arg {
+                        name: None,
+                        value: recv_expr,
+                    }],
+                },
+            };
+        }
+
+        // 3. Постфиксная цепочка от имени или вызова (`blocks`, `sorted(reverse=true)[:3]`, `parse("…")!`).
+        let (root, steps) = peel_postfix(rhs);
+        let recv_kind = self.resolved_fresh(line, recv_ty, Some(&recv_expr));
+
+        match &root.kind {
+            ExprKind::Name(head) => {
+                // Если есть постфикс (`ops["+"]`, `fs[0]`, `maybe_fn!`) и корень — переменная в области,
+                // вся цепочка является выражением-функцией: `(ops["+"])(recv)`.
+                if !steps.is_empty() && self.find_var(scope, head).is_some() {
+                    return Expr {
+                        id: self.synth_id(owner_id, slot_base),
+                        line,
+                        col,
+                        kind: ExprKind::Call {
+                            func: Box::new(rhs.clone()),
+                            args: vec![Arg {
+                                name: None,
+                                value: recv_expr,
+                            }],
+                        },
+                    };
+                }
+                // Если это голое имя переменной типа функции — вызываем её напрямую.
+                let mut non_func_var = false;
+                if steps.is_empty()
+                    && let Some((_, _, vty)) = self.find_var(scope, head)
+                {
+                    let resolved = match self.table.resolve_default(&vty) {
+                        Type::Opt(inner) if state.nonnull.contains(head) => *inner,
+                        other => other,
+                    };
+                    if matches!(resolved, Type::Func(..) | Type::Var(_) | Type::Error) {
+                        return Expr {
+                            id: self.synth_id(owner_id, slot_base),
+                            line,
+                            col,
+                            kind: ExprKind::Call {
+                                func: Box::new(rhs.clone()),
+                                args: vec![Arg {
+                                    name: None,
+                                    value: recv_expr,
+                                }],
+                            },
+                        };
+                    }
+                    non_func_var = true;
+                }
+
+                // Пользовательская функция `fn head(...)`:
+                if self.function_key(scope, head).is_some() {
+                    let call = Expr {
+                        id: self.synth_id(owner_id, slot_base),
+                        line: root.line,
+                        col: root.col,
+                        kind: ExprKind::Call {
+                            func: Box::new(root.clone()),
+                            args: vec![Arg {
+                                name: None,
+                                value: recv_expr,
+                            }],
+                        },
+                    };
+                    return rewrap_postfix(call, steps);
+                }
+
+                // Поле (атрибут) типа получателя (`g |> w`, `seg |> len`, `box |> area`):
+                if has_attr_for_type(&recv_kind, head) {
+                    let attr = Expr {
+                        id: self.synth_id(owner_id, slot_base),
+                        line: root.line,
+                        col: root.col,
+                        kind: ExprKind::Attr {
+                            recv: Box::new(recv_expr),
+                            name: head.clone(),
+                        },
+                    };
+                    return rewrap_postfix(attr, steps);
+                }
+
+                // Метод без доп. аргументов типа получателя (`input() |> blocks`, `m |> items`):
+                // Если тип получателя ещё не известен (`Type::Var`, например в лямбде `s => s |> nums`
+                // на первом проходе), но имя не входит в `BUILTINS`, откладываем его как метод,
+                // чтобы на следующем проходе `resolved_fresh` выбрал точное правило.
+                if has_method_for_type(&recv_kind, head, 0)
+                    || (matches!(recv_kind, Type::Var(_)) && !BUILTINS.contains(&head.as_str()))
+                {
+                    let method = Expr {
+                        id: self.synth_id(owner_id, slot_base),
+                        line: root.line,
+                        col: root.col,
+                        kind: ExprKind::Method {
+                            recv: Box::new(recv_expr),
+                            name: head.clone(),
+                            args: Vec::new(),
+                        },
+                    };
+                    return rewrap_postfix(method, steps);
+                }
+
+                // Встроенная функция (`sum`, `max`, `sorted`, `print`, `dbg`, `Grid` и др.) или
+                // неизвестное имя (если это не не-функциональная переменная или если есть `BUILTINS`):
+                let _ = non_func_var;
+                let call = Expr {
+                    id: self.synth_id(owner_id, slot_base),
+                    line: root.line,
+                    col: root.col,
+                    kind: ExprKind::Call {
+                        func: Box::new(root.clone()),
+                        args: vec![Arg {
+                            name: None,
+                            value: recv_expr,
+                        }],
+                    },
+                };
+                rewrap_postfix(call, steps)
+            }
+            ExprKind::Call { func, args } => {
+                if let ExprKind::Name(head) = &func.kind {
+                    let func_var = self.find_var(scope, head).is_some_and(|(_, _, vty)| {
+                        let resolved = match self.table.resolve_default(&vty) {
+                            Type::Opt(inner) if state.nonnull.contains(head) => *inner,
+                            other => other,
+                        };
+                        matches!(resolved, Type::Func(..) | Type::Var(_))
+                    });
+                    if func_var || self.function_key(scope, head).is_some() {
+                        let mut new_args = Vec::with_capacity(args.len() + 1);
+                        new_args.push(Arg {
+                            name: None,
+                            value: recv_expr,
+                        });
+                        new_args.extend(args.iter().cloned());
+                        let call = Expr {
+                            id: self.synth_id(owner_id, slot_base),
+                            line: root.line,
+                            col: root.col,
+                            kind: ExprKind::Call {
+                                func: func.clone(),
+                                args: new_args,
+                            },
+                        };
+                        return rewrap_postfix(call, steps);
+                    }
+
+                    // Особый случай `xs |> count(pred)` vs `xs |> count(val)`:
+                    if head == "count"
+                        && matches!(recv_kind, Type::List(_))
+                        && args.len() == 1
+                        && args[0].name.is_none()
+                    {
+                        if self.is_callable_hint(scope, &args[0].value) {
+                            let mut new_args = Vec::with_capacity(2);
+                            new_args.push(Arg {
+                                name: None,
+                                value: recv_expr,
+                            });
+                            new_args.push(args[0].clone());
+                            let call = Expr {
+                                id: self.synth_id(owner_id, slot_base),
+                                line: root.line,
+                                col: root.col,
+                                kind: ExprKind::Call {
+                                    func: func.clone(),
+                                    args: new_args,
+                                },
+                            };
+                            return rewrap_postfix(call, steps);
+                        }
+                        let method = Expr {
+                            id: self.synth_id(owner_id, slot_base),
+                            line: root.line,
+                            col: root.col,
+                            kind: ExprKind::Method {
+                                recv: Box::new(recv_expr),
+                                name: head.clone(),
+                                args: args.clone(),
+                            },
+                        };
+                        return rewrap_postfix(method, steps);
+                    }
+
+                    if has_method_for_type(&recv_kind, head, args.len())
+                        || (matches!(recv_kind, Type::Var(_)) && !BUILTINS.contains(&head.as_str()))
+                    {
+                        let method = Expr {
+                            id: self.synth_id(owner_id, slot_base),
+                            line: root.line,
+                            col: root.col,
+                            kind: ExprKind::Method {
+                                recv: Box::new(recv_expr),
+                                name: head.clone(),
+                                args: args.clone(),
+                            },
+                        };
+                        return rewrap_postfix(method, steps);
+                    }
+
+                    // Свободная встроенная функция (`sorted(reverse=true)`, `take(3)`, `dbg("tag")`, `tap(print)`):
+                    let mut new_args = Vec::with_capacity(args.len() + 1);
+                    new_args.push(Arg {
+                        name: None,
+                        value: recv_expr,
+                    });
+                    new_args.extend(args.iter().cloned());
+                    let call = Expr {
+                        id: self.synth_id(owner_id, slot_base),
+                        line: root.line,
+                        col: root.col,
+                        kind: ExprKind::Call {
+                            func: func.clone(),
+                            args: new_args,
+                        },
+                    };
+                    return rewrap_postfix(call, steps);
+                }
+
+                // Не-именованный вызов (например `ops["+"](2)`): вставляем первым аргументом.
+                let mut new_args = Vec::with_capacity(args.len() + 1);
+                new_args.push(Arg {
+                    name: None,
+                    value: recv_expr,
+                });
+                new_args.extend(args.iter().cloned());
+                let call = Expr {
+                    id: self.synth_id(owner_id, slot_base),
+                    line: root.line,
+                    col: root.col,
+                    kind: ExprKind::Call {
+                        func: func.clone(),
+                        args: new_args,
+                    },
+                };
+                rewrap_postfix(call, steps)
+            }
+            _ => Expr {
+                id: self.synth_id(owner_id, slot_base),
+                line,
+                col,
+                kind: ExprKind::Call {
+                    func: Box::new(rhs.clone()),
+                    args: vec![Arg {
+                        name: None,
+                        value: recv_expr,
+                    }],
+                },
+            },
+        }
+    }
+
+    /// Проверяет и понижает выражение конвейера (`|>`, `|?>`, `|>>`, `|?>>`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn pipe_expr(
+        &mut self,
+        scope: &Scope,
+        expr: &Expr,
+        op: PipeOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        rhs_paren: bool,
+        state: &FlowState,
+    ) -> Type {
+        // Адресная подсказка для привычки из Kotlin: `xs |> filter(it > 0)` / `xs |> map(it * 2)`
+        if matches!(op, PipeOp::Value | PipeOp::OptValue)
+            && !rhs_paren
+            && let ExprKind::Call { func, args } = &rhs.kind
+            && let ExprKind::Name(fname) = &func.kind
+            && matches!(
+                fname.as_str(),
+                "map" | "filter" | "flat_map" | "filter_map" | "count_if" | "partition"
+            )
+            && args.len() == 1
+            && contains_pipe_it(&args[0].value)
+        {
+            let _ = self.expr(scope, lhs, state);
+            return self.error_expr(
+                rhs,
+                format!(
+                    "внутри «{fname}(…)» укажите стрелочную функцию «x => …»; ключевое слово «it» обозначает всё значение слева от конвейера"
+                ),
+            );
+        }
+
+        match op {
+            PipeOp::Value => {
+                let lhs_ty = self.expr(scope, lhs, state);
+                if self.resolved(&lhs_ty, Some(lhs)) == Type::Unit {
+                    return self.error_expr(lhs, "левая часть конвейера «|>» не возвращает значения");
+                }
+                let lowered = self.build_pipe_step(
+                    scope,
+                    expr.id,
+                    0,
+                    lhs.clone(),
+                    &lhs_ty,
+                    rhs,
+                    rhs_paren,
+                    state,
+                );
+                self.pre_inferred.insert(lhs.id, lhs_ty);
+                let result_ty = self.expr(scope, &lowered, state);
+                self.pre_inferred.remove(&lhs.id);
+                self.lowered.insert(expr.id, lowered);
+                result_ty
+            }
+            PipeOp::OptValue => {
+                self.null_handled_uses.insert(lhs.id);
+                let lhs_ty = if let ExprKind::Name(n) = &lhs.kind
+                    && self.name_is_optional(scope, n, state)
+                    && state.nonnull.contains(n)
+                {
+                    let mut raw_state = state.clone();
+                    raw_state.nonnull.remove(n);
+                    self.expr(scope, lhs, &raw_state)
+                } else {
+                    self.expr(scope, lhs, state)
+                };
+                let is_literal = matches!(
+                    lhs.kind,
+                    ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_)
+                );
+                if is_literal {
+                    return self.error_expr(
+                        expr,
+                        "«|?>» применяется к значению, которое может быть null",
+                    );
+                }
+                let inner_ty = match self.table.resolve(&lhs_ty) {
+                    Type::Opt(x) => *x,
+                    Type::Null => {
+                        let inner = self.inner_type(&lhs_ty, expr.line);
+                        if let ExprKind::Name(n) = &lhs.kind
+                            && let Some((owner, internal, _)) = self.find_var(scope, n)
+                        {
+                            self.null_inner.insert((owner, internal), inner.clone());
+                        }
+                        inner
+                    }
+                    Type::Error => return Type::Error,
+                    Type::Var(_) => match self.resolved_preserving_opt(&lhs_ty, Some(lhs)) {
+                        Type::Opt(_) | Type::Null | Type::Var(_) | Type::Error => {
+                            self.inner_type(&lhs_ty, expr.line)
+                        }
+                        _ => {
+                            return self.error_expr(
+                                expr,
+                                "«|?>» применяется к значению, которое может быть null",
+                            );
+                        }
+                    },
+                    _ => {
+                        return self.error_expr(
+                            expr,
+                            "«|?>» применяется к значению, которое может быть null",
+                        );
+                    }
+                };
+
+                let internal = format!("{PIPE_VAR_SOURCE}#{}", expr.id);
+                let recv_name = Expr {
+                    id: self.synth_id(expr.id, 0),
+                    line: rhs.line,
+                    col: rhs.col,
+                    kind: ExprKind::Name(PIPE_VAR_SOURCE.to_string()),
+                };
+                let step_body = self.build_pipe_step(
+                    scope,
+                    expr.id,
+                    1,
+                    recv_name,
+                    &inner_ty,
+                    rhs,
+                    rhs_paren,
+                    state,
+                );
+                let lowered = Expr {
+                    id: self.synth_id(expr.id, 7),
+                    line: expr.line,
+                    col: expr.col,
+                    kind: ExprKind::PipeBind(Box::new(PipeBind {
+                        input: lhs.clone(),
+                        optional: true,
+                        var: PIPE_VAR_SOURCE.to_string(),
+                        internal: internal.clone(),
+                        body: step_body.clone(),
+                    })),
+                };
+                let result_ty = self.pipe_bind_inner(
+                    scope,
+                    &lowered,
+                    lhs,
+                    &lhs_ty,
+                    true,
+                    inner_ty,
+                    PIPE_VAR_SOURCE,
+                    &internal,
+                    &step_body,
+                    state,
+                );
+                self.expr_types.insert(lowered.id, result_ty.clone());
+                self.lowered.insert(expr.id, lowered);
+                result_ty
+            }
+            PipeOp::Map | PipeOp::FilterMap => {
+                let op_str = if op == PipeOp::Map { "|>>" } else { "|?>>" };
+                let lhs_ty = self.expr(scope, lhs, state);
+                if self.unchecked(lhs, &lhs_ty) {
+                    return Type::Error;
+                }
+                let elem_ty = match self.resolved_fresh(lhs.line, &lhs_ty, Some(lhs)) {
+                    Type::List(item) => *item,
+                    Type::Var(_) => {
+                        let item = self.table.fresh();
+                        self.unify(lhs.line, &lhs_ty, &Type::List(Box::new(item.clone())));
+                        item
+                    }
+                    Type::Error => return Type::Error,
+                    Type::Str => {
+                        return self.error_expr(
+                            lhs,
+                            format!(
+                                "оператор «{op_str}» применяется к списку, а получена строка (используйте chars или lines)"
+                            ),
+                        );
+                    }
+                    other => {
+                        let what = self.type_name(&other);
+                        return self.error_expr(
+                            lhs,
+                            format!("оператор «{op_str}» применяется к списку, а получено {what}"),
+                        );
+                    }
+                };
+
+                // Если справа уже литеральная стрелочная функция без `it` — передаём её напрямую в map/filter_map.
+                let lam = if matches!(rhs.kind, ExprKind::Lambda { .. }) && !contains_pipe_it(rhs) {
+                    rhs.clone()
+                } else {
+                    let el_param = format!("__pipe_el_{}", expr.id);
+                    let recv_el = Expr {
+                        id: self.synth_id(expr.id, 0),
+                        line: rhs.line,
+                        col: rhs.col,
+                        kind: ExprKind::Name(el_param.clone()),
+                    };
+                    let step_body = self.build_pipe_step(
+                        scope,
+                        expr.id,
+                        1,
+                        recv_el,
+                        &elem_ty,
+                        rhs,
+                        rhs_paren,
+                        state,
+                    );
+                    Expr {
+                        id: self.synth_id(expr.id, 6),
+                        line: rhs.line,
+                        col: rhs.col,
+                        kind: ExprKind::Lambda {
+                            params: vec![el_param],
+                            body: Box::new(step_body),
+                        },
+                    }
+                };
+
+                let method_name = if op == PipeOp::Map {
+                    "map"
+                } else {
+                    "filter_map"
+                };
+                let method_expr = Expr {
+                    id: self.synth_id(expr.id, 7),
+                    line: expr.line,
+                    col: expr.col,
+                    kind: ExprKind::Method {
+                        recv: Box::new(lhs.clone()),
+                        name: method_name.to_string(),
+                        args: vec![Arg {
+                            name: None,
+                            value: lam,
+                        }],
+                    },
+                };
+
+                // Проверяем через стандартный `method`, подменяя диагностику `null` на адресную для `|>>`/`|?>>`.
+                let err_mark = self.errors.len();
+                self.pre_inferred.insert(lhs.id, lhs_ty);
+                let result_ty = self.expr(scope, &method_expr, state);
+                self.pre_inferred.remove(&lhs.id);
+
+                if op == PipeOp::Map {
+                    for err in &mut self.errors[err_mark..] {
+                        if err.message.contains("в коллекции не может храниться null") {
+                            err.message = "шаг «|>>» возвращает значение, которое может быть null, а список не хранит null: добавьте «!» или используйте «|?>>»".to_string();
+                        }
+                    }
+                    if matches!(self.resolved(&result_ty, None), Type::List(ref it) if **it == Type::Unit) {
+                        self.error_expr(
+                            rhs,
+                            "шаг «|>>» не возвращает значения (для побочных эффектов используйте цикл for или tap)",
+                        );
+                    }
+                } else {
+                    for err in &mut self.errors[err_mark..] {
+                        if err.message.contains("функция в filter_map должна возвращать") {
+                            err.message = "шаг «|?>>» должен возвращать значение, которое может быть null (для обычного поэлементного шага используйте «|>>»)".to_string();
+                        }
+                    }
+                }
+
+                self.lowered.insert(expr.id, method_expr);
+                result_ty
+            }
+        }
+    }
+
+    /// Вывод типов для пониженного узла `ExprKind::PipeBind`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn pipe_bind(
+        &mut self,
+        scope: &Scope,
+        expr: &Expr,
+        input: &Expr,
+        optional: bool,
+        var: &str,
+        internal: &str,
+        body: &Expr,
+        state: &FlowState,
+    ) -> Type {
+        let in_ty = self.expr(scope, input, state);
+        let bound_ty = if optional {
+            match self.table.resolve(&in_ty) {
+                Type::Opt(x) => *x,
+                Type::Null => self.inner_type(&in_ty, expr.line),
+                Type::Error => return Type::Error,
+                _ => self.inner_type(&in_ty, expr.line),
+            }
+        } else {
+            in_ty.clone()
+        };
+        self.pipe_bind_inner(
+            scope, expr, input, &in_ty, optional, bound_ty, var, internal, body, state,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pipe_bind_inner(
+        &mut self,
+        scope: &Scope,
+        expr: &Expr,
+        input: &Expr,
+        in_ty: &Type,
+        optional: bool,
+        bound_ty: Type,
+        var: &str,
+        internal: &str,
+        body: &Expr,
+        state: &FlowState,
+    ) -> Type {
+        let mut inner_state = state.clone();
+        self.vars
+            .insert((scope.clone(), internal.to_string()), bound_ty);
+        self.var_lines
+            .insert((scope.clone(), internal.to_string()), expr.line);
+        self.bindings
+            .entry((scope.clone(), var.to_string()))
+            .or_default()
+            .push(internal.to_string());
+        inner_state.defined.insert(var.to_string());
+        let is_opt = !optional && self.is_optional(in_ty, Some(input));
+        if is_opt {
+            inner_state.nonnull.remove(var);
+        } else {
+            inner_state.nonnull.insert(var.to_string());
+        }
+        inner_state.local_nonnull.remove(var);
+
+        let body_ty = self.expr(scope, body, &inner_state);
+        self.pop_binding(scope, var);
+
+        if !optional {
+            return body_ty;
+        }
+
+        if body_ty == Type::Error {
+            return Type::Error;
+        }
+        let body_resolved = self.resolved(&body_ty, Some(body));
+        if body_resolved == Type::Unit {
+            return Type::Unit;
+        }
+        let body_null = matches!(body.kind, ExprKind::Null)
+            || self.resolved_preserving_opt(&body_ty, Some(body)) == Type::Null;
+        if body_null {
+            return Type::Null;
+        }
+        if self.is_optional(&body_ty, Some(body)) {
+            let inner = self.inner_type(&body_ty, body.line);
+            Type::Opt(Box::new(inner))
+        } else {
+            Type::Opt(Box::new(body_ty))
+        }
+    }
+
+    /// Проверяет функциональный аргумент stdlib с поддержкой UFCS-сокращений
+    /// (`map(nums)`, `map(sum)`, `map(split(","))`, `filter_map(parse("…"))`, `sorted(key=len)`,
+    /// `fold(0, max)`, `cycle(seed, step)`).
+    pub(super) fn func_arg(
+        &mut self,
+        scope: &Scope,
+        arg_expr: &Expr,
+        params: Vec<Type>,
+        ret: Type,
+        state: &FlowState,
+    ) {
+        if let ExprKind::Name(fname) = &arg_expr.kind {
+            let is_func_var = self.find_var(scope, fname).is_some_and(|(_, _, vty)| {
+                let resolved = match self.table.resolve_default(&vty) {
+                    Type::Opt(inner) if state.nonnull.contains(fname) => *inner,
+                    other => other,
+                };
+                matches!(resolved, Type::Func(..) | Type::Var(_))
+            });
+            if !is_func_var {
+                if params.len() == 1 {
+                    let p_name = format!("__ufcs_{}", arg_expr.id);
+                    let recv = Expr {
+                        id: self.synth_id(arg_expr.id, 0),
+                        line: arg_expr.line,
+                        col: arg_expr.col,
+                        kind: ExprKind::Name(p_name.clone()),
+                    };
+                    let mut rhs_fresh = arg_expr.clone();
+                    rhs_fresh.id = self.synth_id(arg_expr.id, 12);
+                    let step = self.build_pipe_step(
+                        scope,
+                        arg_expr.id,
+                        1,
+                        recv,
+                        &params[0],
+                        &rhs_fresh,
+                        false,
+                        state,
+                    );
+                    let lam = Expr {
+                        id: self.synth_id(arg_expr.id, 6),
+                        line: arg_expr.line,
+                        col: arg_expr.col,
+                        kind: ExprKind::Lambda {
+                            params: vec![p_name],
+                            body: Box::new(step),
+                        },
+                    };
+                    let ty = self.expr(scope, &lam, state);
+                    self.expr_types.insert(arg_expr.id, ty.clone());
+                    self.unify_function(scope, arg_expr.line, &lam, &ty, params, ret, state);
+                    self.lowered.insert(arg_expr.id, lam);
+                    return;
+                } else if params.len() >= 2
+                    && (self.function_key(scope, fname).is_some()
+                        || BUILTINS.contains(&fname.as_str()))
+                {
+                    let mut p_names = Vec::with_capacity(params.len());
+                    let mut call_args = Vec::with_capacity(params.len());
+                    for i in 0..params.len() {
+                        let p_name = format!("__ufcs_{}_{i}", arg_expr.id);
+                        call_args.push(Arg {
+                            name: None,
+                            value: Expr {
+                                id: self.synth_id(arg_expr.id, i),
+                                line: arg_expr.line,
+                                col: arg_expr.col,
+                                kind: ExprKind::Name(p_name.clone()),
+                            },
+                        });
+                        p_names.push(p_name);
+                    }
+                    let mut fn_fresh = arg_expr.clone();
+                    fn_fresh.id = self.synth_id(arg_expr.id, 12);
+                    let call = Expr {
+                        id: self.synth_id(arg_expr.id, 13),
+                        line: arg_expr.line,
+                        col: arg_expr.col,
+                        kind: ExprKind::Call {
+                            func: Box::new(fn_fresh),
+                            args: call_args,
+                        },
+                    };
+                    let lam = Expr {
+                        id: self.synth_id(arg_expr.id, 14),
+                        line: arg_expr.line,
+                        col: arg_expr.col,
+                        kind: ExprKind::Lambda {
+                            params: p_names,
+                            body: Box::new(call),
+                        },
+                    };
+                    let ty = self.expr(scope, &lam, state);
+                    self.expr_types.insert(arg_expr.id, ty.clone());
+                    self.unify_function(scope, arg_expr.line, &lam, &ty, params, ret, state);
+                    self.lowered.insert(arg_expr.id, lam);
+                    return;
+                }
+            }
+        } else if params.len() == 1 && self.is_partial_ufcs_call(scope, arg_expr) {
+            if contains_pipe_it(arg_expr) {
+                self.error_expr(
+                    arg_expr,
+                    "внутри функции элемента укажите стрелочную запись «x => …»; «it» используется только после конвейера «|>»",
+                );
+                return;
+            }
+            let p_name = format!("__ufcs_{}", arg_expr.id);
+            let recv = Expr {
+                id: self.synth_id(arg_expr.id, 0),
+                line: arg_expr.line,
+                col: arg_expr.col,
+                kind: ExprKind::Name(p_name.clone()),
+            };
+            let mut rhs_fresh = arg_expr.clone();
+            rhs_fresh.id = self.synth_id(arg_expr.id, 12);
+            let step = self.build_pipe_step(
+                scope,
+                arg_expr.id,
+                1,
+                recv,
+                &params[0],
+                &rhs_fresh,
+                false,
+                state,
+            );
+            let lam = Expr {
+                id: self.synth_id(arg_expr.id, 6),
+                line: arg_expr.line,
+                col: arg_expr.col,
+                kind: ExprKind::Lambda {
+                    params: vec![p_name],
+                    body: Box::new(step),
+                },
+            };
+            let ty = self.expr(scope, &lam, state);
+            self.expr_types.insert(arg_expr.id, ty.clone());
+            self.unify_function(scope, arg_expr.line, &lam, &ty, params, ret, state);
+            self.lowered.insert(arg_expr.id, lam);
+            return;
+        }
+
+        let ty = self.expr(scope, arg_expr, state);
+        self.unify_function(scope, arg_expr.line, arg_expr, &ty, params, ret, state);
+    }
+
+    /// Проверяет `goal` в `path` / `dijkstra_path` / `dijkstra_best` / `astar`:
+    /// узел `T`, предикат `T => Bool` или имя функции-предиката `fn is_goal(v):`.
+    pub(super) fn goal_arg(
+        &mut self,
+        scope: &Scope,
+        goal: &Expr,
+        node: &Type,
+        state: &FlowState,
+    ) {
+        if let ExprKind::Name(fname) = &goal.kind
+            && self.find_var(scope, fname).is_none()
+            && self.function_key(scope, fname).is_some()
+        {
+            self.func_arg(scope, goal, vec![node.clone()], Type::Bool, state);
+            return;
+        }
+        let goal_ty = self.expr(scope, goal, state);
+        let is_pred = matches!(goal.kind, ExprKind::Lambda { .. })
+            || matches!(self.resolved(&goal_ty, Some(goal)), Type::Func(..));
+        if is_pred {
+            self.unify_function(
+                scope,
+                goal.line,
+                goal,
+                &goal_ty,
+                vec![node.clone()],
+                Type::Bool,
+                state,
+            );
+        } else if !self.unchecked(goal, &goal_ty) {
+            self.unify(goal.line, node, &goal_ty);
+        }
+    }
+
+    /// Автораспаковка кортежа в прямом вызове литеральной лямбды `((a, b) => a + b)(pair)`.
+    pub(super) fn try_tuple_call_value(
+        &mut self,
+        expr: &Expr,
+        func: &Expr,
+        params: &[Type],
+        ret: &Type,
+        args: &[Arg],
+        scope: &Scope,
+        state: &FlowState,
+    ) -> Option<Type> {
+        if args.len() != 1 || params.len() < 2 || !matches!(func.kind, ExprKind::Lambda { .. }) {
+            return None;
+        }
+        let arg_ty = self.expr(scope, &args[0].value, state);
+        if self.unchecked(&args[0].value, &arg_ty) {
+            return Some(Type::Error);
+        }
+        match self.resolved_fresh(args[0].value.line, &arg_ty, Some(&args[0].value)) {
+            Type::Tuple(items) if items.len() == params.len() => {
+                for (item, param) in items.iter().zip(params) {
+                    self.unify_expr(&args[0].value, param, item);
+                }
+                self.tuple_lambdas.insert(func.id);
+                Some(ret.clone())
+            }
+            Type::Var(_) => {
+                self.unify_expr(
+                    &args[0].value,
+                    &arg_ty,
+                    &Type::Tuple(params.to_vec()),
+                );
+                self.tuple_lambdas.insert(func.id);
+                Some(ret.clone())
+            }
+            _ => {
+                self.error(
+                    expr.line,
+                    format!(
+                        "функция принимает {}, а передано {}",
+                        plural(params.len(), "аргумент", "аргумента", "аргументов"),
+                        args.len()
+                    ),
+                );
+                Some(Type::Error)
+            }
+        }
+    }
+}

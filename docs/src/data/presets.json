@@ -60,6 +60,18 @@
     "initialPart2": "pipeline(4): 69\n"
   },
   {
+    "id": "tour-pipelines",
+    "title": "Конвейеры (|>, |?>, |>>, |?>>) и it",
+    "category": "Тур",
+    "blockName": "pipelines",
+    "description": "Многострочные конвейеры без скобок, единый UFCS без точек, null-безопасный шаг |?>, отладка dbg и автораспаковка кортежей (a, b) => ....",
+    "hint": "Попробуйте вставить |> dbg(\"калории\") после |>> sum или заменить |>> nums на |> map(nums) — оба стиля полностью совместимы.",
+    "code": "common:\n    // Конвейеры: |> (значение целиком) и |>> (поэлементно, как map)\n    calories = input()\n        |> blocks\n        |>> nums\n        |>> sum\n\npart1:\n    // Максимум калорий и null-безопасный конвейер |?>\n    calories |> max |> print\n    calories\n        |> find(x => x > 20000)\n        |?> it / 1000\n        ?? -1\n        |> print(\"Первый > 20k (в тысячах):\", it)\n\npart2:\n    // Топ-3 суммы с отладкой dbg и автораспаковкой пар (a, b) => ...\n    calories\n        |> sorted(reverse=true, first=3)\n        |> dbg(\"топ-3\")\n        |> sum\n        |> print\n    calories\n        |> pairs\n        |> count((a, b) => a < b)\n        |> print(\"ростов подряд:\", it)",
+    "input": "1000\n2000\n3000\n\n4000\n\n5000\n6000\n\n7000\n8000\n9000\n\n10000",
+    "initialPart1": "24000\nПервый > 20k (в тысячах): 24\n",
+    "initialPart2": "топ-3: [24000, 11000, 10000]\n45000\nростов подряд: 2\n"
+  },
+  {
     "id": "algo-dijkstra",
     "title": "Дейкстра и все оптимальные пути (dijkstra_best)",
     "category": "Алгоритмы",

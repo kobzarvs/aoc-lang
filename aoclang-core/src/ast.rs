@@ -1,6 +1,15 @@
 //! Синтаксическое дерево языка.
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct PipeBind {
+    pub input: Expr,
+    pub optional: bool,
+    pub var: String,
+    pub internal: String,
+    pub body: Expr,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Expr {
     /// Уникальный номер: по нему вывод типов хранит тип каждого выражения.
     pub id: usize,
@@ -83,6 +92,17 @@ pub enum ExprKind {
         lhs: Box<Expr>,
         rhs: Box<Expr>,
     },
+    /// Ключевое слово `it` — текущее значение шага конвейера.
+    It,
+    /// Конвейер: `lhs |> rhs`, `lhs |?> rhs`, `lhs |>> rhs`, `lhs |?>> rhs`.
+    Pipe {
+        op: PipeOp,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+        rhs_paren: bool,
+    },
+    /// Пониженное связывание конвейера (создаётся на этапе вывода типов для шагов с `it` и `|?>`).
+    PipeBind(Box<PipeBind>),
     Lambda {
         params: Vec<String>,
         body: Box<Expr>,
@@ -121,9 +141,15 @@ impl ExprKind {
             ExprKind::Unary { operand, .. }
             | ExprKind::Not(operand)
             | ExprKind::Unwrap(operand) => visit(operand),
-            ExprKind::Binary { lhs, rhs, .. } | ExprKind::Coalesce { lhs, rhs } => {
+            ExprKind::Binary { lhs, rhs, .. }
+            | ExprKind::Coalesce { lhs, rhs }
+            | ExprKind::Pipe { lhs, rhs, .. } => {
                 visit(lhs);
                 visit(rhs);
+            }
+            ExprKind::PipeBind(pb) => {
+                visit(&pb.input);
+                visit(&pb.body);
             }
             ExprKind::Range { start, stop, .. } => {
                 visit(start);
@@ -209,6 +235,7 @@ impl ExprKind {
             | ExprKind::Str(_)
             | ExprKind::Bool(_)
             | ExprKind::Null
+            | ExprKind::It
             | ExprKind::Name(_) => {}
         }
     }
@@ -269,6 +296,18 @@ pub struct Arg {
     /// Имя для аргумента вида `key=…`; у позиционных — `None`.
     pub name: Option<String>,
     pub value: Expr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PipeOp {
+    /// `|>` — применить шаг к значению.
+    Value,
+    /// `|?>` — применить шаг к необязательному значению (пропуск при `null`).
+    OptValue,
+    /// `|>>` — применить шаг к каждому элементу списка (`map`).
+    Map,
+    /// `|?>>` — применить шаг к каждому элементу списка, пропуская `null` (`filter_map`).
+    FilterMap,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

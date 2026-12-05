@@ -26,6 +26,7 @@ const AOC_KW_FLOW = new Set([
   'and',
   'or',
   'not',
+  'it',
 ]);
 
 const AOC_KW_SECTIONS = new Set(['const', 'common', 'part1', 'part2']);
@@ -191,6 +192,7 @@ function highlightAocLineRaw(line: string): string {
       const restAfter = line.slice(j);
       const beforeTrim = line.slice(0, i).trim();
       const afterDot = i > 0 && line[i - 1] === '.';
+      const afterPipe = /(?:\|\?>>|\|\?>|\|>>|\|>)\s*$/.test(line.slice(0, i));
 
       if (word === 'aoc!') {
         out += `<span class="tok-sec">${escapeHtml(word)}</span>`;
@@ -200,7 +202,7 @@ function highlightAocLineRaw(line: string): string {
         out += `<span class="tok-kw">${escapeHtml(word)}</span>`;
       } else if (!afterDot && AOC_KW_CONST.has(word)) {
         out += `<span class="tok-const">${escapeHtml(word)}</span>`;
-      } else if (/^[a-z_]/.test(word) && /^\s*\(/.test(restAfter)) {
+      } else if (/^[a-z_]/.test(word) && (/^\s*\(/.test(restAfter) || (afterPipe && !/^\s*=>/.test(restAfter)))) {
         out += `<span class="tok-fn">${escapeHtml(word)}</span>`;
       } else if (/^[A-Z]/.test(word)) {
         out += `<span class="tok-type">${escapeHtml(word)}</span>`;
@@ -212,14 +214,21 @@ function highlightAocLineRaw(line: string): string {
     }
 
     // Multi-char operators
+    const four = line.slice(i, i + 4);
+    if (four === '|?>>') {
+      out += `<span class="tok-op">${escapeHtml(four)}</span>`;
+      i += 4;
+      continue;
+    }
     const three = line.slice(i, i + 3);
-    if (three === '..=') {
-      out += `<span class="tok-op">..=</span>`;
+    if (three === '..=' || three === '|?>' || three === '|>>') {
+      out += `<span class="tok-op">${escapeHtml(three)}</span>`;
       i += 3;
       continue;
     }
     const two = line.slice(i, i + 2);
     if (
+      two === '|>' ||
       two === '=>' ||
       two === '..' ||
       two === '??' ||

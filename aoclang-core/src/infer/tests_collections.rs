@@ -1635,7 +1635,7 @@ fn sequences_counters_grid_and_string_template_methods() {
         "    cd = xs.count_distinct_by(x => x % 2)\n",
         "    ts = xs.to_set()\n",
         "    m = {\"a\": 3, \"b\": 1}\n",
-        "    it = m.items()\n",
+        "    its = m.items()\n",
         "    dmc = m.most_common()\n",
         "    dlc = m.least_common(1)\n",
         "    g = Grid(\"S.\\n#E\")\n",
@@ -1655,7 +1655,7 @@ fn sequences_counters_grid_and_string_template_methods() {
         "    sc1 = \"10 20\".scan(\"{int}\")\n",
         "    sc2 = \"mul(2,3) mul(4,5)\".scan(\"mul({int},{int})\")\n",
         "    mt = \"abc 123\".matches(\"{word}{ws}{int}\")\n",
-        "    print(w1, w2, ch1, ch2, tk, dr, en, en2, idx, rl1, rl2, ct1, ct2, mc1, mc2, lc1, sf, fm, flt, flt2, fnd, fld, red, scn, prt, an, al, ci, cd, ts, it, dmc, dlc, inside, outside, start, c_pt, c_xy, gbm, gd1, gd2, step + 1, p0, p1, p2, sc0, sc1, sc2, mt)\n",
+        "    print(w1, w2, ch1, ch2, tk, dr, en, en2, idx, rl1, rl2, ct1, ct2, mc1, mc2, lc1, sf, fm, flt, flt2, fnd, fld, red, scn, prt, an, al, ci, cd, ts, its, dmc, dlc, inside, outside, start, c_pt, c_xy, gbm, gd1, gd2, step + 1, p0, p1, p2, sc0, sc1, sc2, mt)\n",
         "    fn later_opt(v):\n",
         "        if v > 1:\n",
         "            return v\n",
@@ -1701,7 +1701,7 @@ fn sequences_counters_grid_and_string_template_methods() {
     assert_eq!(var(&a, scope.clone(), "cd"), int());
     assert_eq!(var(&a, scope.clone(), "ts"), Type::Set(Box::new(int())));
     assert_eq!(
-        var(&a, scope.clone(), "it"),
+        var(&a, scope.clone(), "its"),
         list(tuple(vec![Type::Str, int()]))
     );
     assert_eq!(

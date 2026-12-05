@@ -513,6 +513,7 @@ impl<'a> Gen<'a> {
         let ctx_mut = crate::params::ctx_mutable(
             program,
             &analysis.functions,
+            &analysis.lowered,
             &analysis.mutated_where,
             &analysis.lambda_roots,
             &common_set,
@@ -1187,6 +1188,7 @@ impl<'a> Gen<'a> {
     }
 
     fn is_fail_call(&self, expr: &Expr) -> bool {
+        let expr = self.analysis.lowered.get(&expr.id).unwrap_or(expr);
         matches!(
             &expr.kind,
             ExprKind::Call { func, .. }
@@ -1984,6 +1986,9 @@ impl<'a> Gen<'a> {
     }
 
     fn expr_with(&mut self, expr: &Expr, hint: Option<&Type>, mutate: bool) -> Code {
+        if let Some(low) = self.analysis.lowered.get(&expr.id) {
+            return self.expr_with(low, hint, mutate);
+        }
         let ty = self.ty(expr);
         // тип литерала никогда не «может отсутствовать»: `p = 5; p = null` делает необязательной
         // переменную p, а не само число
@@ -2085,7 +2090,7 @@ impl<'a> Gen<'a> {
                     deferred_effect,
                 }
             }
-            ExprKind::Call { func, args } => self.call(expr, func, args),
+            ExprKind::Call { func, args } => self.call(expr, func, args, hint),
             ExprKind::Index { recv, index } => {
                 if mutate {
                     self.index_mut(expr, recv, index)
@@ -2139,6 +2144,141 @@ impl<'a> Gen<'a> {
                 value,
                 clauses,
             } => self.dict_comp(expr, key, value, clauses),
+            ExprKind::PipeBind(pb) if !pb.optional => {
+                let input = &pb.input;
+                let internal = &pb.internal;
+                let body = &pb.body;
+                let owner = self.owner_of(internal);
+                let var_ty = {
+                    let raw = self.var_type(&owner, internal).clone();
+                    if raw == Type::Null {
+                        match self
+                            .analysis
+                            .null_inner
+                            .get(&(owner.clone(), internal.clone()))
+                        {
+                            Some(inner) => Type::Opt(Box::new(inner.clone())),
+                            None => Type::Null,
+                        }
+                    } else {
+                        raw
+                    }
+                };
+                let in_code = self.expr_as(input, Some(&var_ty));
+                let stored_in = self.stored(&var_ty, &in_code);
+                let mut pre = in_code.pre;
+                pre.push(stmt_line(format!(
+                    "{} = {stored_in};",
+                    rust_ident(internal)
+                )));
+                let body_code = self.expr_with(body, hint, mutate);
+                pre.extend(body_code.pre);
+                Code {
+                    pre,
+                    val: body_code.val,
+                    ty: body_code.ty,
+                    deferred_effect: in_code.deferred_effect || body_code.deferred_effect,
+                }
+            }
+            ExprKind::PipeBind(pb) => {
+                let input = &pb.input;
+                let internal = &pb.internal;
+                let body = &pb.body;
+                let level = self.indent;
+                let owner = self.owner_of(internal);
+                let bound_ty = {
+                    let raw = self.var_type(&owner, internal).clone();
+                    if raw == Type::Null {
+                        match self
+                            .analysis
+                            .null_inner
+                            .get(&(owner.clone(), internal.clone()))
+                        {
+                            Some(inner) => Type::Opt(Box::new(inner.clone())),
+                            None => Type::Null,
+                        }
+                    } else {
+                        raw
+                    }
+                };
+                let lhs_opt_ty = Type::Opt(Box::new(bound_ty.clone()));
+                let left = self.expr_as(input, Some(&lhs_opt_ty));
+                let left_is_null = left.ty == Type::Null;
+                if ty == Type::Unit {
+                    let saved_indent = self.indent;
+                    self.indent = level + 1;
+                    let right = self.expr(body);
+                    self.indent = saved_indent;
+                    let left_ref = left.refer();
+                    let left_val = left.value();
+                    let right_val = right.value();
+                    let right_is_unit = right.ty == Type::Unit;
+                    let mut pre = left.pre;
+                    if left_is_null {
+                        pre.push(stmt_line(format!("let _ = {left_ref};")));
+                        return Code::unit(pre);
+                    }
+                    let tmp = self.fresh();
+                    let stored_tmp = self.wrap_optional(internal, &bound_ty, tmp.clone());
+                    pre.push(Line(0, format!("if let Some({tmp}) = {left_val} {{")));
+                    pre.push(Line(
+                        1,
+                        format!("{} = {stored_tmp};", rust_ident(internal)),
+                    ));
+                    for Line(rel, st) in right.pre {
+                        pre.push(Line(1 + rel, st));
+                    }
+                    if !right_is_unit {
+                        pre.push(Line(1, format!("let _ = {right_val};")));
+                    }
+                    pre.push(Line(0, "}".to_string()));
+                    return Code::unit(pre);
+                }
+                let effective_ty = if ty == Type::Null {
+                    hint.cloned().unwrap_or(Type::Null)
+                } else {
+                    ty.clone()
+                };
+                let none_rs = match &effective_ty {
+                    Type::Opt(inner) => format!("None::<{}>", rust_type(inner)),
+                    _ => "None::<()>".to_string(),
+                };
+                let saved_indent = self.indent;
+                self.indent = level + 2;
+                let right = self.expr_as(body, Some(&effective_ty));
+                self.indent = saved_indent;
+                let deferred_effect = left.deferred_effect || right.has_effect();
+                let text = if left_is_null {
+                    format!("{{ let _ = {}; {none_rs} }}", left.refer())
+                } else {
+                    let tmp = self.fresh();
+                    let stored_tmp = self.wrap_optional(internal, &bound_ty, tmp.clone());
+                    let right_val = self.stored(&effective_ty, &right);
+                    let pad1 = INDENT.repeat(level + 1);
+                    let pad2 = INDENT.repeat(level + 2);
+                    let mut some_arm = String::from("{\n");
+                    let _ = writeln!(some_arm, "{pad2}{} = {stored_tmp};", rust_ident(internal));
+                    for Line(rel, st) in &right.pre {
+                        let _ = writeln!(some_arm, "{}{st}", INDENT.repeat(level + 2 + rel));
+                    }
+                    let _ = writeln!(some_arm, "{pad2}{right_val}");
+                    let _ = write!(some_arm, "{pad1}}}");
+                    format!(
+                        "match {} {{\n{pad1}Some({tmp}) => {some_arm},\n{pad1}None => {none_rs},\n{}}}",
+                        left.value(),
+                        INDENT.repeat(level)
+                    )
+                };
+                Code {
+                    pre: left.pre,
+                    val: Val::Owned(text),
+                    ty: effective_ty,
+                    deferred_effect,
+                }
+            }
+            ExprKind::It | ExprKind::Pipe { .. } => {
+                unreachable!("конвейер и it должны быть понижены при проверке типов")
+            }
         }
     }
 
@@ -2489,7 +2629,7 @@ impl<'a> Gen<'a> {
         }
     }
 
-    fn call(&mut self, expr: &Expr, func: &Expr, args: &[Arg]) -> Code {
+    fn call(&mut self, expr: &Expr, func: &Expr, args: &[Arg], hint: Option<&Type>) -> Code {
         let line = expr.line;
         let ty = self.ty(expr);
         let ExprKind::Name(name) = &func.kind else {
@@ -2513,6 +2653,87 @@ impl<'a> Gen<'a> {
                     shown.join(", ")
                 )));
                 Code::unit(pre)
+            }
+            "dbg" => {
+                let effective_ty = if ty == Type::Null {
+                    hint.cloned().unwrap_or(Type::Null)
+                } else {
+                    ty.clone()
+                };
+                if args.len() == 1 {
+                    let v = self.expr_as(&args[0].value, Some(&effective_ty));
+                    let mut pre = v.pre.clone();
+                    let tmp = self.fresh();
+                    let stored_v = self.stored(&effective_ty, &v);
+                    pre.push(stmt_line(format!(
+                        "let mut {tmp}: {} = {stored_v};",
+                        rust_type(&effective_ty)
+                    )));
+                    pre.push(stmt_line(format!("aoclang::print(&[&{tmp}]);")));
+                    Code {
+                        pre,
+                        val: Val::Owned(tmp),
+                        ty: effective_ty,
+                        deferred_effect: false,
+                    }
+                } else {
+                    let v = self.expr_as(&args[0].value, Some(&effective_ty));
+                    let lbl = self.expr(&args[1].value);
+                    let (mut pre, [v, lbl]) = self.materialize_pair(v, lbl);
+                    let tmp = self.fresh();
+                    let stored_v = self.stored(&effective_ty, &v);
+                    pre.push(stmt_line(format!(
+                        "let mut {tmp}: {} = {stored_v};",
+                        rust_type(&effective_ty)
+                    )));
+                    pre.push(stmt_line(format!(
+                        "aoclang::print(&[&format!(\"{{}}:\", {}), &{tmp}]);",
+                        lbl.place()
+                    )));
+                    Code {
+                        pre,
+                        val: Val::Owned(tmp),
+                        ty: effective_ty,
+                        deferred_effect: false,
+                    }
+                }
+            }
+            "tap" => {
+                let effective_ty = if ty == Type::Null {
+                    hint.cloned().unwrap_or(Type::Null)
+                } else {
+                    ty.clone()
+                };
+                let v = self.expr_as(&args[0].value, Some(&effective_ty));
+                let cb_code = self.expr(&args[1].value);
+                let val_param_ty = match &cb_code.ty {
+                    Type::Func(ps, _) if ps.len() == 1 => ps[0].clone(),
+                    _ => effective_ty.clone(),
+                };
+                let mut pre = v.pre.clone();
+                let tmp = self.fresh();
+                let stored_v = self.stored(&effective_ty, &v);
+                pre.push(stmt_line(format!(
+                    "let mut {tmp}: {} = {stored_v};",
+                    rust_type(&effective_ty)
+                )));
+                pre.extend(cb_code.pre.iter().cloned());
+                let cb = data::callback(&cb_code);
+                let arg_ref = if effective_ty == val_param_ty {
+                    format!("&{tmp}")
+                } else if val_param_ty == Type::Null {
+                    "&None::<()>".to_string()
+                } else {
+                    let arg_tmp = Code::owned(tmp.clone(), effective_ty.clone());
+                    format!("&({})", self.stored(&val_param_ty, &arg_tmp))
+                };
+                pre.push(stmt_line(format!("let _ = ({cb})({arg_ref});")));
+                Code {
+                    pre,
+                    val: Val::Owned(tmp),
+                    ty: effective_ty,
+                    deferred_effect: false,
+                }
             }
             "input" => match args.len() {
                 0 => self.result(
@@ -2857,9 +3078,45 @@ impl<'a> Gen<'a> {
         let Type::Func(params, _) = self.ty(func) else {
             unreachable!("тип функции-значения выведен")
         };
+        let direct_lambda = matches!(func.kind, ExprKind::Lambda { .. })
+            && !self.analysis.stored_lambdas.contains(&func.id);
+        let arg_hints: Vec<Type> = if self.analysis.tuple_lambdas.contains(&func.id) {
+            vec![Type::Tuple(params.clone())]
+        } else {
+            params.clone()
+        };
+        if direct_lambda {
+            let mut raw = Vec::with_capacity(args.len());
+            for (arg, param) in args.iter().zip(&arg_hints) {
+                let c = self.expr_as(&arg.value, Some(param));
+                let c = if !matches!(c.val, Val::Place(_)) || is_copy(&c.ty) {
+                    self.snapshot(c)
+                } else {
+                    c
+                };
+                raw.push(c);
+            }
+            let (pre, codes) = self.materialize(raw);
+            let func_code = self.expr(func);
+            let call_args: Vec<String> = codes
+                .iter()
+                .zip(&arg_hints)
+                .map(|(code, param_ty)| {
+                    if matches!(param_ty, Type::Opt(_))
+                        && (code.ty == Type::Null || !is_optional(&code.ty))
+                    {
+                        format!("&({})", self.stored(param_ty, code))
+                    } else {
+                        code.refer()
+                    }
+                })
+                .collect();
+            let text = format!("({})({})", func_code.place(), call_args.join(", "));
+            return self.result(text, ty, pre);
+        }
         let mut raw = Vec::with_capacity(args.len() + 1);
         raw.push(self.expr(func));
-        for (arg, param) in args.iter().zip(&params) {
+        for (arg, param) in args.iter().zip(&arg_hints) {
             raw.push(self.expr_as(&arg.value, Some(param)));
         }
         let mut keep_place = vec![false; raw.len()];
@@ -2869,7 +3126,7 @@ impl<'a> Gen<'a> {
         // параметры стрелочной функции — всегда по ссылке
         let call_args: Vec<String> = codes
             .iter()
-            .zip(&params)
+            .zip(&arg_hints)
             .map(|(code, param_ty)| {
                 if matches!(param_ty, Type::Opt(_))
                     && (code.ty == Type::Null || !is_optional(&code.ty))

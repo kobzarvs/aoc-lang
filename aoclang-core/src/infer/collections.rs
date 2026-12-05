@@ -414,6 +414,16 @@ impl<'a> Infer<'a> {
         (arg.value.clone(), ty)
     }
 
+    /// Позиционный аргумент без вычисления (для `func_arg`).
+    pub(super) fn pos_arg<'b>(&self, args: &'b [Arg], index: usize) -> &'b Expr {
+        &args
+            .iter()
+            .filter(|arg| arg.name.is_none())
+            .nth(index)
+            .expect("число аргументов проверено")
+            .value
+    }
+
     /// Аргумент должен быть целым числом.
     pub(super) fn expect_int(&mut self, line: u32, expr: &Expr, ty: &Type) {
         if self.unchecked(expr, ty) {
@@ -462,12 +472,9 @@ impl<'a> Infer<'a> {
             .iter()
             .find(|arg| arg.name.as_deref() == Some("passable"))
         {
-            let ty = self.expr(scope, &arg.value, state);
-            self.unify_function(
+            self.func_arg(
                 scope,
-                arg.value.line,
                 &arg.value,
-                &ty,
                 vec![Type::Char, Type::Char],
                 Type::Bool,
                 state,
@@ -527,8 +534,22 @@ impl<'a> Infer<'a> {
         if self.unchecked(arg, ty) {
             return;
         }
-        if let ExprKind::Lambda { .. } = &arg.kind {
+        if let ExprKind::Lambda {
+            params: lparams, ..
+        } = &arg.kind
+        {
             self.stored_lambdas.remove(&arg.id);
+            // Автораспаковка кортежа: слот ждёт 1 аргумент-кортеж `(T1, …, Tk)`, а лямбда имеет k >= 2 параметров.
+            if params.len() == 1
+                && lparams.len() >= 2
+                && let Type::Func(l_param_tys, l_ret) = self.table.resolve(ty)
+                && l_param_tys.len() == lparams.len()
+            {
+                self.unify_at_expr(line, arg, &params[0], &Type::Tuple(l_param_tys));
+                self.unify_at_expr(line, arg, &ret, &l_ret);
+                self.tuple_lambdas.insert(arg.id);
+                return;
+            }
         }
         if let ExprKind::Name(fname) = &arg.kind {
             self.check_stored_lambda_use(arg.line, scope, fname, state);
@@ -546,13 +567,10 @@ impl<'a> Infer<'a> {
         state: &FlowState,
     ) {
         if let Some(arg) = args.iter().find(|arg| arg.name.as_deref() == Some("key")) {
-            let ty = self.expr(scope, &arg.value, state);
             let key = self.table.fresh();
-            self.unify_function(
+            self.func_arg(
                 scope,
-                arg.value.line,
                 &arg.value,
-                &ty,
                 vec![item.clone()],
                 key.clone(),
                 state,
@@ -1928,13 +1946,18 @@ impl<'a> Infer<'a> {
         // захваченные значения «может отсутствовать»: при вызове сохранённой функции они должны быть проверены
         let mut refs: Vec<(usize, String)> = Vec::new();
         let mut bound_lambdas = Vec::new();
-        crate::params::walk_expr_scoped(body, &mut bound_lambdas, &mut |sub, bound| {
-            if let ExprKind::Name(name) = &sub.kind
-                && !bound.iter().any(|ps| ps.iter().any(|p| p == name))
-            {
-                refs.push((sub.id, name.clone()));
-            }
-        });
+        crate::params::walk_expr_scoped(
+            body,
+            &self.lowered,
+            &mut bound_lambdas,
+            &mut |sub, bound| {
+                if let ExprKind::Name(name) = &sub.kind
+                    && !bound.iter().any(|ps| ps.iter().any(|p| p == name))
+                {
+                    refs.push((sub.id, name.clone()));
+                }
+            },
+        );
         let mut captured = BTreeSet::new();
         for (id, name) in refs {
             let internal = self.names.get(&id).cloned().unwrap_or_else(|| name.clone());
@@ -1995,6 +2018,11 @@ impl<'a> Infer<'a> {
             }
         };
         if args.len() != params.len() {
+            if let Some(res) =
+                self.try_tuple_call_value(expr, func, &params, &ret, args, scope, state)
+            {
+                return res;
+            }
             return self.error(
                 expr.line,
                 format!(
@@ -2373,17 +2401,9 @@ impl<'a> Infer<'a> {
             }
             (Type::List(item), "map") => {
                 if self.arity(line, name, args, 1..=1, &[]) {
-                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    let arg_expr = self.pos_arg(args, 0);
                     let ret = self.table.fresh();
-                    self.unify_function(
-                        scope,
-                        arg_expr.line,
-                        &arg_expr,
-                        &ty,
-                        vec![(**item).clone()],
-                        ret.clone(),
-                        state,
-                    );
+                    self.func_arg(scope, arg_expr, vec![(**item).clone()], ret.clone(), state);
                     if matches!(
                         self.resolved_preserving_opt(&ret, None),
                         Type::Opt(_) | Type::Null
@@ -2399,31 +2419,21 @@ impl<'a> Infer<'a> {
             }
             (Type::List(item), "filter") => {
                 if self.arity(line, name, args, 1..=1, &[]) {
-                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
-                    self.unify_function(
-                        scope,
-                        arg_expr.line,
-                        &arg_expr,
-                        &ty,
-                        vec![(**item).clone()],
-                        Type::Bool,
-                        state,
-                    );
+                    let arg_expr = self.pos_arg(args, 0);
+                    self.func_arg(scope, arg_expr, vec![(**item).clone()], Type::Bool, state);
                 }
                 list((**item).clone())
             }
             (Type::List(item), "reduce") => {
                 if self.arity(line, name, args, 2..=2, &[]) {
-                    let (func_expr, func) = self.arg(scope, args, 0, state);
+                    let func_expr = self.pos_arg(args, 0);
                     let (init_expr, init) = self.arg(scope, args, 1, state);
                     let acc = self.table.fresh();
                     if !self.unchecked(&init_expr, &init) {
                         self.unify(init_expr.line, &acc, &init);
-                        self.unify_function(
+                        self.func_arg(
                             scope,
-                            func_expr.line,
-                            &func_expr,
-                            &func,
+                            func_expr,
                             vec![acc.clone(), (**item).clone()],
                             acc.clone(),
                             state,
@@ -2436,7 +2446,7 @@ impl<'a> Infer<'a> {
             (Type::List(item), "fold" | "scan") => {
                 if self.arity(line, name, args, 2..=2, &[]) {
                     let (init_expr, init) = self.arg(scope, args, 0, state);
-                    let (func_expr, func) = self.arg(scope, args, 1, state);
+                    let func_expr = self.pos_arg(args, 1);
                     let init_ok = if name == "scan" {
                         self.check_collection_item(init_expr.line, &init_expr, &init)
                     } else {
@@ -2445,11 +2455,9 @@ impl<'a> Infer<'a> {
                     if init_ok {
                         let acc = self.table.fresh();
                         self.unify(init_expr.line, &acc, &init);
-                        self.unify_function(
+                        self.func_arg(
                             scope,
-                            func_expr.line,
-                            &func_expr,
-                            &func,
+                            func_expr,
                             vec![acc.clone(), (**item).clone()],
                             acc.clone(),
                             state,
@@ -2498,13 +2506,11 @@ impl<'a> Infer<'a> {
             }
             (Type::List(item), "flat_map") => {
                 if self.arity(line, name, args, 1..=1, &[]) {
-                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    let arg_expr = self.pos_arg(args, 0);
                     let ret_elem = self.table.fresh();
-                    self.unify_function(
+                    self.func_arg(
                         scope,
-                        arg_expr.line,
-                        &arg_expr,
-                        &ty,
+                        arg_expr,
                         vec![(**item).clone()],
                         list(ret_elem.clone()),
                         state,
@@ -2515,17 +2521,9 @@ impl<'a> Infer<'a> {
             }
             (Type::List(item), "filter_map") => {
                 if self.arity(line, name, args, 1..=1, &[]) {
-                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    let arg_expr = self.pos_arg(args, 0);
                     let raw_ret = self.table.fresh();
-                    self.unify_function(
-                        scope,
-                        arg_expr.line,
-                        &arg_expr,
-                        &ty,
-                        vec![(**item).clone()],
-                        raw_ret.clone(),
-                        state,
-                    );
+                    self.func_arg(scope, arg_expr, vec![(**item).clone()], raw_ret.clone(), state);
                     return match self.table.resolve(&raw_ret) {
                         Type::Opt(inner) => list(*inner),
                         Type::Null => list(self.table.fresh()),
@@ -2551,31 +2549,15 @@ impl<'a> Infer<'a> {
             }
             (Type::List(item), "find") => {
                 if self.arity(line, name, args, 1..=1, &[]) {
-                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
-                    self.unify_function(
-                        scope,
-                        arg_expr.line,
-                        &arg_expr,
-                        &ty,
-                        vec![(**item).clone()],
-                        Type::Bool,
-                        state,
-                    );
+                    let arg_expr = self.pos_arg(args, 0);
+                    self.func_arg(scope, arg_expr, vec![(**item).clone()], Type::Bool, state);
                 }
                 Type::Opt(Box::new((**item).clone()))
             }
             (Type::List(item), "partition") => {
                 if self.arity(line, name, args, 1..=1, &[]) {
-                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
-                    self.unify_function(
-                        scope,
-                        arg_expr.line,
-                        &arg_expr,
-                        &ty,
-                        vec![(**item).clone()],
-                        Type::Bool,
-                        state,
-                    );
+                    let arg_expr = self.pos_arg(args, 0);
+                    self.func_arg(scope, arg_expr, vec![(**item).clone()], Type::Bool, state);
                 }
                 Type::Tuple(vec![list((**item).clone()), list((**item).clone())])
             }
@@ -2587,16 +2569,8 @@ impl<'a> Infer<'a> {
             }
             (Type::List(item), "any" | "all" | "count_if") => {
                 if self.arity(line, name, args, 1..=1, &[]) {
-                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
-                    self.unify_function(
-                        scope,
-                        arg_expr.line,
-                        &arg_expr,
-                        &ty,
-                        vec![(**item).clone()],
-                        Type::Bool,
-                        state,
-                    );
+                    let arg_expr = self.pos_arg(args, 0);
+                    self.func_arg(scope, arg_expr, vec![(**item).clone()], Type::Bool, state);
                 }
                 if name == "count_if" {
                     Type::Int
@@ -2606,17 +2580,9 @@ impl<'a> Infer<'a> {
             }
             (Type::List(item), "count_distinct_by") => {
                 if self.arity(line, name, args, 1..=1, &[]) {
-                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    let arg_expr = self.pos_arg(args, 0);
                     let key = self.table.fresh();
-                    self.unify_function(
-                        scope,
-                        arg_expr.line,
-                        &arg_expr,
-                        &ty,
-                        vec![(**item).clone()],
-                        key.clone(),
-                        state,
-                    );
+                    self.func_arg(scope, arg_expr, vec![(**item).clone()], key.clone(), state);
                     self.key_sites.push((line, key));
                 }
                 Type::Int
@@ -2753,13 +2719,11 @@ impl<'a> Infer<'a> {
                 if self.arity(line, name, args, 2..=2, &["diag"]) {
                     let (start_expr, start_ty) = self.arg(scope, args, 0, state);
                     self.expect_point(start_expr.line, &start_expr, &start_ty);
-                    let (cost_expr, cost_ty) = self.arg(scope, args, 1, state);
+                    let cost_expr = self.pos_arg(args, 1);
                     let raw_ret = self.table.fresh();
-                    self.unify_function(
+                    self.func_arg(
                         scope,
-                        cost_expr.line,
-                        &cost_expr,
-                        &cost_ty,
+                        cost_expr,
                         vec![Type::Char, Type::Char],
                         raw_ret.clone(),
                         state,
@@ -3180,17 +3144,9 @@ impl<'a> Infer<'a> {
                     let (list_expr, list_ty) = self.arg(scope, args, 0, state);
                     match self.list_element(line, name, &list_expr, &list_ty) {
                         Some(item) => {
-                            let (func_expr, func) = self.arg(scope, args, 1, state);
+                            let func_expr = self.pos_arg(args, 1);
                             let key = self.table.fresh();
-                            self.unify_function(
-                                scope,
-                                func_expr.line,
-                                &func_expr,
-                                &func,
-                                vec![item.clone()],
-                                key.clone(),
-                                state,
-                            );
+                            self.func_arg(scope, func_expr, vec![item.clone()], key.clone(), state);
                             self.key_sites.push((line, key.clone()));
                             Type::Dict(Box::new(key), Box::new(list(item)))
                         }
@@ -3226,19 +3182,11 @@ impl<'a> Infer<'a> {
                         Type::Error
                     } else {
                         let (start, start_ty) = self.arg(scope, args, 0, state);
-                        let (step, step_ty) = self.arg(scope, args, 1, state);
+                        let step = self.pos_arg(args, 1);
                         let (count, count_ty) = self.arg(scope, args, 2, state);
                         let node = self.table.fresh();
                         self.unify(start.line, &node, &start_ty);
-                        self.unify_function(
-                            scope,
-                            step.line,
-                            &step,
-                            &step_ty,
-                            vec![node.clone()],
-                            node.clone(),
-                            state,
-                        );
+                        self.func_arg(scope, step, vec![node.clone()], node.clone(), state);
                         self.integer_index(&count, &count_ty);
                         node
                     }
@@ -3375,7 +3323,7 @@ impl<'a> Infer<'a> {
                     Type::Error
                 } else {
                     let (start, start_ty) = self.arg(scope, args, 0, state);
-                    let (step, step_ty) = self.arg(scope, args, 1, state);
+                    let step = self.pos_arg(args, 1);
                     let node = self.table.fresh();
                     self.unify(start.line, &node, &start_ty);
                     self.key_sites.push((line, node.clone()));
@@ -3384,15 +3332,7 @@ impl<'a> Infer<'a> {
                     } else {
                         Type::Tuple(vec![node.clone(), Type::Int])
                     };
-                    self.unify_function(
-                        scope,
-                        step.line,
-                        &step,
-                        &step_ty,
-                        vec![node.clone()],
-                        list(edge),
-                        state,
-                    );
+                    self.func_arg(scope, step, vec![node.clone()], list(edge), state);
                     Type::Dict(Box::new(node), Box::new(Type::Int))
                 }
             }
@@ -3401,7 +3341,7 @@ impl<'a> Infer<'a> {
                     Type::Error
                 } else {
                     let (first, first_ty) = self.arg(scope, args, 0, state);
-                    let (step, step_ty) = self.arg(scope, args, 1, state);
+                    let step = self.pos_arg(args, 1);
                     let node = self.table.fresh();
                     let first_ty = self.resolved_fresh(line, &first_ty, Some(&first));
                     if name == "components" {
@@ -3411,15 +3351,7 @@ impl<'a> Infer<'a> {
                         self.unify(first.line, &node, &first_ty);
                     }
                     self.key_sites.push((line, node.clone()));
-                    self.unify_function(
-                        scope,
-                        step.line,
-                        &step,
-                        &step_ty,
-                        vec![node.clone()],
-                        list(node.clone()),
-                        state,
-                    );
+                    self.func_arg(scope, step, vec![node.clone()], list(node.clone()), state);
                     if name == "dfs" {
                         list(node)
                     } else {
@@ -3432,23 +3364,15 @@ impl<'a> Infer<'a> {
                     Type::Error
                 } else {
                     let (start, start_ty) = self.arg(scope, args, 0, state);
-                    let (goal, goal_ty) = self.arg(scope, args, 1, state);
-                    let (step, step_ty) = self.arg(scope, args, 2, state);
+                    let goal = self.pos_arg(args, 1);
+                    let step = self.pos_arg(args, 2);
                     let node = self.table.fresh();
                     if !self.unchecked(&start, &start_ty) {
                         self.unify(start.line, &node, &start_ty);
                     }
-                    self.unify_goal_arg(scope, &goal, &goal_ty, &node, state);
+                    self.goal_arg(scope, goal, &node, state);
                     self.key_sites.push((line, node.clone()));
-                    self.unify_function(
-                        scope,
-                        step.line,
-                        &step,
-                        &step_ty,
-                        vec![node.clone()],
-                        list(node.clone()),
-                        state,
-                    );
+                    self.func_arg(scope, step, vec![node.clone()], list(node.clone()), state);
                     Type::Opt(Box::new(list(node)))
                 }
             }
@@ -3457,18 +3381,10 @@ impl<'a> Infer<'a> {
                     Type::Error
                 } else {
                     let (starts, starts_ty) = self.arg(scope, args, 0, state);
-                    let (step, step_ty) = self.arg(scope, args, 1, state);
+                    let step = self.pos_arg(args, 1);
                     if let Some(node) = self.list_element(line, name, &starts, &starts_ty) {
                         self.key_sites.push((line, node.clone()));
-                        self.unify_function(
-                            scope,
-                            step.line,
-                            &step,
-                            &step_ty,
-                            vec![node.clone()],
-                            list(node.clone()),
-                            state,
-                        );
+                        self.func_arg(scope, step, vec![node.clone()], list(node.clone()), state);
                         Type::Dict(Box::new(node), Box::new(Type::Int))
                     } else {
                         Type::Error
@@ -3480,19 +3396,17 @@ impl<'a> Infer<'a> {
                     Type::Error
                 } else {
                     let (start, start_ty) = self.arg(scope, args, 0, state);
-                    let (goal, goal_ty) = self.arg(scope, args, 1, state);
-                    let (step, step_ty) = self.arg(scope, args, 2, state);
+                    let goal = self.pos_arg(args, 1);
+                    let step = self.pos_arg(args, 2);
                     let node = self.table.fresh();
                     if !self.unchecked(&start, &start_ty) {
                         self.unify(start.line, &node, &start_ty);
                     }
-                    self.unify_goal_arg(scope, &goal, &goal_ty, &node, state);
+                    self.goal_arg(scope, goal, &node, state);
                     self.key_sites.push((line, node.clone()));
-                    self.unify_function(
+                    self.func_arg(
                         scope,
-                        step.line,
-                        &step,
-                        &step_ty,
+                        step,
                         vec![node.clone()],
                         list(Type::Tuple(vec![node.clone(), Type::Int])),
                         state,
@@ -3510,33 +3424,23 @@ impl<'a> Infer<'a> {
                     Type::Error
                 } else {
                     let (start, start_ty) = self.arg(scope, args, 0, state);
-                    let (goal, goal_ty) = self.arg(scope, args, 1, state);
-                    let (step, step_ty) = self.arg(scope, args, 2, state);
-                    let (heur, heur_ty) = self.arg(scope, args, 3, state);
+                    let goal = self.pos_arg(args, 1);
+                    let step = self.pos_arg(args, 2);
+                    let heur = self.pos_arg(args, 3);
                     let node = self.table.fresh();
                     if !self.unchecked(&start, &start_ty) {
                         self.unify(start.line, &node, &start_ty);
                     }
-                    self.unify_goal_arg(scope, &goal, &goal_ty, &node, state);
+                    self.goal_arg(scope, goal, &node, state);
                     self.key_sites.push((line, node.clone()));
-                    self.unify_function(
+                    self.func_arg(
                         scope,
-                        step.line,
-                        &step,
-                        &step_ty,
+                        step,
                         vec![node.clone()],
                         list(Type::Tuple(vec![node.clone(), Type::Int])),
                         state,
                     );
-                    self.unify_function(
-                        scope,
-                        heur.line,
-                        &heur,
-                        &heur_ty,
-                        vec![node.clone()],
-                        Type::Int,
-                        state,
-                    );
+                    self.func_arg(scope, heur, vec![node.clone()], Type::Int, state);
                     Type::Opt(Box::new(Type::Tuple(vec![Type::Int, list(node)])))
                 }
             }
@@ -3585,7 +3489,7 @@ impl<'a> Infer<'a> {
                 } else {
                     let (start, start_ty) = self.arg(scope, args, 0, state);
                     let (goal, goal_ty) = self.arg(scope, args, 1, state);
-                    let (step, step_ty) = self.arg(scope, args, 2, state);
+                    let step = self.pos_arg(args, 2);
                     let node = self.table.fresh();
                     if !self.unchecked(&start, &start_ty) {
                         self.unify(start.line, &node, &start_ty);
@@ -3594,15 +3498,7 @@ impl<'a> Infer<'a> {
                         self.unify(goal.line, &node, &goal_ty);
                     }
                     self.key_sites.push((line, node.clone()));
-                    self.unify_function(
-                        scope,
-                        step.line,
-                        &step,
-                        &step_ty,
-                        vec![node.clone()],
-                        list(node),
-                        state,
-                    );
+                    self.func_arg(scope, step, vec![node.clone()], list(node), state);
                     Type::Int
                 }
             }
@@ -3632,18 +3528,10 @@ impl<'a> Infer<'a> {
                 } else {
                     let (lo, lo_ty) = self.arg(scope, args, 0, state);
                     let (hi, hi_ty) = self.arg(scope, args, 1, state);
-                    let (pred, pred_ty) = self.arg(scope, args, 2, state);
+                    let pred = self.pos_arg(args, 2);
                     self.expect_int(lo.line, &lo, &lo_ty);
                     self.expect_int(hi.line, &hi, &hi_ty);
-                    self.unify_function(
-                        scope,
-                        pred.line,
-                        &pred,
-                        &pred_ty,
-                        vec![Type::Int],
-                        Type::Bool,
-                        state,
-                    );
+                    self.func_arg(scope, pred, vec![Type::Int], Type::Bool, state);
                     Type::Int
                 }
             }
@@ -3962,17 +3850,9 @@ impl<'a> Infer<'a> {
                     Type::Int
                 } else {
                     let (xs, xs_ty) = self.arg(scope, args, 0, state);
-                    let (pred, pred_ty) = self.arg(scope, args, 1, state);
+                    let pred = self.pos_arg(args, 1);
                     if let Some(item) = self.list_element(line, name, &xs, &xs_ty) {
-                        self.unify_function(
-                            scope,
-                            pred.line,
-                            &pred,
-                            &pred_ty,
-                            vec![item],
-                            Type::Bool,
-                            state,
-                        );
+                        self.func_arg(scope, pred, vec![item], Type::Bool, state);
                     }
                     Type::Int
                 }
@@ -4035,19 +3915,11 @@ impl<'a> Infer<'a> {
                     Type::Error
                 } else {
                     let (start, start_ty) = self.arg(scope, args, 0, state);
-                    let (step, step_ty) = self.arg(scope, args, 1, state);
+                    let step = self.pos_arg(args, 1);
                     let node = self.table.fresh();
                     self.unify(start.line, &node, &start_ty);
                     self.cmp_sites.push((line, node.clone()));
-                    self.unify_function(
-                        scope,
-                        step.line,
-                        &step,
-                        &step_ty,
-                        vec![node.clone()],
-                        node.clone(),
-                        state,
-                    );
+                    self.func_arg(scope, step, vec![node.clone()], node.clone(), state);
                     if name == "fixpoint" {
                         Type::Tuple(vec![node, Type::Int])
                     } else {
@@ -4124,32 +3996,6 @@ impl<'a> Infer<'a> {
             },
             _ => return self.geom_builtin(scope, expr, name, args, state),
         })
-    }
-
-    /// Цель в `path` / `dijkstra_path` / `dijkstra_best` / `astar`: либо узел `T`, либо предикат `T => Bool`.
-    fn unify_goal_arg(
-        &mut self,
-        scope: &Scope,
-        goal: &Expr,
-        goal_ty: &Type,
-        node: &Type,
-        state: &FlowState,
-    ) {
-        let is_pred = matches!(goal.kind, ExprKind::Lambda { .. })
-            || matches!(self.resolved(goal_ty, Some(goal)), Type::Func(..));
-        if is_pred {
-            self.unify_function(
-                scope,
-                goal.line,
-                goal,
-                goal_ty,
-                vec![node.clone()],
-                Type::Bool,
-                state,
-            );
-        } else if !self.unchecked(goal, goal_ty) {
-            self.unify(goal.line, node, goal_ty);
-        }
     }
 
     /// Запоминает, что встроенной функции понадобился тип элемента: если он не выяснится,

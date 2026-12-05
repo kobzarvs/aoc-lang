@@ -27,16 +27,28 @@ pub struct Token {
 const KEYWORDS: &[&str] = &[
     "if", "elif", "else", "while", "for", "in", "fn", "return", "break", "continue", "pass",
     "assert", "and", "or", "not", "null", "true", "false", "const", "common", "part1", "part2",
-    "match", "case",
+    "match", "case", "it",
 ];
 
 /// Многосимвольные операторы стоят раньше коротких префиксов: `..=` раньше `..` и `.`,
-/// `=>` не распадается на `=` и `>`, `!=` раньше `!`, `<<`/`>>` раньше `<`/`>`.
+/// `|?>>` раньше `|?>`, `|>>`, `|>` и `|`, `=>` не распадается на `=` и `>`, `!=` раньше `!`,
+/// `<<`/`>>` раньше `<`/`>`.
 const PUNCT: &[&str] = &[
-    "..=", "..", "??", "<<", ">>", "=>", "++", "--", "**", "==", "!=", "<=", ">=", "+=", "-=",
-    "*=", "/=", "%=", "+", "-", "*", "/", "%", "<", ">", "=", "!", "(", ")", "[", "]", "{", "}",
-    ",", ":", ";", ".", "&", "|", "^",
+    "..=", "..", "??", "<<", ">>", "|?>>", "|?>", "|>>", "|>", "=>", "++", "--", "**", "==", "!=",
+    "<=", ">=", "+=", "-=", "*=", "/=", "%=", "+", "-", "*", "/", "%", "<", ">", "=", "!", "(",
+    ")", "[", "]", "{", "}", ",", ":", ";", ".", "&", "|", "^",
 ];
+
+fn is_pipe_punct(p: &str) -> bool {
+    matches!(p, "|>" | "|?>" | "|>>" | "|?>>" | "??")
+}
+
+fn starts_with_pipe(chars: &[char], pos: usize) -> bool {
+    let rest = &chars[pos..];
+    ["|?>>", "|?>", "|>>", "|>", "??"].iter().any(|op| {
+        rest.len() >= op.len() && op.bytes().enumerate().all(|(k, b)| rest[k] == b as char)
+    })
+}
 
 fn top(indents: &[u32]) -> u32 {
     *indents.last().expect("стек отступов не пуст")
@@ -98,35 +110,52 @@ pub fn lex(source: &str) -> Result<Vec<Token>, CompileError> {
             let indent = width.checked_sub(base).ok_or_else(|| {
                 CompileError::new(line, "отступ не совпадает ни с одним из открытых блоков")
             })?;
-            if last_line > 0 {
-                out.push(Token {
-                    tok: Tok::Newline,
-                    line: last_line,
-                    col: 1,
-                });
-            }
-            last_line = line;
-            if indent > top(&indents) {
-                indents.push(indent);
-                out.push(Token {
-                    tok: Tok::Indent,
-                    line,
-                    col: 1,
-                });
-            } else {
-                while indent < top(&indents) {
-                    indents.pop();
-                    out.push(Token {
-                        tok: Tok::Dedent,
+            let trailing_pipe = matches!(
+                out.last(),
+                Some(Token { tok: Tok::Punct(p), .. }) if is_pipe_punct(p)
+            );
+            let leading_pipe = last_line > 0
+                && starts_with_pipe(&chars, start)
+                && !matches!(out.last(), Some(Token { tok: Tok::Punct(":"), .. }));
+            if trailing_pipe || leading_pipe {
+                if indent < top(&indents) {
+                    return Err(CompileError::new(
                         line,
+                        "отступ продолжения конвейера меньше отступа текущего блока",
+                    ));
+                }
+                last_line = line;
+            } else {
+                if last_line > 0 {
+                    out.push(Token {
+                        tok: Tok::Newline,
+                        line: last_line,
                         col: 1,
                     });
                 }
-                if indent != top(&indents) {
-                    return Err(CompileError::new(
+                last_line = line;
+                if indent > top(&indents) {
+                    indents.push(indent);
+                    out.push(Token {
+                        tok: Tok::Indent,
                         line,
-                        "отступ не совпадает ни с одним из открытых блоков",
-                    ));
+                        col: 1,
+                    });
+                } else {
+                    while indent < top(&indents) {
+                        indents.pop();
+                        out.push(Token {
+                            tok: Tok::Dedent,
+                            line,
+                            col: 1,
+                        });
+                    }
+                    if indent != top(&indents) {
+                        return Err(CompileError::new(
+                            line,
+                            "отступ не совпадает ни с одним из открытых блоков",
+                        ));
+                    }
                 }
             }
         }
@@ -655,5 +684,49 @@ mod tests {
             ]
         );
         assert_eq!(err("x = a ? b\n").message, "неизвестный символ '?'");
+    }
+
+    #[test]
+    fn pipe_tokens_it_keyword_and_multiline_continuation() {
+        assert_eq!(
+            kinds("a|>b|?>c|>>d|?>>it\n"),
+            vec![
+                Tok::Ident("a".into()),
+                Tok::Punct("|>"),
+                Tok::Ident("b".into()),
+                Tok::Punct("|?>"),
+                Tok::Ident("c".into()),
+                Tok::Punct("|>>"),
+                Tok::Ident("d".into()),
+                Tok::Punct("|?>>"),
+                Tok::Kw("it"),
+                Tok::Newline,
+                Tok::Eof,
+            ]
+        );
+        // Многострочное продолжение ведущим и висящим оператором конвейера (с пустыми строками и //)
+        let leading = kinds(
+            "part1:\n    x = input()\n\n        // шаг 1\n        |> blocks\n        |>> nums\n        |?>> parse(\"{int}\")\n    print(x)\n",
+        );
+        assert!(leading.contains(&Tok::Punct("|>")));
+        assert!(leading.contains(&Tok::Punct("|>>")));
+        assert!(leading.contains(&Tok::Punct("|?>>")));
+        // Между input() и |> не должно быть Newline/Indent
+        let pos_pipe = leading.iter().position(|t| *t == Tok::Punct("|>")).unwrap();
+        assert_eq!(leading[pos_pipe - 1], Tok::Punct(")"));
+
+        let trailing = kinds("part1:\n    x = a |>\n\n        // комментарий\n        b |?>\n        c\n    print(x)\n");
+        let pos_b = trailing.iter().position(|t| *t == Tok::Ident("b".into())).unwrap();
+        assert_eq!(trailing[pos_b - 1], Tok::Punct("|>"));
+        let pos_c = trailing.iter().position(|t| *t == Tok::Ident("c".into())).unwrap();
+        assert_eq!(trailing[pos_c - 1], Tok::Punct("|?>"));
+
+        // Отступ продолжения конвейера меньше текущего блока -> ошибка
+        let bad = err("part1:\n    if true:\n        x = a\n    |> b\n");
+        assert_eq!(bad.line, 4);
+        assert_eq!(
+            bad.message,
+            "отступ продолжения конвейера меньше отступа текущего блока"
+        );
     }
 }

@@ -173,10 +173,11 @@ impl<'a> Gen<'a> {
             return false;
         };
         let mut stable = true;
-        crate::params::walk_expr(index, &mut |node| match &node.kind {
+        crate::params::walk_expr(index, &self.analysis.lowered, &mut |node| match &node.kind {
             ExprKind::Method { recv, name, .. }
                 if MUTATING.contains(&name.as_str())
-                    && crate::params::place_root(recv) == Some(source.as_str()) =>
+                    && crate::params::place_root(recv, &self.analysis.lowered)
+                        == Some(source.as_str()) =>
             {
                 stable = false
             }
@@ -191,7 +192,7 @@ impl<'a> Gen<'a> {
                 ) && args
                     .iter()
                     .find(|arg| arg.name.is_none())
-                    .and_then(|arg| crate::params::place_root(&arg.value))
+                    .and_then(|arg| crate::params::place_root(&arg.value, &self.analysis.lowered))
                     == Some(source.as_str())
                 {
                     stable = false;
@@ -201,7 +202,8 @@ impl<'a> Gen<'a> {
                         && self.owner_of(&self.name_key(recv)) == Scope::Common
                         || args.iter().zip(modes).any(|(arg, mode)| {
                             *mode == ParamMode::Mutate
-                                && crate::params::place_root(&arg.value) == Some(source.as_str())
+                                && crate::params::place_root(&arg.value, &self.analysis.lowered)
+                                    == Some(source.as_str())
                         })
                     {
                         stable = false;
@@ -1201,21 +1203,50 @@ impl<'a> Gen<'a> {
             section: scope_section(&self.scope()),
             name: format!("λ{}", expr.id),
         });
+        let tuple_unpack = self.analysis.tuple_lambdas.contains(&expr.id);
         let mut signature = Vec::new();
         // параметры стрелочной функции — всегда по ссылке: так их передают все помощники
-        for (param, ty) in params.iter().zip(param_types) {
-            if param == "_" {
-                signature.push(format!("_: &{}", rust_type(ty)));
-                continue;
+        if tuple_unpack {
+            signature.push(format!(
+                "__tup: &{}",
+                rust_type(&Type::Tuple(param_types.to_vec()))
+            ));
+            for param in params {
+                if param == "_" {
+                    continue;
+                }
+                self.by_ref.insert(param.clone());
+                self.by_mut.remove(param);
+                self.captured_common.remove(param);
             }
-            signature.push(format!("v_{param}: &{}", rust_type(ty)));
-            self.by_ref.insert(param.clone());
-            self.by_mut.remove(param);
-            self.captured_common.remove(param);
+        } else {
+            for (param, ty) in params.iter().zip(param_types) {
+                if param == "_" {
+                    signature.push(format!("_: &{}", rust_type(ty)));
+                    continue;
+                }
+                signature.push(format!("v_{param}: &{}", rust_type(ty)));
+                self.by_ref.insert(param.clone());
+                self.by_mut.remove(param);
+                self.captured_common.remove(param);
+            }
         }
         let saved_out = std::mem::take(&mut self.out);
         let saved_indent = self.indent;
         self.indent += 1;
+        if tuple_unpack {
+            let pats: Vec<String> = params
+                .iter()
+                .map(|p| {
+                    if p == "_" {
+                        "_".to_string()
+                    } else {
+                        format!("ref v_{p}")
+                    }
+                })
+                .collect();
+            self.line(&format!("let ({}) = *__tup;", pats.join(", ")));
+        }
         // имена включений и match внутри стрелочной функции — локальные переменные замыкания
         let lambda_scope = self.scope();
         let locals = self.locals(&lambda_scope);
@@ -1298,6 +1329,10 @@ impl<'a> Gen<'a> {
         out: &mut Vec<(Scope, String)>,
         uses_common_fn: &mut bool,
     ) {
+        if let Some(low) = self.analysis.lowered.get(&expr.id) {
+            self.collect_free_captures(low, bound, out, uses_common_fn);
+            return;
+        }
         match &expr.kind {
             ExprKind::Name(name) => {
                 if bound.contains(name) {
@@ -1474,11 +1509,20 @@ impl<'a> Gen<'a> {
                 self.collect_free_captures(then, bound, out, uses_common_fn);
                 self.collect_free_captures(otherwise, bound, out, uses_common_fn);
             }
+            ExprKind::PipeBind(pb) => {
+                self.collect_free_captures(&pb.input, bound, out, uses_common_fn);
+                let saved = bound.len();
+                bound.push(pb.var.clone());
+                self.collect_free_captures(&pb.body, bound, out, uses_common_fn);
+                bound.truncate(saved);
+            }
             ExprKind::Int(_)
             | ExprKind::Float(_)
             | ExprKind::Str(_)
             | ExprKind::Bool(_)
-            | ExprKind::Null => {}
+            | ExprKind::Null
+            | ExprKind::It
+            | ExprKind::Pipe { .. } => {}
         }
     }
 

@@ -16,6 +16,7 @@ pub fn analyze(
     functions: &HashMap<(Scope, String), FnInfo>,
     mutated: &HashSet<(Scope, String)>,
     names: &HashMap<usize, String>,
+    lowered: &HashMap<usize, Expr>,
 ) -> HashMap<(Scope, String), Vec<ParamMode>> {
     // ключ функции — её параметры
     let mut signatures: Vec<(Scope, Scope, Vec<String>)> = Vec::new();
@@ -58,7 +59,7 @@ pub fn analyze(
         let body = body_of(program, scope);
         let caller = fn_key(scope);
         let mut bound = Vec::new();
-        walk_statements_scoped(body, &mut bound, &mut |expr, bound| {
+        walk_statements_scoped(body, lowered, &mut bound, &mut |expr, bound| {
             let ExprKind::Call { func, args } = &expr.kind else {
                 return;
             };
@@ -79,7 +80,7 @@ pub fn analyze(
                 return;
             }
             for (position, arg) in args.iter().enumerate() {
-                if let Some((root_expr, name)) = place_root_expr(&arg.value)
+                if let Some((root_expr, name)) = place_root_expr(&arg.value, lowered)
                     && !names.get(&root_expr.id).is_some_and(|n| n.contains('#'))
                     && !bound.iter().any(|ps| ps.iter().any(|p| p == name))
                     && let Some(index) = params.iter().position(|p| p == name)
@@ -175,77 +176,99 @@ fn is_copy(ty: &Type) -> bool {
     crate::codegen::is_copy(ty)
 }
 
-fn walk_statements(stmts: &[Stmt], visit: &mut impl FnMut(&Expr)) {
+fn walk_statements(stmts: &[Stmt], lowered: &HashMap<usize, Expr>, visit: &mut impl FnMut(&Expr)) {
     for stmt in stmts {
         match &stmt.kind {
             StmtKind::Assign { targets, value } => {
-                targets.iter().for_each(|t| walk_expr(t, visit));
-                walk_expr(value, visit);
+                targets.iter().for_each(|t| walk_expr(t, lowered, visit));
+                walk_expr(value, lowered, visit);
             }
             StmtKind::AugAssign { target, value, .. } => {
-                walk_expr(target, visit);
-                walk_expr(value, visit);
+                walk_expr(target, lowered, visit);
+                walk_expr(value, lowered, visit);
             }
-            StmtKind::Expr(expr) | StmtKind::Assert(expr) => walk_expr(expr, visit),
+            StmtKind::Expr(expr) | StmtKind::Assert(expr) => walk_expr(expr, lowered, visit),
             StmtKind::If { arms, otherwise } => {
                 for (cond, body) in arms {
-                    walk_expr(cond.expr(), visit);
-                    walk_statements(body, visit);
+                    walk_expr(cond.expr(), lowered, visit);
+                    walk_statements(body, lowered, visit);
                 }
                 otherwise
                     .iter()
-                    .for_each(|body| walk_statements(body, visit));
+                    .for_each(|body| walk_statements(body, lowered, visit));
             }
             StmtKind::Match { subject, arms } => {
-                walk_expr(subject, visit);
+                walk_expr(subject, lowered, visit);
                 for arm in arms {
-                    arm.guard.iter().for_each(|g| walk_expr(g, visit));
-                    walk_statements(&arm.body, visit);
+                    arm.guard.iter().for_each(|g| walk_expr(g, lowered, visit));
+                    walk_statements(&arm.body, lowered, visit);
                 }
             }
             StmtKind::While { cond, body } => {
-                walk_expr(cond.expr(), visit);
-                walk_statements(body, visit);
+                walk_expr(cond.expr(), lowered, visit);
+                walk_statements(body, lowered, visit);
             }
             StmtKind::For { iter, body, .. } => {
-                walk_expr(iter, visit);
-                walk_statements(body, visit);
+                walk_expr(iter, lowered, visit);
+                walk_statements(body, lowered, visit);
             }
-            StmtKind::Return(value) => value.iter().for_each(|e| walk_expr(e, visit)),
+            StmtKind::Return(value) => value.iter().for_each(|e| walk_expr(e, lowered, visit)),
             StmtKind::FnDef { .. } | StmtKind::Break | StmtKind::Continue | StmtKind::Pass => {}
         }
     }
 }
 
 /// Обходит выражение и все вложенные, вызывая `visit` для каждого узла.
-pub(crate) fn walk_expr(expr: &Expr, visit: &mut impl FnMut(&Expr)) {
+pub(crate) fn walk_expr(
+    expr: &Expr,
+    lowered: &HashMap<usize, Expr>,
+    visit: &mut impl FnMut(&Expr),
+) {
+    if let Some(low) = lowered.get(&expr.id) {
+        walk_expr(low, lowered, visit);
+        return;
+    }
     visit(expr);
-    expr.kind.for_each_child(&mut |child| walk_expr(child, visit));
+    expr.kind
+        .for_each_child(&mut |child| walk_expr(child, lowered, visit));
 }
 
 pub(crate) const DEFAULT_READ_ONLY: &str =
     "результат чтения с default= нельзя изменить: используйте m[k] или составное присваивание";
 
-fn default_read(expr: &Expr) -> bool {
+fn default_read(expr: &Expr, lowered: &HashMap<usize, Expr>) -> bool {
+    if let Some(low) = lowered.get(&expr.id) {
+        return default_read(low, lowered);
+    }
     match &expr.kind {
         ExprKind::IndexDefault { .. } => true,
-        ExprKind::Index { recv, .. } | ExprKind::Unwrap(recv) | ExprKind::Attr { recv, .. } => default_read(recv),
+        ExprKind::Index { recv, .. } | ExprKind::Unwrap(recv) | ExprKind::Attr { recv, .. } => {
+            default_read(recv, lowered)
+        }
         _ => false,
     }
 }
 
 /// Имя переменной, в которой лежит значение выражения-места: само имя, элемент по индексу,
 /// поле. Остальные выражения — временные значения, они ни с чем не совпадают.
-fn place_root_expr(expr: &Expr) -> Option<(&Expr, &str)> {
+fn place_root_expr<'a>(
+    expr: &'a Expr,
+    lowered: &'a HashMap<usize, Expr>,
+) -> Option<(&'a Expr, &'a str)> {
+    if let Some(low) = lowered.get(&expr.id) {
+        return place_root_expr(low, lowered);
+    }
     match &expr.kind {
         ExprKind::Name(name) => Some((expr, name)),
-        ExprKind::Index { recv, .. } | ExprKind::Unwrap(recv) | ExprKind::Attr { recv, .. } => place_root_expr(recv),
+        ExprKind::Index { recv, .. } | ExprKind::Unwrap(recv) | ExprKind::Attr { recv, .. } => {
+            place_root_expr(recv, lowered)
+        }
         _ => None,
     }
 }
 
-pub(crate) fn place_root(expr: &Expr) -> Option<&str> {
-    place_root_expr(expr).map(|(_, name)| name)
+pub(crate) fn place_root<'a>(expr: &'a Expr, lowered: &'a HashMap<usize, Expr>) -> Option<&'a str> {
+    place_root_expr(expr, lowered).map(|(_, name)| name)
 }
 
 fn section_scope(kind: SectionKind) -> Scope {
@@ -273,6 +296,7 @@ fn resolve_callee(
 
 fn walk_statements_scoped<'a>(
     stmts: &'a [Stmt],
+    lowered: &'a HashMap<usize, Expr>,
     bound_lambdas: &mut Vec<&'a [String]>,
     visit: &mut impl FnMut(&'a Expr, &[&'a [String]]),
 ) {
@@ -281,45 +305,45 @@ fn walk_statements_scoped<'a>(
             StmtKind::Assign { targets, value } => {
                 targets
                     .iter()
-                    .for_each(|t| walk_expr_scoped(t, bound_lambdas, visit));
-                walk_expr_scoped(value, bound_lambdas, visit);
+                    .for_each(|t| walk_expr_scoped(t, lowered, bound_lambdas, visit));
+                walk_expr_scoped(value, lowered, bound_lambdas, visit);
             }
             StmtKind::AugAssign { target, value, .. } => {
-                walk_expr_scoped(target, bound_lambdas, visit);
-                walk_expr_scoped(value, bound_lambdas, visit);
+                walk_expr_scoped(target, lowered, bound_lambdas, visit);
+                walk_expr_scoped(value, lowered, bound_lambdas, visit);
             }
             StmtKind::Expr(expr) | StmtKind::Assert(expr) => {
-                walk_expr_scoped(expr, bound_lambdas, visit)
+                walk_expr_scoped(expr, lowered, bound_lambdas, visit)
             }
             StmtKind::If { arms, otherwise } => {
                 for (cond, body) in arms {
-                    walk_expr_scoped(cond.expr(), bound_lambdas, visit);
-                    walk_statements_scoped(body, bound_lambdas, visit);
+                    walk_expr_scoped(cond.expr(), lowered, bound_lambdas, visit);
+                    walk_statements_scoped(body, lowered, bound_lambdas, visit);
                 }
                 otherwise
                     .iter()
-                    .for_each(|body| walk_statements_scoped(body, bound_lambdas, visit));
+                    .for_each(|body| walk_statements_scoped(body, lowered, bound_lambdas, visit));
             }
             StmtKind::Match { subject, arms } => {
-                walk_expr_scoped(subject, bound_lambdas, visit);
+                walk_expr_scoped(subject, lowered, bound_lambdas, visit);
                 for arm in arms {
                     arm.guard
                         .iter()
-                        .for_each(|g| walk_expr_scoped(g, bound_lambdas, visit));
-                    walk_statements_scoped(&arm.body, bound_lambdas, visit);
+                        .for_each(|g| walk_expr_scoped(g, lowered, bound_lambdas, visit));
+                    walk_statements_scoped(&arm.body, lowered, bound_lambdas, visit);
                 }
             }
             StmtKind::While { cond, body } => {
-                walk_expr_scoped(cond.expr(), bound_lambdas, visit);
-                walk_statements_scoped(body, bound_lambdas, visit);
+                walk_expr_scoped(cond.expr(), lowered, bound_lambdas, visit);
+                walk_statements_scoped(body, lowered, bound_lambdas, visit);
             }
             StmtKind::For { iter, body, .. } => {
-                walk_expr_scoped(iter, bound_lambdas, visit);
-                walk_statements_scoped(body, bound_lambdas, visit);
+                walk_expr_scoped(iter, lowered, bound_lambdas, visit);
+                walk_statements_scoped(body, lowered, bound_lambdas, visit);
             }
             StmtKind::Return(value) => value
                 .iter()
-                .for_each(|e| walk_expr_scoped(e, bound_lambdas, visit)),
+                .for_each(|e| walk_expr_scoped(e, lowered, bound_lambdas, visit)),
             StmtKind::FnDef { .. } | StmtKind::Break | StmtKind::Continue | StmtKind::Pass => {}
         }
     }
@@ -327,84 +351,97 @@ fn walk_statements_scoped<'a>(
 
 pub(crate) fn walk_expr_scoped<'a>(
     expr: &'a Expr,
+    lowered: &'a HashMap<usize, Expr>,
     bound_lambdas: &mut Vec<&'a [String]>,
     visit: &mut impl FnMut(&'a Expr, &[&'a [String]]),
 ) {
+    if let Some(low) = lowered.get(&expr.id) {
+        walk_expr_scoped(low, lowered, bound_lambdas, visit);
+        return;
+    }
     visit(expr, bound_lambdas);
     match &expr.kind {
         ExprKind::Unary { operand, .. } | ExprKind::Not(operand) | ExprKind::Unwrap(operand) => {
-            walk_expr_scoped(operand, bound_lambdas, visit)
+            walk_expr_scoped(operand, lowered, bound_lambdas, visit)
         }
-        ExprKind::Binary { lhs, rhs, .. } | ExprKind::Coalesce { lhs, rhs } => {
-            walk_expr_scoped(lhs, bound_lambdas, visit);
-            walk_expr_scoped(rhs, bound_lambdas, visit);
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Coalesce { lhs, rhs }
+        | ExprKind::Pipe { lhs, rhs, .. } => {
+            walk_expr_scoped(lhs, lowered, bound_lambdas, visit);
+            walk_expr_scoped(rhs, lowered, bound_lambdas, visit);
+        }
+        ExprKind::PipeBind(pb) => {
+            walk_expr_scoped(&pb.input, lowered, bound_lambdas, visit);
+            bound_lambdas.push(std::slice::from_ref(&pb.var));
+            walk_expr_scoped(&pb.body, lowered, bound_lambdas, visit);
+            bound_lambdas.pop();
         }
         ExprKind::Range { start, stop, .. } => {
-            walk_expr_scoped(start, bound_lambdas, visit);
-            walk_expr_scoped(stop, bound_lambdas, visit);
+            walk_expr_scoped(start, lowered, bound_lambdas, visit);
+            walk_expr_scoped(stop, lowered, bound_lambdas, visit);
         }
         ExprKind::Compare { first, rest } => {
-            walk_expr_scoped(first, bound_lambdas, visit);
+            walk_expr_scoped(first, lowered, bound_lambdas, visit);
             rest.iter()
-                .for_each(|(_, e)| walk_expr_scoped(e, bound_lambdas, visit));
+                .for_each(|(_, e)| walk_expr_scoped(e, lowered, bound_lambdas, visit));
         }
         ExprKind::Boolean { operands, .. } => operands
             .iter()
-            .for_each(|e| walk_expr_scoped(e, bound_lambdas, visit)),
+            .for_each(|e| walk_expr_scoped(e, lowered, bound_lambdas, visit)),
         ExprKind::Call { func, args } => {
-            walk_expr_scoped(func, bound_lambdas, visit);
+            walk_expr_scoped(func, lowered, bound_lambdas, visit);
             args.iter()
-                .for_each(|a| walk_expr_scoped(&a.value, bound_lambdas, visit));
+                .for_each(|a| walk_expr_scoped(&a.value, lowered, bound_lambdas, visit));
         }
         ExprKind::Method { recv, args, .. } => {
-            walk_expr_scoped(recv, bound_lambdas, visit);
+            walk_expr_scoped(recv, lowered, bound_lambdas, visit);
             args.iter()
-                .for_each(|a| walk_expr_scoped(&a.value, bound_lambdas, visit));
+                .for_each(|a| walk_expr_scoped(&a.value, lowered, bound_lambdas, visit));
         }
         ExprKind::Index { recv, index } => {
-            walk_expr_scoped(recv, bound_lambdas, visit);
-            walk_expr_scoped(index, bound_lambdas, visit);
+            walk_expr_scoped(recv, lowered, bound_lambdas, visit);
+            walk_expr_scoped(index, lowered, bound_lambdas, visit);
         }
         ExprKind::IndexDefault {
             recv,
             index,
             default,
         } => {
-            walk_expr_scoped(recv, bound_lambdas, visit);
-            walk_expr_scoped(index, bound_lambdas, visit);
-            walk_expr_scoped(default, bound_lambdas, visit);
+            walk_expr_scoped(recv, lowered, bound_lambdas, visit);
+            walk_expr_scoped(index, lowered, bound_lambdas, visit);
+            walk_expr_scoped(default, lowered, bound_lambdas, visit);
         }
-        ExprKind::Attr { recv, .. } => walk_expr_scoped(recv, bound_lambdas, visit),
+        ExprKind::Attr { recv, .. } => walk_expr_scoped(recv, lowered, bound_lambdas, visit),
         ExprKind::Slice { recv, start, stop } => {
-            walk_expr_scoped(recv, bound_lambdas, visit);
+            walk_expr_scoped(recv, lowered, bound_lambdas, visit);
             start
                 .iter()
-                .for_each(|e| walk_expr_scoped(e, bound_lambdas, visit));
+                .for_each(|e| walk_expr_scoped(e, lowered, bound_lambdas, visit));
             stop.iter()
-                .for_each(|e| walk_expr_scoped(e, bound_lambdas, visit));
+                .for_each(|e| walk_expr_scoped(e, lowered, bound_lambdas, visit));
         }
         ExprKind::List(items) | ExprKind::Set(items) | ExprKind::Tuple(items) => {
             items
                 .iter()
-                .for_each(|e| walk_expr_scoped(e, bound_lambdas, visit));
+                .for_each(|e| walk_expr_scoped(e, lowered, bound_lambdas, visit));
         }
         ExprKind::Dict(pairs) => pairs.iter().for_each(|(k, v)| {
-            walk_expr_scoped(k, bound_lambdas, visit);
-            walk_expr_scoped(v, bound_lambdas, visit);
+            walk_expr_scoped(k, lowered, bound_lambdas, visit);
+            walk_expr_scoped(v, lowered, bound_lambdas, visit);
         }),
         ExprKind::Lambda { params, body } => {
             bound_lambdas.push(params.as_slice());
-            walk_expr_scoped(body, bound_lambdas, visit);
+            walk_expr_scoped(body, lowered, bound_lambdas, visit);
             bound_lambdas.pop();
         }
         ExprKind::Comprehension { expr, clauses } | ExprKind::SetComp { expr, clauses } => {
-            walk_expr_scoped(expr, bound_lambdas, visit);
+            walk_expr_scoped(expr, lowered, bound_lambdas, visit);
             for clause in clauses {
-                walk_expr_scoped(&clause.iter, bound_lambdas, visit);
+                walk_expr_scoped(&clause.iter, lowered, bound_lambdas, visit);
                 clause
                     .cond
                     .iter()
-                    .for_each(|e| walk_expr_scoped(e, bound_lambdas, visit));
+                    .for_each(|e| walk_expr_scoped(e, lowered, bound_lambdas, visit));
             }
         }
         ExprKind::DictComp {
@@ -412,14 +449,14 @@ pub(crate) fn walk_expr_scoped<'a>(
             value,
             clauses,
         } => {
-            walk_expr_scoped(key, bound_lambdas, visit);
-            walk_expr_scoped(value, bound_lambdas, visit);
+            walk_expr_scoped(key, lowered, bound_lambdas, visit);
+            walk_expr_scoped(value, lowered, bound_lambdas, visit);
             for clause in clauses {
-                walk_expr_scoped(&clause.iter, bound_lambdas, visit);
+                walk_expr_scoped(&clause.iter, lowered, bound_lambdas, visit);
                 clause
                     .cond
                     .iter()
-                    .for_each(|e| walk_expr_scoped(e, bound_lambdas, visit));
+                    .for_each(|e| walk_expr_scoped(e, lowered, bound_lambdas, visit));
             }
         }
         ExprKind::IfExp {
@@ -427,17 +464,17 @@ pub(crate) fn walk_expr_scoped<'a>(
             then,
             otherwise,
         } => {
-            walk_expr_scoped(cond, bound_lambdas, visit);
-            walk_expr_scoped(then, bound_lambdas, visit);
-            walk_expr_scoped(otherwise, bound_lambdas, visit);
+            walk_expr_scoped(cond, lowered, bound_lambdas, visit);
+            walk_expr_scoped(then, lowered, bound_lambdas, visit);
+            walk_expr_scoped(otherwise, lowered, bound_lambdas, visit);
         }
         ExprKind::Match { subject, arms } => {
-            walk_expr_scoped(subject, bound_lambdas, visit);
+            walk_expr_scoped(subject, lowered, bound_lambdas, visit);
             for arm in arms {
                 arm.guard
                     .iter()
-                    .for_each(|g| walk_expr_scoped(g, bound_lambdas, visit));
-                walk_expr_scoped(&arm.body, bound_lambdas, visit);
+                    .for_each(|g| walk_expr_scoped(g, lowered, bound_lambdas, visit));
+                walk_expr_scoped(&arm.body, lowered, bound_lambdas, visit);
             }
         }
         ExprKind::Int(_)
@@ -445,19 +482,21 @@ pub(crate) fn walk_expr_scoped<'a>(
         | ExprKind::Str(_)
         | ExprKind::Bool(_)
         | ExprKind::Null
+        | ExprKind::It
         | ExprKind::Name(_) => {}
     }
 }
 
 fn is_common_root(
     expr: &Expr,
+    lowered: &HashMap<usize, Expr>,
     common: &BTreeSet<String>,
     vars: &HashMap<(Scope, String), Type>,
     names: &HashMap<usize, String>,
     caller_fn_scope: Option<&Scope>,
     bound_lambdas: &[&[String]],
 ) -> Option<String> {
-    let (root_expr, x) = place_root_expr(expr)?;
+    let (root_expr, x) = place_root_expr(expr, lowered)?;
     if !common.contains(x) {
         return None;
     }
@@ -489,6 +528,7 @@ pub(crate) fn record_indirect_common_mutations(
     modes: &HashMap<(Scope, String), Vec<ParamMode>>,
     vars: &HashMap<(Scope, String), Type>,
     names: &HashMap<usize, String>,
+    lowered: &HashMap<usize, Expr>,
     mutated_where: &mut HashMap<Scope, BTreeSet<String>>,
 ) {
     let common: BTreeSet<String> = vars
@@ -510,7 +550,7 @@ pub(crate) fn record_indirect_common_mutations(
                 name: name.clone(),
             };
             let mut bound = Vec::new();
-            walk_statements_scoped(body, &mut bound, &mut |expr, bound| {
+            walk_statements_scoped(body, lowered, &mut bound, &mut |expr, bound| {
                 let ExprKind::Call { func, args } = &expr.kind else {
                     return;
                 };
@@ -530,9 +570,15 @@ pub(crate) fn record_indirect_common_mutations(
                     if param_modes[idx] != ParamMode::Mutate {
                         continue;
                     }
-                    if let Some(x) =
-                        is_common_root(&arg.value, &common, vars, names, Some(&fn_scope), bound)
-                    {
+                    if let Some(x) = is_common_root(
+                        &arg.value,
+                        lowered,
+                        &common,
+                        vars,
+                        names,
+                        Some(&fn_scope),
+                        bound,
+                    ) {
                         mutated_where.entry(fn_scope.clone()).or_default().insert(x);
                     }
                 }
@@ -547,9 +593,11 @@ type CommonAccess = (
 );
 
 /// Транзитивные чтения и изменения общих переменных для каждой функции пользователя.
+#[allow(clippy::too_many_arguments)]
 fn transitive_common_access(
     program: &Program,
     functions: &HashMap<(Scope, String), FnInfo>,
+    lowered: &HashMap<usize, Expr>,
     common_reads: &HashMap<Scope, BTreeSet<String>>,
     mutated_where: &HashMap<Scope, BTreeSet<String>>,
     lambda_roots: &HashMap<Scope, Scope>,
@@ -597,7 +645,7 @@ fn transitive_common_access(
             };
             let caller = (owner.clone(), name.clone());
             let mut callees = Vec::new();
-            walk_statements(body, &mut |expr| {
+            walk_statements(body, lowered, &mut |expr| {
                 if let ExprKind::Call { func, .. } = &expr.kind
                     && let ExprKind::Name(callee) = &func.kind
                 {
@@ -671,16 +719,18 @@ fn check_inline_callback_mutations(
     trans_muts: &HashMap<(Scope, String), BTreeSet<String>>,
     vars: &HashMap<(Scope, String), Type>,
     names: &HashMap<usize, String>,
+    lowered: &HashMap<usize, Expr>,
     stored_lambdas: &HashSet<usize>,
     errors: &mut Vec<CompileError>,
 ) {
     let outer_depth = outer_bound.len();
     for container_expr in containers {
-        let Some((container_root, root_name)) = place_root_expr(container_expr) else {
+        let Some((container_root, root_name)) = place_root_expr(container_expr, lowered) else {
             continue;
         };
         let container_is_common = is_common_root(
             container_expr,
+            lowered,
             common,
             vars,
             names,
@@ -689,7 +739,7 @@ fn check_inline_callback_mutations(
         )
         .is_some();
         for arg in args {
-            let lam_expr = &arg.value;
+            let lam_expr = lowered.get(&arg.value.id).unwrap_or(&arg.value);
             let ExprKind::Lambda {
                 params: lam_params,
                 body: lam_body,
@@ -703,12 +753,12 @@ fn check_inline_callback_mutations(
             let mut inner_bound = outer_bound.to_vec();
             inner_bound.push(lam_params.as_slice());
             let mut mutated = false;
-            walk_expr_scoped(lam_body, &mut inner_bound, &mut |sub, inner_bound| {
+            walk_expr_scoped(lam_body, lowered, &mut inner_bound, &mut |sub, inner_bound| {
                 if mutated {
                     return;
                 }
                 let same_var = |target: &Expr| -> bool {
-                    let Some((target_root, target_name)) = place_root_expr(target) else {
+                    let Some((target_root, target_name)) = place_root_expr(target, lowered) else {
                         return false;
                     };
                     target_name == root_name
@@ -781,6 +831,7 @@ pub fn aliasing_errors(
     modes: &HashMap<(Scope, String), Vec<ParamMode>>,
     vars: &HashMap<(Scope, String), Type>,
     names: &HashMap<usize, String>,
+    lowered: &HashMap<usize, Expr>,
     common_reads: &HashMap<Scope, BTreeSet<String>>,
     mutated_where: &HashMap<Scope, BTreeSet<String>>,
     lambda_roots: &HashMap<Scope, Scope>,
@@ -795,6 +846,7 @@ pub fn aliasing_errors(
     let (trans_reads, trans_muts) = transitive_common_access(
         program,
         functions,
+        lowered,
         common_reads,
         mutated_where,
         lambda_roots,
@@ -807,7 +859,7 @@ pub fn aliasing_errors(
         // часть задачи и тела её функций: вызовы в них видят функции своей секции и общие
         let mut check = |body: &[Stmt], scope: &Scope, caller_fn_scope: Option<&Scope>| {
             let mut bound = Vec::new();
-            walk_statements_scoped(body, &mut bound, &mut |expr, bound| {
+            walk_statements_scoped(body, lowered, &mut bound, &mut |expr, bound| {
                 if let ExprKind::Method { recv, name, args } = &expr.kind {
                     let mut borrowed: Vec<&Expr> = vec![recv];
                     if name == "bfs_multi"
@@ -827,6 +879,7 @@ pub fn aliasing_errors(
                         &trans_muts,
                         vars,
                         names,
+                        lowered,
                         stored_lambdas,
                         &mut errors,
                     );
@@ -849,6 +902,7 @@ pub fn aliasing_errors(
                             | "group_by"
                             | "bfs_multi"
                             | "components"
+                            | "tap"
                     ) && let Some(first_pos) = args.iter().find(|a| a.name.is_none())
                     {
                         check_inline_callback_mutations(
@@ -863,6 +917,7 @@ pub fn aliasing_errors(
                             &trans_muts,
                             vars,
                             names,
+                            lowered,
                             stored_lambdas,
                             &mut errors,
                         );
@@ -876,11 +931,11 @@ pub fn aliasing_errors(
                     return;
                 }
                 for (arg, mode) in args.iter().zip(param_modes) {
-                    if *mode == ParamMode::Mutate && default_read(&arg.value) {
+                    if *mode == ParamMode::Mutate && default_read(&arg.value, lowered) {
                         errors.push(CompileError::new(arg.value.line, DEFAULT_READ_ONLY));
                     }
                     if *mode == ParamMode::Mutate
-                        && let Some((root_expr, root_name)) = place_root_expr(&arg.value)
+                        && let Some((root_expr, root_name)) = place_root_expr(&arg.value, lowered)
                         && !names.get(&root_expr.id).is_some_and(|n| n.contains('#'))
                         && bound.iter().any(|ps| ps.iter().any(|p| p == root_name))
                     {
@@ -894,6 +949,7 @@ pub fn aliasing_errors(
                     if *mode == ParamMode::Mutate
                         && let Some(c) = is_common_root(
                             &arg.value,
+                            lowered,
                             constants,
                             vars,
                             names,
@@ -920,8 +976,8 @@ pub fn aliasing_errors(
                             continue;
                         }
                         let (Some(x), Some(y)) = (
-                            place_root(&args[first].value),
-                            place_root(&args[second].value),
+                            place_root(&args[first].value, lowered),
+                            place_root(&args[second].value, lowered),
                         ) else {
                             continue;
                         };
@@ -955,9 +1011,15 @@ pub fn aliasing_errors(
                     if param_modes[idx] == ParamMode::Value {
                         continue;
                     }
-                    let Some(x) =
-                        is_common_root(&arg.value, &common, vars, names, caller_fn_scope, bound)
-                    else {
+                    let Some(x) = is_common_root(
+                        &arg.value,
+                        lowered,
+                        &common,
+                        vars,
+                        names,
+                        caller_fn_scope,
+                        bound,
+                    ) else {
                         continue;
                     };
                     let callee_muts = trans_muts.get(&key).is_some_and(|s| s.contains(&x));
@@ -994,6 +1056,7 @@ pub fn aliasing_errors(
 pub fn ctx_mutable(
     program: &Program,
     functions: &HashMap<(Scope, String), FnInfo>,
+    lowered: &HashMap<usize, Expr>,
     mutated_where: &HashMap<Scope, BTreeSet<String>>,
     lambda_roots: &HashMap<Scope, Scope>,
     common: &BTreeSet<String>,
@@ -1047,7 +1110,7 @@ pub fn ctx_mutable(
             _ => unreachable!(),
         };
         let mut callees = Vec::new();
-        walk_statements(body_of(program, scope), &mut |expr| {
+        walk_statements(body_of(program, scope), lowered, &mut |expr| {
             if let ExprKind::Call { func, .. } = &expr.kind
                 && let ExprKind::Name(callee) = &func.kind
             {
@@ -1126,7 +1189,7 @@ fn collect_assign_target_keys(analysis: &Analysis, target: &Expr, out: &mut Hash
             }
         }
         _ => {
-            if let Some((root_expr, n)) = place_root_expr(target) {
+            if let Some((root_expr, n)) = place_root_expr(target, &analysis.lowered) {
                 out.insert(resolved_key(analysis, root_expr.id, n));
             }
         }
@@ -1150,7 +1213,7 @@ fn collect_loop_mods_stmts(
                 collect_loop_mods_expr(analysis, fn_owner, value, out, may_touch_common);
             }
             StmtKind::AugAssign { target, value, .. } => {
-                if let Some((root_expr, n)) = place_root_expr(target) {
+                if let Some((root_expr, n)) = place_root_expr(target, &analysis.lowered) {
                     out.insert(resolved_key(analysis, root_expr.id, n));
                 }
                 collect_loop_mods_expr(analysis, fn_owner, target, out, may_touch_common);
@@ -1227,6 +1290,10 @@ fn collect_loop_mods_expr(
     out: &mut HashSet<String>,
     may_touch_common: &mut bool,
 ) {
+    if let Some(low) = analysis.lowered.get(&expr.id) {
+        collect_loop_mods_expr(analysis, fn_owner, low, out, may_touch_common);
+        return;
+    }
     if let Some(mutated) = analysis.mutated_exprs.get(&expr.id) {
         out.insert(mutated.clone());
     }
@@ -1234,9 +1301,16 @@ fn collect_loop_mods_expr(
         ExprKind::Unary { operand, .. } | ExprKind::Not(operand) | ExprKind::Unwrap(operand) => {
             collect_loop_mods_expr(analysis, fn_owner, operand, out, may_touch_common);
         }
-        ExprKind::Binary { lhs, rhs, .. } | ExprKind::Coalesce { lhs, rhs } => {
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Coalesce { lhs, rhs }
+        | ExprKind::Pipe { lhs, rhs, .. } => {
             collect_loop_mods_expr(analysis, fn_owner, lhs, out, may_touch_common);
             collect_loop_mods_expr(analysis, fn_owner, rhs, out, may_touch_common);
+        }
+        ExprKind::PipeBind(pb) => {
+            out.insert(pb.internal.clone());
+            collect_loop_mods_expr(analysis, fn_owner, &pb.input, out, may_touch_common);
+            collect_loop_mods_expr(analysis, fn_owner, &pb.body, out, may_touch_common);
         }
         ExprKind::Range { start, stop, .. } => {
             collect_loop_mods_expr(analysis, fn_owner, start, out, may_touch_common);
@@ -1259,7 +1333,8 @@ fn collect_loop_mods_expr(
                     if let Some(modes) = analysis.param_modes.get(&target) {
                         for (pos, arg) in args.iter().enumerate() {
                             if modes.get(pos) == Some(&ParamMode::Mutate)
-                                && let Some((root_expr, n)) = place_root_expr(&arg.value)
+                                && let Some((root_expr, n)) =
+                                    place_root_expr(&arg.value, &analysis.lowered)
                             {
                                 out.insert(resolved_key(analysis, root_expr.id, n));
                             }
@@ -1393,6 +1468,7 @@ fn collect_loop_mods_expr(
         | ExprKind::Str(_)
         | ExprKind::Bool(_)
         | ExprKind::Null
+        | ExprKind::It
         | ExprKind::Name(_) => {}
     }
 }

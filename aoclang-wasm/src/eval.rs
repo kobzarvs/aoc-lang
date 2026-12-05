@@ -136,6 +136,7 @@ pub struct RunOutcome {
 
 pub struct Evaluator<'a> {
     analysis: &'a Analysis,
+    has_lowered: bool,
     input_text: &'a str,
     max_steps: u32,
     steps: u32,
@@ -166,6 +167,7 @@ impl<'a> Evaluator<'a> {
     ) -> RunOutcome {
         let mut ev = Evaluator {
             analysis,
+            has_lowered: !analysis.lowered.is_empty(),
             input_text,
             max_steps: if max_steps == 0 {
                 DEFAULT_MAX_STEPS
@@ -519,6 +521,10 @@ impl<'a> Evaluator<'a> {
         free_names: &mut Vec<String>,
         uses_common_fn: &mut bool,
     ) {
+        if let Some(low) = self.analysis.lowered.get(&expr.id) {
+            self.walk_free_captures(low, owner_section, bound, free_names, uses_common_fn);
+            return;
+        }
         match &expr.kind {
             ExprKind::Name(name) => {
                 if !bound.contains(name) && !free_names.contains(name) {
@@ -740,11 +746,26 @@ impl<'a> Evaluator<'a> {
                 self.walk_free_captures(value, owner_section, bound, free_names, uses_common_fn);
                 bound.truncate(saved);
             }
+            ExprKind::PipeBind(pb) => {
+                self.walk_free_captures(
+                    &pb.input,
+                    owner_section,
+                    bound,
+                    free_names,
+                    uses_common_fn,
+                );
+                let saved = bound.len();
+                bound.push(pb.var.clone());
+                self.walk_free_captures(&pb.body, owner_section, bound, free_names, uses_common_fn);
+                bound.truncate(saved);
+            }
             ExprKind::Int(_)
             | ExprKind::Float(_)
             | ExprKind::Str(_)
             | ExprKind::Bool(_)
-            | ExprKind::Null => {}
+            | ExprKind::Null
+            | ExprKind::It
+            | ExprKind::Pipe { .. } => {}
         }
     }
 
@@ -838,6 +859,9 @@ impl<'a> Evaluator<'a> {
     }
 
     fn resolve_place(&mut self, expr: &Expr) -> EvalResult<Option<ResolvedPlace>> {
+        if let Some(low) = self.analysis.lowered.get(&expr.id) {
+            return self.resolve_place(low);
+        }
         match &expr.kind {
             ExprKind::Name(name) => Ok(Some(ResolvedPlace {
                 root: self.resolve_place_root(name, expr.line)?,
@@ -1144,6 +1168,7 @@ impl<'a> Evaluator<'a> {
     }
 
     fn find_rect_loop_slot(&self, call_expr: &Expr) -> Option<(usize, String)> {
+        let call_expr = self.analysis.lowered.get(&call_expr.id).unwrap_or(call_expr);
         let ExprKind::Call { args, .. } = &call_expr.kind else {
             return None;
         };
@@ -1755,6 +1780,24 @@ impl<'a> Evaluator<'a> {
         Ok(val.is_truthy())
     }
 
+    #[inline(never)]
+    fn resolve_lowered<'b>(analysis: &'b Analysis, mut expr: &'b Expr) -> &'b Expr {
+        while let Some(low) = analysis.lowered.get(&expr.id) {
+            expr = low;
+        }
+        expr
+    }
+
+    #[inline(never)]
+    fn eval_arg_expr(&mut self, expr: &Expr) -> EvalResult<Value> {
+        if self.has_lowered {
+            let low = Self::resolve_lowered(self.analysis, expr);
+            self.eval_expr(low)
+        } else {
+            self.eval_expr(expr)
+        }
+    }
+
     fn eval_expr(&mut self, expr: &Expr) -> EvalResult<Value> {
         let line = expr.line;
         match &expr.kind {
@@ -2106,8 +2149,43 @@ impl<'a> Evaluator<'a> {
                 value,
                 clauses,
             } => self.eval_dict_comp(expr.id, key, value, clauses, line),
+            ExprKind::PipeBind(pb) => {
+                self.eval_pipe_bind(expr, &pb.input, pb.optional, &pb.var, &pb.body)
+            }
+            ExprKind::Pipe { .. } => {
+                let low = Self::resolve_lowered(self.analysis, expr);
+                self.eval_expr(low)
+            }
+            ExprKind::It => {
+                unreachable!("it должен быть понижен при проверке типов")
+            }
             _ => unreachable!(),
         }
+    }
+
+    #[inline(never)]
+    fn eval_pipe_bind(
+        &mut self,
+        expr: &Expr,
+        input: &Expr,
+        optional: bool,
+        var: &str,
+        body: &Expr,
+    ) -> EvalResult<Value> {
+        let val = self.eval_expr(input)?;
+        if optional && matches!(val, Value::Null) {
+            return Ok(if self.effective_type(expr) == Type::Unit {
+                Value::Unit
+            } else {
+                Value::Null
+            });
+        }
+        let mut scope = HashMap::with_capacity(1);
+        scope.insert(var.to_string(), val);
+        self.frames.last_mut().unwrap().scopes.push(scope);
+        let res = self.eval_expr(body);
+        self.frames.last_mut().unwrap().scopes.pop();
+        res
     }
 
     #[inline(never)]
@@ -3080,6 +3158,14 @@ impl<'a> Evaluator<'a> {
 
     #[inline(never)]
     fn push_closure_frame(&mut self, closure: &Closure, args: Vec<Value>) {
+        let args = if self.analysis.tuple_lambdas.contains(&closure.expr_id) && args.len() == 1 {
+            match args.into_iter().next().unwrap() {
+                Value::Tuple(rc) => rc.to_vec(),
+                other => vec![other],
+            }
+        } else {
+            args
+        };
         let mut param_scope = HashMap::with_capacity(closure.params.len());
         for (p, v) in closure.params.iter().zip(args) {
             if p != "_" {
@@ -3336,11 +3422,12 @@ impl<'a> Evaluator<'a> {
             };
         }
 
-        // Mutating built-in functions (`rotate!`, `roll!`, `rotate_to!`, `roll_to!`, `sorted!`)
+        // Mutating built-in functions (`rotate!`, `roll!`, `rotate_to!`, `roll_to!`, `sorted!`) and `tap`
         match name.as_str() {
             "rotate!" | "roll!" => return self.eval_mut_rotate(args, line, false),
             "rotate_to!" | "roll_to!" => return self.eval_mut_rotate(args, line, true),
             "sorted!" => return self.eval_mut_sorted(args, line),
+            "tap" => return self.eval_tap(args, line),
             _ => {}
         }
 
@@ -3348,7 +3435,7 @@ impl<'a> Evaluator<'a> {
         let mut pos = Vec::new();
         let mut named: HashMap<String, Value> = HashMap::new();
         for a in args {
-            let v = self.eval_expr(&a.value)?;
+            let v = self.eval_arg_expr(&a.value)?;
             match &a.name {
                 None => pos.push(v),
                 Some(k) => {
@@ -3358,6 +3445,15 @@ impl<'a> Evaluator<'a> {
         }
 
         self.eval_builtin(name, pos, named, expr)
+    }
+
+    #[inline(never)]
+    fn eval_tap(&mut self, args: &[Arg], line: u32) -> EvalResult<Value> {
+        let val = self.eval_expr(&args[0].value)?;
+        let cb_val = self.eval_arg_expr(&args[1].value)?;
+        let cl = expect_closure(cb_val, line)?;
+        let _ = self.call_closure(&cl, vec![val.clone()], line)?;
+        Ok(val)
     }
 
     fn eval_mut_rotate(&mut self, args: &[Arg], line: u32, to_target: bool) -> EvalResult<Value> {
@@ -3420,7 +3516,7 @@ impl<'a> Evaluator<'a> {
                     first_place = Some(resolved);
                 }
                 Some(k) => {
-                    named.insert(k.clone(), self.eval_expr(&a.value)?);
+                    named.insert(k.clone(), self.eval_arg_expr(&a.value)?);
                 }
                 None => {
                     let _ = self.eval_expr(&a.value)?;
@@ -3512,6 +3608,19 @@ impl<'a> Evaluator<'a> {
                 }
                 push_char_bounded(&mut self.stdout, '\n', line)?;
                 Ok(Value::Unit)
+            }
+            "dbg" => {
+                if pos.len() == 2 {
+                    let lbl = pos[1].as_str(line)?;
+                    push_str_bounded(&mut self.stdout, lbl, line)?;
+                    push_str_bounded(&mut self.stdout, ": ", line)?;
+                    pos[0].try_show_top(&mut self.stdout, line)?;
+                    push_char_bounded(&mut self.stdout, '\n', line)?;
+                } else {
+                    pos[0].try_show_top(&mut self.stdout, line)?;
+                    push_char_bounded(&mut self.stdout, '\n', line)?;
+                }
+                Ok(pos.into_iter().next().unwrap())
             }
             "input" => Ok(Value::str(self.input_text)),
             "fail" => {
@@ -5422,7 +5531,7 @@ impl<'a> Evaluator<'a> {
         let mut pos = Vec::with_capacity(args.len());
         let mut named: HashMap<String, Value> = HashMap::new();
         for a in args {
-            let v = self.eval_expr(&a.value)?;
+            let v = self.eval_arg_expr(&a.value)?;
             match &a.name {
                 None => pos.push(v),
                 Some(k) => {
@@ -5472,7 +5581,7 @@ impl<'a> Evaluator<'a> {
         let mut pos = Vec::with_capacity(args.len());
         let mut named: HashMap<String, Value> = HashMap::new();
         for a in args {
-            let v = self.eval_expr(&a.value)?;
+            let v = self.eval_arg_expr(&a.value)?;
             match &a.name {
                 None => pos.push(v),
                 Some(k) => {

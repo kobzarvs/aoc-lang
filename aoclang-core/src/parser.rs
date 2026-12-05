@@ -871,6 +871,13 @@ impl<'a> Parser<'a> {
                     "«_» нельзя использовать в присваивании с операцией",
                 ));
             }
+            if matches!(&first.kind, ExprKind::It) {
+                return Err(CompileError::with_col(
+                    first.line,
+                    first.col,
+                    "«it» обозначает значение конвейера и не может стоять слева от присваивания",
+                ));
+            }
             if !matches!(&first.kind, ExprKind::IndexDefault { .. }) {
                 self.check_target(&first)?;
             }
@@ -986,6 +993,11 @@ impl<'a> Parser<'a> {
     fn check_target(&self, expr: &Expr) -> PResult<()> {
         match expr.kind {
             ExprKind::Name(_) | ExprKind::Index { .. } | ExprKind::Attr { .. } => Ok(()),
+            ExprKind::It => Err(CompileError::with_col(
+                expr.line,
+                expr.col,
+                "«it» обозначает значение конвейера и не может стоять слева от присваивания",
+            )),
             _ => Err(CompileError::with_col(
                 expr.line,
                 expr.col,
@@ -1196,7 +1208,7 @@ impl<'a> Parser<'a> {
     }
 
     fn comparison(&mut self) -> PResult<Expr> {
-        let first = self.range_expr()?;
+        let first = self.pipe_expr()?;
         let mut rest = Vec::new();
         loop {
             let op = if self.at_punct("==") {
@@ -1220,7 +1232,7 @@ impl<'a> Parser<'a> {
                 break;
             };
             self.bump();
-            let rhs = self.range_expr()?;
+            let rhs = self.pipe_expr()?;
             rest.push((op, rhs));
         }
         if rest.is_empty() {
@@ -1237,6 +1249,153 @@ impl<'a> Parser<'a> {
                 },
             )
         }
+    }
+
+    fn pipe_expr(&mut self) -> PResult<Expr> {
+        let mut lhs = self.range_expr()?;
+        let mut seen_pipe = false;
+        loop {
+            if seen_pipe && self.eat_punct("??") {
+                let rhs = self.pipe_coalesce_rhs()?;
+                let line = lhs.line;
+                let col = lhs.col;
+                lhs = self.mk(
+                    line,
+                    col,
+                    ExprKind::Coalesce {
+                        lhs: Box::new(lhs),
+                        rhs: Box::new(rhs),
+                    },
+                )?;
+                continue;
+            }
+            let op = if self.eat_punct("|?>>") {
+                PipeOp::FilterMap
+            } else if self.eat_punct("|?>") {
+                PipeOp::OptValue
+            } else if self.eat_punct("|>>") {
+                PipeOp::Map
+            } else if self.eat_punct("|>") {
+                PipeOp::Value
+            } else {
+                break;
+            };
+            seen_pipe = true;
+            let (rhs, rhs_paren) = self.pipe_rhs()?;
+            let line = lhs.line;
+            let col = lhs.col;
+            lhs = self.mk(
+                line,
+                col,
+                ExprKind::Pipe {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                    rhs_paren,
+                },
+            )?;
+        }
+        Ok(lhs)
+    }
+
+    fn pipe_coalesce_rhs(&mut self) -> PResult<Expr> {
+        let lhs = self.range_expr()?;
+        if self.eat_punct("??") {
+            let rhs = self.nested(Self::pipe_coalesce_rhs)?;
+            let line = lhs.line;
+            let col = lhs.col;
+            return self.mk(
+                line,
+                col,
+                ExprKind::Coalesce {
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+            );
+        }
+        Ok(lhs)
+    }
+
+    fn pipe_rhs(&mut self) -> PResult<(Expr, bool)> {
+        if let Some(lambda) = self.try_pipe_lambda()? {
+            return Ok((lambda, false));
+        }
+        if self.at_punct("(") {
+            let saved_pos = self.pos;
+            let saved_depths = self.depths.len();
+            self.bump();
+            if !self.at_punct(")")
+                && let Ok(inner) = self.expression()
+                && self.eat_punct(")")
+                && !matches!(
+                    &self.peek().tok,
+                    Tok::Punct(
+                        "(" | "[" | "." | "!" | "**" | "*" | "/" | "%" | "+" | "-" | "++" | "--"
+                            | "<<" | ">>" | "&" | "^" | "|" | ".." | "..="
+                    )
+                )
+            {
+                return Ok((inner, true));
+            }
+            self.pos = saved_pos;
+            self.depths.truncate(saved_depths);
+        }
+        Ok((self.range_expr()?, false))
+    }
+
+    /// Нескобочная стрелочная функция прямо на шаге конвейера: тело ограничено `range_expr`,
+    /// чтобы не поглощать следующий оператор `|>`.
+    fn try_pipe_lambda(&mut self) -> PResult<Option<Expr>> {
+        let line = self.peek().line;
+        let col = self.peek().col;
+        if let Tok::Ident(_) = &self.peek().tok {
+            if *self.after() == Tok::Punct("=>") {
+                let params = vec![self.ident()?];
+                self.bump();
+                let body = self.range_expr()?;
+                return Ok(Some(self.mk(
+                    line,
+                    col,
+                    ExprKind::Lambda {
+                        params,
+                        body: Box::new(body),
+                    },
+                )?));
+            }
+            return Ok(None);
+        }
+        if self.at_punct("(") {
+            let saved = self.pos;
+            let mut params = Vec::new();
+            self.bump();
+            if !self.at_punct(")") {
+                while let Tok::Ident(_) = &self.peek().tok {
+                    params.push(self.ident()?);
+                    if !self.eat_punct(",") {
+                        break;
+                    }
+                }
+            }
+            if !self.at_punct(")") {
+                self.pos = saved;
+                return Ok(None);
+            }
+            self.bump();
+            if self.at_punct("=>") {
+                self.bump();
+                let body = self.range_expr()?;
+                return Ok(Some(self.mk(
+                    line,
+                    col,
+                    ExprKind::Lambda {
+                        params,
+                        body: Box::new(body),
+                    },
+                )?));
+            }
+            self.pos = saved;
+        }
+        Ok(None)
     }
 
     fn range_expr(&mut self) -> PResult<Expr> {
@@ -1625,6 +1784,10 @@ impl<'a> Parser<'a> {
                 self.bump();
                 ExprKind::Null
             }
+            Tok::Kw("it") => {
+                self.bump();
+                ExprKind::It
+            }
             Tok::Kw("match") => {
                 self.bump();
                 if self.starts_match_arms(self.pos) {
@@ -2004,6 +2167,32 @@ mod tests {
                 show(key),
                 show(value),
                 show_clauses(clauses)
+            ),
+            It => "it".to_string(),
+            Pipe {
+                op,
+                lhs,
+                rhs,
+                rhs_paren,
+            } => {
+                let s = match op {
+                    PipeOp::Value => "|>",
+                    PipeOp::OptValue => "|?>",
+                    PipeOp::Map => "|>>",
+                    PipeOp::FilterMap => "|?>>",
+                };
+                if *rhs_paren {
+                    format!("({s} {} ({}))", show(lhs), show(rhs))
+                } else {
+                    format!("({s} {} {})", show(lhs), show(rhs))
+                }
+            }
+            PipeBind(pb) => format!(
+                "(pipebind{} {} {} {})",
+                if pb.optional { "?" } else { "" },
+                pb.var,
+                show(&pb.input),
+                show(&pb.body)
             ),
         }
     }
@@ -2813,6 +3002,55 @@ mod tests {
             "part1:\n    a if c = 1\n",
             "part1:\n    print(1 if ok)\n",
             "part1:\n    xs = [1 if ok]\n",
+        ] {
+            assert!(
+                parse_src(bad).is_err(),
+                "ожидалась ошибка разбора для:\n{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn pipe_precedence_lambdas_and_it_validation() {
+        assert_eq!(shown("1..=10 |> sum"), "(|> (..= 1 10) sum)");
+        assert_eq!(shown("a ++ b |> unique"), "(|> (++ a b) unique)");
+        assert_eq!(
+            shown("a |> f == b |> g"),
+            "(|> a f) Eq (|> b g)"
+        );
+        assert_eq!(
+            shown("route |?> len(it) - 1 ?? -1"),
+            "(?? (|?> route (- (call len it) 1)) (- 1))"
+        );
+        assert_eq!(
+            shown("x |?> f ?? -1 |> print"),
+            "(|> (?? (|?> x f) (- 1)) print)"
+        );
+        assert_eq!(
+            shown("x |?> f ?? y ?? 0 |> print"),
+            "(|> (?? (|?> x f) (?? y 0)) print)"
+        );
+        assert_eq!(shown("x |> (f)"), "(|> x (f))");
+        assert_eq!(
+            shown("xs |>> a => a + 1 |> sum"),
+            "(|> (|>> xs (lambda a (+ a 1))) sum)"
+        );
+        assert_eq!(
+            shown("p |> (a, b) => a + b"),
+            "(|> p (lambda a,b (+ a b)))"
+        );
+        assert_eq!(
+            shown("c |> match { \"(\" => 1, _ => 0 }"),
+            "(|> c (lambda __match_λ (match __match_λ (\"(\" => 1) (_ => 0))))"
+        );
+        assert_eq!(shown("s => s |> nums |> sum"), "(lambda s (|> (|> s nums) sum))");
+
+        for bad in [
+            "part1:\n    it = 1\n",
+            "part1:\n    it += 1\n",
+            "part1:\n    a, it = (1, 2)\n",
+            "part1:\n    fn f(it):\n        return 1\n",
+            "part1:\n    for it in [1, 2]:\n        pass\n",
         ] {
             assert!(
                 parse_src(bad).is_err(),

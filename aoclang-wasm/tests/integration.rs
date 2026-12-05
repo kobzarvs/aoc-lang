@@ -476,8 +476,8 @@ fn runs_all_14_docs_playground_presets() {
     }
     assert_eq!(
         presets.len(),
-        15,
-        "expected 15 presets in docs/src/data/presets.json"
+        16,
+        "expected 16 presets in docs/src/data/presets.json"
     );
 }
 

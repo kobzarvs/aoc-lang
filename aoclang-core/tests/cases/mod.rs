@@ -8,6 +8,7 @@ use crate::support::{Broken, Program};
 mod ravel;
 mod review;
 pub mod dec03;
+pub mod pipelines;
 pub mod revision_flow;
 pub mod revision_patterns;
 

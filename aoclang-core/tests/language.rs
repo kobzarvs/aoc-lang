@@ -44,3 +44,9 @@ fn december_review_regressions() {
     support::run_all(cases::dec03::PROGRAMS);
     support::reject_all(cases::dec03::BROKEN);
 }
+
+#[test]
+fn pipelines_and_ufcs() {
+    support::run_all(cases::pipelines::PROGRAMS);
+    support::reject_all(cases::pipelines::BROKEN);
+}

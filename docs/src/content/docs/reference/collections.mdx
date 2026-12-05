@@ -120,6 +120,10 @@ import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
     | `xs.count_if(p)` | Количество элементов, удовлетворяющих `p` |
     | `xs.count_distinct_by(key)` | Количество уникальных значений ключа `key(x)` |
     | `xs.to_set()` | Преобразование списка в множество |
+
+    <Aside type="tip" title="Краткие UFCS-коллбэки, |>> и автораспаковка пар">
+      В функциональных аргументах (`map`, `filter`, `filter_map`, `sorted(key=)`, `fold`, `count`, `cycle` и др.) можно передавать имена методов/функций и частичные вызовы без лямбд — `blocks.map(nums)`, `xs.map(sum)`, `lines.filter_map(parse("{int},{int}"))`, `words.sorted(key=len)`, `xs.fold(0, max)`. Для списков кортежей `(a, b) => ...` автоматически распаковывает пару (`pairs(xs).count_if((a, b) => a < b)`), а для цепочек удобно использовать поэлементные конвейеры `|>>` (`map`) и `|?>>` (`filter_map`).
+    </Aside>
   </TabItem>
 
   <TabItem label="Словари (Dict)">

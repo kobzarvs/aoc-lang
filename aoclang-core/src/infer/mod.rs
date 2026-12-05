@@ -8,6 +8,7 @@ use crate::types::{Flex, Type, TypeTable, name};
 mod collections;
 mod dataset;
 mod geom;
+mod pipe;
 #[cfg(test)]
 mod tests_collections;
 
@@ -127,6 +128,10 @@ pub struct Analysis {
     pub param_modes: HashMap<(Scope, String), Vec<ParamMode>>,
     /// Имена констант, объявленных в секции `const`.
     pub constants: BTreeSet<String>,
+    /// Пониженные выражения для конвейеров (`Pipe`) и UFCS-коллбэков — по исходному `Expr::id`.
+    pub lowered: HashMap<usize, Expr>,
+    /// Номера `ExprKind::Lambda`, принимающих один кортеж и автоматически распаковывающих его в параметры.
+    pub tuple_lambdas: HashSet<usize>,
 }
 
 /// Как функция пользователя получает параметр.
@@ -156,6 +161,7 @@ pub fn analyze(program: &Program) -> Result<Analysis, Vec<CompileError>> {
 }
 
 fn run(program: &Program, previous: Option<&Analysis>) -> (Analysis, Vec<CompileError>) {
+    let synth_base = pipe::max_expr_id_in_program(program) + 16;
     Infer {
         program,
         table: TypeTable::new(),
@@ -208,12 +214,18 @@ fn run(program: &Program, previous: Option<&Analysis>) -> (Analysis, Vec<Compile
         pending_strip: Vec::new(),
         loop_depth: 0,
         block_depth: 0,
+        synth_base,
+        pre_inferred: HashMap::new(),
+        lowered: HashMap::new(),
+        tuple_lambdas: HashSet::new(),
     }
     .whole_program()
 }
 
 const BUILTINS: &[&str] = &[
     "print",
+    "dbg",
+    "tap",
     "input",
     "abs",
     "min",
@@ -431,6 +443,14 @@ struct Infer<'a> {
     loop_depth: usize,
     /// Вложенность блоков: функция определяется только при вложенности 0.
     block_depth: usize,
+    /// База для детерминированных синтетических `Expr::id` (выше всех исходных узлов AST).
+    synth_base: usize,
+    /// Уже выведенные типы левых операндов `Pipe`, чтобы избежать повторного обхода при понижении.
+    pre_inferred: HashMap<usize, Type>,
+    /// Пониженные выражения конвейеров и UFCS-коллбэков.
+    pub(super) lowered: HashMap<usize, Expr>,
+    /// Номера лямбд с автораспаковкой кортежа в одноаргументном слоте.
+    pub(super) tuple_lambdas: HashSet<usize>,
 }
 
 /// Переменная, упомянутая в сообщении о типах.
@@ -988,6 +1008,8 @@ impl<'a> Infer<'a> {
                 collect_free_tvars(&resolved, &mut reported_lambda_tvars);
                 let message = if key.1 == crate::parser::IMPLICIT_MATCH_ARG {
                     "не удалось вывести тип аргумента выражения match".to_string()
+                } else if key.1.starts_with("__pipe_el_") || key.1.starts_with("__ufcs_") {
+                    "не удалось вывести тип элемента".to_string()
                 } else {
                     format!(
                         "не удалось вывести тип параметра «{}» стрелочной функции",
@@ -1103,7 +1125,7 @@ impl<'a> Infer<'a> {
         }
         // способ передачи параметров зависит от всех функций сразу — считается отдельно
         let param_modes = if errors.is_empty() {
-            crate::params::analyze(program, &functions, &self.mutated, &self.names)
+            crate::params::analyze(program, &functions, &self.mutated, &self.names, &self.lowered)
         } else {
             HashMap::new()
         };
@@ -1115,6 +1137,7 @@ impl<'a> Infer<'a> {
                 &param_modes,
                 &vars,
                 &self.names,
+                &self.lowered,
                 &mut self.mutated_where,
             );
             // одному контейнеру нельзя занимать два аргумента вызова по ссылке
@@ -1125,6 +1148,7 @@ impl<'a> Infer<'a> {
                 &param_modes,
                 &vars,
                 &self.names,
+                &self.lowered,
                 &self.common_reads,
                 &self.mutated_where,
                 &self.lambda_roots,
@@ -1185,6 +1209,8 @@ impl<'a> Infer<'a> {
             stored_lambdas: self.stored_lambdas,
             param_modes,
             constants: self.constants,
+            lowered: self.lowered,
+            tuple_lambdas: self.tuple_lambdas,
         };
         (analysis, errors)
     }
@@ -2471,6 +2497,9 @@ impl<'a> Infer<'a> {
     // ---------------------------------------------------------------- выражения
 
     fn expr(&mut self, scope: &Scope, expr: &Expr, state: &FlowState) -> Type {
+        if let Some(ty) = self.pre_inferred.remove(&expr.id) {
+            return ty;
+        }
         let ty = self.expr_inner(scope, expr, state);
         self.expr_types.insert(expr.id, ty.clone());
         ty
@@ -2665,6 +2694,25 @@ impl<'a> Infer<'a> {
             }
             ExprKind::Unwrap(inner) => self.unwrap_expr(scope, expr, inner, state),
             ExprKind::Coalesce { lhs, rhs } => self.coalesce_expr(scope, expr, lhs, rhs, state),
+            ExprKind::It => {
+                self.error_expr(expr, "«it» можно использовать только в правой части конвейера «|>»")
+            }
+            ExprKind::Pipe {
+                op,
+                lhs,
+                rhs,
+                rhs_paren,
+            } => self.pipe_expr(scope, expr, *op, lhs, rhs, *rhs_paren, state),
+            ExprKind::PipeBind(pb) => self.pipe_bind(
+                scope,
+                expr,
+                &pb.input,
+                pb.optional,
+                &pb.var,
+                &pb.internal,
+                &pb.body,
+                state,
+            ),
             ExprKind::Match { subject, arms } => self.match_expr(scope, expr, subject, arms, state),
             ExprKind::Method { recv, name, args } => {
                 self.method(scope, expr, recv, name, args, state)
@@ -3449,6 +3497,9 @@ impl<'a> Infer<'a> {
         let ExprKind::Name(fname) = &func.kind else {
             // (x => x * 2)(3), f(2)(3), fs[0](1): вызов выражения-функции
             let ty = self.expr(scope, func, state);
+            if matches!(func.kind, ExprKind::Lambda { .. }) {
+                self.stored_lambdas.remove(&func.id);
+            }
             if self.unchecked(func, &ty) {
                 return Type::Error;
             }
@@ -3578,7 +3629,7 @@ impl<'a> Infer<'a> {
 
         if matches!(
             fname.as_str(),
-            "print" | "str" | "int" | "float" | "abs" | "fail" | "len" | "reversed"
+            "print" | "dbg" | "str" | "int" | "float" | "abs" | "fail" | "len" | "reversed"
         ) && !self.check_named(fname, args, &[])
         {
             return Type::Error;
@@ -3602,6 +3653,35 @@ impl<'a> Infer<'a> {
                     self.text_argument(scope, &arg.value, state);
                 }
                 Type::Unit
+            }
+            "dbg" => {
+                if !self.arity(expr.line, "dbg", args, 1..=2, &[]) {
+                    return Type::Error;
+                }
+                let val_ty = self.text_argument(scope, &args[0].value, state);
+                if self.resolved(&val_ty, Some(&args[0].value)) == Type::Unit {
+                    return self.error_expr(
+                        &args[0].value,
+                        "нельзя передать отсутствие значения в dbg",
+                    );
+                }
+                if args.len() == 2 {
+                    let (lbl_expr, lbl_ty) = self.arg(scope, args, 1, state);
+                    self.expect_str(lbl_expr.line, &lbl_expr, &lbl_ty);
+                }
+                val_ty
+            }
+            "tap" => {
+                if !self.arity(expr.line, "tap", args, 2..=2, &[]) {
+                    return Type::Error;
+                }
+                let (val_expr, val_ty) = self.arg(scope, args, 0, state);
+                if self.resolved(&val_ty, Some(&val_expr)) == Type::Unit {
+                    return self.error_expr(&val_expr, "нельзя передать отсутствие значения в tap");
+                }
+                let cb_ret = self.table.fresh();
+                self.func_arg(scope, &args[1].value, vec![val_ty.clone()], cb_ret, state);
+                val_ty
             }
             "input" => {
                 if self.arity(expr.line, "input", args, 0..=2, &[]) {
@@ -3670,14 +3750,11 @@ impl<'a> Infer<'a> {
                     }
                     let (list_expr, ty) = self.arg(scope, args, 0, state);
                     let item = self.list_element(expr.line, fname, &list_expr, &ty);
-                    let key = self.expr(scope, &key_arg.value, state);
                     let key_type = self.table.fresh();
                     if let Some(item) = item {
-                        self.unify_function(
+                        self.func_arg(
                             scope,
-                            key_arg.value.line,
                             &key_arg.value,
-                            &key,
                             vec![item.clone()],
                             key_type.clone(),
                             state,

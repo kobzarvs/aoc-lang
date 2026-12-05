@@ -89,6 +89,7 @@ fn golden_programs_match_wasm() {
         ("revision_flow", cases::revision_flow::PROGRAMS),
         ("revision_patterns", cases::revision_patterns::PROGRAMS),
         ("dec03", cases::dec03::PROGRAMS),
+        ("pipelines", cases::pipelines::PROGRAMS),
     ];
 
     let mut total = 0usize;
@@ -215,6 +216,7 @@ fn golden_broken_rejected_by_check_program() {
         ("revision_flow", cases::revision_flow::BROKEN),
         ("revision_patterns", cases::revision_patterns::BROKEN),
         ("dec03", cases::dec03::BROKEN),
+        ("pipelines", cases::pipelines::BROKEN),
     ];
 
     let mut total = 0usize;

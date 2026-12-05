@@ -126,6 +126,11 @@
           "match": "(?<!\\.)\\b(in|and|or|not)\\b"
         },
         {
+          "comment": "pipeline topic variable",
+          "name": "variable.language.it.aoclang keyword.other.it.aoclang",
+          "match": "(?<!\\.)\\bit\\b"
+        },
+        {
           "comment": "null literal",
           "name": "constant.language.null.aoclang",
           "match": "(?<!\\.)\\bnull\\b"
@@ -134,6 +139,17 @@
     },
     "aoc-operators": {
       "patterns": [
+        {
+          "match": "(\\|\\?>>|\\|\\?>|\\|>>|\\|>)\\s+(?!it\\b|match\\b|not\\b|null\\b|true\\b|false\\b)([a-z_][A-Za-z0-9_]*!?)(?!\\s*=>)\\b",
+          "captures": {
+            "1": { "name": "keyword.operator.pipe.aoclang" },
+            "2": { "name": "entity.name.function.aoclang" }
+          }
+        },
+        {
+          "name": "keyword.operator.pipe.aoclang",
+          "match": "(\\|\\?>>|\\|\\?>|\\|>>|\\|>)"
+        },
         {
           "name": "keyword.operator.arrow.fat.aoclang",
           "match": "=>"

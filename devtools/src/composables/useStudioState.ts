@@ -671,7 +671,7 @@ export function useStudioState() {
       input: tc.input,
       expectedPart1: tc.part === 1 && tc.expectedAnswer ? tc.expectedAnswer : undefined,
       expectedPart2: tc.part === 2 && tc.expectedAnswer ? tc.expectedAnswer : undefined,
-      maxSteps: 5_000_000,
+      maxSteps: 20_000_000,
     }));
 
     isRunning.value = true;
@@ -772,7 +772,7 @@ export function useStudioState() {
         input: inputText,
         expectedPart1: snapshot.value?.solvedAnswers.part1 ?? undefined,
         expectedPart2: snapshot.value?.solvedAnswers.part2 ?? undefined,
-        maxSteps: 100_000_000,
+        maxSteps: 300_000_000,
       },
     ];
 

@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::rc::Rc;
 
@@ -9,8 +9,8 @@ use aoclang_core::ast::{Expr, SectionKind};
 use crate::geom::GeomValue;
 use crate::rect::RectIndex;
 
-pub const MAX_SINGLE_ALLOC_BYTES: usize = 64 * 1024 * 1024;
-pub const MAX_PART_ALLOC_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_SINGLE_ALLOC_BYTES: usize = 512 * 1024 * 1024;
+pub const MAX_PART_ALLOC_BYTES: usize = 1024 * 1024 * 1024;
 pub const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_CALL_DEPTH: u32 = 500;
 const MAX_DEBUG_KEY_BYTES: usize = 512;
@@ -62,7 +62,7 @@ pub fn check_single_alloc(bytes: usize, op: &str, line: u32) -> EvalResult<()> {
     if bytes > MAX_SINGLE_ALLOC_BYTES {
         return Err(EvalError::runtime(
             line,
-            format!("{op}: превышен лимит памяти одной операции (64 МиБ)"),
+            format!("{op}: превышен лимит памяти одной операции (512 МиБ)"),
         ));
     }
     Ok(())
@@ -452,6 +452,89 @@ impl Value {
             Value::List(rc) | Value::Tuple(rc) => rc.iter().any(Value::has_stateful_closure),
             Value::Dict(rc) => rc.values().any(Value::has_stateful_closure),
             _ => false,
+        }
+    }
+
+    /// Approximate live heap footprint reachable from `self`, deduplicating shared `Rc` nodes.
+    pub fn live_bytes(&self, seen: &mut HashSet<usize>) -> usize {
+        match self {
+            Value::Unit
+            | Value::Null
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Char(_) => 0,
+            Value::Str(rc) => {
+                if !seen.insert(Rc::as_ptr(rc) as usize) {
+                    return 0;
+                }
+                size_of::<String>().saturating_add(rc.capacity())
+            }
+            Value::Tuple(rc) | Value::List(rc) => {
+                if !seen.insert(Rc::as_ptr(rc) as usize) {
+                    return 0;
+                }
+                let mut total = size_of::<Vec<Value>>()
+                    .saturating_add(rc.capacity().saturating_mul(size_of::<Value>()));
+                for item in rc.iter() {
+                    total = total.saturating_add(item.live_bytes(seen));
+                }
+                total
+            }
+            Value::Dict(rc) => {
+                if !seen.insert(Rc::as_ptr(rc) as usize) {
+                    return 0;
+                }
+                let mut total = rc.len().saturating_mul(64);
+                for (k, v) in rc.iter() {
+                    total = total
+                        .saturating_add(k.0.live_bytes(seen))
+                        .saturating_add(v.live_bytes(seen));
+                }
+                total
+            }
+            Value::Set(rc) => {
+                if !seen.insert(Rc::as_ptr(rc) as usize) {
+                    return 0;
+                }
+                let mut total = rc.len().saturating_mul(48);
+                for item in rc.iter() {
+                    total = total.saturating_add(item.0.live_bytes(seen));
+                }
+                total
+            }
+            Value::Grid(rc) => {
+                if !seen.insert(Rc::as_ptr(rc) as usize) {
+                    return 0;
+                }
+                rc.cells.capacity().saturating_mul(size_of::<char>())
+            }
+            Value::RectIndex(rc) => {
+                if !seen.insert(Rc::as_ptr(rc) as usize) {
+                    return 0;
+                }
+                rc.estimated_bytes()
+            }
+            Value::Geom(rc) => {
+                if !seen.insert(Rc::as_ptr(rc) as usize) {
+                    return 0;
+                }
+                size_of::<GeomValue>()
+            }
+            Value::Closure(rc) => {
+                if !seen.insert(Rc::as_ptr(rc) as usize) {
+                    return 0;
+                }
+                let mut total = size_of::<Closure>();
+                for env in [&rc.captured_locals, &rc.captured_common].into_iter().flatten() {
+                    if seen.insert(Rc::as_ptr(env) as usize) {
+                        for v in env.borrow().values() {
+                            total = total.saturating_add(v.live_bytes(seen));
+                        }
+                    }
+                }
+                total
+            }
         }
     }
 

@@ -917,7 +917,7 @@ fn regression_finding_3_memory_and_output_amplification_guards() {
         ),
         (
             "str_mul_huge",
-            "part1:\n    print(len(\"a\" * 100000000))\n",
+            "part1:\n    print(len(\"a\" * 1000000000))\n",
             "лимит памяти",
         ),
         (
@@ -1163,4 +1163,49 @@ part2:
     assert!(res.ok, "{:?} {:?}", res.diagnostics, res.runtime_error);
     assert_eq!(res.part1.unwrap().output, "15 42\n1 2 2\n");
     assert_eq!(res.part2.unwrap().output, "1 2\n[11, 12, 13]\n");
+}
+
+#[test]
+fn large_all_pairs_pipeline_live_memory_recount_and_subsets_64mib_cap() {
+    // 1) `all_pairs` on 2,000 items (~2M pairs, ~96 MiB > old 64 MiB limit) + tuple filter/map pipeline
+    // 2) Loop dropping temporary 40 MiB lists 32 times (> 1.25 GiB cumulative, < 50 MiB live)
+    let src = r#"
+part1:
+    pts = [(i, i % 5) for i in 0..2000]
+    k = pts
+        |> all_pairs
+        |> filter((p, q) => p[1] != q[1])
+        |> len
+    print(k)
+
+part2:
+    acc = 0
+    for _ in 0..32:
+        tmp = repeat(1, 2_500_000)
+        acc += len(tmp)
+    print(acc)
+"#;
+    let res = run_program_result("large_pairs_gc", src, "", 50_000_000);
+    assert!(res.ok, "{:?} {:?}", res.diagnostics, res.runtime_error);
+    // 2000 items split evenly into 5 buckets of 400: pairs with different bucket = C(2000,2) - 5*C(400,2) = 1999000 - 399000 = 1600000
+    assert_eq!(res.part1.unwrap().output, "1600000\n");
+    assert_eq!(res.part2.unwrap().output, "80000000\n");
+
+    // 3) `subsets` still enforces its documented 64 MiB cap at n = 20
+    let sub_err = run_program_result(
+        "subsets_cap",
+        "part1:\n    print(len(subsets(0..20)))\n",
+        "",
+        5_000_000,
+    );
+    assert!(!sub_err.ok);
+    assert!(
+        sub_err
+            .runtime_error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("64 МиБ"),
+        "unexpected error: {:?}",
+        sub_err.runtime_error
+    );
 }

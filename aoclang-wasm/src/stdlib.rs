@@ -966,6 +966,13 @@ pub fn subsets(
             headers.checked_add(elements)
         })
         .unwrap_or(usize::MAX);
+    const MAX_SUBSETS_BYTES: usize = 64 * 1024 * 1024;
+    if bytes > MAX_SUBSETS_BYTES {
+        return Err(EvalError::runtime(
+            line,
+            format!("subsets: слишком длинный список ({n}), результат превышает 64 МиБ"),
+        ));
+    }
     reserve(bytes, "subsets", line)?;
     let mut out = Vec::with_capacity(count.unwrap_or(0));
     for k in 0..=xs.len() {

@@ -147,6 +147,7 @@ pub struct Evaluator<'a> {
     functions: HashMap<(SectionKind, String), Rc<FnDefEntry>>,
     lambda_cache: HashMap<usize, (Rc<[String]>, Rc<Expr>)>,
     frames: Vec<CallFrame>,
+    scope_pool: Vec<HashMap<String, Value>>,
     loop_watchers: Vec<LoopSourceWatcher>,
     rect_loop_frames: Vec<RectLoopFrame>,
     loop_mod_cache: HashMap<usize, Rc<HashSet<String>>>,
@@ -182,6 +183,7 @@ impl<'a> Evaluator<'a> {
             functions: HashMap::new(),
             lambda_cache: HashMap::new(),
             frames: Vec::new(),
+            scope_pool: Vec::new(),
             loop_watchers: Vec::new(),
             rect_loop_frames: Vec::new(),
             loop_mod_cache: HashMap::new(),
@@ -376,12 +378,56 @@ impl<'a> Evaluator<'a> {
         check_single_alloc(bytes, op, line)?;
         self.alloc_bytes = self.alloc_bytes.saturating_add(bytes);
         if self.alloc_bytes > MAX_PART_ALLOC_BYTES {
-            return Err(EvalError::runtime(
-                line,
-                "превышен лимит памяти выполнения (256 МиБ)",
-            ));
+            self.alloc_bytes = self.recount_live_bytes().saturating_add(bytes);
+            if self.alloc_bytes > MAX_PART_ALLOC_BYTES {
+                return Err(EvalError::runtime(
+                    line,
+                    "превышен лимит памяти выполнения (1 ГиБ)",
+                ));
+            }
         }
         Ok(())
+    }
+
+    #[inline(never)]
+    fn recount_live_bytes(&self) -> usize {
+        let mut seen = HashSet::new();
+        let mut total = 0usize;
+        for v in self.const_vars.values().chain(self.common_vars.values()) {
+            total = total.saturating_add(v.live_bytes(&mut seen));
+        }
+        for frame in &self.frames {
+            for scope in &frame.scopes {
+                for v in scope.values() {
+                    total = total.saturating_add(v.live_bytes(&mut seen));
+                }
+            }
+            for env in [&frame.captured_locals, &frame.captured_common]
+                .into_iter()
+                .flatten()
+            {
+                if seen.insert(Rc::as_ptr(env) as usize) {
+                    for v in env.borrow().values() {
+                        total = total.saturating_add(v.live_bytes(&mut seen));
+                    }
+                }
+            }
+        }
+        for watcher in &self.loop_watchers {
+            if let Some(v) = &watcher.saved {
+                total = total.saturating_add(v.live_bytes(&mut seen));
+            }
+        }
+        for rf in &self.rect_loop_frames {
+            for cache in rf.caches.values() {
+                if let WasmRectCache::Ready(rc) = cache
+                    && seen.insert(Rc::as_ptr(rc) as usize)
+                {
+                    total = total.saturating_add(rc.estimated_bytes());
+                }
+            }
+        }
+        total
     }
 
     fn expr_type(&self, expr: &Expr) -> Type {
@@ -2252,11 +2298,27 @@ impl<'a> Evaluator<'a> {
                 Value::Null
             });
         }
-        let mut scope = HashMap::with_capacity(1);
-        scope.insert(var.to_string(), val);
+        let mut scope = if let Some(mut pooled) = self.scope_pool.pop() {
+            if pooled.len() == 1
+                && let Some(slot) = pooled.get_mut(var)
+            {
+                *slot = val;
+            } else {
+                pooled.clear();
+                pooled.insert(var.to_string(), val);
+            }
+            pooled
+        } else {
+            let mut s = HashMap::with_capacity(1);
+            s.insert(var.to_string(), val);
+            s
+        };
+        let _ = &mut scope;
         self.frames.last_mut().unwrap().scopes.push(scope);
         let res = self.eval_expr(body);
-        self.frames.last_mut().unwrap().scopes.pop();
+        if let Some(popped) = self.frames.last_mut().unwrap().scopes.pop() {
+            self.recycle_scope(popped);
+        }
         res
     }
 
@@ -3234,22 +3296,60 @@ impl<'a> Evaluator<'a> {
     // Closures & User Functions
     // -----------------------------------------------------------------------
 
-    #[inline(never)]
-    fn push_closure_frame(&mut self, closure: &Closure, args: Vec<Value>) {
-        let args = if self.analysis.tuple_lambdas.contains(&closure.expr_id) && args.len() == 1 {
-            match args.into_iter().next().unwrap() {
-                Value::Tuple(rc) => rc.to_vec(),
-                other => vec![other],
+    fn take_pooled_scope(&mut self, params: &[String], vals: &[Value]) -> HashMap<String, Value> {
+        let non_wild = params.iter().filter(|p| p.as_str() != "_").count();
+        if let Some(mut scope) = self.scope_pool.pop() {
+            if vals.len() >= params.len()
+                && scope.len() == non_wild
+                && params
+                    .iter()
+                    .all(|p| p == "_" || scope.contains_key(p.as_str()))
+            {
+                for (p, v) in params.iter().zip(vals.iter()) {
+                    if p != "_"
+                        && let Some(slot) = scope.get_mut(p.as_str())
+                    {
+                        *slot = v.clone();
+                    }
+                }
+                return scope;
             }
-        } else {
-            args
-        };
-        let mut param_scope = HashMap::with_capacity(closure.params.len());
-        for (p, v) in closure.params.iter().zip(args) {
+            scope.clear();
+            for (p, v) in params.iter().zip(vals.iter()) {
+                if p != "_" {
+                    scope.insert(p.clone(), v.clone());
+                }
+            }
+            return scope;
+        }
+        let mut scope = HashMap::with_capacity(non_wild);
+        for (p, v) in params.iter().zip(vals.iter()) {
             if p != "_" {
-                param_scope.insert(p.clone(), v);
+                scope.insert(p.clone(), v.clone());
             }
         }
+        scope
+    }
+
+    #[inline]
+    fn recycle_scope(&mut self, mut scope: HashMap<String, Value>) {
+        if self.scope_pool.len() < 16 {
+            for v in scope.values_mut() {
+                *v = Value::Unit;
+            }
+            self.scope_pool.push(scope);
+        }
+    }
+
+    fn push_closure_frame(&mut self, closure: &Closure, args: &[Value]) {
+        let param_scope = if args.len() == 1
+            && self.analysis.tuple_lambdas.contains(&closure.expr_id)
+            && let Value::Tuple(rc) = &args[0]
+        {
+            self.take_pooled_scope(&closure.params, rc.as_slice())
+        } else {
+            self.take_pooled_scope(&closure.params, args)
+        };
         if closure.is_stored {
             self.frames.push(CallFrame {
                 owner_section: closure.owner_section,
@@ -3266,7 +3366,7 @@ impl<'a> Evaluator<'a> {
     fn call_closure(
         &mut self,
         closure: &Closure,
-        args: Vec<Value>,
+        args: &[Value],
         line: u32,
     ) -> EvalResult<Value> {
         self.tick()?;
@@ -3281,10 +3381,13 @@ impl<'a> Evaluator<'a> {
         self.call_depth += 1;
         let res = self.eval_expr(&closure.body);
         self.call_depth -= 1;
-        if is_stored {
-            self.frames.pop();
+        let popped = if is_stored {
+            self.frames.pop().and_then(|mut f| f.scopes.pop())
         } else {
-            self.frames.last_mut().unwrap().scopes.pop();
+            self.frames.last_mut().unwrap().scopes.pop()
+        };
+        if let Some(s) = popped {
+            self.recycle_scope(s);
         }
         res
     }
@@ -3482,7 +3585,7 @@ impl<'a> Evaluator<'a> {
                 vals.push(self.eval_expr(&a.value)?);
             }
             return match callee {
-                Value::Closure(cl) => self.call_closure(&cl, vals, line),
+                Value::Closure(cl) => self.call_closure(&cl, &vals, line),
                 _ => Err(EvalError::runtime(line, "значение не является функцией")),
             };
         };
@@ -3495,7 +3598,7 @@ impl<'a> Evaluator<'a> {
                 vals.push(self.eval_expr(&a.value)?);
             }
             return match callee {
-                Value::Closure(cl) => self.call_closure(&cl, vals, line),
+                Value::Closure(cl) => self.call_closure(&cl, &vals, line),
                 _ => Err(EvalError::runtime(line, "значение не является функцией")),
             };
         }
@@ -3530,7 +3633,7 @@ impl<'a> Evaluator<'a> {
         let val = self.eval_expr(&args[0].value)?;
         let cb_val = self.eval_arg_expr(&args[1].value)?;
         let cl = expect_closure(cb_val, line)?;
-        let _ = self.call_closure(&cl, vec![val.clone()], line)?;
+        let _ = self.call_closure(&cl, std::slice::from_ref(&val), line)?;
         Ok(val)
     }
 
@@ -3641,7 +3744,7 @@ impl<'a> Evaluator<'a> {
         match &opts.key_fn {
             Some(kf) => {
                 for (i, item) in xs.iter().enumerate() {
-                    let k = self.call_closure(kf, vec![item.clone()], line)?;
+                    let k = self.call_closure(kf, std::slice::from_ref(item), line)?;
                     keyed.push((OrdValue(k), i));
                 }
             }
@@ -3915,9 +4018,10 @@ impl<'a> Evaluator<'a> {
                     if let Some(kf) = key_cl {
                         let xs_rc = Rc::clone(xs);
                         let mut best_idx = 0;
-                        let mut best_key = self.call_closure(&kf, vec![xs_rc[0].clone()], line)?;
+                        let mut best_key =
+                            self.call_closure(&kf, std::slice::from_ref(&xs_rc[0]), line)?;
                         for (i, item) in xs_rc.iter().enumerate().skip(1) {
-                            let cand = self.call_closure(&kf, vec![item.clone()], line)?;
+                            let cand = self.call_closure(&kf, std::slice::from_ref(item), line)?;
                             let better = if is_min {
                                 cand.aoc_cmp(&best_key).is_lt()
                             } else {
@@ -4034,7 +4138,7 @@ impl<'a> Evaluator<'a> {
                     let pred = expect_closure(pos[1].clone(), line)?;
                     let mut n = 0i64;
                     for x in xs.iter() {
-                        if self.call_closure(&pred, vec![x.clone()], line)?.as_bool(line)? {
+                        if self.call_closure(&pred, std::slice::from_ref(x), line)?.as_bool(line)? {
                             n += 1;
                         }
                     }
@@ -4196,7 +4300,7 @@ impl<'a> Evaluator<'a> {
                 let key_fn = expect_closure(pos[1].clone(), line)?;
                 let mut groups: BTreeMap<OrdValue, Vec<Value>> = BTreeMap::new();
                 for x in xs.iter() {
-                    let k = self.call_closure(&key_fn, vec![x.clone()], line)?;
+                    let k = self.call_closure(&key_fn, std::slice::from_ref(x), line)?;
                     groups.entry(OrdValue(k)).or_default().push(x.clone());
                 }
                 self.reserve_bytes(
@@ -4297,7 +4401,7 @@ impl<'a> Evaluator<'a> {
                     let n = pos[2].as_int(line)?;
                     for _ in 0..n.max(0) {
                         self.tick()?;
-                        cur = self.call_closure(&step, vec![cur], line)?;
+                        cur = self.call_closure(&step, std::slice::from_ref(&cur), line)?;
                     }
                     Ok(cur)
                 } else {
@@ -4331,6 +4435,9 @@ impl<'a> Evaluator<'a> {
             "permutations" => {
                 let xs = expect_list_rc(pos[0].clone(), line)?;
                 let k = pos.get(1).map(|v| v.as_int(line)).transpose()?;
+                if self.alloc_bytes > MAX_PART_ALLOC_BYTES / 2 {
+                    self.alloc_bytes = self.recount_live_bytes();
+                }
                 let mut steps = self.steps;
                 let max_steps = self.max_steps;
                 let mut alloc_bytes = self.alloc_bytes;
@@ -4352,7 +4459,7 @@ impl<'a> Evaluator<'a> {
                         if alloc_bytes > MAX_PART_ALLOC_BYTES {
                             return Err(EvalError::runtime(
                                 ln,
-                                "превышен лимит памяти выполнения (256 МиБ)",
+                                "превышен лимит памяти выполнения (1 ГиБ)",
                             ));
                         }
                         Ok(())
@@ -4365,6 +4472,9 @@ impl<'a> Evaluator<'a> {
             "combinations" => {
                 let xs = expect_list_rc(pos[0].clone(), line)?;
                 let k = pos[1].as_int(line)?;
+                if self.alloc_bytes > MAX_PART_ALLOC_BYTES / 2 {
+                    self.alloc_bytes = self.recount_live_bytes();
+                }
                 let mut steps = self.steps;
                 let max_steps = self.max_steps;
                 let mut alloc_bytes = self.alloc_bytes;
@@ -4386,7 +4496,7 @@ impl<'a> Evaluator<'a> {
                         if alloc_bytes > MAX_PART_ALLOC_BYTES {
                             return Err(EvalError::runtime(
                                 ln,
-                                "превышен лимит памяти выполнения (256 МиБ)",
+                                "превышен лимит памяти выполнения (1 ГиБ)",
                             ));
                         }
                         Ok(())
@@ -4399,6 +4509,9 @@ impl<'a> Evaluator<'a> {
             "comb_rep" => {
                 let xs = expect_list_rc(pos[0].clone(), line)?;
                 let k = pos[1].as_int(line)?;
+                if self.alloc_bytes > MAX_PART_ALLOC_BYTES / 2 {
+                    self.alloc_bytes = self.recount_live_bytes();
+                }
                 let mut steps = self.steps;
                 let max_steps = self.max_steps;
                 let mut alloc_bytes = self.alloc_bytes;
@@ -4420,7 +4533,7 @@ impl<'a> Evaluator<'a> {
                         if alloc_bytes > MAX_PART_ALLOC_BYTES {
                             return Err(EvalError::runtime(
                                 ln,
-                                "превышен лимит памяти выполнения (256 МиБ)",
+                                "превышен лимит памяти выполнения (1 ГиБ)",
                             ));
                         }
                         Ok(())
@@ -4474,6 +4587,9 @@ impl<'a> Evaluator<'a> {
             "choices" => {
                 let xs = expect_list_rc(pos[0].clone(), line)?;
                 let k = pos[1].as_int(line)?;
+                if self.alloc_bytes > MAX_PART_ALLOC_BYTES / 2 {
+                    self.alloc_bytes = self.recount_live_bytes();
+                }
                 let mut steps = self.steps;
                 let max_steps = self.max_steps;
                 let mut alloc_bytes = self.alloc_bytes;
@@ -4495,7 +4611,7 @@ impl<'a> Evaluator<'a> {
                         if alloc_bytes > MAX_PART_ALLOC_BYTES {
                             return Err(EvalError::runtime(
                                 ln,
-                                "превышен лимит памяти выполнения (256 МиБ)",
+                                "превышен лимит памяти выполнения (1 ГиБ)",
                             ));
                         }
                         Ok(())
@@ -4507,6 +4623,9 @@ impl<'a> Evaluator<'a> {
             }
             "subsets" => {
                 let xs = expect_list_rc(pos[0].clone(), line)?;
+                if self.alloc_bytes > MAX_PART_ALLOC_BYTES / 2 {
+                    self.alloc_bytes = self.recount_live_bytes();
+                }
                 let mut steps = self.steps;
                 let max_steps = self.max_steps;
                 let mut alloc_bytes = self.alloc_bytes;
@@ -4527,7 +4646,7 @@ impl<'a> Evaluator<'a> {
                         if alloc_bytes > MAX_PART_ALLOC_BYTES {
                             return Err(EvalError::runtime(
                                 ln,
-                                "превышен лимит памяти выполнения (256 МиБ)",
+                                "превышен лимит памяти выполнения (1 ГиБ)",
                             ));
                         }
                         Ok(())
@@ -4794,7 +4913,7 @@ impl<'a> Evaluator<'a> {
                     self.tick()?;
                     let d = dist[&v];
                     let nbs = expect_list_rc(
-                        self.call_closure(&nb_cl, vec![v.0.clone()], line)?,
+                        self.call_closure(&nb_cl, std::slice::from_ref(&v.0), line)?,
                         line,
                     )?;
                     for w in nbs.iter() {
@@ -4825,7 +4944,7 @@ impl<'a> Evaluator<'a> {
                     self.tick()?;
                     let d = dist[&v];
                     let nbs = expect_list_rc(
-                        self.call_closure(&nb_cl, vec![v.0.clone()], line)?,
+                        self.call_closure(&nb_cl, std::slice::from_ref(&v.0), line)?,
                         line,
                     )?;
                     for w in nbs.iter() {
@@ -4853,7 +4972,7 @@ impl<'a> Evaluator<'a> {
                     }
                     out.push(v.0.clone());
                     let nbs = expect_list_rc(
-                        self.call_closure(&nb_cl, vec![v.0.clone()], line)?,
+                        self.call_closure(&nb_cl, std::slice::from_ref(&v.0), line)?,
                         line,
                     )?;
                     for w in nbs.iter().rev() {
@@ -4872,7 +4991,7 @@ impl<'a> Evaluator<'a> {
                 let check_goal = |ev: &mut Self, v: &Value| -> EvalResult<bool> {
                     match &goal {
                         Value::Closure(cl) => {
-                            ev.call_closure(cl, vec![v.clone()], line)?.as_bool(line)
+                            ev.call_closure(cl, std::slice::from_ref(v), line)?.as_bool(line)
                         }
                         val => Ok(v.aoc_eq(val)),
                     }
@@ -4886,7 +5005,7 @@ impl<'a> Evaluator<'a> {
                 while let Some(v) = queue.pop_front() {
                     self.tick()?;
                     let nbs = expect_list_rc(
-                        self.call_closure(&nb_cl, vec![v.0.clone()], line)?,
+                        self.call_closure(&nb_cl, std::slice::from_ref(&v.0), line)?,
                         line,
                     )?;
                     for w in nbs.iter() {
@@ -4919,7 +5038,7 @@ impl<'a> Evaluator<'a> {
                         continue;
                     }
                     let raw = expect_list_rc(
-                        self.call_closure(&nb_cl, vec![v.0.clone()], line)?,
+                        self.call_closure(&nb_cl, std::slice::from_ref(&v.0), line)?,
                         line,
                     )?;
                     for edge in raw.iter() {
@@ -4956,7 +5075,8 @@ impl<'a> Evaluator<'a> {
                     }
                     let reached = match &goal {
                         Value::Closure(cl) => {
-                            self.call_closure(cl, vec![v.0.clone()], line)?.as_bool(line)?
+                            self.call_closure(cl, std::slice::from_ref(&v.0), line)?
+                                .as_bool(line)?
                         }
                         val => v.0.aoc_eq(val),
                     };
@@ -4972,7 +5092,7 @@ impl<'a> Evaluator<'a> {
                         ]));
                     }
                     let raw = expect_list_rc(
-                        self.call_closure(&nb_cl, vec![v.0.clone()], line)?,
+                        self.call_closure(&nb_cl, std::slice::from_ref(&v.0), line)?,
                         line,
                     )?;
                     for edge in raw.iter() {
@@ -5014,7 +5134,8 @@ impl<'a> Evaluator<'a> {
                     }
                     let reached = match &goal {
                         Value::Closure(cl) => {
-                            self.call_closure(cl, vec![v.0.clone()], line)?.as_bool(line)?
+                            self.call_closure(cl, std::slice::from_ref(&v.0), line)?
+                                .as_bool(line)?
                         }
                         val => v.0.aoc_eq(val),
                     };
@@ -5023,7 +5144,7 @@ impl<'a> Evaluator<'a> {
                         goals.insert(v.clone());
                     }
                     let raw = expect_list_rc(
-                        self.call_closure(&nb_cl, vec![v.0.clone()], line)?,
+                        self.call_closure(&nb_cl, std::slice::from_ref(&v.0), line)?,
                         line,
                     )?;
                     for edge in raw.iter() {
@@ -5087,7 +5208,7 @@ impl<'a> Evaluator<'a> {
                 let mut g_score: BTreeMap<OrdValue, i128> = BTreeMap::from([(start.clone(), 0)]);
                 let mut prev: BTreeMap<OrdValue, OrdValue> = BTreeMap::new();
                 let h0 = self
-                    .call_closure(&h_cl, vec![start.0.clone()], line)?
+                    .call_closure(&h_cl, std::slice::from_ref(&start.0), line)?
                     .as_int(line)?;
                 let f0 = i128::from(h0.max(0));
                 let mut open = BinaryHeap::from([Reverse((f0, 0i128, start))]);
@@ -5098,7 +5219,8 @@ impl<'a> Evaluator<'a> {
                     }
                     let reached = match &goal {
                         Value::Closure(cl) => {
-                            self.call_closure(cl, vec![v.0.clone()], line)?.as_bool(line)?
+                            self.call_closure(cl, std::slice::from_ref(&v.0), line)?
+                                .as_bool(line)?
                         }
                         val => v.0.aoc_eq(val),
                     };
@@ -5114,7 +5236,7 @@ impl<'a> Evaluator<'a> {
                         ]));
                     }
                     let raw = expect_list_rc(
-                        self.call_closure(&nb_cl, vec![v.0.clone()], line)?,
+                        self.call_closure(&nb_cl, std::slice::from_ref(&v.0), line)?,
                         line,
                     )?;
                     for edge in raw.iter() {
@@ -5129,7 +5251,7 @@ impl<'a> Evaluator<'a> {
                         let wk = OrdValue(w);
                         if g_score.get(&wk).is_none_or(|&best| tentative_g < best) {
                             let hv = self
-                                .call_closure(&h_cl, vec![wk.0.clone()], line)?
+                                .call_closure(&h_cl, std::slice::from_ref(&wk.0), line)?
                                 .as_int(line)?;
                             let f = tentative_g + i128::from(hv.max(0));
                             g_score.insert(wk.clone(), tentative_g);
@@ -5160,7 +5282,7 @@ impl<'a> Evaluator<'a> {
                         self.tick()?;
                         group.push(x.0.clone());
                         let nbs = expect_list_rc(
-                            self.call_closure(&nb_cl, vec![x.0.clone()], line)?,
+                            self.call_closure(&nb_cl, std::slice::from_ref(&x.0), line)?,
                             line,
                         )?;
                         for w in nbs.iter() {
@@ -5223,7 +5345,7 @@ impl<'a> Evaluator<'a> {
                 let mut active = BTreeSet::from([start.clone()]);
                 let mut memo: BTreeMap<OrdValue, i64> = BTreeMap::new();
                 let init_children = expect_list_rc(
-                    self.call_closure(&nb_cl, vec![start.0.clone()], line)?,
+                    self.call_closure(&nb_cl, std::slice::from_ref(&start.0), line)?,
                     line,
                 )?;
                 let mut stack = vec![make_frame(start, init_children)];
@@ -5249,7 +5371,7 @@ impl<'a> Evaluator<'a> {
                                     ));
                                 }
                                 let ch = expect_list_rc(
-                                    self.call_closure(&nb_cl, vec![child.0.clone()], line)?,
+                                    self.call_closure(&nb_cl, std::slice::from_ref(&child.0), line)?,
                                     line,
                                 )?;
                                 stack.push(make_frame(child, ch));
@@ -5305,7 +5427,7 @@ impl<'a> Evaluator<'a> {
                     self.tick()?;
                     let mid = (lo as i128 + (hi as i128 - lo as i128) / 2) as i64;
                     if self
-                        .call_closure(&pred, vec![Value::Int(mid)], line)?
+                        .call_closure(&pred, &[Value::Int(mid)], line)?
                         .as_bool(line)?
                     {
                         hi = mid;
@@ -5344,7 +5466,7 @@ impl<'a> Evaluator<'a> {
                 let mut count = 0i64;
                 loop {
                     self.tick()?;
-                    let next = self.call_closure(&step, vec![cur.clone()], line)?;
+                    let next = self.call_closure(&step, std::slice::from_ref(&cur), line)?;
                     if next.aoc_eq(&cur) {
                         return Ok(Value::tuple(vec![cur, Value::Int(count)]));
                     }
@@ -5364,7 +5486,7 @@ impl<'a> Evaluator<'a> {
                         return Ok(pair_val(first, idx - first));
                     }
                     seen.insert(key, idx);
-                    cur = self.call_closure(&step, vec![cur], line)?;
+                    cur = self.call_closure(&step, std::slice::from_ref(&cur), line)?;
                     idx += 1;
                 }
             }
@@ -6405,7 +6527,7 @@ impl<'a> Evaluator<'a> {
         self.reserve_bytes(xs.len().saturating_mul(size_of::<Value>()), "map", line)?;
         let mut out = Vec::with_capacity(xs.len());
         for x in xs.iter() {
-            out.push(self.call_closure(&f, vec![x.clone()], line)?);
+            out.push(self.call_closure(&f, std::slice::from_ref(x), line)?);
         }
         Ok(Value::list(out))
     }
@@ -6414,7 +6536,7 @@ impl<'a> Evaluator<'a> {
         let f = expect_closure(pos.into_iter().next().unwrap(), line)?;
         let mut out = Vec::new();
         for x in xs.iter() {
-            if self.call_closure(&f, vec![x.clone()], line)?.as_bool(line)? {
+            if self.call_closure(&f, std::slice::from_ref(x), line)?.as_bool(line)? {
                 out.push(x.clone());
             }
         }
@@ -6431,7 +6553,7 @@ impl<'a> Evaluator<'a> {
         let f = expect_closure(pos.into_iter().next().unwrap(), line)?;
         let mut out = Vec::new();
         for x in xs.iter() {
-            let sub = expect_list_rc(self.call_closure(&f, vec![x.clone()], line)?, line)?;
+            let sub = expect_list_rc(self.call_closure(&f, std::slice::from_ref(x), line)?, line)?;
             let next_bytes = out
                 .len()
                 .checked_add(sub.len())
@@ -6457,7 +6579,7 @@ impl<'a> Evaluator<'a> {
         let f = expect_closure(pos.into_iter().next().unwrap(), line)?;
         let mut out = Vec::new();
         for x in xs.iter() {
-            let v = self.call_closure(&f, vec![x.clone()], line)?;
+            let v = self.call_closure(&f, std::slice::from_ref(x), line)?;
             if !matches!(v, Value::Null) {
                 out.push(v);
             }
@@ -6473,7 +6595,7 @@ impl<'a> Evaluator<'a> {
     fn list_find(&mut self, xs: Rc<Vec<Value>>, pos: Vec<Value>, line: u32) -> EvalResult<Value> {
         let f = expect_closure(pos.into_iter().next().unwrap(), line)?;
         for x in xs.iter() {
-            if self.call_closure(&f, vec![x.clone()], line)?.as_bool(line)? {
+            if self.call_closure(&f, std::slice::from_ref(x), line)?.as_bool(line)? {
                 return Ok(x.clone());
             }
         }
@@ -6484,7 +6606,7 @@ impl<'a> Evaluator<'a> {
         let f = expect_closure(pos[0].clone(), line)?;
         let mut acc = pos[1].clone();
         for x in xs.iter() {
-            acc = self.call_closure(&f, vec![acc, x.clone()], line)?;
+            acc = self.call_closure(&f, &[acc, x.clone()], line)?;
         }
         Ok(acc)
     }
@@ -6493,7 +6615,7 @@ impl<'a> Evaluator<'a> {
         let mut acc = pos[0].clone();
         let f = expect_closure(pos[1].clone(), line)?;
         for x in xs.iter() {
-            acc = self.call_closure(&f, vec![acc, x.clone()], line)?;
+            acc = self.call_closure(&f, &[acc, x.clone()], line)?;
         }
         Ok(acc)
     }
@@ -6504,7 +6626,7 @@ impl<'a> Evaluator<'a> {
         self.reserve_bytes(xs.len().saturating_mul(size_of::<Value>()), "scan", line)?;
         let mut out = Vec::with_capacity(xs.len());
         for x in xs.iter() {
-            acc = self.call_closure(&f, vec![acc, x.clone()], line)?;
+            acc = self.call_closure(&f, &[acc, x.clone()], line)?;
             out.push(acc.clone());
         }
         Ok(Value::list(out))
@@ -6525,7 +6647,7 @@ impl<'a> Evaluator<'a> {
         let mut yes = Vec::new();
         let mut no = Vec::new();
         for x in xs.iter() {
-            if self.call_closure(&f, vec![x.clone()], line)?.as_bool(line)? {
+            if self.call_closure(&f, std::slice::from_ref(x), line)?.as_bool(line)? {
                 yes.push(x.clone());
             } else {
                 no.push(x.clone());
@@ -6537,7 +6659,7 @@ impl<'a> Evaluator<'a> {
     fn list_any(&mut self, xs: Rc<Vec<Value>>, pos: Vec<Value>, line: u32) -> EvalResult<Value> {
         let f = expect_closure(pos.into_iter().next().unwrap(), line)?;
         for x in xs.iter() {
-            if self.call_closure(&f, vec![x.clone()], line)?.as_bool(line)? {
+            if self.call_closure(&f, std::slice::from_ref(x), line)?.as_bool(line)? {
                 return Ok(Value::Bool(true));
             }
         }
@@ -6547,7 +6669,7 @@ impl<'a> Evaluator<'a> {
     fn list_all(&mut self, xs: Rc<Vec<Value>>, pos: Vec<Value>, line: u32) -> EvalResult<Value> {
         let f = expect_closure(pos.into_iter().next().unwrap(), line)?;
         for x in xs.iter() {
-            if !self.call_closure(&f, vec![x.clone()], line)?.as_bool(line)? {
+            if !self.call_closure(&f, std::slice::from_ref(x), line)?.as_bool(line)? {
                 return Ok(Value::Bool(false));
             }
         }
@@ -6563,7 +6685,7 @@ impl<'a> Evaluator<'a> {
         let f = expect_closure(pos.into_iter().next().unwrap(), line)?;
         let mut n = 0i64;
         for x in xs.iter() {
-            if self.call_closure(&f, vec![x.clone()], line)?.as_bool(line)? {
+            if self.call_closure(&f, std::slice::from_ref(x), line)?.as_bool(line)? {
                 n += 1;
             }
         }
@@ -6579,7 +6701,7 @@ impl<'a> Evaluator<'a> {
         let f = expect_closure(pos.into_iter().next().unwrap(), line)?;
         let mut seen = BTreeSet::new();
         for x in xs.iter() {
-            let k = self.call_closure(&f, vec![x.clone()], line)?;
+            let k = self.call_closure(&f, std::slice::from_ref(x), line)?;
             seen.insert(OrdValue(k));
         }
         Ok(Value::Int(seen.len() as i64))
@@ -6664,7 +6786,7 @@ impl<'a> Evaluator<'a> {
                 let b = g.at(q.0, q.1);
                 let ok = match passable {
                     Some(cl) => self
-                        .call_closure(cl, vec![Value::Char(a), Value::Char(b)], line)?
+                        .call_closure(cl, &[Value::Char(a), Value::Char(b)], line)?
                         .as_bool(line)?,
                     None => true,
                 };
@@ -6716,7 +6838,7 @@ impl<'a> Evaluator<'a> {
                 let b = g.at(q.0, q.1);
                 let ok = match passable {
                     Some(cl) => self
-                        .call_closure(cl, vec![Value::Char(a), Value::Char(b)], line)?
+                        .call_closure(cl, &[Value::Char(a), Value::Char(b)], line)?
                         .as_bool(line)?,
                     None => true,
                 };
@@ -6751,7 +6873,7 @@ impl<'a> Evaluator<'a> {
             let a = g.at(p.0, p.1);
             for q in g.neighbors(p, diag) {
                 let b = g.at(q.0, q.1);
-                let res = self.call_closure(cost_cl, vec![Value::Char(a), Value::Char(b)], line)?;
+                let res = self.call_closure(cost_cl, &[Value::Char(a), Value::Char(b)], line)?;
                 if matches!(res, Value::Null) {
                     continue;
                 }

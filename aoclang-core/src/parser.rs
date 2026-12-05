@@ -267,7 +267,7 @@ impl<'a> Parser<'a> {
             Tok::Kw("match") => self.try_match_stmt()?,
             Tok::Kw("while") => {
                 self.bump();
-                let cond = self.expression()?;
+                let cond = self.cond()?;
                 self.expect_punct(":")?;
                 let body = self.suite()?;
                 Some(StmtKind::While { cond, body })
@@ -302,7 +302,7 @@ impl<'a> Parser<'a> {
     fn if_stmt(&mut self) -> PResult<StmtKind> {
         self.bump();
         let mut arms = Vec::new();
-        let mut cond = self.expression()?;
+        let mut cond = self.cond()?;
         self.expect_punct(":")?;
         let mut body = self.suite()?;
         arms.push((cond, body));
@@ -322,12 +322,67 @@ impl<'a> Parser<'a> {
             } else {
                 break;
             }
-            cond = self.expression()?;
+            cond = self.cond()?;
             self.expect_punct(":")?;
             body = self.suite()?;
             arms.push((cond, body));
         }
         Ok(StmtKind::If { arms, otherwise })
+    }
+
+    /// Условие `if`/`elif`/`while`: если до верхнеуровневого `:` встречается `=`,
+    /// разбирается распаковка `pat = opt_expr`, иначе — обычное выражение.
+    fn cond(&mut self) -> PResult<Cond> {
+        if self.has_top_level_assign_before_colon() {
+            let line = self.peek().line;
+            let pattern = self.pattern()?;
+            Self::check_unique_pattern_names(&pattern, line)?;
+            self.expect_punct("=")?;
+            let value = self.expression()?;
+            Ok(Cond::Let { pattern, value })
+        } else {
+            Ok(Cond::Expr(self.expression()?))
+        }
+    }
+
+    fn has_top_level_assign_before_colon(&self) -> bool {
+        let mut depth: i32 = 0;
+        for token in &self.toks[self.pos..] {
+            match &token.tok {
+                Tok::Punct("(" | "[" | "{") => depth += 1,
+                Tok::Punct(")" | "]" | "}") => depth = (depth - 1).max(0),
+                Tok::Punct("=") if depth == 0 => return true,
+                Tok::Punct(":") if depth == 0 => return false,
+                Tok::Newline | Tok::Eof | Tok::Dedent => return false,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn check_unique_pattern_names(pattern: &Pattern, line: u32) -> PResult<()> {
+        fn collect(pat: &Pattern, seen: &mut std::collections::HashSet<String>, line: u32) -> PResult<()> {
+            match pat {
+                Pattern::Wild => Ok(()),
+                Pattern::Name(name) => {
+                    if !seen.insert(name.clone()) {
+                        return Err(CompileError::new(
+                            line,
+                            format!("имя «{name}» встречается в привязке дважды"),
+                        ));
+                    }
+                    Ok(())
+                }
+                Pattern::Tuple { parts, .. } => {
+                    for p in parts {
+                        collect(p, seen, line)?;
+                    }
+                    Ok(())
+                }
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        collect(pattern, &mut seen, line)
     }
 
     /// Верхнеуровневая стрелка в первом элементе отличает ветви от литерала
@@ -736,7 +791,7 @@ impl<'a> Parser<'a> {
                 self.next_stmt_id += 1;
                 StmtKind::If {
                     arms: vec![(
-                        cond,
+                        Cond::Expr(cond),
                         vec![Stmt {
                             id: inner_id,
                             line,

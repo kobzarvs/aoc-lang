@@ -19,6 +19,7 @@ enum Iterable {
     Set(Type),
     Range,
     Grid,
+    Box2,
 }
 
 /// Методы по типам получателя — для подсказки при опечатке.
@@ -114,6 +115,81 @@ const METHODS: &[(&str, &[&str])] = &[
         ],
     ),
     ("индекса точек", &["any", "count"]),
+    (
+        "прямоугольника",
+        &[
+            "resize",
+            "shift",
+            "contains",
+            "overlaps",
+            "intersects",
+            "intersect",
+            "corners",
+        ],
+    ),
+    (
+        "параллелепипеда",
+        &[
+            "resize",
+            "shift",
+            "contains",
+            "overlaps",
+            "intersects",
+            "intersect",
+            "corners",
+        ],
+    ),
+    (
+        "отрезка",
+        &[
+            "at",
+            "contains",
+            "project",
+            "dist",
+            "perp_at",
+            "lattice_points",
+            "intersects",
+            "intersect",
+        ],
+    ),
+    ("3D-отрезка", &["at", "contains", "project", "dist"]),
+    (
+        "луча",
+        &[
+            "at",
+            "contains",
+            "project",
+            "dist",
+            "perp_at",
+            "intersects",
+            "intersect",
+        ],
+    ),
+    ("3D-луча", &["at", "contains", "project", "dist"]),
+    (
+        "прямой",
+        &[
+            "at",
+            "contains",
+            "project",
+            "dist",
+            "perp_at",
+            "intersects",
+            "intersect",
+        ],
+    ),
+    ("3D-прямой", &["at", "contains", "project", "dist"]),
+    (
+        "окружности",
+        &[
+            "contains",
+            "tangents_from",
+            "tangent_lines",
+            "intersects",
+            "intersect",
+        ],
+    ),
+    ("сферы", &["contains", "intersects"]),
 ];
 
 pub(super) fn plural(n: usize, one: &str, few: &str, many: &str) -> String {
@@ -128,7 +204,7 @@ pub(super) fn plural(n: usize, one: &str, few: &str, many: &str) -> String {
 /// Может ли тип быть ключом словаря или элементом множества.
 pub(super) fn is_key_type(ty: &Type) -> bool {
     match ty {
-        Type::Int | Type::Bool | Type::Str | Type::Char => true,
+        Type::Int | Type::Bool | Type::Str | Type::Char | Type::AABox(_) => true,
         Type::Tuple(items) => items.iter().all(is_key_type),
         _ => false,
     }
@@ -152,7 +228,7 @@ fn set_flag(set: &mut std::collections::HashSet<String>, name: &str, value: bool
 }
 
 /// Название типа получателя для подсказки.
-fn owner_name(ty: &Type) -> &'static str {
+pub(super) fn owner_name(ty: &Type) -> &'static str {
     match ty {
         Type::Str => "строки",
         Type::Char => "символа",
@@ -161,6 +237,16 @@ fn owner_name(ty: &Type) -> &'static str {
         Type::Set(_) => "множества",
         Type::Grid => "сетки",
         Type::RectIndex => "индекса точек",
+        Type::AABox(2) => "прямоугольника",
+        Type::AABox(_) => "параллелепипеда",
+        Type::Segment(2) => "отрезка",
+        Type::Segment(_) => "3D-отрезка",
+        Type::Ray(2) => "луча",
+        Type::Ray(_) => "3D-луча",
+        Type::Line(2) => "прямой",
+        Type::Line(_) => "3D-прямой",
+        Type::Ball(2) => "окружности",
+        Type::Ball(_) => "сферы",
         Type::Int | Type::Float => "числа",
         Type::Bool => "логического значения",
         Type::Tuple(_) => "кортежа",
@@ -228,6 +314,11 @@ impl<'a> Infer<'a> {
             | Type::Char
             | Type::Grid
             | Type::RectIndex
+            | Type::AABox(_)
+            | Type::Segment(_)
+            | Type::Ray(_)
+            | Type::Line(_)
+            | Type::Ball(_)
             | Type::Unit => ty.clone(),
             Type::Var(_) | Type::Error | Type::Null => self.table.fresh(),
         }
@@ -348,7 +439,7 @@ impl<'a> Infer<'a> {
     }
 
     /// Именованный аргумент `name` — строго логическое значение (`Bool`).
-    fn bool_option(&mut self, scope: &Scope, args: &[Arg], name: &str, state: &FlowState) {
+    pub(super) fn bool_option(&mut self, scope: &Scope, args: &[Arg], name: &str, state: &FlowState) {
         if let Some(arg) = args.iter().find(|arg| arg.name.as_deref() == Some(name)) {
             let ty = self.expr(scope, &arg.value, state);
             if !self.unchecked(&arg.value, &ty) {
@@ -940,6 +1031,13 @@ impl<'a> Infer<'a> {
                     self.expect_point(item.line, item, &item_ty);
                 }
             }
+            Type::AABox(d)
+            | Type::Segment(d)
+            | Type::Ray(d)
+            | Type::Line(d)
+            | Type::Ball(d) => {
+                self.expect_geom_point(item.line, item, &item_ty, d);
+            }
             Type::Var(_) => {}
             other => {
                 let what = self.type_name(&other);
@@ -1057,6 +1155,7 @@ impl<'a> Infer<'a> {
             Type::Dict(key, value) => Some(Iterable::Dict(*key, *value)),
             Type::Set(item) => Some(Iterable::Set(*item)),
             Type::Grid => Some(Iterable::Grid),
+            Type::AABox(2) => Some(Iterable::Box2),
             Type::Var(_) => None,
             other => {
                 let what = self.type_name(&other);
@@ -1072,7 +1171,7 @@ impl<'a> Infer<'a> {
             Iterable::Str => Type::Char,
             Iterable::Dict(k, v) => Type::Tuple(vec![k.clone(), v.clone()]),
             Iterable::Range => Type::Int,
-            Iterable::Grid => Type::Tuple(vec![Type::Int, Type::Int]),
+            Iterable::Grid | Iterable::Box2 => Type::Tuple(vec![Type::Int, Type::Int]),
         }
     }
 
@@ -1940,6 +2039,11 @@ impl<'a> Infer<'a> {
                     format!("у сетки нет поля «{other}»: есть w, h, rows, cols"),
                 ),
             },
+            other @ (Type::AABox(_)
+            | Type::Segment(_)
+            | Type::Ray(_)
+            | Type::Line(_)
+            | Type::Ball(_)) => self.geom_attr(expr.line, &other, name),
             Type::Var(_) => self.silent(),
             other => self.error(expr.line, format!("у {} нет полей", self.type_name(&other))),
         }
@@ -1993,6 +2097,14 @@ impl<'a> Infer<'a> {
         args: &[Arg],
         state: &FlowState,
     ) -> Type {
+        if let ExprKind::Name(rname) = &recv.kind
+            && rname == "Ray"
+            && name == "through"
+            && self.find_var(scope, "Ray").is_none()
+            && self.function_key(scope, "Ray").is_none()
+        {
+            return self.geom_ray_through(scope, expr, args, state);
+        }
         let recv_ty = self.expr(scope, recv, state);
         if self.unchecked(recv, &recv_ty) {
             return Type::Error;
@@ -2721,11 +2833,19 @@ impl<'a> Infer<'a> {
             }
             // ---- индекс точек
             (Type::RectIndex, "any" | "count") => {
-                if self.arity(line, name, args, 2..=2, &["border"]) {
-                    let (a_expr, a_ty) = self.arg(scope, args, 0, state);
-                    let (b_expr, b_ty) = self.arg(scope, args, 1, state);
-                    self.expect_point(a_expr.line, &a_expr, &a_ty);
-                    self.expect_point(b_expr.line, &b_expr, &b_ty);
+                if self.arity(line, name, args, 1..=2, &["border"]) {
+                    let pos_count = args.iter().filter(|a| a.name.is_none()).count();
+                    if pos_count == 1 {
+                        let (r_expr, r_ty) = self.arg(scope, args, 0, state);
+                        if !self.unchecked(&r_expr, &r_ty) {
+                            self.unify_at_expr(r_expr.line, &r_expr, &Type::AABox(2), &r_ty);
+                        }
+                    } else {
+                        let (a_expr, a_ty) = self.arg(scope, args, 0, state);
+                        let (b_expr, b_ty) = self.arg(scope, args, 1, state);
+                        self.expect_point(a_expr.line, &a_expr, &a_ty);
+                        self.expect_point(b_expr.line, &b_expr, &b_ty);
+                    }
                     self.bool_option(scope, args, "border", state);
                 }
                 if name == "any" {
@@ -2734,6 +2854,14 @@ impl<'a> Infer<'a> {
                     Type::Int
                 }
             }
+            (
+                other @ (Type::AABox(_)
+                | Type::Segment(_)
+                | Type::Ray(_)
+                | Type::Line(_)
+                | Type::Ball(_)),
+                _,
+            ) => self.geom_method(scope, expr, other, name, args, state),
             // ---- множества
             (Type::Set(item), "add" | "discard") => {
                 if self.arity(line, name, args, 1..=1, &[]) {
@@ -2822,7 +2950,13 @@ impl<'a> Infer<'a> {
                     Type::Error
                 } else {
                     match self.resolved_fresh(line, &ty, Some(&arg.value)) {
-                        Type::List(_) | Type::Str | Type::Dict(..) | Type::Set(_) | Type::Grid | Type::RectIndex => Type::Int,
+                        Type::List(_)
+                        | Type::Str
+                        | Type::Dict(..)
+                        | Type::Set(_)
+                        | Type::Grid
+                        | Type::RectIndex
+                        | Type::AABox(_) => Type::Int,
                         Type::Var(_) => self.silent(),
                         other => self.error(line, format!("в len(…) ожидается список, строка, словарь, множество, сетка или RectIndex, а это {}", self.type_name(&other))),
                     }
@@ -3194,14 +3328,22 @@ impl<'a> Infer<'a> {
                 } else {
                     Type::Int
                 };
-                if !self.arity(line, name, args, 3..=3, &["border"]) {
+                if !self.arity(line, name, args, 2..=3, &["border"]) {
                     Type::Error
                 } else {
+                    let pos_count = args.iter().filter(|a| a.name.is_none()).count();
                     let (target, target_ty) = self.arg(scope, args, 0, state);
-                    let (a_expr, a_ty) = self.arg(scope, args, 1, state);
-                    let (b_expr, b_ty) = self.arg(scope, args, 2, state);
-                    self.expect_point(a_expr.line, &a_expr, &a_ty);
-                    self.expect_point(b_expr.line, &b_expr, &b_ty);
+                    if pos_count == 2 {
+                        let (r_expr, r_ty) = self.arg(scope, args, 1, state);
+                        if !self.unchecked(&r_expr, &r_ty) {
+                            self.unify_at_expr(r_expr.line, &r_expr, &Type::AABox(2), &r_ty);
+                        }
+                    } else {
+                        let (a_expr, a_ty) = self.arg(scope, args, 1, state);
+                        let (b_expr, b_ty) = self.arg(scope, args, 2, state);
+                        self.expect_point(a_expr.line, &a_expr, &a_ty);
+                        self.expect_point(b_expr.line, &b_expr, &b_ty);
+                    }
                     self.bool_option(scope, args, "border", state);
                     if self.unchecked(&target, &target_ty) {
                         Type::Error
@@ -3980,7 +4122,7 @@ impl<'a> Infer<'a> {
                 }
                 None => Type::Error,
             },
-            _ => return None,
+            _ => return self.geom_builtin(scope, expr, name, args, state),
         })
     }
 
@@ -4076,7 +4218,7 @@ fn dummy_expr() -> Expr {
 }
 
 /// Подсказка при опечатке в имени метода.
-fn suggest_method(owner: &Type, method: &str) -> String {
+pub(super) fn suggest_method(owner: &Type, method: &str) -> String {
     let owner = owner_name(owner);
     let Some((_, names)) = METHODS.iter().find(|(name, _)| *name == owner) else {
         return String::new();

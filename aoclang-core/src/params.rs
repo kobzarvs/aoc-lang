@@ -172,12 +172,7 @@ type Edge = ((Scope, String), usize, (Scope, String), usize);
 
 /// Копируемые типы передаются по значению.
 fn is_copy(ty: &Type) -> bool {
-    match ty {
-        Type::Int | Type::Float | Type::Bool | Type::Char | Type::Unit | Type::Null => true,
-        Type::Tuple(items) => items.iter().all(is_copy),
-        Type::Opt(inner) => is_copy(inner),
-        _ => false,
-    }
+    crate::codegen::is_copy(ty)
 }
 
 fn walk_statements(stmts: &[Stmt], visit: &mut impl FnMut(&Expr)) {
@@ -194,7 +189,7 @@ fn walk_statements(stmts: &[Stmt], visit: &mut impl FnMut(&Expr)) {
             StmtKind::Expr(expr) | StmtKind::Assert(expr) => walk_expr(expr, visit),
             StmtKind::If { arms, otherwise } => {
                 for (cond, body) in arms {
-                    walk_expr(cond, visit);
+                    walk_expr(cond.expr(), visit);
                     walk_statements(body, visit);
                 }
                 otherwise
@@ -209,7 +204,7 @@ fn walk_statements(stmts: &[Stmt], visit: &mut impl FnMut(&Expr)) {
                 }
             }
             StmtKind::While { cond, body } => {
-                walk_expr(cond, visit);
+                walk_expr(cond.expr(), visit);
                 walk_statements(body, visit);
             }
             StmtKind::For { iter, body, .. } => {
@@ -298,7 +293,7 @@ fn walk_statements_scoped<'a>(
             }
             StmtKind::If { arms, otherwise } => {
                 for (cond, body) in arms {
-                    walk_expr_scoped(cond, bound_lambdas, visit);
+                    walk_expr_scoped(cond.expr(), bound_lambdas, visit);
                     walk_statements_scoped(body, bound_lambdas, visit);
                 }
                 otherwise
@@ -315,7 +310,7 @@ fn walk_statements_scoped<'a>(
                 }
             }
             StmtKind::While { cond, body } => {
-                walk_expr_scoped(cond, bound_lambdas, visit);
+                walk_expr_scoped(cond.expr(), bound_lambdas, visit);
                 walk_statements_scoped(body, bound_lambdas, visit);
             }
             StmtKind::For { iter, body, .. } => {
@@ -1170,8 +1165,13 @@ fn collect_loop_mods_stmts(
                 }
             }
             StmtKind::If { arms, otherwise } => {
-                for (cond, body) in arms {
-                    collect_loop_mods_expr(analysis, fn_owner, cond, out, may_touch_common);
+                for (arm_i, (cond, body)) in arms.iter().enumerate() {
+                    if let Some(vars) = analysis.cond_vars.get(&(stmt.id, arm_i)) {
+                        for v in vars {
+                            out.insert(v.clone());
+                        }
+                    }
+                    collect_loop_mods_expr(analysis, fn_owner, cond.expr(), out, may_touch_common);
                     collect_loop_mods_stmts(analysis, fn_owner, body, out, may_touch_common);
                 }
                 if let Some(body) = otherwise {
@@ -1193,7 +1193,12 @@ fn collect_loop_mods_stmts(
                 }
             }
             StmtKind::While { cond, body } => {
-                collect_loop_mods_expr(analysis, fn_owner, cond, out, may_touch_common);
+                if let Some(vars) = analysis.cond_vars.get(&(stmt.id, 0)) {
+                    for v in vars {
+                        out.insert(v.clone());
+                    }
+                }
+                collect_loop_mods_expr(analysis, fn_owner, cond.expr(), out, may_touch_common);
                 collect_loop_mods_stmts(analysis, fn_owner, body, out, may_touch_common);
             }
             StmtKind::For { iter, body, .. } => {

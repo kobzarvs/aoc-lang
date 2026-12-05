@@ -153,13 +153,22 @@ import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
 | `extrapolate` | `extrapolate(ys, x)` → `Float` | $O(n^2)$ | Интерполяция Лагранжа через $(0, y_0), \dots, (n-1, y_{n-1})$ в точке `x` (`[]` → `0.0`) |
 | `shoelace2` | `shoelace2(pts)` → `Int` | $O(n)$ | Точная удвоенная целая площадь $2A$ (`0`, если меньше 3 точек); 192-битная промежуточная сумма |
 | `shoelace` | `shoelace(pts)` → `Float` | $O(n)$ | Дробная площадь $A$ (`0.0`, если меньше 3 точек; 192-битная промежуточная сумма) |
-| `in_rect` | `in_rect(target, a, b[, border=true])` → `Bool` | $O(1)$ / $O(\log U)$ | Проверяет попадание одной точки `(x, y)` (за $O(1)$), `List`/`Set` точек или `RectIndex` в прямоугольник с любыми противоположными углами `a`, `b` (`border=true` — с границами, `border=false` — строго внутри); в циклах по неизменяемому `pts` 2D префиксные суммы выносятся автоматически |
-| `count_in_rect` | `count_in_rect(target, a, b[, border=true])` → `Int` | $O(1)$ / $O(\log U)$ | Количество точек из `target` (точка, `List`, `Set` или `RectIndex`) внутри прямоугольника `(a, b)` с границами (`border=true`) или строго внутри (`border=false`) |
-| `RectIndex` | `RectIndex(pts)` → `RectIndex` | Построение $O(U_x U_y)$, запрос $O(1)$ / $O(\log U)$ | Явный 2D-индекс префиксных сумм со сжатием координат (и fallback на Merge Sort Tree при больших $U_x \cdot U_y$); методы `idx.any(a, b[, border=])`, `idx.count(a, b[, border=])`, `p in idx`, `len(idx)` |
+| `in_rect` | `in_rect(target, a, b[, border=true])` / `in_rect(target, rect[, border=true])` → `Bool` | $O(1)$ / $O(\log U)$ | Проверяет попадание одной точки `(x, y)` (за $O(1)$), `List`/`Set` точек или `RectIndex` в прямоугольник `(a, b)` или `Rectangle` (`border=true` — с границами, `border=false` — строго внутри); в циклах по неизменяемому `pts` 2D префиксные суммы выносятся автоматически |
+| `count_in_rect` | `count_in_rect(target, a, b[, border=true])` / `count_in_rect(target, rect[, border=true])` → `Int` | $O(1)$ / $O(\log U)$ | Количество точек из `target` (точка, `List`, `Set` или `RectIndex`) внутри прямоугольника `(a, b)` или `Rectangle` с границами (`border=true`) или строго внутри (`border=false`) |
+| `RectIndex` | `RectIndex(pts)` → `RectIndex` | Построение $O(U_x U_y)$, запрос $O(1)$ / $O(\log U)$ | Явный 2D-индекс префиксных сумм со сжатием координат (и fallback на Merge Sort Tree при больших $U_x \cdot U_y$); методы `idx.any(a, b \| rect[, border=])`, `idx.count(a, b \| rect[, border=])`, `p in idx`, `len(idx)` |
 | `digits` | `digits(n[, base])` → `List<Int>` | $O(\log_b \lvert n \rvert)$ | Цифры $\lvert n \rvert$ от старших к младшим (`base >= 2`, по умолчанию `10`; `0` → `[0]`) |
 | `from_digits` | `from_digits(ds[, base])` → `Int` | $O(k)$ | Восстановление числа из списка цифр (`base >= 2`, по умолчанию `10`, проверка переполнения `i64`) |
 | `isqrt` | `isqrt(n)` → `Int` | $O(1)$ | Точный целый $\lfloor\sqrt{n}\rfloor$ без потерь `f64` (при `n < 0` — остановка) |
 | `divmod` | `divmod(a, b)` → `(Int, Int)` | $O(1)$ | Пара `(a / b, a % b)` с округлением вниз (как в Python; `b == 0` — остановка) |
+
+### Векторы и примитивы 2D / 3D геометрии
+
+| Конструктор / функция | Сигнатура и ключевые операции | Описание |
+|---|---|---|
+| Векторы 2D/3D | `dot(a, b)`, `cross(a, b)`, `ccw(a, b, c)`, `perp(v)`, `unit_step(v)`, `dist(a, b)`, `dist2(a, b)`, `is_parallel(g1, g2)`, `is_perp(g1, g2)` | Векторная алгебра для 2D/3D кортежей (`Int` и `Float`), ориентация троек точек и точные 256-битные проверки параллельности/перпендикулярности без переполнения на координатах до $10^{18}$ |
+| `Rectangle` / `Box` / `bbox` | `Rectangle(p1, p2)`, `Box(p1, p2)` (`2D \| 3D`), `bbox(pts)` | Осевой прямоугольник / 3D-параллелепипед: `.resize(d \| delta \| [d_lo, d_hi])`, `.shift(delta)`, `+`, `-`, `r1 & r2` → `Opt`, `p in box`, `.contains(p[, border=])`, `.overlaps(other[, border=])`, `.intersect(other)`, `.corners()`, `len(box)` |
+| `Segment` / `Ray` / `Line` | `Segment(a, b)`, `Ray(origin, dir)`, `Ray.through(a, b)`, `Line(a, b \| dir=v)` (`2D \| 3D`) | Отрезки, лучи и прямые: `p in g`, `.at(t)`, `.project(p)`, `.dist(p)`, в 2D — `.perp_at(p)`, `seg.lattice_points()`, `.intersects(other[, border=])`, `.intersect(other[, border=])` |
+| `Circle` / `Sphere` | `Circle(center, r)` (`2D`), `Sphere(center, r)` (`3D`) | Окружность и сфера: `p in c`, `.contains(p[, border=])`, `.intersects(other[, border=])`; в 2D также `.intersect(other)`, `.tangents_from(p)` → `List<(Float, Float)>`, `.tangent_lines(p)` → `List<Line>` |
 
 ---
 
@@ -366,6 +375,42 @@ part2:
     print(idx.count((0, 0), (10, 10), border=true))        // 5 (включая границы)
     print(idx.count((0, 0), (10, 10), border=false))       // 1 (строго внутри)
     print((5, 5) in idx, len(idx))                         // true 5
+```
+
+### Пример 5. Примитивы `Rectangle`, `Ray`, `Circle` и распаковка `if hit = …:` (AoC 2023/24 — Hailstones)
+
+**Постановка задачи:** даны лучи движения градин `Ray(origin, vel)` и тестовый квадрат `[7, 27] × [7, 27]`. Нужно посчитать пары лучей, чьи траектории в будущем пересекаются внутри области, а также показать работу `Rectangle.resize`, перпендикуляров, касательных к окружности и 3D-параллелепипедов `Box`:
+
+```aoclang
+common:
+    area = Rectangle((8, 8), (26, 26))
+    offset = [(-1, -1), (1, 1)]
+    zone = area.resize(offset)   // [7..=27] × [7..=27]
+
+    rays = [
+        Ray((19, 13), (-2, 1)),
+        Ray((18, 19), (-1, -1)),
+        Ray((20, 25), (-2, -2)),
+        Ray((12, 31), (-1, -2)),
+        Ray((20, 19), (1, -5)),
+    ]
+
+part1:
+    // Пересечение лучей в будущем с распаковкой Opt<(Float, Float)> прямо в if
+    inside = 0
+    for r1, r2 in all_pairs(rays):
+        if hit = r1.intersect(r2):
+            inside += 1 if hit in zone
+    print(inside)
+
+part2:
+    // Касательные к окружности, перпендикуляры и пересечение 3D-параллелепипедов
+    c = Circle((0, 0), 3)
+    tans = c.tangents_from((5, 0))
+    b1 = Box((0, 0, 0), (10, 10, 10))
+    b2 = Box((5, 5, 5), (15, 15, 15))
+    if sub = b1 & b2:
+        print(len(tans), sub.volume, sub.cells)
 ```
 
 ---

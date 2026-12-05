@@ -14,6 +14,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
+use crate::geom::AABox;
 use crate::show::Show;
 
 /// Предел числа ячеек матрицы 2D префиксных сумм (`4_000_000 * 4 Б ≈ 16 МиБ`).
@@ -111,6 +112,44 @@ pub fn count_in_rect_set(
     pts.range((x_lo, y_lo)..=(x_hi, y_hi))
         .filter(|&&(_, y)| y_lo <= y && y <= y_hi)
         .count() as i64
+}
+
+#[inline]
+pub fn in_rect_point_box(p: (i64, i64), r: &AABox<2>, border: bool) -> bool {
+    r.contains_int([p.0, p.1], border)
+}
+
+#[inline]
+pub fn count_in_rect_point_box(p: (i64, i64), r: &AABox<2>, border: bool) -> i64 {
+    i64::from(r.contains_int([p.0, p.1], border))
+}
+
+#[inline]
+pub fn in_rect_slice_box(pts: &[(i64, i64)], r: &AABox<2>, border: bool) -> bool {
+    !r.is_empty() && in_rect_slice(pts, r.lo_tuple(), r.hi_tuple(), border)
+}
+
+#[inline]
+pub fn count_in_rect_slice_box(pts: &[(i64, i64)], r: &AABox<2>, border: bool) -> i64 {
+    if r.is_empty() {
+        0
+    } else {
+        count_in_rect_slice(pts, r.lo_tuple(), r.hi_tuple(), border)
+    }
+}
+
+#[inline]
+pub fn in_rect_set_box(pts: &BTreeSet<(i64, i64)>, r: &AABox<2>, border: bool) -> bool {
+    !r.is_empty() && in_rect_set(pts, r.lo_tuple(), r.hi_tuple(), border)
+}
+
+#[inline]
+pub fn count_in_rect_set_box(pts: &BTreeSet<(i64, i64)>, r: &AABox<2>, border: bool) -> i64 {
+    if r.is_empty() {
+        0
+    } else {
+        count_in_rect_set(pts, r.lo_tuple(), r.hi_tuple(), border)
+    }
 }
 
 /// Предвычисленный 2D-индекс точек для быстрых прямоугольных запросов.
@@ -398,6 +437,20 @@ impl RectIndex {
         }
     }
 
+    #[inline]
+    pub fn any_box(&self, r: &AABox<2>, border: bool) -> bool {
+        !r.is_empty() && self.any(r.lo_tuple(), r.hi_tuple(), border)
+    }
+
+    #[inline]
+    pub fn count_box(&self, r: &AABox<2>, border: bool) -> i64 {
+        if r.is_empty() {
+            0
+        } else {
+            self.count(r.lo_tuple(), r.hi_tuple(), border)
+        }
+    }
+
     /// Канонический отсортированный список точек (для сравнения `==`/`Ord` независимо от хранилища).
     fn to_sorted_points(&self) -> Vec<(i64, i64)> {
         let mut out = Vec::with_capacity(self.len);
@@ -579,6 +632,34 @@ impl LoopRectCache {
         self.index
             .get_or_init(|| RectIndex::from_set(pts))
             .count(a, b, border)
+    }
+
+    #[inline]
+    pub fn any_slice_box(&self, pts: &[(i64, i64)], r: &AABox<2>, border: bool) -> bool {
+        !r.is_empty() && self.any_slice(pts, r.lo_tuple(), r.hi_tuple(), border)
+    }
+
+    #[inline]
+    pub fn count_slice_box(&self, pts: &[(i64, i64)], r: &AABox<2>, border: bool) -> i64 {
+        if r.is_empty() {
+            0
+        } else {
+            self.count_slice(pts, r.lo_tuple(), r.hi_tuple(), border)
+        }
+    }
+
+    #[inline]
+    pub fn any_set_box(&self, pts: &BTreeSet<(i64, i64)>, r: &AABox<2>, border: bool) -> bool {
+        !r.is_empty() && self.any_set(pts, r.lo_tuple(), r.hi_tuple(), border)
+    }
+
+    #[inline]
+    pub fn count_set_box(&self, pts: &BTreeSet<(i64, i64)>, r: &AABox<2>, border: bool) -> i64 {
+        if r.is_empty() {
+            0
+        } else {
+            self.count_set(pts, r.lo_tuple(), r.hi_tuple(), border)
+        }
     }
 }
 

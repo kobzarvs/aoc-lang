@@ -1291,7 +1291,7 @@ fn bitwise_ops_and_tuple_coordinate_arithmetic() {
         messages("part1:\n    x = (1, 2) + (1, 2, 3)\n"),
         vec![(
             2,
-            "сложение и вычитание кортежей определены для пар и троек целых чисел одинаковой длины"
+            "сложение и вычитание кортежей определены для пар и троек чисел одинаковой длины"
                 .to_string()
         )]
     );
@@ -1299,13 +1299,20 @@ fn bitwise_ops_and_tuple_coordinate_arithmetic() {
         messages("part1:\n    x = (1, 2) * (3, 4)\n"),
         vec![(
             2,
-            "умножение кортежа определено для пары или тройки целых чисел и целого числа"
+            "умножение кортежа определено для пары или тройки чисел и скаляра"
                 .to_string()
         )]
     );
+    // Литеральный кортеж продвигается до дробного при умножении на Float, а закреплённый Int-кортеж — нет
+    let af = analyze_src("part1:\n    x = (1, 2) * 1.5\n").expect("float tuple mul");
     assert_eq!(
-        messages("part1:\n    x = (1, 2) * 1.5\n"),
-        vec![(2, "целое число и дробное число".to_string())]
+        var(&af, Scope::Part(SectionKind::Part1), "x"),
+        Type::Tuple(vec![Type::Float, Type::Float])
+    );
+    assert!(
+        messages("part1:\n    p = (1, 2)\n    xs = [10, 20]\n    _ = xs[p[0]]\n    x = p * 1.5\n")
+            .iter()
+            .any(|(_, m)| m.contains("целое число") && m.contains("дробное число"))
     );
 }
 
@@ -2077,4 +2084,98 @@ fn rect_index_and_in_rect_inference() {
             .iter()
             .any(|(_, m)| m.contains("индекса точек") && m.contains("count"))
     );
+}
+
+#[test]
+fn if_elif_while_let_unwrap_and_typo_guard() {
+    let src = concat!(
+        "common:\n",
+        "    fn find_pair(k):\n",
+        "        return (k, k * 10) if k > 0 else null\n",
+        "part1:\n",
+        "    s = \"12,34\"\n",
+        "    if x, y = s.parse(\"{int},{int}\"):\n",
+        "        print(x + y)\n",
+        "    elif a, b = find_pair(2):\n",
+        "        print(a, b)\n",
+        "    if u, v = solve([[1, 0], [0, 1]], [3, 4]):\n",
+        "        print(u + v)\n",
+        "    g = Grid(\"#.#\")\n",
+        "    while pos = g.find(\"#\"):\n",
+        "        g[pos] = \".\"\n",
+    );
+    assert!(analyze_src(src).is_ok());
+
+    // Опечатка `if x = 0:` ловится компилятором с подсказкой про `==`
+    assert!(
+        messages("part1:\n    x = 5\n    if x = 0:\n        print(x)\n")
+            .iter()
+            .any(|(_, m)| m.contains("==") && m.contains("null"))
+    );
+    // Переменная привязки не утекает наружу из ветки if
+    assert!(
+        messages("part1:\n    s = \"1,2\"\n    if p = s.parse(\"{int},{int}\"):\n        pass\n    print(p)\n")
+            .iter()
+            .any(|(_, m)| m.contains("снаружи оно не видно"))
+    );
+    // Дублирующиеся имена в шаблоне запрещены
+    assert!(
+        crate::parser::parse(&crate::lexer::lex("part1:\n    if a, a = \"1,2\".parse(\"{int},{int}\"):\n        pass\n").unwrap()).is_err()
+    );
+}
+
+#[test]
+fn geometry_2d_3d_vectors_primitives_and_intersections() {
+    let src = concat!(
+        "part1:\n",
+        "    p1 = (0, 0)\n",
+        "    p2 = (10, 20)\n",
+        "    rect = Rectangle(p1, p2)\n",
+        "    offset = [(-1, -1), (1, 1)]\n",
+        "    grown = rect.resize(offset)\n",
+        "    shifted = (rect + (2, 3)) - (1, 1)\n",
+        "    sub = rect & shifted\n",
+        "    d_int = dot((1, 2, 3), (4, 5, 6))\n",
+        "    c3 = cross((1, 0, 0), (0, 1, 0))\n",
+        "    orient = ccw((0, 0), (2, 0), (2, 2))\n",
+        "    step = unit_step((6, -9))\n",
+        "    r1 = Ray((19, 13), (-2, 1))\n",
+        "    r2 = Ray.through((18, 19), (17, 18))\n",
+        "    if hit = r1.intersect(r2):\n",
+        "        in_box = hit in grown\n",
+        "    circ = Circle((0, 0), 5)\n",
+        "    tans = circ.tangents_from((10, 0))\n",
+        "    tlines = circ.tangent_lines((10, 0))\n",
+        "    b3 = Box((0, 0, 0), (5, 5, 5))\n",
+        "    sph = Sphere((0, 0, 0), 3)\n",
+        "    ov3 = sph.intersects(b3)\n",
+    );
+    let a = analyze_src(src).expect("geometry inference");
+    let scope = Scope::Part(SectionKind::Part1);
+    assert_eq!(var(&a, scope.clone(), "rect"), Type::AABox(2));
+    assert_eq!(var(&a, scope.clone(), "grown"), Type::AABox(2));
+    assert_eq!(
+        var(&a, scope.clone(), "sub"),
+        Type::Opt(Box::new(Type::AABox(2)))
+    );
+    assert_eq!(var(&a, scope.clone(), "d_int"), Type::Int);
+    assert_eq!(
+        var(&a, scope.clone(), "c3"),
+        Type::Tuple(vec![Type::Int, Type::Int, Type::Int])
+    );
+    assert_eq!(var(&a, scope.clone(), "orient"), Type::Int);
+    assert_eq!(var(&a, scope.clone(), "r1"), Type::Ray(2));
+    assert_eq!(var(&a, scope.clone(), "r2"), Type::Ray(2));
+    assert_eq!(var(&a, scope.clone(), "circ"), Type::Ball(2));
+    assert_eq!(
+        var(&a, scope.clone(), "tans"),
+        Type::List(Box::new(Type::Tuple(vec![Type::Float, Type::Float])))
+    );
+    assert_eq!(
+        var(&a, scope.clone(), "tlines"),
+        Type::List(Box::new(Type::Line(2)))
+    );
+    assert_eq!(var(&a, scope.clone(), "b3"), Type::AABox(3));
+    assert_eq!(var(&a, scope.clone(), "sph"), Type::Ball(3));
+    assert_eq!(var(&a, scope, "ov3"), Type::Bool);
 }

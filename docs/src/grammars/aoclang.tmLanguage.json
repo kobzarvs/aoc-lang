@@ -173,7 +173,7 @@
       "patterns": [
         {
           "name": "support.class.builtin.aoclang entity.name.type.aoclang",
-          "match": "\\bGrid\\b"
+          "match": "\\b(Grid|RectIndex|Rectangle|Rect|Box|Segment|Ray|Line|Circle|Sphere)\\b"
         },
         {
           "name": "entity.name.type.aoclang",

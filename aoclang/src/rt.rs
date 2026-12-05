@@ -4,8 +4,9 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 pub use crate::rect::{
-    LoopRectCache, count_in_rect_point, count_in_rect_set, count_in_rect_slice, in_rect_point,
-    in_rect_set, in_rect_slice,
+    LoopRectCache, count_in_rect_point, count_in_rect_point_box, count_in_rect_set,
+    count_in_rect_set_box, count_in_rect_slice, count_in_rect_slice_box, in_rect_point,
+    in_rect_point_box, in_rect_set, in_rect_set_box, in_rect_slice, in_rect_slice_box,
 };
 
 static PROGRAM: OnceLock<&'static str> = OnceLock::new();

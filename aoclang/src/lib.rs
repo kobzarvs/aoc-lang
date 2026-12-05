@@ -3,6 +3,7 @@
 
 pub mod algo;
 pub mod comb;
+pub mod geom;
 pub mod grid;
 pub mod input;
 pub mod rect;
@@ -12,6 +13,7 @@ pub mod show;
 pub mod sim;
 pub mod text;
 
+pub use geom::{AABox, Ball, Line, Ray, Segment};
 pub use grid::Grid;
 pub use rect::RectIndex;
 

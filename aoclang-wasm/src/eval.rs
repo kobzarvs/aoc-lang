@@ -10,6 +10,7 @@ use aoclang_core::infer::{Analysis, ParamMode, Scope};
 use aoclang_core::template::TemplatePart;
 use aoclang_core::types::Type;
 
+use crate::geom::GeomValue;
 use crate::rect::{
     RectIndex, count_in_rect_point, count_in_rect_values_list, count_in_rect_values_set,
     in_rect_point, in_rect_values_list, in_rect_values_set,
@@ -1065,10 +1066,30 @@ impl<'a> Evaluator<'a> {
         Ok(Control::None)
     }
 
-    fn exec_if(&mut self, arms: &[(Expr, Vec<Stmt>)], otherwise: Option<&[Stmt]>) -> EvalResult<Control> {
+    fn exec_if(&mut self, arms: &[(Cond, Vec<Stmt>)], otherwise: Option<&[Stmt]>) -> EvalResult<Control> {
         for (cond, body) in arms {
-            if self.eval_truth(cond)? {
-                return self.exec_stmts(body);
+            match cond {
+                Cond::Expr(expr) => {
+                    if self.eval_truth(expr)? {
+                        return self.exec_stmts(body);
+                    }
+                }
+                Cond::Let { pattern, value } => {
+                    let val = self.eval_expr(value)?;
+                    if !matches!(val, Value::Null) {
+                        let mut scope = HashMap::new();
+                        bind_simple_pattern(pattern, val.fork_if_shared(), &mut scope, value.line)?;
+                        let pushed = !scope.is_empty();
+                        if pushed {
+                            self.frames.last_mut().unwrap().scopes.push(scope);
+                        }
+                        let res = self.exec_stmts(body);
+                        if pushed {
+                            self.frames.last_mut().unwrap().scopes.pop();
+                        }
+                        return res;
+                    }
+                }
             }
         }
         if let Some(body) = otherwise {
@@ -1151,17 +1172,50 @@ impl<'a> Evaluator<'a> {
     }
 
     #[inline(never)]
-    fn exec_while(&mut self, stmt_id: usize, cond: &Expr, body: &[Stmt]) -> EvalResult<Control> {
-        self.with_rect_loop(stmt_id, body, &[cond], Vec::new(), |ev| {
-            while ev.eval_truth(cond)? {
-                ev.tick()?;
-                match ev.exec_stmts(body)? {
-                    Control::None | Control::Continue => {}
-                    Control::Break => break,
-                    Control::Return(v) => return Ok(Control::Return(v)),
+    fn exec_while(&mut self, stmt_id: usize, cond: &Cond, body: &[Stmt]) -> EvalResult<Control> {
+        let iter_names = self
+            .analysis
+            .cond_vars
+            .get(&(stmt_id, 0))
+            .cloned()
+            .unwrap_or_default();
+        self.with_rect_loop(stmt_id, body, &[cond.expr()], iter_names, |ev| match cond {
+            Cond::Expr(expr) => {
+                while ev.eval_truth(expr)? {
+                    ev.tick()?;
+                    match ev.exec_stmts(body)? {
+                        Control::None | Control::Continue => {}
+                        Control::Break => break,
+                        Control::Return(v) => return Ok(Control::Return(v)),
+                    }
                 }
+                Ok(Control::None)
             }
-            Ok(Control::None)
+            Cond::Let { pattern, value } => {
+                loop {
+                    let val = ev.eval_expr(value)?;
+                    if matches!(val, Value::Null) {
+                        break;
+                    }
+                    ev.tick()?;
+                    let mut scope = HashMap::new();
+                    bind_simple_pattern(pattern, val.fork_if_shared(), &mut scope, value.line)?;
+                    let pushed = !scope.is_empty();
+                    if pushed {
+                        ev.frames.last_mut().unwrap().scopes.push(scope);
+                    }
+                    let step = ev.exec_stmts(body);
+                    if pushed {
+                        ev.frames.last_mut().unwrap().scopes.pop();
+                    }
+                    match step? {
+                        Control::None | Control::Continue => {}
+                        Control::Break => break,
+                        Control::Return(v) => return Ok(Control::Return(v)),
+                    }
+                }
+                Ok(Control::None)
+            }
         })
     }
 
@@ -1817,6 +1871,7 @@ impl<'a> Evaluator<'a> {
                     (Value::Grid(g), "cols") => {
                         Ok(Value::list(g.cols().into_iter().map(Value::str).collect()))
                     }
+                    (Value::Geom(g), field) => crate::geom::eval_geom_attr(g, field, line),
                     _ => Err(EvalError::runtime(line, format!("неизвестное поле «{name}»"))),
                 }
             }
@@ -1873,6 +1928,22 @@ impl<'a> Evaluator<'a> {
                 match v {
                     Value::Int(n) => Ok(Value::Int(n.wrapping_neg())),
                     Value::Float(x) => Ok(Value::Float(-x)),
+                    Value::Tuple(xs) if xs.len() == 2 || xs.len() == 3 => {
+                        let mut out = Vec::with_capacity(xs.len());
+                        for item in xs.iter() {
+                            match item {
+                                Value::Int(n) => out.push(Value::Int(n.wrapping_neg())),
+                                Value::Float(x) => out.push(Value::Float(-x)),
+                                _ => {
+                                    return Err(EvalError::runtime(
+                                        line,
+                                        "унарный минус для нечислового кортежа",
+                                    ));
+                                }
+                            }
+                        }
+                        Ok(Value::tuple(out))
+                    }
                     Value::List(xs) => {
                         self.reserve_bytes(
                             xs.len().saturating_mul(size_of::<Value>()),
@@ -2552,39 +2623,14 @@ impl<'a> Evaluator<'a> {
             _ => {}
         }
 
-        // Coordinate tuple arithmetic: (Int, Int) and (Int, Int, Int)
-        match (&left, &right) {
-            (Value::Tuple(a), Value::Tuple(b))
-                if a.len() == b.len() && (a.len() == 2 || a.len() == 3) =>
-            {
-                let mut out = Vec::with_capacity(a.len());
-                for (x, y) in a.iter().zip(b.iter()) {
-                    let xi = x.as_int(line)?;
-                    let yi = y.as_int(line)?;
-                    let r = match op {
-                        BinOp::Add => xi.wrapping_add(yi),
-                        BinOp::Sub => xi.wrapping_sub(yi),
-                        _ => {
-                            return Err(EvalError::runtime(
-                                line,
-                                "недопустимая операция над координатами",
-                            ));
-                        }
-                    };
-                    out.push(Value::Int(r));
-                }
-                return Ok(Value::tuple(out));
-            }
-            (Value::Tuple(p), Value::Int(k)) | (Value::Int(k), Value::Tuple(p))
-                if op == BinOp::Mul && (p.len() == 2 || p.len() == 3) =>
-            {
-                let mut out = Vec::with_capacity(p.len());
-                for x in p.iter() {
-                    out.push(Value::Int(x.as_int(line)?.wrapping_mul(*k)));
-                }
-                return Ok(Value::tuple(out));
-            }
-            _ => {}
+        // Geometry box operations (+, -, &)
+        if matches!(&left, Value::Geom(_)) || matches!(&right, Value::Geom(_)) {
+            return crate::geom::eval_geom_binop(op, &left, &right, line);
+        }
+
+        // Coordinate tuple arithmetic: 2D and 3D (Int or Float)
+        if matches!(&left, Value::Tuple(_)) || matches!(&right, Value::Tuple(_)) {
+            return crate::geom::eval_tuple_binop(op, &left, &right, line);
         }
 
         // Strings and chars
@@ -2868,6 +2914,7 @@ impl<'a> Evaluator<'a> {
                 let p = item.as_pair_i64(line)?;
                 Ok(idx.contains(p))
             }
+            Value::Geom(g) => crate::geom::eval_geom_contains(item, g, line),
             _ => Err(EvalError::runtime(line, "оператор in не поддерживается")),
         }
     }
@@ -3510,6 +3557,11 @@ impl<'a> Evaluator<'a> {
                 Value::Set(s) => Ok(Value::Int(s.len() as i64)),
                 Value::Grid(g) => Ok(Value::Int((g.w * g.h) as i64)),
                 Value::RectIndex(idx) => Ok(Value::Int(idx.len() as i64)),
+                Value::Geom(g) => match g.as_ref() {
+                    GeomValue::Box2(r) => Ok(Value::Int(r.cells(line)?)),
+                    GeomValue::Box3(b) => Ok(Value::Int(b.cells(line)?)),
+                    _ => Err(EvalError::runtime(line, "len не поддерживается")),
+                },
                 Value::Tuple(t) => Ok(Value::Int(t.len() as i64)),
                 _ => Err(EvalError::runtime(line, "len не поддерживается")),
             },
@@ -4470,6 +4522,12 @@ impl<'a> Evaluator<'a> {
             },
             "RectIndex" => self.eval_rect_index_ctor(&pos[0], line),
             "in_rect" | "count_in_rect" => self.eval_rect_query(name, &pos, &named, expr),
+            "dot" | "cross" | "ccw" | "perp" | "is_parallel" | "is_perp" | "unit_step"
+            | "dist" | "dist2" | "Rectangle" | "Rect" | "Box" | "bbox" | "Segment" | "Ray"
+            | "ray_through" | "Line" | "Circle" | "Sphere" | "intersects" | "intersect" => {
+                let res_ty = self.expr_type(expr);
+                crate::geom::eval_geom_builtin(name, &pos, &named, &res_ty, line)
+            }
             // ---- Graphs, search, intervals, simulation
             "graph" | "digraph" => {
                 let xs = expect_list_ref(&pos[0], line)?;
@@ -5177,13 +5235,29 @@ impl<'a> Evaluator<'a> {
     ) -> EvalResult<Value> {
         let line = expr.line;
         let is_count = name == "count_in_rect";
-        let a = pos[1].as_pair_i64(line)?;
-        let b = pos[2].as_pair_i64(line)?;
         let border = named
             .get("border")
             .map(|v| v.as_bool(line))
             .transpose()?
             .unwrap_or(true);
+        let (a, b) = if pos.len() == 2 {
+            let Value::Geom(g) = &pos[1] else {
+                return Err(EvalError::runtime(line, "ожидался прямоугольник"));
+            };
+            let GeomValue::Box2(r) = g.as_ref() else {
+                return Err(EvalError::runtime(line, "ожидался прямоугольник"));
+            };
+            if r.is_empty() {
+                return Ok(if is_count {
+                    Value::Int(0)
+                } else {
+                    Value::Bool(false)
+                });
+            }
+            ((r.lo[0], r.lo[1]), (r.hi[0], r.hi[1]))
+        } else {
+            (pos[1].as_pair_i64(line)?, pos[2].as_pair_i64(line)?)
+        };
         match &pos[0] {
             Value::Tuple(_) => {
                 let p = pos[0].as_pair_i64(line)?;
@@ -5313,6 +5387,16 @@ impl<'a> Evaluator<'a> {
         args: &[Arg],
     ) -> EvalResult<Value> {
         let line = expr.line;
+        if let ExprKind::Name(rname) = &recv.kind
+            && rname == "Ray"
+            && name == "through"
+            && !self.analysis.names.contains_key(&recv.id)
+            && self.resolve_user_fn("Ray").is_none()
+        {
+            let a = self.eval_expr(&args[0].value)?;
+            let b = self.eval_expr(&args[1].value)?;
+            return crate::geom::eval_ray_through_values(&a, &b, line);
+        }
         if matches!(
             name,
             "append"
@@ -5874,18 +5958,41 @@ impl<'a> Evaluator<'a> {
                 self.grid_dijkstra(&g, start, &cost_cl, diag, line)
             }
             (Value::RectIndex(idx), "any" | "count") => {
-                let a = pos[0].as_pair_i64(line)?;
-                let b = pos[1].as_pair_i64(line)?;
                 let border = named
                     .get("border")
                     .map(|v| v.as_bool(line))
                     .transpose()?
                     .unwrap_or(true);
+                let (a, b) = if pos.len() == 1 {
+                    let Value::Geom(g) = &pos[0] else {
+                        return Err(EvalError::runtime(line, "ожидался прямоугольник"));
+                    };
+                    let GeomValue::Box2(r) = g.as_ref() else {
+                        return Err(EvalError::runtime(line, "ожидался прямоугольник"));
+                    };
+                    if r.is_empty() {
+                        return Ok(if name == "any" {
+                            Value::Bool(false)
+                        } else {
+                            Value::Int(0)
+                        });
+                    }
+                    ((r.lo[0], r.lo[1]), (r.hi[0], r.hi[1]))
+                } else {
+                    (pos[0].as_pair_i64(line)?, pos[1].as_pair_i64(line)?)
+                };
                 if name == "any" {
                     Ok(Value::Bool(idx.any(a, b, border)))
                 } else {
                     Ok(Value::Int(idx.count(a, b, border)))
                 }
+            }
+            (Value::Geom(g), _) => {
+                let (val, bytes) = crate::geom::eval_geom_method(&g, name, &pos, &named, line)?;
+                if bytes > 0 {
+                    self.reserve_bytes(bytes, name, line)?;
+                }
+                Ok(val)
             }
             _ => Err(EvalError::runtime(
                 line,
@@ -6689,6 +6796,14 @@ fn collect_iter_items(iter_val: Value, line: u32) -> EvalResult<Vec<IterItem>> {
             .into_iter()
             .map(|(x, y)| IterItem::Elem(pair_val(x, y)))
             .collect()),
+        Value::Geom(g) => match g.as_ref() {
+            GeomValue::Box2(r) => Ok(r
+                .positions_checked(line)?
+                .into_iter()
+                .map(|(x, y)| IterItem::Elem(pair_val(x, y)))
+                .collect()),
+            _ => Err(EvalError::runtime(line, "значение нельзя перебирать в цикле")),
+        },
         _ => Err(EvalError::runtime(line, "значение нельзя перебирать в цикле")),
     }
 }

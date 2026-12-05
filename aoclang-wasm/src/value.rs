@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use aoclang_core::ast::{Expr, SectionKind};
 
+use crate::geom::GeomValue;
 use crate::rect::RectIndex;
 
 pub const MAX_SINGLE_ALLOC_BYTES: usize = 64 * 1024 * 1024;
@@ -393,6 +394,7 @@ pub enum Value {
     Set(Rc<BTreeSet<OrdValue>>),
     Grid(Rc<Grid>),
     RectIndex(Rc<RectIndex>),
+    Geom(Rc<GeomValue>),
     Closure(Rc<Closure>),
 }
 
@@ -430,6 +432,11 @@ impl Value {
     #[inline]
     pub fn rect_index(r: RectIndex) -> Self {
         Self::RectIndex(Rc::new(r))
+    }
+
+    #[inline]
+    pub fn geom(g: GeomValue) -> Self {
+        Self::Geom(Rc::new(g))
     }
 
     #[inline]
@@ -521,7 +528,8 @@ impl Value {
             Value::Set(_) => 10,
             Value::Grid(_) => 11,
             Value::RectIndex(_) => 12,
-            Value::Closure(_) => 13,
+            Value::Geom(_) => 13,
+            Value::Closure(_) => 14,
         }
     }
 
@@ -603,6 +611,13 @@ impl Value {
                     a.cmp(b)
                 }
             }
+            (Value::Geom(a), Value::Geom(b)) => {
+                if Rc::ptr_eq(a, b) {
+                    Ordering::Equal
+                } else {
+                    a.cmp(b)
+                }
+            }
             (Value::Closure(a), Value::Closure(b)) => a.expr_id.cmp(&b.expr_id),
             (a, b) => a.tag().cmp(&b.tag()),
         }
@@ -637,6 +652,7 @@ impl Value {
             }
             (Value::Grid(a), Value::Grid(b)) => Rc::ptr_eq(a, b) || a == b,
             (Value::RectIndex(a), Value::RectIndex(b)) => Rc::ptr_eq(a, b) || a == b,
+            (Value::Geom(a), Value::Geom(b)) => a.geom_eq(b),
             _ => false,
         }
     }
@@ -670,6 +686,7 @@ impl Value {
             }
             (Value::Grid(a), Value::Grid(b)) => a.partial_cmp(b),
             (Value::RectIndex(a), Value::RectIndex(b)) => a.partial_cmp(b),
+            (Value::Geom(a), Value::Geom(b)) => a.partial_cmp(b),
             _ => Some(self.aoc_cmp(other)),
         }
     }
@@ -686,6 +703,11 @@ impl Value {
             Value::Set(s) => !s.is_empty(),
             Value::Grid(g) => !g.is_empty(),
             Value::RectIndex(r) => !r.is_empty(),
+            Value::Geom(g) => match g.as_ref() {
+                GeomValue::Box2(b) => !b.is_empty(),
+                GeomValue::Box3(b) => !b.is_empty(),
+                _ => true,
+            },
             Value::Unit | Value::Char(_) | Value::Tuple(_) | Value::Closure(_) => true,
         }
     }
@@ -880,6 +902,12 @@ impl Value {
             }
             Value::RectIndex(r) => {
                 let text = format!("RectIndex({})", r.len());
+                ensure(out, text.len())?;
+                out.push_str(&text);
+                Ok(())
+            }
+            Value::Geom(g) => {
+                let text = g.show_string();
                 ensure(out, text.len())?;
                 out.push_str(&text);
                 Ok(())

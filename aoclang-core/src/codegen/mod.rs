@@ -15,6 +15,7 @@ use crate::types::Type;
 
 mod data;
 mod dataset;
+mod geom;
 #[cfg(test)]
 mod tests;
 
@@ -283,6 +284,11 @@ pub fn rust_type(ty: &Type) -> String {
         Type::Str => "String".to_string(),
         Type::Grid => "aoclang::Grid".to_string(),
         Type::RectIndex => "aoclang::RectIndex".to_string(),
+        Type::AABox(d) => format!("aoclang::AABox<{d}>"),
+        Type::Segment(d) => format!("aoclang::Segment<{d}>"),
+        Type::Ray(d) => format!("aoclang::Ray<{d}>"),
+        Type::Line(d) => format!("aoclang::Line<{d}>"),
+        Type::Ball(d) => format!("aoclang::Ball<{d}>"),
         Type::Unit => "()".to_string(),
         Type::Null => "Option<()>".to_string(),
         Type::Error | Type::Var(_) => "()".to_string(),
@@ -309,7 +315,17 @@ pub fn rust_type(ty: &Type) -> String {
 /// Копируется ли значение присваиванием само (числа, символы, логические, кортежи из них).
 pub(crate) fn is_copy(ty: &Type) -> bool {
     match ty {
-        Type::Int | Type::Float | Type::Bool | Type::Char | Type::Unit | Type::Null => true,
+        Type::Int
+        | Type::Float
+        | Type::Bool
+        | Type::Char
+        | Type::AABox(_)
+        | Type::Segment(_)
+        | Type::Ray(_)
+        | Type::Line(_)
+        | Type::Ball(_)
+        | Type::Unit
+        | Type::Null => true,
         Type::Tuple(items) => items.iter().all(is_copy),
         Type::Opt(inner) => is_copy(inner),
         _ => false,
@@ -338,6 +354,11 @@ fn default_value(ty: &Type) -> String {
         Type::Opt(_) | Type::Null => "None".to_string(),
         Type::Grid => "aoclang::Grid::default()".to_string(),
         Type::RectIndex => "aoclang::RectIndex::default()".to_string(),
+        Type::AABox(d) => format!("aoclang::AABox::<{d}>::default()"),
+        Type::Segment(d) => format!("aoclang::Segment::<{d}>::default()"),
+        Type::Ray(d) => format!("aoclang::Ray::<{d}>::default()"),
+        Type::Line(d) => format!("aoclang::Line::<{d}>::default()"),
+        Type::Ball(d) => format!("aoclang::Ball::<{d}>::default()"),
         Type::Func(params, ret) => {
             let mut parts: Vec<String> = params.iter().map(rust_type).collect();
             parts.push(rust_type(ret));
@@ -1105,12 +1126,20 @@ impl<'a> Gen<'a> {
             StmtKind::If { arms, otherwise } => {
                 // блок заканчивается выходом, только если выходят все ветки и ветка «иначе» есть
                 let mut all_exit = otherwise.is_some();
-                self.if_statement(arms, otherwise.as_deref(), &mut all_exit);
+                self.if_statement(stmt.id, arms, otherwise.as_deref(), &mut all_exit);
                 return all_exit;
             }
             StmtKind::Match { subject, arms } => return self.match_stmt(stmt, subject, arms),
             StmtKind::While { cond, body } => {
-                self.with_loop_strings(body, &[cond], Vec::new(), |g| g.while_statement(cond, body));
+                let iter_names = self
+                    .analysis
+                    .cond_vars
+                    .get(&(stmt.id, 0))
+                    .cloned()
+                    .unwrap_or_default();
+                self.with_loop_strings(body, &[cond.expr()], iter_names, |g| {
+                    g.while_statement(stmt.id, cond, body)
+                });
                 return self.analysis.diverging_loops.contains(&stmt.id);
             }
             StmtKind::For { pattern, iter, body } => {
@@ -1595,32 +1624,132 @@ impl<'a> Gen<'a> {
         }
     }
 
+    fn opt_cond_code(&mut self, value: &Expr, payload_ty: &Type) -> (Vec<Line>, String) {
+        let opt_hint = Type::Opt(Box::new(payload_ty.clone()));
+        let inner_code = self.expr_as(value, Some(&opt_hint));
+        let pre = inner_code.pre.clone();
+        let opt_val = if inner_code.ty == Type::Null {
+            self.stored(&opt_hint, &inner_code)
+        } else {
+            inner_code.value()
+        };
+        (pre, opt_val)
+    }
+
+    fn emit_cond_pattern_assign(
+        &mut self,
+        pattern: &Pattern,
+        payload_ty: &Type,
+        val_expr: String,
+        vars: &mut &[String],
+        line: u32,
+    ) {
+        match pattern {
+            Pattern::Wild => {
+                let _ = (&vars[0], val_expr);
+                *vars = &vars[1..];
+            }
+            Pattern::Name(_) => {
+                let internal = &vars[0];
+                *vars = &vars[1..];
+                let stored = self.wrap_optional(internal, payload_ty, val_expr);
+                self.line(&format!("{} = {stored};", rust_ident(internal)));
+            }
+            Pattern::Tuple { parts, .. } => {
+                let temp = self.fresh();
+                self.line(&format!("let {temp} = {val_expr};"));
+                match payload_ty {
+                    Type::Tuple(elem_tys) => {
+                        for (idx, (part, item_ty)) in parts.iter().zip(elem_tys).enumerate() {
+                            self.emit_cond_pattern_assign(
+                                part,
+                                item_ty,
+                                format!("{temp}.{idx}"),
+                                vars,
+                                line,
+                            );
+                        }
+                    }
+                    Type::List(item_ty) => {
+                        self.line(&format!(
+                            "aoclang::rt::check_unpack_len({temp}.len(), {}, {line});",
+                            parts.len()
+                        ));
+                        let iter_tmp = self.fresh();
+                        self.line(&format!("let mut {iter_tmp} = {temp}.into_iter();"));
+                        for part in parts {
+                            self.emit_cond_pattern_assign(
+                                part,
+                                item_ty,
+                                format!("{iter_tmp}.next().unwrap()"),
+                                vars,
+                                line,
+                            );
+                        }
+                    }
+                    _ => unreachable!("распаковка Cond::Let проверена выводом типов"),
+                }
+            }
+        }
+    }
+
     fn if_statement(
         &mut self,
-        arms: &[(Expr, Vec<Stmt>)],
+        stmt_id: usize,
+        arms: &[(Cond, Vec<Stmt>)],
         otherwise: Option<&[Stmt]>,
         all_exit: &mut bool,
     ) {
         let base = self.indent;
         for (index, (cond, body)) in arms.iter().enumerate() {
-            // подготовка условия первой ветки — перед if; условие ветки elif вычисляется лениво,
-            // поэтому его подготовка уходит в блок `else if { …; условие }`
-            let condition = self.truth(cond);
-            let keyword = if index == 0 {
-                self.emit(&condition);
-                "if"
-            } else {
-                "} else if"
-            };
-            let text = if index == 0 || condition.pre.is_empty() {
-                condition.place()
-            } else {
-                condition.block(base)
-            };
-            self.line(&format!("{keyword} {text} {{"));
-            self.indent = base + 1;
-            *all_exit &= self.stmts(body);
-            self.indent = base;
+            match cond {
+                Cond::Expr(expr) => {
+                    // подготовка условия первой ветки — перед if; условие ветки elif вычисляется лениво,
+                    // поэтому его подготовка уходит в блок `else if { …; условие }`
+                    let condition = self.truth(expr);
+                    let keyword = if index == 0 {
+                        self.emit(&condition);
+                        "if"
+                    } else {
+                        "} else if"
+                    };
+                    let text = if index == 0 || condition.pre.is_empty() {
+                        condition.place()
+                    } else {
+                        condition.block(base)
+                    };
+                    self.line(&format!("{keyword} {text} {{"));
+                    self.indent = base + 1;
+                    *all_exit &= self.stmts(body);
+                    self.indent = base;
+                }
+                Cond::Let { pattern, value } => {
+                    let payload_ty = self.analysis.cond_payloads[&(stmt_id, index)].clone();
+                    let vars = self.analysis.cond_vars[&(stmt_id, index)].clone();
+                    let (pre, opt_val) = self.opt_cond_code(value, &payload_ty);
+                    let tmp = self.fresh();
+                    if index == 0 {
+                        for Line(rel, statement) in pre {
+                            self.line_at(base + rel, &statement);
+                        }
+                        self.line(&format!("if let Some({tmp}) = {opt_val} {{"));
+                    } else if pre.is_empty() {
+                        self.line(&format!("}} else if let Some({tmp}) = {opt_val} {{"));
+                    } else {
+                        self.line(&format!("}} else if let Some({tmp}) = {{"));
+                        for Line(rel, statement) in pre {
+                            self.line_at(base + 1 + rel, &statement);
+                        }
+                        self.line_at(base + 1, &opt_val);
+                        self.line("} {");
+                    }
+                    self.indent = base + 1;
+                    let mut slice = vars.as_slice();
+                    self.emit_cond_pattern_assign(pattern, &payload_ty, tmp, &mut slice, value.line);
+                    *all_exit &= self.stmts(body);
+                    self.indent = base;
+                }
+            }
         }
         self.indent = base;
         if let Some(body) = otherwise {
@@ -1632,7 +1761,7 @@ impl<'a> Gen<'a> {
         self.line("}");
     }
 
-    fn while_statement(&mut self, cond: &Expr, body: &[Stmt]) {
+    fn while_statement(&mut self, stmt_id: usize, cond: &Cond, body: &[Stmt]) {
         // `while true:` — только выход по break; так же считает и вывод типов
         if crate::infer::always_true(cond) {
             self.line("loop {");
@@ -1642,17 +1771,44 @@ impl<'a> Gen<'a> {
             self.line("}");
             return;
         }
-        let condition = self.truth(cond);
-        let text = if condition.pre.is_empty() {
-            condition.place()
-        } else {
-            condition.block(self.indent)
-        };
-        self.line(&format!("while {text} {{"));
-        self.indent += 1;
-        self.stmts(body);
-        self.indent -= 1;
-        self.line("}");
+        match cond {
+            Cond::Expr(expr) => {
+                let condition = self.truth(expr);
+                let text = if condition.pre.is_empty() {
+                    condition.place()
+                } else {
+                    condition.block(self.indent)
+                };
+                self.line(&format!("while {text} {{"));
+                self.indent += 1;
+                self.stmts(body);
+                self.indent -= 1;
+                self.line("}");
+            }
+            Cond::Let { pattern, value } => {
+                let base = self.indent;
+                let payload_ty = self.analysis.cond_payloads[&(stmt_id, 0)].clone();
+                let vars = self.analysis.cond_vars[&(stmt_id, 0)].clone();
+                let (pre, opt_val) = self.opt_cond_code(value, &payload_ty);
+                let tmp = self.fresh();
+                if pre.is_empty() {
+                    self.line(&format!("while let Some({tmp}) = {opt_val} {{"));
+                } else {
+                    self.line(&format!("while let Some({tmp}) = {{"));
+                    for Line(rel, statement) in pre {
+                        self.line_at(base + 1 + rel, &statement);
+                    }
+                    self.line_at(base + 1, &opt_val);
+                    self.line("} {");
+                }
+                self.indent = base + 1;
+                let mut slice = vars.as_slice();
+                self.emit_cond_pattern_assign(pattern, &payload_ty, tmp, &mut slice, value.line);
+                self.stmts(body);
+                self.indent = base;
+                self.line("}");
+            }
+        }
     }
 
     fn return_statement(&mut self, value: Option<&Expr>, line: u32) {
@@ -1867,7 +2023,18 @@ impl<'a> Gen<'a> {
             ExprKind::Name(_) => self.name(expr, ty, mutate, true),
             ExprKind::Unary { operand, .. } => {
                 let inner = self.expr(operand);
-                let text = format!("(-{})", inner.value());
+                let text = match &ty {
+                    Type::Tuple(items) if items.len() == 2 => {
+                        format!("{{ let __u = {}; (-__u.0, -__u.1) }}", inner.value())
+                    }
+                    Type::Tuple(items) if items.len() == 3 => {
+                        format!(
+                            "{{ let __u = {}; (-__u.0, -__u.1, -__u.2) }}",
+                            inner.value()
+                        )
+                    }
+                    _ => format!("(-{})", inner.value()),
+                };
                 Code {
                     pre: inner.pre,
                     val: Val::Owned(text),
@@ -2287,7 +2454,13 @@ impl<'a> Gen<'a> {
             Type::Bool => probe,
             Type::Int => format!("({probe} != 0)"),
             Type::Float => format!("({probe} != 0.0)"),
-            Type::Str | Type::List(_) | Type::Dict(..) | Type::Set(_) | Type::Grid | Type::RectIndex => {
+            Type::Str
+            | Type::List(_)
+            | Type::Dict(..)
+            | Type::Set(_)
+            | Type::Grid
+            | Type::RectIndex
+            | Type::AABox(_) => {
                 format!("(!{probe}.is_empty())")
             }
             Type::Null => format!("({probe}.is_some())"),
@@ -2295,7 +2468,13 @@ impl<'a> Gen<'a> {
                 Type::Bool => format!("(({probe}) == Some(true))"),
                 Type::Int => format!("(({probe}).is_some_and(|__v| __v != 0))"),
                 Type::Float => format!("(({probe}).is_some_and(|__v| __v != 0.0))"),
-                Type::Str | Type::List(_) | Type::Dict(..) | Type::Set(_) | Type::Grid | Type::RectIndex => {
+                Type::Str
+                | Type::List(_)
+                | Type::Dict(..)
+                | Type::Set(_)
+                | Type::Grid
+                | Type::RectIndex
+                | Type::AABox(_) => {
                     format!("(({probe}).as_ref().is_some_and(|__v| !__v.is_empty()))")
                 }
                 _ => format!("({probe}.is_some())"),
@@ -3350,7 +3529,18 @@ impl<'a> Gen<'a> {
 
 fn is_concrete_type(ty: &Type) -> bool {
     match ty {
-        Type::Int | Type::Float | Type::Bool | Type::Char | Type::Str | Type::Grid | Type::RectIndex => true,
+        Type::Int
+        | Type::Float
+        | Type::Bool
+        | Type::Char
+        | Type::Str
+        | Type::Grid
+        | Type::RectIndex
+        | Type::AABox(_)
+        | Type::Segment(_)
+        | Type::Ray(_)
+        | Type::Line(_)
+        | Type::Ball(_) => true,
         Type::Unit | Type::Null | Type::Error | Type::Var(_) | Type::Func(..) => false,
         Type::List(item) | Type::Set(item) | Type::Opt(item) => is_concrete_type(item),
         Type::Dict(k, v) => is_concrete_type(k) && is_concrete_type(v),
@@ -3385,15 +3575,13 @@ fn binary_text(
     if dataset::is_dataset(left_ty) || dataset::is_dataset(right_ty) {
         return dataset::dataset_text(op, left, left_ty, right, right_ty, result, line);
     }
+    if matches!(left_ty, Type::AABox(_)) || matches!(right_ty, Type::AABox(_)) {
+        return geom::aabox_binary_text(op, left, left_ty, right, right_ty, line);
+    }
     if matches!(left_ty, Type::Tuple(_)) || matches!(right_ty, Type::Tuple(_)) {
-        let op_str = match op {
-            BinOp::Add => "+",
-            BinOp::Sub => "-",
-            BinOp::Mul => "*",
-            _ => unreachable!("кортежная арифметика: +, -, *"),
-        };
-        return match (left_ty, right_ty) {
-            (Type::Tuple(a), Type::Tuple(_)) => {
+        return match (op, left_ty, right_ty) {
+            (BinOp::Add | BinOp::Sub, Type::Tuple(a), Type::Tuple(_)) => {
+                let op_str = if op == BinOp::Add { "+" } else { "-" };
                 let lv = left.value();
                 let rv = right.value();
                 match a.len() {
@@ -3406,7 +3594,7 @@ fn binary_text(
                     _ => unreachable!("кортежная арифметика для пар и троек"),
                 }
             }
-            (Type::Tuple(a), Type::Int) => {
+            (BinOp::Mul, Type::Tuple(a), Type::Int | Type::Float) => {
                 let pv = left.value();
                 let kv = right.value();
                 match a.len() {
@@ -3419,7 +3607,7 @@ fn binary_text(
                     _ => unreachable!("кортежная арифметика для пар и троек"),
                 }
             }
-            (Type::Int, Type::Tuple(b)) => {
+            (BinOp::Mul, Type::Int | Type::Float, Type::Tuple(b)) => {
                 let kv = left.value();
                 let pv = right.value();
                 match b.len() {
@@ -3428,6 +3616,24 @@ fn binary_text(
                     }
                     3 => format!(
                         "{{ let __k = {kv}; let __p = {pv}; (__p.0 * __k, __p.1 * __k, __p.2 * __k) }}"
+                    ),
+                    _ => unreachable!("кортежная арифметика для пар и троек"),
+                }
+            }
+            (BinOp::Div, Type::Tuple(a), Type::Int | Type::Float) => {
+                let pv = left.value();
+                let kv = right.value();
+                let helper = if matches!(a.first(), Some(Type::Float)) {
+                    "fdiv"
+                } else {
+                    "idiv"
+                };
+                match a.len() {
+                    2 => format!(
+                        "{{ let __p = {pv}; let __k = {kv}; (aoclang::rt::{helper}(__p.0, __k, {line}), aoclang::rt::{helper}(__p.1, __k, {line})) }}"
+                    ),
+                    3 => format!(
+                        "{{ let __p = {pv}; let __k = {kv}; (aoclang::rt::{helper}(__p.0, __k, {line}), aoclang::rt::{helper}(__p.1, __k, {line}), aoclang::rt::{helper}(__p.2, __k, {line})) }}"
                     ),
                     _ => unreachable!("кортежная арифметика для пар и троек"),
                 }

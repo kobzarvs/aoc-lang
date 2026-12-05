@@ -320,6 +320,24 @@ pub enum Pattern {
     Tuple { parts: Vec<Pattern>, paren: bool },
 }
 
+/// Условие в `if`, `elif` и `while`: обычное выражение или распаковка `pat = opt_expr`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Cond {
+    Expr(Expr),
+    Let {
+        pattern: Pattern,
+        value: Expr,
+    },
+}
+
+impl Cond {
+    pub fn expr(&self) -> &Expr {
+        match self {
+            Self::Expr(e) | Self::Let { value: e, .. } => e,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stmt {
     /// Уникальный номер оператора в программе.
@@ -342,7 +360,7 @@ pub enum StmtKind {
     },
     Expr(Expr),
     If {
-        arms: Vec<(Expr, Vec<Stmt>)>,
+        arms: Vec<(Cond, Vec<Stmt>)>,
         otherwise: Option<Vec<Stmt>>,
     },
     Match {
@@ -350,7 +368,7 @@ pub enum StmtKind {
         arms: Vec<MatchStmtArm>,
     },
     While {
-        cond: Expr,
+        cond: Cond,
         body: Vec<Stmt>,
     },
     For {

@@ -1,6 +1,7 @@
 //! WebAssembly compiler + in-browser AST evaluator for `aoclang`.
 
 mod eval;
+mod geom;
 mod rect;
 mod stdlib;
 mod template;
@@ -363,6 +364,17 @@ fn short_type(t: &aoclang_core::types::Type) -> String {
         Type::Str => "Str".to_string(),
         Type::Grid => "Grid".to_string(),
         Type::RectIndex => "RectIndex".to_string(),
+        Type::AABox(2) => "Rectangle".to_string(),
+        Type::AABox(d) => format!("Box{d}"),
+        Type::Segment(2) => "Segment".to_string(),
+        Type::Segment(d) => format!("Segment{d}"),
+        Type::Ray(2) => "Ray".to_string(),
+        Type::Ray(d) => format!("Ray{d}"),
+        Type::Line(2) => "Line".to_string(),
+        Type::Line(d) => format!("Line{d}"),
+        Type::Ball(2) => "Circle".to_string(),
+        Type::Ball(3) => "Sphere".to_string(),
+        Type::Ball(d) => format!("Ball{d}"),
         Type::Unit => "Unit".to_string(),
         Type::Null => "Null".to_string(),
         Type::Error => "Error".to_string(),

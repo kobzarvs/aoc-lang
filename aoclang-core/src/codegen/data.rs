@@ -500,7 +500,12 @@ impl<'a> Gen<'a> {
                 c.place()
             ),
             Type::RectIndex => format!("{}.contains({})", c.place(), it.value()),
-            _ => unreachable!("in для списка, словаря, множества, строки, сетки или индекса точек"),
+            Type::AABox(_)
+            | Type::Segment(_)
+            | Type::Ray(_)
+            | Type::Line(_)
+            | Type::Ball(_) => geom::geom_membership_text(it, c),
+            _ => unreachable!("in для списка, словаря, множества, строки, сетки или примитива геометрии"),
         }
     }
 
@@ -671,7 +676,15 @@ impl<'a> Gen<'a> {
                 )));
                 (positions, None)
             }
-            _ => unreachable!("перебор списка, строки, словаря, множества или сетки"),
+            Type::AABox(2) => {
+                let positions = self.fresh();
+                pre.push(stmt_line(format!(
+                    "let {positions}: Vec<(i64, i64)> = {source}.positions({});",
+                    iter.line
+                )));
+                (positions, None)
+            }
+            _ => unreachable!("перебор списка, строки, словаря, множества, сетки или прямоугольника"),
         }
     }
 
@@ -1473,11 +1486,21 @@ impl<'a> Gen<'a> {
 
     pub(super) fn attr(&mut self, expr: &Expr, recv: &Expr, name: &str, _mutate: bool) -> Code {
         let ty = self.ty(expr);
+        let recv_ty = self.ty(recv);
         let r = self.expr(recv);
-        let text = match name {
-            "w" | "h" => format!("({}.{} as i64)", r.place(), name),
-            "rows" | "cols" => format!("({}).{name}()", r.place()),
-            _ => unreachable!("у сетки есть поля w, h, rows, cols"),
+        let place = r.place();
+        let text = match &recv_ty {
+            Type::Grid => match name {
+                "w" | "h" => format!("({place}.{name} as i64)"),
+                "rows" | "cols" => format!("({place}).{name}()"),
+                _ => unreachable!("у сетки есть поля w, h, rows, cols"),
+            },
+            Type::AABox(_)
+            | Type::Segment(_)
+            | Type::Ray(_)
+            | Type::Line(_)
+            | Type::Ball(_) => geom::geom_attr_text(&place, &recv_ty, name, expr.line),
+            _ => unreachable!("поля у сетки или примитивов геометрии"),
         };
         Code {
             pre: r.pre,
@@ -1492,6 +1515,17 @@ impl<'a> Gen<'a> {
     pub(super) fn method(&mut self, expr: &Expr, recv: &Expr, name: &str, args: &[Arg]) -> Code {
         let ty = self.ty(expr);
         let line = expr.line;
+        if let ExprKind::Name(rname) = &recv.kind
+            && rname == "Ray"
+            && name == "through"
+            && !self.analysis.names.contains_key(&recv.id)
+            && self.function_key("Ray").is_none()
+        {
+            let raw: Vec<Code> = args.iter().map(|a| self.expr(&a.value)).collect();
+            let (pre, codes) = self.materialize(raw);
+            let text = geom::geom_ray_through_text(&codes[0], &codes[1]);
+            return self.result(text, ty, pre);
+        }
         let recv_ty = self.ty(recv);
         let mutating = MUTATING.contains(&name);
         let mut raw = Vec::with_capacity(args.len() + 1);
@@ -1982,7 +2016,22 @@ impl<'a> Gen<'a> {
             }
             (Type::RectIndex, "any" | "count") => {
                 let border = named_text("border", "true");
-                format!("{place}.{name}({}, {}, {border})", arg(0), arg(1))
+                if positional.len() == 1 {
+                    format!("{place}.{name}_box({}, {border})", arg_ref(0))
+                } else {
+                    format!("{place}.{name}({}, {}, {border})", arg(0), arg(1))
+                }
+            }
+            (
+                Type::AABox(_)
+                | Type::Segment(_)
+                | Type::Ray(_)
+                | Type::Line(_)
+                | Type::Ball(_),
+                _,
+            ) => {
+                let border = named_text("border", "true");
+                geom::geom_method_text(&r, &place, name, &positional, &border, line)
             }
             _ => unreachable!("метод «{name}» проверен выводом типов"),
         };
@@ -2027,6 +2076,8 @@ impl<'a> Gen<'a> {
         let mut first: Option<Code> = None;
         let mut reverse = "false".to_string();
         let mut dir = "aoclang::seq::DIR_LEFT".to_string();
+        let mut dir_code: Option<Code> = None;
+        let mut through_code: Option<Code> = None;
         let mut border = "true".to_string();
         for (arg, code) in args.iter().zip(materialized) {
             match arg.name.as_deref() {
@@ -2037,7 +2088,14 @@ impl<'a> Gen<'a> {
                 Some("key") => key = Some(code),
                 Some("reverse") => reverse = code.value(),
                 Some("first") => first = Some(code),
-                Some("dir") => dir = code.value(),
+                Some("dir") => {
+                    if name == "Line" {
+                        dir_code = Some(code);
+                    } else {
+                        dir = code.value();
+                    }
+                }
+                Some("through") => through_code = Some(code),
                 Some("border") => border = code.value(),
                 _ => {}
             }
@@ -2060,6 +2118,7 @@ impl<'a> Gen<'a> {
         let text = match name {
             "len" => match &codes[0].ty {
                 Type::Grid => format!("(({}.w * {}.h) as i64)", codes[0].place(), codes[0].place()),
+                Type::AABox(_) => format!("{}.cells({line})", codes[0].place()),
                 Type::Str => format!("({}.chars().count() as i64)", codes[0].place()),
                 _ => format!("({}.len() as i64)", codes[0].place()),
             },
@@ -2375,38 +2434,73 @@ impl<'a> Gen<'a> {
             },
             "in_rect" | "count_in_rect" => {
                 let is_count = name == "count_in_rect";
+                let by_box = codes.len() == 2;
                 match &codes[0].ty {
                     Type::Tuple(_) => {
-                        let helper = if is_count {
-                            "count_in_rect_point"
-                        } else {
-                            "in_rect_point"
-                        };
-                        format!(
-                            "aoclang::rt::{helper}({}, {}, {}, {border})",
-                            value(0),
-                            value(1),
-                            value(2)
-                        )
-                    }
-                    Type::RectIndex => {
-                        let method = if is_count { "count" } else { "any" };
-                        format!(
-                            "{}.{method}({}, {}, {border})",
-                            codes[0].place(),
-                            value(1),
-                            value(2)
-                        )
-                    }
-                    Type::Set(_) => {
-                        if let Some(cache) = self.loop_rect_cache(pos_exprs[0]) {
-                            let method = if is_count { "count_set" } else { "any_set" };
+                        if by_box {
+                            let helper = if is_count {
+                                "count_in_rect_point_box"
+                            } else {
+                                "in_rect_point_box"
+                            };
                             format!(
-                                "{cache}.{method}({}, {}, {}, {border})",
-                                refer(0),
+                                "aoclang::rt::{helper}({}, {}, {border})",
+                                value(0),
+                                refer(1)
+                            )
+                        } else {
+                            let helper = if is_count {
+                                "count_in_rect_point"
+                            } else {
+                                "in_rect_point"
+                            };
+                            format!(
+                                "aoclang::rt::{helper}({}, {}, {}, {border})",
+                                value(0),
                                 value(1),
                                 value(2)
                             )
+                        }
+                    }
+                    Type::RectIndex => {
+                        if by_box {
+                            let method = if is_count { "count_box" } else { "any_box" };
+                            format!("{}.{method}({}, {border})", codes[0].place(), refer(1))
+                        } else {
+                            let method = if is_count { "count" } else { "any" };
+                            format!(
+                                "{}.{method}({}, {}, {border})",
+                                codes[0].place(),
+                                value(1),
+                                value(2)
+                            )
+                        }
+                    }
+                    Type::Set(_) => {
+                        if let Some(cache) = self.loop_rect_cache(pos_exprs[0]) {
+                            if by_box {
+                                let method = if is_count {
+                                    "count_set_box"
+                                } else {
+                                    "any_set_box"
+                                };
+                                format!("{cache}.{method}({}, {}, {border})", refer(0), refer(1))
+                            } else {
+                                let method = if is_count { "count_set" } else { "any_set" };
+                                format!(
+                                    "{cache}.{method}({}, {}, {}, {border})",
+                                    refer(0),
+                                    value(1),
+                                    value(2)
+                                )
+                            }
+                        } else if by_box {
+                            let helper = if is_count {
+                                "count_in_rect_set_box"
+                            } else {
+                                "in_rect_set_box"
+                            };
+                            format!("aoclang::rt::{helper}({}, {}, {border})", refer(0), refer(1))
                         } else {
                             let helper = if is_count {
                                 "count_in_rect_set"
@@ -2423,13 +2517,33 @@ impl<'a> Gen<'a> {
                     }
                     _ => {
                         if let Some(cache) = self.loop_rect_cache(pos_exprs[0]) {
-                            let method = if is_count { "count_slice" } else { "any_slice" };
-                            format!(
-                                "{cache}.{method}({}, {}, {}, {border})",
-                                refer(0),
-                                value(1),
-                                value(2)
-                            )
+                            if by_box {
+                                let method = if is_count {
+                                    "count_slice_box"
+                                } else {
+                                    "any_slice_box"
+                                };
+                                format!(
+                                    "{cache}.{method}({}, {}, {border})",
+                                    refer(0),
+                                    refer(1)
+                                )
+                            } else {
+                                let method = if is_count { "count_slice" } else { "any_slice" };
+                                format!(
+                                    "{cache}.{method}({}, {}, {}, {border})",
+                                    refer(0),
+                                    value(1),
+                                    value(2)
+                                )
+                            }
+                        } else if by_box {
+                            let helper = if is_count {
+                                "count_in_rect_slice_box"
+                            } else {
+                                "in_rect_slice_box"
+                            };
+                            format!("aoclang::rt::{helper}({}, {}, {border})", refer(0), refer(1))
                         } else {
                             let helper = if is_count {
                                 "count_in_rect_slice"
@@ -2566,7 +2680,15 @@ impl<'a> Gen<'a> {
             }
             "gcd" => format!("aoclang::seq::gcd_at({}, {}, {line})", value(0), value(1)),
             "lcm" => format!("aoclang::seq::lcm_at({}, {line})", refer(0)),
-            _ => return None,
+            _ => geom::geom_builtin_text(
+                name,
+                &codes,
+                dir_code.as_ref(),
+                through_code.as_ref(),
+                &border,
+                &ty,
+                line,
+            )?,
         };
         Some(self.result(text, ty, pre))
     }

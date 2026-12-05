@@ -7,6 +7,7 @@ use crate::types::{Flex, Type, TypeTable, name};
 
 mod collections;
 mod dataset;
+mod geom;
 #[cfg(test)]
 mod tests_collections;
 
@@ -99,6 +100,11 @@ pub struct Analysis {
     /// По номеру выражения включения (`Comprehension`, `SetComp`, `DictComp`):
     /// для каждого предложения `(внутренние_имена_образца, тип_элемента)`.
     pub comp_clauses: HashMap<usize, Vec<(Vec<String>, Type)>>,
+    /// Для привязок `if pat = expr` / `elif pat = expr` / `while pat = expr` по `(stmt.id, arm_index)`:
+    /// внутренние имена листьев образца (для `_` — `"_"`).
+    pub cond_vars: HashMap<(usize, usize), Vec<String>>,
+    /// Распакованный тип значения правой части `Cond::Let` по `(stmt.id, arm_index)`.
+    pub cond_payloads: HashMap<(usize, usize), Type>,
     /// Для оператора `match` по `(stmt.id, arm_index)`: отображение имени переменной образца во внутреннее имя (`x#N`).
     pub match_stmt_vars: HashMap<(usize, usize), HashMap<String, String>>,
     /// Для выражения `match` по `(expr.id, arm_index)`: отображение имени переменной образца во внутреннее имя (`x#N`).
@@ -175,6 +181,8 @@ fn run(program: &Program, previous: Option<&Analysis>) -> (Analysis, Vec<Compile
         loop_vars: HashMap::new(),
         loop_elements: HashMap::new(),
         comp_clauses: HashMap::new(),
+        cond_vars: HashMap::new(),
+        cond_payloads: HashMap::new(),
         match_stmt_vars: HashMap::new(),
         match_expr_vars: HashMap::new(),
         parsed_templates: HashMap::new(),
@@ -248,6 +256,27 @@ const BUILTINS: &[&str] = &[
     "RectIndex",
     "in_rect",
     "count_in_rect",
+    "dot",
+    "cross",
+    "ccw",
+    "perp",
+    "is_parallel",
+    "is_perp",
+    "unit_step",
+    "dist",
+    "dist2",
+    "Rectangle",
+    "Rect",
+    "Box",
+    "bbox",
+    "Segment",
+    "Ray",
+    "ray_through",
+    "Line",
+    "Circle",
+    "Sphere",
+    "intersects",
+    "intersect",
     "bfs",
     "dfs",
     "path",
@@ -356,6 +385,8 @@ struct Infer<'a> {
     loop_vars: HashMap<usize, Vec<String>>,
     loop_elements: HashMap<usize, Type>,
     comp_clauses: HashMap<usize, Vec<(Vec<String>, Type)>>,
+    cond_vars: HashMap<(usize, usize), Vec<String>>,
+    cond_payloads: HashMap<(usize, usize), Type>,
     match_stmt_vars: HashMap<(usize, usize), HashMap<String, String>>,
     match_expr_vars: HashMap<(usize, usize), HashMap<String, String>>,
     parsed_templates: HashMap<usize, Vec<crate::template::TemplatePart>>,
@@ -413,11 +444,14 @@ struct Variable {
 }
 
 /// Условие всегда истинно: `while true:` или `while 1:` — выход только по `break`.
-pub(crate) fn always_true(cond: &Expr) -> bool {
-    match &cond.kind {
-        ExprKind::Bool(true) => true,
-        ExprKind::Int(n) => *n != 0,
-        _ => false,
+pub(crate) fn always_true(cond: &Cond) -> bool {
+    match cond {
+        Cond::Expr(expr) => match &expr.kind {
+            ExprKind::Bool(true) => true,
+            ExprKind::Int(n) => *n != 0,
+            _ => false,
+        },
+        Cond::Let { .. } => false,
     }
 }
 
@@ -545,7 +579,18 @@ pub(crate) fn assigned_names(stmts: &[Stmt]) -> HashSet<String> {
                     out.extend(assigned.difference(&bound).cloned());
                 }
                 StmtKind::If { arms, otherwise } => {
-                    arms.iter().for_each(|(_, body)| walk(body, out));
+                    for (cond, body) in arms {
+                        match cond {
+                            Cond::Expr(_) => walk(body, out),
+                            Cond::Let { pattern, .. } => {
+                                let mut bound = HashSet::new();
+                                pattern_names(pattern, &mut bound);
+                                let mut assigned = HashSet::new();
+                                walk(body, &mut assigned);
+                                out.extend(assigned.difference(&bound).cloned());
+                            }
+                        }
+                    }
                     otherwise.iter().for_each(|body| walk(body, out));
                 }
                 StmtKind::Match { arms, .. } => {
@@ -561,7 +606,17 @@ pub(crate) fn assigned_names(stmts: &[Stmt]) -> HashSet<String> {
                         }
                     }
                 }
-                StmtKind::While { body, .. } | StmtKind::FnDef { body, .. } => walk(body, out),
+                StmtKind::While { cond, body } => match cond {
+                    Cond::Expr(_) => walk(body, out),
+                    Cond::Let { pattern, .. } => {
+                        let mut bound = HashSet::new();
+                        pattern_names(pattern, &mut bound);
+                        let mut assigned = HashSet::new();
+                        walk(body, &mut assigned);
+                        out.extend(assigned.difference(&bound).cloned());
+                    }
+                },
+                StmtKind::FnDef { body, .. } => walk(body, out),
                 _ => {}
             }
         }
@@ -1093,6 +1148,11 @@ impl<'a> Infer<'a> {
                 (id, resolved)
             })
             .collect();
+        let cond_payloads = self
+            .cond_payloads
+            .into_iter()
+            .map(|(k, ty)| (k, self.table.resolve(&ty)))
+            .collect();
         let common_modified_by_fns: HashSet<String> = self
             .mutated_where
             .iter()
@@ -1112,6 +1172,8 @@ impl<'a> Infer<'a> {
             loop_vars: self.loop_vars,
             loop_elements,
             comp_clauses,
+            cond_vars: self.cond_vars,
+            cond_payloads,
             match_stmt_vars: self.match_stmt_vars,
             match_expr_vars: self.match_expr_vars,
             parsed_templates: self.parsed_templates,
@@ -1484,6 +1546,7 @@ impl<'a> Infer<'a> {
             | Type::Set(_)
             | Type::Grid
             | Type::RectIndex
+            | Type::AABox(_)
             | Type::Opt(_)
             | Type::Null
             | Type::Var(_)
@@ -1693,17 +1756,45 @@ impl<'a> Infer<'a> {
                 let entry = state.clone();
                 let mut outcomes = Vec::new();
                 let mut on_false = entry.clone(); // состояние при условии, что все прошлые условия ложны
-                for (cond, body) in arms {
-                    let (then_facts, else_facts) = self.condition(scope, cond, &on_false);
-                    let mut then_state = on_false.clone();
-                    for n in then_facts {
-                        then_state.nonnull.insert(n);
-                    }
-                    if !self.block(scope, body, &mut then_state) {
-                        outcomes.push(then_state);
-                    }
-                    for n in else_facts {
-                        on_false.nonnull.insert(n);
+                for (arm_idx, (cond, body)) in arms.iter().enumerate() {
+                    match cond {
+                        Cond::Expr(expr) => {
+                            let (then_facts, else_facts) = self.condition(scope, expr, &on_false);
+                            let mut then_state = on_false.clone();
+                            for n in then_facts {
+                                then_state.nonnull.insert(n);
+                            }
+                            if !self.block(scope, body, &mut then_state) {
+                                outcomes.push(then_state);
+                            }
+                            for n in else_facts {
+                                on_false.nonnull.insert(n);
+                            }
+                        }
+                        Cond::Let { pattern, value } => {
+                            let mut leaves = Vec::new();
+                            self.alloc_cond_pattern_names(pattern, &mut leaves);
+                            self.cond_vars.insert(
+                                (stmt.id, arm_idx),
+                                leaves.iter().map(|(_, internal)| internal.clone()).collect(),
+                            );
+                            let payload_ty = self.unwrap_cond_let(scope, value, &on_false);
+                            self.cond_payloads
+                                .insert((stmt.id, arm_idx), payload_ty.clone());
+                            let mut then_state = on_false.clone();
+                            let diverged = self.run_cond_let_body(
+                                scope,
+                                pattern,
+                                value,
+                                &payload_ty,
+                                &leaves,
+                                body,
+                                &mut then_state,
+                            );
+                            if !diverged {
+                                outcomes.push(then_state);
+                            }
+                        }
                     }
                 }
                 let mut else_state = on_false;
@@ -1727,6 +1818,18 @@ impl<'a> Infer<'a> {
                 let entry = state.clone();
                 self.loop_depth += 1;
                 self.break_states.push(Vec::new());
+                let let_leaves = match cond {
+                    Cond::Expr(_) => Vec::new(),
+                    Cond::Let { pattern, .. } => {
+                        let mut leaves = Vec::new();
+                        self.alloc_cond_pattern_names(pattern, &mut leaves);
+                        self.cond_vars.insert(
+                            (stmt.id, 0),
+                            leaves.iter().map(|(_, internal)| internal.clone()).collect(),
+                        );
+                        leaves
+                    }
+                };
                 // условие и тело выполняются много раз: на входе в очередную итерацию верно только
                 // то, что верно и до цикла, и в конце предыдущей итерации. Анализ идёт до
                 // неподвижной точки, иначе `p = null` в конце тела не мешало бы использовать p
@@ -1739,13 +1842,29 @@ impl<'a> Infer<'a> {
                         self.pending_strip.len(),
                         self.element_uses.len(),
                     );
-                    let (then, _) = self.condition(scope, cond, &current);
                     let mut probe = current.clone();
-                    for n in then {
-                        probe.nonnull.insert(n);
-                    }
                     self.continue_states.push(Vec::new());
-                    let diverged = self.block(scope, body, &mut probe);
+                    let diverged = match cond {
+                        Cond::Expr(expr) => {
+                            let (then, _) = self.condition(scope, expr, &current);
+                            for n in then {
+                                probe.nonnull.insert(n);
+                            }
+                            self.block(scope, body, &mut probe)
+                        }
+                        Cond::Let { pattern, value } => {
+                            let payload_ty = self.unwrap_cond_let(scope, value, &current);
+                            self.run_cond_let_body(
+                                scope,
+                                pattern,
+                                value,
+                                &payload_ty,
+                                &let_leaves,
+                                body,
+                                &mut probe,
+                            )
+                        }
+                    };
                     let continues = self.continue_states.pop().unwrap_or_default();
                     if let Some(exits) = self.break_states.last_mut() {
                         exits.clear();
@@ -1770,14 +1889,35 @@ impl<'a> Infer<'a> {
                     current = next;
                 }
                 // последний проход — с сообщениями
-                let (then_facts, else_facts) = self.condition(scope, cond, &current);
                 let mut body_state = current.clone();
-                for n in &then_facts {
-                    body_state.nonnull.insert(n.clone());
-                }
-                self.continue_states.push(Vec::new());
-                let _ = self.block(scope, body, &mut body_state);
-                let _ = self.continue_states.pop();
+                let else_facts = match cond {
+                    Cond::Expr(expr) => {
+                        let (then_facts, else_facts) = self.condition(scope, expr, &current);
+                        for n in &then_facts {
+                            body_state.nonnull.insert(n.clone());
+                        }
+                        self.continue_states.push(Vec::new());
+                        let _ = self.block(scope, body, &mut body_state);
+                        let _ = self.continue_states.pop();
+                        else_facts
+                    }
+                    Cond::Let { pattern, value } => {
+                        let payload_ty = self.unwrap_cond_let(scope, value, &current);
+                        self.cond_payloads.insert((stmt.id, 0), payload_ty.clone());
+                        self.continue_states.push(Vec::new());
+                        let _ = self.run_cond_let_body(
+                            scope,
+                            pattern,
+                            value,
+                            &payload_ty,
+                            &let_leaves,
+                            body,
+                            &mut body_state,
+                        );
+                        let _ = self.continue_states.pop();
+                        Vec::new()
+                    }
+                };
                 self.loop_depth -= 1;
                 let exits = self.break_states.pop().unwrap_or_default();
                 let endless = always_true(cond);
@@ -1951,6 +2091,249 @@ impl<'a> Infer<'a> {
             .and_then(|stack| stack.pop());
     }
 
+    fn alloc_cond_pattern_names(&mut self, pattern: &Pattern, out: &mut Vec<(String, String)>) {
+        match pattern {
+            Pattern::Wild => out.push(("_".to_string(), "_".to_string())),
+            Pattern::Name(n) => {
+                self.shadow_counter += 1;
+                out.push((n.clone(), format!("{n}#{}", self.shadow_counter)));
+            }
+            Pattern::Tuple { parts, .. } => {
+                for part in parts {
+                    self.alloc_cond_pattern_names(part, out);
+                }
+            }
+        }
+    }
+
+    fn unwrap_cond_let(&mut self, scope: &Scope, value: &Expr, state: &FlowState) -> Type {
+        self.null_handled_uses.insert(value.id);
+        let raw_ty = if let ExprKind::Name(n) = &value.kind
+            && self.name_is_optional(scope, n, state)
+            && state.nonnull.contains(n)
+        {
+            let mut raw_state = state.clone();
+            raw_state.nonnull.remove(n);
+            self.expr(scope, value, &raw_state)
+        } else {
+            self.expr(scope, value, state)
+        };
+        let is_literal = matches!(
+            value.kind,
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_)
+        );
+        if is_literal {
+            let what = self.type_name(&raw_ty);
+            return self.error(
+                value.line,
+                format!(
+                    "«=» в условии распаковывает значение, которое может быть null (а здесь {what}); для сравнения используйте «==»"
+                ),
+            );
+        }
+        match self.table.resolve(&raw_ty) {
+            Type::Opt(x) => *x,
+            Type::Null => {
+                let res = self.inner_type(&raw_ty, value.line);
+                if let ExprKind::Name(n) = &value.kind
+                    && let Some((owner, internal, _)) = self.find_var(scope, n)
+                {
+                    self.null_inner.insert((owner, internal), res.clone());
+                }
+                res
+            }
+            Type::Error => Type::Error,
+            Type::Var(_) => match self.resolved_preserving_opt(&raw_ty, Some(value)) {
+                Type::Opt(_) | Type::Null | Type::Var(_) | Type::Error => {
+                    self.inner_type(&raw_ty, value.line)
+                }
+                other => {
+                    let what = self.type_name(&other);
+                    self.error(
+                        value.line,
+                        format!(
+                            "«=» в условии распаковывает значение, которое может быть null (а здесь {what}); для сравнения используйте «==»"
+                        ),
+                    )
+                }
+            },
+            other => {
+                let what = self.type_name(&other);
+                self.error(
+                    value.line,
+                    format!(
+                        "«=» в условии распаковывает значение, которое может быть null (а здесь {what}); для сравнения используйте «==»"
+                    ),
+                )
+            }
+        }
+    }
+
+    fn bind_cond_pattern(
+        &mut self,
+        line: u32,
+        pattern: &Pattern,
+        payload_ty: &Type,
+        leaves: &mut &[(String, String)],
+        bound: &mut Vec<(String, String, Type)>,
+    ) {
+        match pattern {
+            Pattern::Wild | Pattern::Name(_) => {
+                let (src, internal) = leaves[0].clone();
+                *leaves = &leaves[1..];
+                bound.push((src, internal, payload_ty.clone()));
+            }
+            Pattern::Tuple { parts, .. } => {
+                let resolved = self.table.resolve(payload_ty);
+                match resolved {
+                    Type::Tuple(items) if items.len() == parts.len() => {
+                        for (p, item_ty) in parts.iter().zip(&items) {
+                            self.bind_cond_pattern(line, p, item_ty, leaves, bound);
+                        }
+                    }
+                    Type::Tuple(items) => {
+                        self.error(
+                            line,
+                            format!(
+                                "кортеж из {} нельзя разобрать на {}",
+                                items.len(),
+                                parts.len()
+                            ),
+                        );
+                        for p in parts {
+                            self.bind_cond_pattern(line, p, &Type::Error, leaves, bound);
+                        }
+                    }
+                    Type::List(item) => {
+                        for p in parts {
+                            self.bind_cond_pattern(line, p, &item, leaves, bound);
+                        }
+                    }
+                    Type::Var(_) => {
+                        let elem_tys: Vec<Type> =
+                            (0..parts.len()).map(|_| self.table.fresh()).collect();
+                        self.unify(line, payload_ty, &Type::Tuple(elem_tys.clone()));
+                        for (p, e_ty) in parts.iter().zip(&elem_tys) {
+                            self.bind_cond_pattern(line, p, e_ty, leaves, bound);
+                        }
+                    }
+                    Type::Error => {
+                        for p in parts {
+                            self.bind_cond_pattern(line, p, &Type::Error, leaves, bound);
+                        }
+                    }
+                    other => {
+                        let what = self.type_name(&other);
+                        self.error(
+                            line,
+                            format!(
+                                "значение типа {what} нельзя разобрать на {} части",
+                                parts.len()
+                            ),
+                        );
+                        for p in parts {
+                            self.bind_cond_pattern(line, p, &Type::Error, leaves, bound);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_cond_let_body(
+        &mut self,
+        scope: &Scope,
+        pattern: &Pattern,
+        value: &Expr,
+        payload_ty: &Type,
+        leaves: &[(String, String)],
+        body: &[Stmt],
+        body_state: &mut FlowState,
+    ) -> bool {
+        let mut cursor = leaves;
+        let mut bound = Vec::new();
+        self.bind_cond_pattern(value.line, pattern, payload_ty, &mut cursor, &mut bound);
+        let saved: Vec<(String, bool, bool)> = bound
+            .iter()
+            .filter(|(_, internal, _)| internal != "_")
+            .map(|(source, _, _)| {
+                (
+                    source.clone(),
+                    body_state.defined.contains(source),
+                    body_state.nonnull.contains(source),
+                )
+            })
+            .collect();
+        if let ExprKind::Name(src_name) = &value.kind
+            && !bound.iter().any(|(s, _, _)| s == src_name)
+        {
+            body_state.nonnull.insert(src_name.clone());
+        }
+        for (source, internal, ty) in &bound {
+            if internal != "_" {
+                self.bindings
+                    .entry((scope.clone(), source.clone()))
+                    .or_default()
+                    .push(internal.clone());
+                self.define_loop_var(scope, source, internal, ty, value, body_state);
+            }
+        }
+        let break_mark = self.break_states.last().map_or(0, Vec::len);
+        let cont_mark = self.continue_states.last().map_or(0, Vec::len);
+        let diverged = self.block(scope, body, body_state);
+        if let Some(exits) = self.break_states.last_mut() {
+            for exit in &mut exits[break_mark..] {
+                for (source, defined, nonnull) in &saved {
+                    if *defined {
+                        exit.defined.insert(source.clone());
+                    } else {
+                        exit.defined.remove(source);
+                    }
+                    if *nonnull {
+                        exit.nonnull.insert(source.clone());
+                    } else {
+                        exit.nonnull.remove(source);
+                    }
+                }
+            }
+        }
+        if let Some(continues) = self.continue_states.last_mut() {
+            for cont in &mut continues[cont_mark..] {
+                for (source, defined, nonnull) in &saved {
+                    if *defined {
+                        cont.defined.insert(source.clone());
+                    } else {
+                        cont.defined.remove(source);
+                    }
+                    if *nonnull {
+                        cont.nonnull.insert(source.clone());
+                    } else {
+                        cont.nonnull.remove(source);
+                    }
+                }
+            }
+        }
+        for (source, defined, nonnull) in saved {
+            if defined {
+                body_state.defined.insert(source.clone());
+            } else {
+                body_state.defined.remove(&source);
+            }
+            if nonnull {
+                body_state.nonnull.insert(source);
+            } else {
+                body_state.nonnull.remove(&source);
+            }
+        }
+        for (source, internal, _) in bound.into_iter().rev() {
+            if internal != "_" {
+                self.pop_binding(scope, &source);
+            }
+        }
+        diverged
+    }
+
     /// Область, которой принадлежит стрелочная функция (сама функция пользователя или секция).
     fn lambda_root(&self, scope: &Scope) -> Scope {
         let mut current = scope.clone();
@@ -2109,10 +2492,29 @@ impl<'a> Infer<'a> {
             ExprKind::Name(_) => self.name_use(scope, expr, state),
             ExprKind::Unary { operand, .. } => {
                 let ty = self.expr(scope, operand, state);
-                if self.numeric(operand, &ty) {
-                    ty
-                } else {
+                if self.unchecked(operand, &ty) {
                     Type::Error
+                } else {
+                    match self.resolved_fresh(expr.line, &ty, Some(operand)) {
+                        Type::Tuple(items) if items.len() == 2 || items.len() == 3 => {
+                            let elem = self.table.fresh();
+                            let mut ok = true;
+                            for item in &items {
+                                if !self.numeric_element(operand.line, item) {
+                                    ok = false;
+                                } else {
+                                    self.unify(operand.line, &elem, item);
+                                }
+                            }
+                            if ok {
+                                Type::Tuple(vec![elem; items.len()])
+                            } else {
+                                Type::Error
+                            }
+                        }
+                        _ if self.numeric(operand, &ty) => ty,
+                        _ => Type::Error,
+                    }
                 }
             }
             ExprKind::Binary { op, lhs, rhs } => {
@@ -2476,7 +2878,11 @@ impl<'a> Infer<'a> {
             let right_kind = self.resolved_fresh(line, right, Some(rhs));
             return self.dataset_binary(line, op, &left_kind, &right_kind, left, right);
         }
-        // координатная арифметика для пар и троек целых чисел
+        // операции над прямоугольниками и параллелепипедами (+, -, &)
+        if matches!(left_kind, Type::AABox(_)) || matches!(right_kind, Type::AABox(_)) {
+            return self.aabox_binary(line, op, &left_kind, &right_kind, left, lhs, right, rhs);
+        }
+        // координатная арифметика для пар и троек чисел (Int и Float)
         if matches!(left_kind, Type::Tuple(_)) || matches!(right_kind, Type::Tuple(_)) {
             return self.tuple_binary(line, op, &left_kind, &right_kind, left, lhs, right, rhs);
         }
@@ -2513,7 +2919,7 @@ impl<'a> Infer<'a> {
         left.clone()
     }
 
-    /// Координатная арифметика для кортежей: `(Int, Int)` и `(Int, Int, Int)` с `+`, `-`, `* Int`.
+    /// Координатная арифметика для кортежей: 2D и 3D кортежи чисел (`Int` или `Float`) с `+`, `-`, `*`, `/`.
     #[allow(clippy::too_many_arguments)]
     fn tuple_binary(
         &mut self,
@@ -2531,62 +2937,136 @@ impl<'a> Infer<'a> {
                 (Type::Tuple(a), Type::Tuple(b))
                     if a.len() == b.len() && (a.len() == 2 || a.len() == 3) =>
                 {
+                    let scalar = self.table.fresh();
+                    let mut ok = true;
                     for item in a {
-                        self.unify(lhs.line, &Type::Int, item);
+                        if !self.numeric_element(lhs.line, item) {
+                            ok = false;
+                        } else {
+                            self.unify(lhs.line, &scalar, item);
+                        }
                     }
                     for item in b {
-                        self.unify(rhs.line, &Type::Int, item);
+                        if !self.numeric_element(rhs.line, item) {
+                            ok = false;
+                        } else {
+                            self.unify(rhs.line, &scalar, item);
+                        }
                     }
-                    Type::Tuple(vec![Type::Int; a.len()])
+                    if ok {
+                        Type::Tuple(vec![scalar; a.len()])
+                    } else {
+                        Type::Error
+                    }
                 }
                 (Type::Tuple(a), Type::Var(_)) if a.len() == 2 || a.len() == 3 => {
+                    let scalar = self.table.fresh();
+                    let mut ok = true;
                     for item in a {
-                        self.unify(lhs.line, &Type::Int, item);
+                        if !self.numeric_element(lhs.line, item) {
+                            ok = false;
+                        } else {
+                            self.unify(lhs.line, &scalar, item);
+                        }
                     }
-                    let pt = Type::Tuple(vec![Type::Int; a.len()]);
+                    if !ok {
+                        return Type::Error;
+                    }
+                    let pt = Type::Tuple(vec![scalar; a.len()]);
                     self.unify(rhs.line, raw_right, &pt);
                     pt
                 }
                 (Type::Var(_), Type::Tuple(b)) if b.len() == 2 || b.len() == 3 => {
+                    let scalar = self.table.fresh();
+                    let mut ok = true;
                     for item in b {
-                        self.unify(rhs.line, &Type::Int, item);
+                        if !self.numeric_element(rhs.line, item) {
+                            ok = false;
+                        } else {
+                            self.unify(rhs.line, &scalar, item);
+                        }
                     }
-                    let pt = Type::Tuple(vec![Type::Int; b.len()]);
+                    if !ok {
+                        return Type::Error;
+                    }
+                    let pt = Type::Tuple(vec![scalar; b.len()]);
                     self.unify(lhs.line, raw_left, &pt);
                     pt
                 }
                 _ => self.error(
                     line,
-                    "сложение и вычитание кортежей определены для пар и троек целых чисел одинаковой длины",
+                    "сложение и вычитание кортежей определены для пар и троек чисел одинаковой длины",
                 ),
             },
             BinOp::Mul => match (left_kind, right_kind) {
                 (Type::Tuple(a), other)
                     if (a.len() == 2 || a.len() == 3) && !matches!(other, Type::Tuple(_)) =>
                 {
+                    let scalar = self.table.fresh();
+                    let mut ok = self.numeric(rhs, raw_right);
                     for item in a {
-                        self.unify(lhs.line, &Type::Int, item);
+                        if !self.numeric_element(lhs.line, item) {
+                            ok = false;
+                        } else {
+                            self.unify(lhs.line, &scalar, item);
+                        }
                     }
-                    self.unify(rhs.line, &Type::Int, raw_right);
-                    Type::Tuple(vec![Type::Int; a.len()])
+                    if !ok {
+                        return Type::Error;
+                    }
+                    self.unify(rhs.line, &scalar, raw_right);
+                    Type::Tuple(vec![scalar; a.len()])
                 }
                 (other, Type::Tuple(b))
                     if (b.len() == 2 || b.len() == 3) && !matches!(other, Type::Tuple(_)) =>
                 {
+                    let scalar = self.table.fresh();
+                    let mut ok = self.numeric(lhs, raw_left);
                     for item in b {
-                        self.unify(rhs.line, &Type::Int, item);
+                        if !self.numeric_element(rhs.line, item) {
+                            ok = false;
+                        } else {
+                            self.unify(rhs.line, &scalar, item);
+                        }
                     }
-                    self.unify(lhs.line, &Type::Int, raw_left);
-                    Type::Tuple(vec![Type::Int; b.len()])
+                    if !ok {
+                        return Type::Error;
+                    }
+                    self.unify(lhs.line, &scalar, raw_left);
+                    Type::Tuple(vec![scalar; b.len()])
                 }
                 _ => self.error(
                     line,
-                    "умножение кортежа определено для пары или тройки целых чисел и целого числа",
+                    "умножение кортежа определено для пары или тройки чисел и скаляра",
+                ),
+            },
+            BinOp::Div => match (left_kind, right_kind) {
+                (Type::Tuple(a), other)
+                    if (a.len() == 2 || a.len() == 3) && !matches!(other, Type::Tuple(_)) =>
+                {
+                    let scalar = self.table.fresh();
+                    let mut ok = self.numeric(rhs, raw_right);
+                    for item in a {
+                        if !self.numeric_element(lhs.line, item) {
+                            ok = false;
+                        } else {
+                            self.unify(lhs.line, &scalar, item);
+                        }
+                    }
+                    if !ok {
+                        return Type::Error;
+                    }
+                    self.unify(rhs.line, &scalar, raw_right);
+                    Type::Tuple(vec![scalar; a.len()])
+                }
+                _ => self.error(
+                    line,
+                    "деление кортежа определено для пары или тройки чисел и скаляра (v / k)",
                 ),
             },
             _ => self.error(
                 line,
-                "для кортежей определены сложение (+), вычитание (-) и умножение на целое число (*)",
+                "для кортежей определены сложение (+), вычитание (-), умножение (*) и деление (/) на число",
             ),
         }
     }
@@ -2706,6 +3186,7 @@ impl<'a> Infer<'a> {
             | Type::Set(_)
             | Type::Grid
             | Type::RectIndex
+            | Type::AABox(_)
             | Type::Opt(_)
             | Type::Null
             | Type::Var(_)
@@ -2794,7 +3275,7 @@ impl<'a> Infer<'a> {
     }
 
     /// Ключ функции, видимой из области видимости: сначала своя секция, затем common.
-    fn function_key(&self, scope: &Scope, name: &str) -> Option<(Scope, String)> {
+    pub(super) fn function_key(&self, scope: &Scope, name: &str) -> Option<(Scope, String)> {
         let own = (Self::section_scope(scope), name.to_string());
         if self.functions.contains_key(&own) {
             return Some(own);

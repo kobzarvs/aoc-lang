@@ -20,6 +20,7 @@ pub fn parse(tokens: &[Token]) -> PResult<Program> {
     Parser {
         toks: tokens,
         pos: 0,
+        pending_newline: None,
         depths: Vec::new(),
         nesting: 0,
         next_stmt_id: 0,
@@ -30,6 +31,7 @@ pub fn parse(tokens: &[Token]) -> PResult<Program> {
 struct Parser<'a> {
     toks: &'a [Token],
     pos: usize,
+    pending_newline: Option<Token>,
     depths: Vec<u8>,
     nesting: usize,
     next_stmt_id: usize,
@@ -65,10 +67,16 @@ impl<'a> Parser<'a> {
     // ---------------------------------------------------------------- служебное
 
     fn peek(&self) -> &Token {
+        if let Some(tok) = &self.pending_newline {
+            return tok;
+        }
         &self.toks[self.pos.min(self.toks.len() - 1)]
     }
 
     fn after(&self) -> &Tok {
+        if self.pending_newline.is_some() {
+            return &self.toks[self.pos.min(self.toks.len() - 1)].tok;
+        }
         &self.toks[(self.pos + 1).min(self.toks.len() - 1)].tok
     }
 
@@ -86,7 +94,10 @@ impl<'a> Parser<'a> {
 
     /// Берёт токен; на конце программы остаётся на месте.
     fn bump(&mut self) -> Token {
-        let token = self.peek().clone();
+        if let Some(tok) = self.pending_newline.take() {
+            return tok;
+        }
+        let token = self.toks[self.pos.min(self.toks.len() - 1)].clone();
         if self.pos < self.toks.len() - 1 {
             self.pos += 1;
         }
@@ -346,6 +357,9 @@ impl<'a> Parser<'a> {
     }
 
     fn has_top_level_assign_before_colon(&self) -> bool {
+        if self.pending_newline.is_some() {
+            return false;
+        }
         let mut depth: i32 = 0;
         for token in &self.toks[self.pos..] {
             match &token.tok {
@@ -388,7 +402,7 @@ impl<'a> Parser<'a> {
     /// Верхнеуровневая стрелка в первом элементе отличает ветви от литерала
     /// множества/словаря. Скобки внутри образца или ключа не меняют форму match.
     fn starts_match_arms(&self, pos: usize) -> bool {
-        if self.toks[pos].tok != Tok::Punct("{") {
+        if self.toks.get(pos).map(|t| &t.tok) != Some(&Tok::Punct("{")) {
             return false;
         }
         let mut depth = 0;
@@ -406,10 +420,11 @@ impl<'a> Parser<'a> {
     }
 
     fn try_match_stmt(&mut self) -> PResult<Option<StmtKind>> {
-        if self.starts_match_arms(self.pos + 1) {
+        if self.starts_match_arms(self.pos + 1) || *self.after() == Tok::Punct(":") {
             return Ok(None);
         }
         let saved_pos = self.pos;
+        let saved_pending = self.pending_newline.clone();
         let saved_id = self.depths.len();
         let saved_stmt_id = self.next_stmt_id;
         self.bump(); // "match"
@@ -422,6 +437,7 @@ impl<'a> Parser<'a> {
         }
         if self.at_punct("{") {
             self.pos = saved_pos;
+            self.pending_newline = saved_pending;
             self.depths.truncate(saved_id);
             self.next_stmt_id = saved_stmt_id;
             return Ok(None);
@@ -504,6 +520,92 @@ impl<'a> Parser<'a> {
         self.expect_punct("}")?;
         if arms.is_empty() {
             return self.error("в match должна быть хотя бы одна ветвь");
+        }
+        Ok(arms)
+    }
+
+    fn match_indented_expr_arms(&mut self) -> PResult<Vec<MatchExprArm>> {
+        self.expect_punct(":")?;
+        if !self.at(&Tok::Newline) {
+            return self.error(
+                "после «:» в выражении match ожидается перенос строки и блок с отступом (внутри скобок используйте форму «match ... { ... }»)",
+            );
+        }
+        self.bump();
+        if !self.at(&Tok::Indent) {
+            return self.expected("блок с отступом");
+        }
+        self.bump();
+        self.eat_newlines();
+        let mut arms = Vec::new();
+        let mut last_end_line = self.peek().line;
+        while !self.at(&Tok::Dedent) && !self.at(&Tok::Eof) {
+            let line = self.peek().line;
+            let has_case = self.at_kw("case");
+            if has_case {
+                self.bump();
+            }
+            let pat = self.match_pat()?;
+            let guard = if self.at_kw("if") {
+                self.bump();
+                Some(self.coalesce()?)
+            } else {
+                None
+            };
+            if has_case {
+                if !self.eat_punct(":") && !self.eat_punct("=>") {
+                    return self.expected("«:» или «=>»");
+                }
+            } else {
+                self.expect_punct("=>")?;
+            }
+            let body = if self.at(&Tok::Newline) {
+                self.bump();
+                if !self.at(&Tok::Indent) {
+                    return self.expected("выражение ветви с отступом");
+                }
+                self.bump();
+                self.eat_newlines();
+                let expr = self.expression()?;
+                last_end_line = self.peek().line;
+                self.expect_newline()?;
+                self.eat_newlines();
+                if !self.at(&Tok::Dedent) {
+                    return self.expected("конец блока ветви match");
+                }
+                self.bump();
+                expr
+            } else {
+                let expr = self.expression()?;
+                last_end_line = self.peek().line;
+                self.expect_newline()?;
+                expr
+            };
+            arms.push(MatchExprArm {
+                line,
+                pat,
+                guard,
+                body,
+            });
+            self.eat_newlines();
+        }
+        let dedent = if self.at(&Tok::Dedent) {
+            Some(self.bump())
+        } else {
+            None
+        };
+        if arms.is_empty() {
+            return self.error("в match должна быть хотя бы одна ветвь");
+        }
+        if dedent.is_some() {
+            // Закрывающий Dedent уже переводит разбор на следующую строку:
+            // синтетический Newline останавливает внешние операторы (postfix, binary, if)
+            // и закрывает текущий простой оператор / внешнюю ветвь.
+            self.pending_newline = Some(Token {
+                tok: Tok::Newline,
+                line: last_end_line,
+                col: 1,
+            });
         }
         Ok(arms)
     }
@@ -1341,6 +1443,7 @@ impl<'a> Parser<'a> {
         }
         if self.at_punct("(") {
             let saved_pos = self.pos;
+            let saved_pending = self.pending_newline.clone();
             let saved_depths = self.depths.len();
             self.bump();
             if !self.at_punct(")")
@@ -1357,6 +1460,7 @@ impl<'a> Parser<'a> {
                 return Ok((inner, true));
             }
             self.pos = saved_pos;
+            self.pending_newline = saved_pending;
             self.depths.truncate(saved_depths);
         }
         Ok((self.binary(0)?, false))
@@ -1841,8 +1945,12 @@ impl<'a> Parser<'a> {
             }
             Tok::Kw("match") => {
                 self.bump();
-                if self.starts_match_arms(self.pos) {
-                    let arms = self.match_expr_arms()?;
+                if self.starts_match_arms(self.pos) || self.at_punct(":") {
+                    let arms = if self.at_punct(":") {
+                        self.match_indented_expr_arms()?
+                    } else {
+                        self.match_expr_arms()?
+                    };
                     let subject =
                         self.mk(line, col, ExprKind::Name(IMPLICIT_MATCH_ARG.to_string()))?;
                     let body = self.mk(
@@ -1858,8 +1966,14 @@ impl<'a> Parser<'a> {
                         body: Box::new(body),
                     }
                 } else {
-                    let subject = self.expression()?;
-                    let arms = self.match_expr_arms()?;
+                    let subject = self.statement_expr()?;
+                    let arms = if self.at_punct(":") {
+                        self.match_indented_expr_arms()?
+                    } else if self.at_punct("{") {
+                        self.match_expr_arms()?
+                    } else {
+                        return self.expected("«:» или «{»");
+                    };
                     ExprKind::Match {
                         subject: Box::new(subject),
                         arms,
@@ -2073,6 +2187,7 @@ mod tests {
         let mut parser = Parser {
             toks: &tokens,
             pos: 0,
+            pending_newline: None,
             depths: Vec::new(),
             nesting: 0,
             next_stmt_id: 0,
@@ -2903,6 +3018,125 @@ mod tests {
         );
         assert!(parse_src("part1:\n    y = match x {}\n").is_err());
         assert!(parse_src("part1:\n    y = match {}\n").is_err());
+    }
+
+    #[test]
+    fn match_indented_expressions_and_boundaries() {
+        // Пользовательский пример: return match button: без {} и запятых
+        let program = parse_src(concat!(
+            "common:\n",
+            "    fn press(display, button):\n",
+            "        return match button:\n",
+            "            parse(\"[{int}]\", val) => val if display == 0 else int(str(display) + str(val))\n",
+            "            parse(\"[*{int}]\", val) => display * val\n",
+            "            parse(\"[/{int}]\", val) => display / val\n",
+            "            parse(\"[{int}->{int}]\", (a, b)) => int(str(display).replace(str(a), str(b)))\n",
+            "            parse(\"[oct]\") => from_digits(digits(display, 8))\n",
+            "            parse(\"[bksp]\") => display / 10\n",
+            "    fn pair_score(a, b):\n",
+            "        return match a, b:\n",
+            "            (1, 2) => 10\n",
+            "            case (x, y) if x == y: x * 2\n",
+            "            case (x, y) =>\n",
+            "                x + y\n",
+            "    fn one_liner(x): return match x:\n",
+            "        0 => 1\n",
+            "        _ => 2\n",
+            "part1:\n",
+            "    x = match 1:\n",
+            "        1 => 10\n",
+            "        _ => 20\n",
+            "    if x > 0:\n",
+            "        print(x)\n",
+            "    (p, q) = (1, 2)\n",
+            "    x += match p:\n",
+            "        1 => 5\n",
+            "        _ => 0\n",
+            "    assert match q:\n",
+            "        2 => true\n",
+            "        _ => false\n",
+            "    f = match:\n",
+            "        \"N\" => 1\n",
+            "        _ => 2\n",
+            "    g = \"N\" |> match:\n",
+            "        \"N\" => 10\n",
+            "        _ => 20\n",
+            "    h = [\"N\", \"S\"]\n",
+            "        |>> match:\n",
+            "            \"N\" => 1\n",
+            "            _ => 2\n",
+            "    nested = match p:\n",
+            "        1 => match q:\n",
+            "            2 => 100\n",
+            "            _ => 200\n",
+            "        _ => match q:\n",
+            "            2 => 300\n",
+            "            _ => 400\n",
+            "    nested_indented = match p:\n",
+            "        1 =>\n",
+            "            match q:\n",
+            "                2 => 11\n",
+            "                _ => 22\n",
+            "        _ => 33\n",
+            "    if p == 1: y = match q:\n",
+            "        2 => 7\n",
+            "        _ => 8\n",
+            "    else:\n",
+            "        y = 9\n",
+            "    t1 = 0 if p == 0 else match q:\n",
+            "        2 => 42\n",
+            "        _ => 43\n",
+            "    t2 = null ?? match q:\n",
+            "        2 => 55\n",
+            "        _ => 56\n",
+            "    lam = v => match v:\n",
+            "        0 => 1\n",
+            "        n => n * 2\n",
+            "    dict_subj = match {\"a\": 7}:\n",
+            "        d => d[\"a\"]\n",
+            "    set_subj = match {1, 2}:\n",
+            "        s => len(s)\n",
+            "    pair_res = 1, match q:\n",
+            "        2 => 20\n",
+            "        _ => 30\n",
+            "    pair_braced = match p { 1 => 10, _ => 20 }, q\n",
+            "    tuple_braced = match p, q { (1, 2) => 99, _ => 0 }\n",
+        ))
+        .expect("разбор отступных выражений match");
+
+        let part1 = &program.sections[1].body;
+        // Проверяем, что `if x > 0:` и `(p, q) = (1, 2)` не приклеились к предыдущему match
+        assert!(matches!(part1[0].kind, StmtKind::Assign { .. }));
+        assert!(matches!(part1[1].kind, StmtKind::If { .. }));
+        assert!(matches!(part1[2].kind, StmtKind::Assign { .. }));
+
+        // `parse_expr` тоже принимает отступной match
+        assert_eq!(
+            shown("match x:\n    0 => 1\n    _ => 2"),
+            "(match x (0 => 1) (_ => 2))"
+        );
+        assert_eq!(
+            shown("match:\n    0 => 1\n    _ => 2"),
+            "(lambda __match_λ (match __match_λ (0 => 1) (_ => 2)))"
+        );
+
+        // Ошибки: отступной match внутри скобок подсказывает `{ ... }`
+        let inside_parens = parse_src("part1:\n    ys = xs.map(match:\n        1 => 2\n    )\n")
+            .expect_err("match: внутри скобок должен отклоняться");
+        assert!(
+            inside_parens.message.contains("{ ... }"),
+            "получено: {}",
+            inside_parens.message
+        );
+        // Без `case` двоеточие в ветви не допускается
+        assert!(parse_src("part1:\n    x = match y:\n        1: 2\n").is_err());
+        // Пустой отступной match
+        assert!(parse_src("part1:\n    x = match y:\n    print(x)\n").is_err());
+        // Два выражения / оператор в отступной ветви выражения match
+        assert!(parse_src("part1:\n    x = match y:\n        1 =>\n            a = 1\n            a\n").is_err());
+        assert!(parse_src("part1:\n    x = match y:\n        1 =>\n            1\n            2\n").is_err());
+        // Отступной match в заголовке `if` без `:` условия
+        assert!(parse_src("part1:\n    if match x:\n        1 => true\n        _ => false\n").is_err());
     }
 
     #[test]

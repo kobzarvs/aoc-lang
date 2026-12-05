@@ -1402,6 +1402,13 @@ impl<'a> Infer<'a> {
                     return fallback;
                 }
                 if owner.starts_with('λ') {
+                    let is_stored = owner
+                        .strip_prefix('λ')
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .is_some_and(|id| self.stored_lambdas.contains(&id));
+                    if !is_stored {
+                        return fallback;
+                    }
                     format!(
                         "параметр «{}» стрелочной функции нужен с разными типами: {} и {other}: \
                          стрелочные функции имеют один набор типов, сохраните её под другим именем",
@@ -3547,8 +3554,16 @@ impl<'a> Infer<'a> {
         state: &FlowState,
     ) -> Type {
         let ExprKind::Name(fname) = &func.kind else {
-            // (x => x * 2)(3), f(2)(3), fs[0](1): вызов выражения-функции
-            let ty = self.expr(scope, func, state);
+            // (x => x * 2)(3), p |> (a, b) => a + b, f(2)(3), fs[0](1): вызов выражения-функции
+            let ty = if matches!(func.kind, ExprKind::Lambda { .. })
+                && args.len() == 1
+                && args[0].name.is_none()
+                && let Some(in_ty) = self.pre_inferred.get(&args[0].value.id).cloned()
+            {
+                self.eval_func_arg_expr(scope, func, &[in_ty], state)
+            } else {
+                self.expr(scope, func, state)
+            };
             if matches!(func.kind, ExprKind::Lambda { .. }) {
                 self.stored_lambdas.remove(&func.id);
             }

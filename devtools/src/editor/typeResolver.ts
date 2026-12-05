@@ -1690,7 +1690,7 @@ function inferBoundMethodStepType(
   fnEnv: ReadonlyMap<string, AocType>,
   depth: number,
 ): AocType {
-  if (depth > 16) return T_UNKNOWN;
+  if (depth > 48) return T_UNKNOWN;
   const expr = exprRaw.trim();
   if (!expr) return T_UNKNOWN;
 
@@ -1851,12 +1851,18 @@ function inferPipeStepOutput(
           if (
             baseTy.kind === 'List' &&
             baseTy.item.kind === 'Unknown' &&
-            (head === 'map' || head === 'filter_map') &&
+            (head === 'map' || head === 'filter_map' || head === 'flat_map') &&
             argExprs.length === 1 &&
             unwrappedIn.kind === 'List'
           ) {
             const mapped = inferPipeStepOutput(unwrappedIn.item, argExprs[0]!, env, fnEnv, depth + 1);
-            baseTy = tList(head === 'filter_map' ? unwrapOpt(mapped).type : mapped);
+            baseTy = tList(
+              head === 'flat_map'
+                ? listItemOf(mapped)
+                : head === 'filter_map'
+                  ? unwrapOpt(mapped).type
+                  : mapped,
+            );
           }
         }
       }
@@ -1926,7 +1932,7 @@ function inferExprTypeInternal(
   fnEnv: ReadonlyMap<string, AocType>,
   depth: number,
 ): AocType {
-  if (depth > 16) return T_UNKNOWN;
+  if (depth > 48) return T_UNKNOWN;
   const expr = rawExpr.trim();
   if (!expr) return T_UNKNOWN;
 
@@ -2186,18 +2192,24 @@ function inferExprTypeInternal(
               )
             : T_UNKNOWN;
         const inferred = inferMethodReturnType(baseTy, methodName, firstArgTy, argExprs);
-        // Refine `list.map(...)` and `list.filter_map(...)` return type for lambdas (incl. tuple unpack) and UFCS
+        // Refine `list.map(...)`, `list.filter_map(...)`, and `list.flat_map(...)` return type for lambdas and UFCS
         if (
           inferred.kind === 'List' &&
           inferred.item.kind === 'Unknown' &&
-          (methodName === 'map' || methodName === 'filter_map') &&
+          (methodName === 'map' || methodName === 'filter_map' || methodName === 'flat_map') &&
           argExprs.length === 1
         ) {
           const unwrappedBase = unwrapOpt(baseTy).type;
           if (unwrappedBase.kind === 'List') {
             const mapped = inferPipeStepOutput(unwrappedBase.item, argExprs[0]!, env, fnEnv, depth + 1);
             if (mapped.kind !== 'Unknown') {
-              return tList(methodName === 'filter_map' ? unwrapOpt(mapped).type : mapped);
+              return tList(
+                methodName === 'flat_map'
+                  ? listItemOf(mapped)
+                  : methodName === 'filter_map'
+                    ? unwrapOpt(mapped).type
+                    : mapped,
+              );
             }
           }
         }

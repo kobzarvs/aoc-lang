@@ -692,4 +692,36 @@ describe('Context-aware aoc-lang completion, hover & WASM symbol recovery', () =
       ]),
     );
   });
+
+  it('infers deep 14-step |>> pipelines with comprehensions, tuple lambdas, flat_map(divisors), and range exclusion', () => {
+    const deepPipeDoc = [
+      'common:',
+      '    lines = input().lines()',
+      'part1:',
+      '    ans = lines',
+      '        |>> [(i, c) for i, c in it if c != "?"]',
+      '        |>> all_pairs',
+      '        |>> filter((p, q) => p[1] != q[1])',
+      '        |>> map((p, q) => q[0] - p[0])',
+      '        |> tap(print)',
+      '        |>> unique',
+      '        |>> flat_map(divisors)',
+      '        |> tap(print)',
+      '        |>> 1..=(len(it) + 1) -- it',
+      '        |>> min',
+      '        |> tap(print)',
+      '        |> sum',
+    ].join('\n');
+
+    const lintRes = LintResultSchema.parse(JSON.parse(lint_program('day_deep_pipe', deepPipeDoc)));
+    expect(lintRes.ok).toBe(true);
+    expect(lintRes.symbols).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: 'ans', scope: 'part1', detail: 'Int' }),
+      ]),
+    );
+
+    const sumIdx = deepPipeDoc.indexOf('|> sum') + 4;
+    expect(resolveHoverInfo(deepPipeDoc, sumIdx, lintRes.symbols)?.signature).toContain('sum(');
+  });
 });

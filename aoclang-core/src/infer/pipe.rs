@@ -1656,7 +1656,7 @@ impl<'a> Infer<'a> {
                             body: Box::new(step),
                         },
                     };
-                    let ty = self.expr(scope, &lam, state);
+                    let ty = self.eval_func_arg_expr(scope, &lam, &params, state);
                     self.expr_types.insert(arg_expr.id, ty.clone());
                     self.unify_function(scope, arg_expr.line, &lam, &ty, params, ret, state);
                     self.lowered.insert(arg_expr.id, lam);
@@ -1700,7 +1700,7 @@ impl<'a> Infer<'a> {
                             body: Box::new(call),
                         },
                     };
-                    let ty = self.expr(scope, &lam, state);
+                    let ty = self.eval_func_arg_expr(scope, &lam, &params, state);
                     self.expr_types.insert(arg_expr.id, ty.clone());
                     self.unify_function(scope, arg_expr.line, &lam, &ty, params, ret, state);
                     self.lowered.insert(arg_expr.id, lam);
@@ -1748,15 +1748,48 @@ impl<'a> Infer<'a> {
                     body: Box::new(step),
                 },
             };
-            let ty = self.expr(scope, &lam, state);
+            let ty = self.eval_func_arg_expr(scope, &lam, &params, state);
             self.expr_types.insert(arg_expr.id, ty.clone());
             self.unify_function(scope, arg_expr.line, &lam, &ty, params, ret, state);
             self.lowered.insert(arg_expr.id, lam);
             return;
         }
 
-        let ty = self.expr(scope, arg_expr, state);
+        let ty = self.eval_func_arg_expr(scope, arg_expr, &params, state);
         self.unify_function(scope, arg_expr.line, arg_expr, &ty, params, ret, state);
+    }
+
+    pub(super) fn eval_func_arg_expr(
+        &mut self,
+        scope: &Scope,
+        arg_expr: &Expr,
+        params: &[Type],
+        state: &FlowState,
+    ) -> Type {
+        if let ExprKind::Lambda {
+            params: lparams,
+            body,
+        } = &arg_expr.kind
+        {
+            let expected = if lparams.len() == params.len() {
+                Some(params.to_vec())
+            } else if params.len() == 1
+                && lparams.len() >= 2
+                && let Type::Tuple(items) = self.resolved_fresh(arg_expr.line, &params[0], None)
+                && items.len() == lparams.len()
+            {
+                self.tuple_lambdas.insert(arg_expr.id);
+                Some(items)
+            } else {
+                None
+            };
+            let ty =
+                self.lambda_with_expected(scope, arg_expr, lparams, body, expected.as_deref(), state);
+            self.expr_types.insert(arg_expr.id, ty.clone());
+            ty
+        } else {
+            self.expr(scope, arg_expr, state)
+        }
     }
 
     /// Проверяет `goal` в `path` / `dijkstra_path` / `dijkstra_best` / `astar`:
@@ -1783,7 +1816,7 @@ impl<'a> Infer<'a> {
             self.func_arg(scope, goal, vec![node.clone()], Type::Bool, state);
             return;
         }
-        let goal_ty = self.expr(scope, goal, state);
+        let goal_ty = self.eval_func_arg_expr(scope, goal, std::slice::from_ref(node), state);
         let is_pred = matches!(goal.kind, ExprKind::Lambda { .. })
             || matches!(self.resolved(&goal_ty, Some(goal)), Type::Func(..));
         if is_pred {

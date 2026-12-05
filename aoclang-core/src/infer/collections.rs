@@ -1934,6 +1934,18 @@ impl<'a> Infer<'a> {
         body: &Expr,
         state: &FlowState,
     ) -> Type {
+        self.lambda_with_expected(scope, expr, params, body, None, state)
+    }
+
+    pub(super) fn lambda_with_expected(
+        &mut self,
+        scope: &Scope,
+        expr: &Expr,
+        params: &[String],
+        body: &Expr,
+        expected: Option<&[Type]>,
+        state: &FlowState,
+    ) -> Type {
         if params.len() > 12 {
             self.error(
                 expr.line,
@@ -1941,8 +1953,10 @@ impl<'a> Infer<'a> {
             );
         }
         // По умолчанию стрелочная функция — первоклассное значение со снимками захватов;
-        // если она передана прямо в stdlib-помощник (`unify_function`), пометка снимается.
-        self.stored_lambdas.insert(expr.id);
+        // если она передана прямо в stdlib-помощник (`expected.is_some()` / `unify_function`), это встроенный коллбэк.
+        if expected.is_none() {
+            self.stored_lambdas.insert(expr.id);
+        }
         let lambda_scope = Scope::Fn {
             section: Self::owner_section(scope),
             name: format!("λ{id}", id = expr.id),
@@ -1957,14 +1971,22 @@ impl<'a> Infer<'a> {
             inner.local_nonnull.clear();
         }
         for (position, param) in params.iter().enumerate() {
+            let ty = self.table.fresh();
+            if let Some(exp_ty) = expected.and_then(|es| es.get(position)) {
+                let exp_res = self.resolved_preserving_opt(exp_ty, None);
+                if self.table.flex_of(exp_ty).is_none()
+                    && !matches!(exp_res, Type::Opt(_) | Type::Null | Type::Error)
+                {
+                    self.unify(expr.line, &ty, exp_ty);
+                }
+            }
             if param == "_" {
-                types.push(self.table.fresh());
+                types.push(ty);
                 continue;
             }
             if params[..position].contains(param) {
                 self.error(expr.line, format!("параметр «{param}» повторяется"));
             }
-            let ty = self.table.fresh();
             let key = (lambda_scope.clone(), param.clone());
             self.vars.insert(key.clone(), ty.clone());
             self.var_lines.insert(key, expr.line);

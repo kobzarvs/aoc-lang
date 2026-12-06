@@ -43,7 +43,7 @@ pub fn lines(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Абзацы, разделённые пустой строкой: каждый абзац — список строк.
+/// Абзацы, разделённые пустой или пробельной строкой (как `text.blocks()` в aoclang): каждый абзац — список строк.
 pub fn blocks(text: &str) -> Vec<Vec<String>> {
     let mut out: Vec<Vec<String>> = Vec::new();
     let mut current: Vec<String> = Vec::new();

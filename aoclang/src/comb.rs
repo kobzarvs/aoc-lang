@@ -354,14 +354,25 @@ fn try_subsets<T: Clone>(xs: &[T]) -> Result<Vec<Vec<T>>, String> {
 
 /// Все неупорядоченные пары `(xs[i], xs[j])` с `i < j`.
 pub fn all_pairs<T: Clone>(xs: &[T]) -> Vec<(T, T)> {
+    all_pairs_at(xs, 0)
+}
+
+/// Все неупорядоченные пары `(xs[i], xs[j])` с `i < j`, проверкой памяти и номером строки.
+pub fn all_pairs_at<T: Clone>(xs: &[T], line: u32) -> Vec<(T, T)> {
+    try_all_pairs(xs).unwrap_or_else(|message| fail(line, message))
+}
+
+fn try_all_pairs<T: Clone>(xs: &[T]) -> Result<Vec<(T, T)>, String> {
     let n = xs.len();
-    let mut out = Vec::with_capacity(n.saturating_mul(n.saturating_sub(1)) / 2);
+    let count = (n as u128) * (n.saturating_sub(1) as u128) / 2;
+    let cap = try_check_alloc::<(T, T)>(count, 0, "all_pairs")?;
+    let mut out = try_vec_with_capacity::<(T, T)>(cap, "all_pairs")?;
     for i in 0..n {
         for j in (i + 1)..n {
             out.push((xs[i].clone(), xs[j].clone()));
         }
     }
-    out
+    Ok(out)
 }
 
 fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
@@ -593,5 +604,8 @@ mod tests {
         assert!(try_product2(&big, &big).is_err());
         let med: Vec<i64> = vec![0; 10_000];
         assert!(try_product3(&med, &med, &med).is_err());
+        let pairs_big: Vec<i64> = vec![0; 300_000];
+        let err = try_all_pairs(&pairs_big).expect_err("all_pairs должен проверять лимит памяти");
+        assert_eq!(err, "all_pairs: превышен лимит памяти (1 ГиБ)");
     }
 }

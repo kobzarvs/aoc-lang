@@ -964,18 +964,24 @@ impl AABox<2> {
     }
 
     pub fn positions(&self, line: u32) -> Vec<(i64, i64)> {
+        const MAX_MATERIALIZED_POINTS_BYTES: u128 = 64 * 1024 * 1024;
         if self.empty {
             return Vec::new();
         }
-        let total = usize::try_from(self.cells(line))
-            .unwrap_or_else(|_| fail(line, "слишком много точек в прямоугольнике для перебора"));
-        let bytes = total.saturating_mul(std::mem::size_of::<(i64, i64)>());
-        if bytes > 64 * 1024 * 1024 {
+        let cells = self.cells(line);
+        let bytes = (cells as u128).saturating_mul(16);
+        if bytes > MAX_MATERIALIZED_POINTS_BYTES {
             fail(
                 line,
                 "слишком большой прямоугольник для материализации всех точек (> 64 МиБ)",
             );
         }
+        let total = usize::try_from(cells).unwrap_or_else(|_| {
+            fail(
+                line,
+                "слишком большой прямоугольник для материализации всех точек (> 64 МиБ)",
+            )
+        });
         let mut out = Vec::with_capacity(total);
         for y in self.lo[1]..=self.hi[1] {
             for x in self.lo[0]..=self.hi[0] {
@@ -1453,15 +1459,24 @@ impl<const D: usize> Segment<D> {
     }
 
     pub fn contains_arr(&self, p: [f64; D], border: bool) -> bool {
-        if self.dist_arr(p) > EPS * self.length().max(1.0) {
+        let tol = linear_float_tol(self.a, self.b, p);
+        if self.dist_arr(p) > tol {
             return false;
         }
         if border {
             true
         } else {
-            dist_arr(p, self.a) > EPS && dist_arr(p, self.b) > EPS
+            dist_arr(p, self.a) > tol && dist_arr(p, self.b) > tol
         }
     }
+}
+
+fn linear_float_tol<const D: usize>(a: [f64; D], b: [f64; D], p: [f64; D]) -> f64 {
+    let mut scale = 1.0f64;
+    for i in 0..D {
+        scale = scale.max(a[i].abs()).max(b[i].abs()).max(p[i].abs());
+    }
+    EPS.max(64.0 * f64::EPSILON * scale)
 }
 
 impl<const D: usize> Ray<D> {
@@ -1546,14 +1561,18 @@ impl<const D: usize> Ray<D> {
     }
 
     pub fn contains_arr(&self, p: [f64; D], border: bool) -> bool {
-        let norm = dist_arr(self.dir, [0.0; D]);
-        if self.dist_arr(p) > EPS * norm.max(1.0) {
+        let mut second = [0.0; D];
+        for i in 0..D {
+            second[i] = self.origin[i] + self.dir[i];
+        }
+        let tol = linear_float_tol(self.origin, second, p);
+        if self.dist_arr(p) > tol {
             return false;
         }
         if border {
             true
         } else {
-            dist_arr(p, self.origin) > EPS
+            dist_arr(p, self.origin) > tol
         }
     }
 }
@@ -1640,8 +1659,11 @@ impl<const D: usize> Line<D> {
     }
 
     pub fn contains_arr(&self, p: [f64; D]) -> bool {
-        let norm = dist_arr(self.dir, [0.0; D]);
-        self.dist_arr(p) <= EPS * norm.max(1.0)
+        let mut second = [0.0; D];
+        for i in 0..D {
+            second[i] = self.a[i] + self.dir[i];
+        }
+        self.dist_arr(p) <= linear_float_tol(self.a, second, p)
     }
 }
 
@@ -1757,16 +1779,14 @@ impl Segment<2> {
             u64::try_from(dy.unsigned_abs())
                 .unwrap_or_else(|_| fail(line, "lattice_points: слишком длинный отрезок")),
         );
-        let steps = usize::try_from(g)
-            .unwrap_or_else(|_| fail(line, "lattice_points: слишком много точек"));
-        let count = steps.saturating_add(1);
-        let bytes = count.saturating_mul(std::mem::size_of::<(i64, i64)>());
-        if bytes > 64 * 1024 * 1024 {
-            fail(
-                line,
-                "lattice_points: превышен лимит памяти одной операции (64 МиБ)",
-            );
+        const MAX_MATERIALIZED_POINTS_BYTES: u128 = 64 * 1024 * 1024;
+        let count_u128 = u128::from(g) + 1;
+        let bytes = count_u128.saturating_mul(16);
+        if bytes > MAX_MATERIALIZED_POINTS_BYTES {
+            fail(line, "lattice_points: превышен лимит памяти (64 МиБ)");
         }
+        let count = usize::try_from(count_u128)
+            .unwrap_or_else(|_| fail(line, "lattice_points: превышен лимит памяти (64 МиБ)"));
         let step_x = dx / i128::from(g);
         let step_y = dy / i128::from(g);
         let mut out = Vec::with_capacity(count);
@@ -3167,5 +3187,16 @@ mod tests {
         let b = Ball::from_float([0.0, -0.0], 1.0, "Circle", 1);
         assert_eq!(a, b);
         assert_eq!(a.cmp(&b), std::cmp::Ordering::Equal);
+
+        // Н-06: float perpendicular tolerance must not grow with EPS * length
+        let long_seg = Segment::from_float([0.0, 0.0], [2_000_000_000.0, 0.0]);
+        assert!(long_seg.contains_arr([1_000_000_000.0, 0.0], true));
+        assert!(!long_seg.contains_arr([1_000_000_000.0, 1.0], true));
+        let long_ray = Ray::from_float([0.0, 0.0], [2_000_000_000.0, 0.0]);
+        assert!(long_ray.contains_arr([1_000_000_000.0, 0.0], true));
+        assert!(!long_ray.contains_arr([1_000_000_000.0, 1.0], true));
+        let long_line = Line::from_point_dir_float([0.0, 0.0], [2_000_000_000.0, 0.0]);
+        assert!(long_line.contains_arr([1_000_000_000.0, 0.0]));
+        assert!(!long_line.contains_arr([1_000_000_000.0, 1.0]));
     }
 }

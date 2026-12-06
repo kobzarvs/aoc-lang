@@ -653,6 +653,29 @@ pub(crate) fn try_repeat_count_for<T>(n: i64) -> Result<usize, String> {
     try_check_alloc::<T>(n as u128, 0, "repeat")
 }
 
+fn try_repeat_str(text: &str, count: i64) -> Result<String, String> {
+    if count <= 0 || text.is_empty() {
+        return Ok(String::new());
+    }
+    let count_u = count as u128;
+    let total_bytes = (text.len() as u128).saturating_mul(count_u);
+    let cap = try_check_alloc::<u8>(total_bytes, 0, "repeat")?;
+    let mut out = String::new();
+    out.try_reserve_exact(cap)
+        .map_err(|_| "repeat: не удалось выделить память".to_string())?;
+    let times = usize::try_from(count_u)
+        .map_err(|_| "repeat: превышен лимит памяти (1 ГиБ)".to_string())?;
+    for _ in 0..times {
+        out.push_str(text);
+    }
+    Ok(out)
+}
+
+/// Повторение строки `count` раз с проверкой итогового размера в байтах и номером строки.
+pub fn repeat_str_at(text: &str, count: i64, line: u32) -> String {
+    try_repeat_str(text, count).unwrap_or_else(|message| fail(line, message))
+}
+
 /// Число повторов строки или списка с проверкой лимита памяти и номером строки.
 pub fn repeat_count_at(n: i64, line: u32) -> usize {
     try_repeat_count_for::<u8>(n).unwrap_or_else(|message| fail(line, message))
@@ -1092,6 +1115,12 @@ mod tests {
     fn alloc_guards_reject_huge_ranges_and_repeats() {
         assert!(try_repeat_count_for::<u8>(1i64 << 32).is_err());
         assert!(try_repeat_count_for::<i64>(1i64 << 30).is_err());
+        assert_eq!(try_repeat_str("", 5_000_000_000).unwrap(), "");
+        assert_eq!(try_repeat_str("ab", 3).unwrap(), "ababab");
+        assert_eq!(
+            try_repeat_str("abcd", 500_000_000).unwrap_err(),
+            "repeat: превышен лимит памяти (1 ГиБ)"
+        );
         assert!(try_range_vec(i64::MIN, i64::MAX, true).is_err());
         assert!(try_step_range_vec(0, 10, 0).is_err());
         assert!(try_step_range_vec(i64::MIN, i64::MAX, 1).is_err());

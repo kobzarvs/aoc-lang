@@ -1612,8 +1612,8 @@ fn try_repeat_to_list<T: Clone>(xs: &[T], n: i64) -> Result<Vec<T>, String> {
             "repeat_to: нельзя повторить пустую последовательность до длины {n}"
         ));
     }
-    let target = usize::try_from(n).map_err(|_| format!("repeat_to: длина слишком велика: {n}"))?;
-    let mut out = Vec::with_capacity(target);
+    let target = crate::rt::try_check_alloc::<T>(n as u128, 0, "repeat_to")?;
+    let mut out = crate::rt::try_vec_with_capacity::<T>(target, "repeat_to")?;
     let full = target / xs.len();
     let rem = target % xs.len();
     for _ in 0..full {
@@ -1643,19 +1643,25 @@ fn try_repeat_to_str(s: &str, n: i64) -> Result<String, String> {
             "repeat_to: нельзя повторить пустую последовательность до длины {n}"
         ));
     }
-    let target = usize::try_from(n).map_err(|_| format!("repeat_to: длина слишком велика: {n}"))?;
-    let full = target / char_len;
-    let rem = target % char_len;
-    let rem_bytes = if rem == 0 {
+    let n_u = n as u128;
+    let char_len_u = char_len as u128;
+    let full_u = n_u / char_len_u;
+    let rem_u = (n_u % char_len_u) as usize;
+    let rem_bytes = if rem_u == 0 {
         0
     } else {
-        s.char_indices().nth(rem).map_or(s.len(), |(idx, _)| idx)
+        s.char_indices().nth(rem_u).map_or(s.len(), |(idx, _)| idx)
     };
-    let cap = full
-        .checked_mul(s.len())
-        .and_then(|b| b.checked_add(rem_bytes))
-        .ok_or_else(|| format!("repeat_to: длина слишком велика: {n}"))?;
-    let mut out = String::with_capacity(cap);
+    let cap_u = full_u
+        .checked_mul(s.len() as u128)
+        .and_then(|b| b.checked_add(rem_bytes as u128))
+        .unwrap_or(u128::MAX);
+    let cap = crate::rt::try_check_alloc::<u8>(cap_u, 0, "repeat_to")?;
+    let full = usize::try_from(full_u)
+        .map_err(|_| "repeat_to: превышен лимит памяти (1 ГиБ)".to_string())?;
+    let mut out = String::new();
+    out.try_reserve_exact(cap)
+        .map_err(|_| "repeat_to: не удалось выделить память".to_string())?;
     for _ in 0..full {
         out.push_str(s);
     }

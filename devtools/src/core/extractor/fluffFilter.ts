@@ -1,4 +1,5 @@
 import type { ArticleBlock, BlockRole, PurifiedBriefItem } from '../domain/schemas';
+import { sanitizePuzzleHtml } from './htmlSanitizer';
 
 const SPEC_KEYWORDS_RE =
   /\b(your puzzle input|puzzle input|for example|for instance|suppose|consider|in this example|in the above example|example above|same example|here are|specifically|in summary|in total|be careful|note that|ignore|ignored|instead|whenever|each time|once a|repeating|initially|set to zero|input|output|program|instruction|opcode|operand|register|pointer|halt|halts|grid|two-dimensional|unit|units|row|rows|column|columns|diagonal|horizontal|vertical|adjacent|position|positions|coordinate|tile|tiles|left and right|up and down|clockwise|counterclockwise|character|characters|digit|digits|letter|letters|string|line|lines|list|lists|sequence|sequences|buffer|stream|number|numbers|value|values|integer|precedence|evaluate|evaluated|operator|operators|sum|add|adding|addition|subtract|subtraction|multiply|multiplying|multiplication|product|divide|division|modulo|XOR|bitwise|count|counters|total|distance|speed|velocity|time|second|seconds|millisecond|milliseconds|millimeter|millimeters|score|similarity|rank|strength|bid|winnings|complexity|complexities|safety factor|marker|packet|pair|pairs|group|groups|connected|undirected|directional|shortest|farthest|minimum|maximum|fewest|most|least|rearrange|rearranged|rotated|flipped|stack|overlap|overlapping|circular|wrap|wrapping|removed|split|splits|splitter|splitters|particle|timelines|joltage|square|squares|vertex|vertices|corner|corners|polygon|area|perimeter|range|ranges)\b/gi;
@@ -46,25 +47,35 @@ export function classifyArticleBlocks(
   article: Element,
   part: 1 | 2,
   isFinalDay: boolean,
+  year: number | null = null,
+  day: number | null = null,
+  baseUrl?: string,
 ): ArticleBlock[] {
   const rawBlocks = getNonEmptyArticleChildren(article);
   if (rawBlocks.length === 0) return [];
 
+  const idPrefix = `${year ?? 0}-${day ?? 0}-p${part}-b`;
   const lastBlock = rawBlocks[rawBlocks.length - 1];
   const lastText = lastBlock?.textContent?.trim() ?? '';
   const hasFinalQuestion = lastText.includes('?') && !(isFinalDay && part === 2);
 
   if (isFinalDay && part === 2 && !hasFinalQuestion) {
-    return rawBlocks.map((el, idx) => ({
-      id: `p${part}-b${idx}`,
-      idx,
-      tag: normalizeBlockTag(el.tagName),
-      html: el.innerHTML,
-      text: el.textContent?.trim() ?? '',
-      role: 'fluff-epilogue' as const,
-      keep: false,
-      easterEggs: collectEasterEggs(el),
-    }));
+    return rawBlocks.map((el, idx) => {
+      const tag = normalizeBlockTag(el.tagName);
+      return {
+        id: `${idPrefix}${idx}`,
+        idx,
+        tag,
+        html: sanitizePuzzleHtml(el.innerHTML, {
+          stripOuterCode: tag === 'pre',
+          baseUrl,
+        }),
+        text: el.textContent?.trim() ?? '',
+        role: 'fluff-epilogue' as const,
+        keep: false,
+        easterEggs: collectEasterEggs(el),
+      };
+    });
   }
 
   const results: ArticleBlock[] = [];
@@ -76,10 +87,13 @@ export function classifyArticleBlocks(
     const txt = el.textContent?.trim() ?? '';
     const isLast = i === rawBlocks.length - 1;
     const base = {
-      id: `p${part}-b${i}`,
+      id: `${idPrefix}${i}`,
       idx: i,
       tag,
-      html: el.innerHTML,
+      html: sanitizePuzzleHtml(el.innerHTML, {
+        stripOuterCode: tag === 'pre',
+        baseUrl,
+      }),
       text: txt,
       easterEggs: collectEasterEggs(el),
     };

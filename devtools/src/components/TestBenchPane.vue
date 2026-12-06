@@ -23,9 +23,11 @@ const props = withDefaults(
     submittedAnswers: { part1: SubmittedAnswerRecord[]; part2: SubmittedAnswerRecord[] };
     submittingPart: 1 | 2 | null;
     lastSubmitNotice: { part: 1 | 2; verdict: AnswerSubmitVerdict; text: string } | null;
+    modifiedExtractedIds?: Record<string, boolean>;
   }>(),
   {
     inspectedCaseId: null,
+    modifiedExtractedIds: () => ({}),
   },
 );
 
@@ -34,6 +36,8 @@ const emit = defineEmits<{
   runPersonal: [];
   addCustomTest: [part: 1 | 2];
   removeCustomTest: [caseId: string];
+  resetExtractedTest: [caseId: string];
+  promoteExtractedTest: [caseId: string];
   updateTest: [caseId: string, patch: Partial<Pick<TestCase, 'input' | 'expectedAnswer' | 'part'>>];
   fillAnswer: [part: 1 | 2, value: string];
   submitAnswer: [part: 1 | 2, value: string];
@@ -326,6 +330,13 @@ async function copyText(val: string): Promise<void> {
           <div class="card-label-group">
             <span class="part-chip">P{{ tc.part }}</span>
             <span class="card-label">{{ tc.label }}</span>
+            <span
+              v-if="!tc.isCustom && modifiedExtractedIds[tc.id]"
+              class="modified-pill"
+              :data-testid="`modified-badge-${tc.id}`"
+            >
+              Изменён
+            </span>
           </div>
           <div class="card-controls">
             <span
@@ -338,9 +349,30 @@ async function copyText(val: string): Promise<void> {
             <button
               type="button"
               class="btn-tiny"
+              :data-testid="`edit-case-${tc.id}`"
               @click="editingId = editingId === tc.id ? null : tc.id"
             >
               {{ editingId === tc.id ? 'Готово' : 'Править' }}
+            </button>
+            <button
+              v-if="!tc.isCustom && modifiedExtractedIds[tc.id]"
+              type="button"
+              class="btn-tiny"
+              :data-testid="`reset-extracted-${tc.id}`"
+              title="Вернуть исходный пример из условия"
+              @click="emit('resetExtractedTest', tc.id)"
+            >
+              Сбросить
+            </button>
+            <button
+              v-if="!tc.isCustom && modifiedExtractedIds[tc.id]"
+              type="button"
+              class="btn-tiny"
+              :data-testid="`promote-extracted-${tc.id}`"
+              title="Скопировать этот изменённый пример в свои тесты"
+              @click="emit('promoteExtractedTest', tc.id)"
+            >
+              В свои тесты
             </button>
             <button
               type="button"
@@ -555,6 +587,15 @@ async function copyText(val: string): Promise<void> {
   font-size: var(--fs-ui);
   font-weight: 700;
   color: var(--text-primary);
+}
+
+.modified-pill {
+  font-size: var(--fs-meta);
+  font-weight: 700;
+  padding: 0.06rem 0.38rem;
+  border-radius: 4px;
+  background: var(--accent-amber-soft);
+  color: var(--accent-amber);
 }
 
 .card-controls {

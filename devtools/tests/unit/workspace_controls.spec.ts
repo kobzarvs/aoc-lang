@@ -208,7 +208,12 @@ describe('Submit Button, VS Code Collapsible Left Sidebar & Full-Window Editor',
       .trigger('click');
     await flushPromises();
 
-    expect(mockClient.lastSubmittedAnswer).toEqual({ part: 1, value: '100' });
+    expect(mockClient.lastSubmittedAnswer).toEqual({
+      year: 2026,
+      day: 3,
+      part: 1,
+      value: '100',
+    });
     expect(
       wrapper.find('[data-testid="layout-wide"] [data-testid="submit-answer-p1"]').exists(),
     ).toBe(false);
@@ -546,11 +551,11 @@ describe('Submit Button, VS Code Collapsible Left Sidebar & Full-Window Editor',
       .trigger('click');
     await flushPromises();
 
-    const healed = await vault.get('customTestsByDay');
-    expect(Array.isArray(healed?.['2026-03'])).toBe(true);
-    expect(healed?.['2026-03']).toHaveLength(2);
-    expect(healed?.['2026-03']?.[0]?.id).toBe('custom-legacy');
-    expect(healed?.['2026-03']?.[1]?.label).toBe('Свой тест #2');
+    const healed = await vault.getRecord('customTests', '2026-03');
+    expect(Array.isArray(healed)).toBe(true);
+    expect(healed).toHaveLength(2);
+    expect(healed?.[0]?.id).toBe('custom-legacy');
+    expect(healed?.[1]?.label).toBe('Свой тест #2');
 
     wrapper.unmount();
   });

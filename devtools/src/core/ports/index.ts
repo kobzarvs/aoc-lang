@@ -8,6 +8,8 @@ import type {
   InputShape,
   PurifiedBrief,
   RawPuzzleSnapshot,
+  RecordNamespace,
+  RecordVaultSchema,
   SuiteTestCaseInput,
   TranslatedBlock,
   TranslationProgress,
@@ -28,7 +30,12 @@ export interface ITranslator {
   readonly id: string;
   getProgress(): Promise<TranslationProgress>;
   ensureReady(onProgress?: (progress: TranslationProgress) => void): Promise<TranslationProgress>;
-  translateBlock(block: ArticleBlock, cacheKey: string): Promise<TranslatedBlock>;
+  translateBlock(
+    block: ArticleBlock,
+    cacheKey: string,
+    options?: { deferCacheWrite?: boolean },
+  ): Promise<TranslatedBlock>;
+  flushCache?(): Promise<void>;
 }
 
 export interface IAlgorithmAdvisor {
@@ -70,14 +77,36 @@ export interface IAocPageClient {
   getAvailableDays(year: number, options?: { forceRefresh?: boolean }): Promise<AvailableDay[]>;
   navigateToYear(year: number): Promise<void>;
   navigateToDay(year: number, day: number): Promise<void>;
-  fetchPersonalInput(year: number, day: number): Promise<string>;
+  fetchPersonalInput(userHash: string, year: number, day: number): Promise<string>;
   highlightSourceNode(blockId: string | null): Promise<void>;
-  fillAnswerInput(part: 1 | 2, value: string): Promise<{ ok: boolean; reason?: string }>;
-  submitAnswer(part: 1 | 2, value: string): Promise<AnswerSubmitResult>;
+  fillAnswerInput(
+    year: number,
+    day: number,
+    part: 1 | 2,
+    value: string,
+  ): Promise<{ ok: boolean; reason?: string }>;
+  submitAnswer(
+    year: number,
+    day: number,
+    part: 1 | 2,
+    value: string,
+  ): Promise<AnswerSubmitResult>;
   onSnapshotChanged(listener: (snapshot: RawPuzzleSnapshot) => void): () => void;
+  dispose?(): void;
 }
 
 export interface IStorageVault {
   get<K extends keyof VaultSchema>(key: K): Promise<VaultSchema[K] | undefined>;
   set<K extends keyof VaultSchema>(key: K, value: VaultSchema[K]): Promise<void>;
+  getRecord<N extends RecordNamespace>(
+    ns: N,
+    id: string,
+  ): Promise<RecordVaultSchema[N] | undefined>;
+  setRecord<N extends RecordNamespace>(
+    ns: N,
+    id: string,
+    value: RecordVaultSchema[N],
+  ): Promise<void>;
+  removeRecord<N extends RecordNamespace>(ns: N, id: string): Promise<void>;
+  listRecordIds?<N extends RecordNamespace>(ns: N): Promise<string[]>;
 }

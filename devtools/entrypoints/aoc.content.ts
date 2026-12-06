@@ -5,10 +5,21 @@ import {
   DomPuzzleExtractor,
   extractAvailableDaysFromDocument,
   extractAvailableYearsFromDocument,
+  resolveYearAndDay,
 } from '@/core/extractor/domExtractor';
+import {
+  isTrustedExtensionSender,
+  verifyPageMatchesPuzzle,
+} from '@/core/messaging/mv3Policy';
 
 const HIGHLIGHT_STYLE_ID = 'aoc-studio-highlight-style';
 const HIGHLIGHT_CLASS = 'aoc-studio-source-highlight';
+
+interface IsolatedWindowGuard extends Window {
+  __AOC_STUDIO_CS_ACTIVE__?: boolean;
+}
+
+let submitInFlight = false;
 
 function ensureHighlightStyle(): void {
   if (document.getElementById(HIGHLIGHT_STYLE_ID)) return;
@@ -44,9 +55,17 @@ function highlightBlock(blockId: string | null): void {
 }
 
 function fillAnswerOnPage(
+  year: number,
+  day: number,
   part: 1 | 2,
   value: string,
 ): { ok: boolean; reason?: string } {
+  const actual = resolveYearAndDay(document, window.location.href);
+  const check = verifyPageMatchesPuzzle(actual.year, actual.day, year, day);
+  if (!check.ok) {
+    return check;
+  }
+
   const forms = Array.from(document.querySelectorAll('main form'));
   for (const form of forms) {
     const input = form.querySelector<HTMLInputElement>('input[type="text"][name="answer"]');
@@ -72,7 +91,32 @@ function fillAnswerOnPage(
   return { ok: false, reason: 'На странице нет активного поля ввода ответа.' };
 }
 
-async function submitAnswerOnPage(part: 1 | 2, value: string): Promise<AnswerSubmitResult> {
+async function submitAnswerOnPage(
+  year: number,
+  day: number,
+  part: 1 | 2,
+  value: string,
+): Promise<AnswerSubmitResult> {
+  if (submitInFlight) {
+    return {
+      ok: false,
+      verdict: 'unknown',
+      message: '',
+      reason: 'Предыдущая отправка ответа ещё выполняется — дождитесь завершения.',
+    };
+  }
+
+  const actual = resolveYearAndDay(document, window.location.href);
+  const check = verifyPageMatchesPuzzle(actual.year, actual.day, year, day);
+  if (!check.ok) {
+    return {
+      ok: false,
+      verdict: 'unknown',
+      message: '',
+      reason: check.reason,
+    };
+  }
+
   const forms = Array.from(document.querySelectorAll('main form'));
   for (const form of forms) {
     const input = form.querySelector<HTMLInputElement>('input[type="text"][name="answer"]');
@@ -117,30 +161,35 @@ async function submitAnswerOnPage(part: 1 | 2, value: string): Promise<AnswerSub
       };
     }
 
-    const resp = await fetch(targetUrl.toString(), {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-      },
-      body: params.toString(),
-    });
-    if (!resp.ok) {
-      return {
-        ok: false,
-        verdict: 'unknown',
-        message: '',
-        reason: `HTTP ${resp.status}: не удалось отправить ответ на Advent of Code`,
-      };
-    }
+    submitInFlight = true;
+    try {
+      const resp = await fetch(targetUrl.toString(), {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: params.toString(),
+      });
+      if (!resp.ok) {
+        return {
+          ok: false,
+          verdict: 'unknown',
+          message: '',
+          reason: `HTTP ${resp.status}: не удалось отправить ответ на Advent of Code`,
+        };
+      }
 
-    const html = await resp.text();
-    const { verdict, message } = classifyAocSubmitResponse(html);
-    return {
-      ok: true,
-      verdict,
-      message,
-    };
+      const html = await resp.text();
+      const { verdict, message } = classifyAocSubmitResponse(html);
+      return {
+        ok: true,
+        verdict,
+        message,
+      };
+    } finally {
+      submitInFlight = false;
+    }
   }
 
   return {
@@ -155,6 +204,12 @@ export default defineContentScript({
   matches: ['https://adventofcode.com/*'],
   runAt: 'document_idle',
   main() {
+    const win = window as IsolatedWindowGuard;
+    if (win.__AOC_STUDIO_CS_ACTIVE__) {
+      return;
+    }
+    win.__AOC_STUDIO_CS_ACTIVE__ = true;
+
     const extractor = new DomPuzzleExtractor();
     document.documentElement.setAttribute('data-aoc-studio-active', 'true');
 
@@ -181,7 +236,7 @@ export default defineContentScript({
       }
     });
 
-    // Watch `<main>` for live changes (e.g. countdown unlock or DOM mutation)
+    // Watch `<main>` (including nested countdown/unlock nodes) for live DOM changes
     const mainEl = document.querySelector('main');
     if (mainEl) {
       let timer: number | undefined;
@@ -189,10 +244,11 @@ export default defineContentScript({
         window.clearTimeout(timer);
         timer = window.setTimeout(pushSnapshot, 250);
       });
-      observer.observe(mainEl, { childList: true, subtree: false });
+      observer.observe(mainEl, { childList: true, subtree: true });
     }
 
-    chrome.runtime.onMessage.addListener((rawMsg: unknown, _sender, sendResponse) => {
+    chrome.runtime.onMessage.addListener((rawMsg: unknown, sender, sendResponse) => {
+      if (!isTrustedExtensionSender(sender.id, chrome.runtime.id)) return false;
       const parsed = PageMessageSchema.safeParse(rawMsg);
       if (!parsed.success) return false;
 
@@ -214,13 +270,13 @@ export default defineContentScript({
       }
 
       if (msg.type === 'AOC_FILL_ANSWER') {
-        const res = fillAnswerOnPage(msg.part, msg.value);
+        const res = fillAnswerOnPage(msg.year, msg.day, msg.part, msg.value);
         sendResponse({ ok: true, data: res });
         return false;
       }
 
       if (msg.type === 'AOC_SUBMIT_ANSWER') {
-        submitAnswerOnPage(msg.part, msg.value)
+        submitAnswerOnPage(msg.year, msg.day, msg.part, msg.value)
           .then((res) => {
             sendResponse({ ok: true, data: res });
             if (res.ok && (res.verdict === 'correct' || res.verdict === 'already-solved')) {

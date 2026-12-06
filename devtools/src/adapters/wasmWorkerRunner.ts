@@ -8,6 +8,10 @@ import type { IWasmRunner, SuiteRunHandlers } from '../core/ports';
 import type { WorkerRequest, WorkerResponse } from './workers/wasm.worker';
 import WasmWorker from './workers/wasm.worker?worker';
 
+const DEFAULT_INIT_TIMEOUT_MS = 10_000;
+const DEFAULT_LINT_CHECK_TIMEOUT_MS = 5_000;
+const DEFAULT_CASE_TIMEOUT_MS = 30_000;
+
 function resolveWasmUrl(): string {
   if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.getURL === 'function') {
     const ver =
@@ -19,13 +23,34 @@ function resolveWasmUrl(): string {
   return '/wasm/aoclang_wasm_bg.wasm';
 }
 
+export interface WasmWorkerRunnerOptions {
+  workerFactory?: () => Worker;
+  compiledModule?: WebAssembly.Module;
+  initTimeoutMs?: number;
+  lintCheckTimeoutMs?: number;
+  caseTimeoutMs?: number;
+}
+
 interface PendingRequest {
   kind: 'INIT' | 'LINT' | 'CHECK' | 'RUN_SUITE';
   resolve: (value: unknown) => void;
   reject: (reason?: unknown) => void;
+  timeoutId?: ReturnType<typeof setTimeout>;
   handlers?: SuiteRunHandlers;
+  suiteBlockName?: string;
+  suiteSource?: string;
+  suiteCases?: SuiteTestCaseInput[];
   suiteCheck?: WasmCheckResult;
   suiteResults?: CaseExecutionResult[];
+}
+
+function formatTrapMessage(message: string, isStackOverflow: boolean): string {
+  if (isStackOverflow) {
+    return 'Переполнение стека вызовов WASM (слишком глубокая рекурсия · воркер перезапущен)';
+  }
+  return message
+    ? `WASM trap (воркер перезапущен): ${message}`
+    : 'Неожиданная ловушка WASM (воркер перезапущен)';
 }
 
 export class WasmWorkerRunner implements IWasmRunner {
@@ -33,11 +58,27 @@ export class WasmWorkerRunner implements IWasmRunner {
   private compiledModule: WebAssembly.Module | null = null;
   private initPromise: Promise<void> | null = null;
   private nextReqId = 1;
+  private epoch = 0;
   private readonly pending = new Map<number, PendingRequest>();
+  private readonly workerFactory: () => Worker;
+  private readonly initTimeoutMs: number;
+  private readonly lintCheckTimeoutMs: number;
+  private readonly caseTimeoutMs: number;
+
+  constructor(options: WasmWorkerRunnerOptions = {}) {
+    this.workerFactory = options.workerFactory ?? (() => new WasmWorker());
+    this.compiledModule = options.compiledModule ?? null;
+    this.initTimeoutMs = options.initTimeoutMs ?? DEFAULT_INIT_TIMEOUT_MS;
+    this.lintCheckTimeoutMs = options.lintCheckTimeoutMs ?? DEFAULT_LINT_CHECK_TIMEOUT_MS;
+    this.caseTimeoutMs = options.caseTimeoutMs ?? DEFAULT_CASE_TIMEOUT_MS;
+  }
 
   async init(): Promise<void> {
     if (this.initPromise) return this.initPromise;
-    this.initPromise = this.bootstrap();
+    this.initPromise = this.bootstrap().catch((err) => {
+      this.initPromise = null;
+      throw err;
+    });
     return this.initPromise;
   }
 
@@ -63,30 +104,77 @@ export class WasmWorkerRunner implements IWasmRunner {
     await this.spawnFreshWorker();
   }
 
+  private clearTimeoutFor(entry: PendingRequest): void {
+    if (entry.timeoutId !== undefined) {
+      globalThis.clearTimeout(entry.timeoutId);
+      entry.timeoutId = undefined;
+    }
+  }
+
+  private armTimeout(reqId: number, entry: PendingRequest, ms: number, label: string): void {
+    this.clearTimeoutFor(entry);
+    entry.timeoutId = globalThis.setTimeout(() => {
+      const current = this.pending.get(reqId);
+      if (!current) return;
+      this.pending.delete(reqId);
+      this.clearTimeoutFor(current);
+      const timeoutErr = new Error(`Превышено время ожидания WASM (${label}, ${ms} мс)`);
+      this.terminateCurrentWorker();
+      if (current.kind === 'RUN_SUITE') {
+        current.reject(timeoutErr);
+      } else {
+        current.reject(timeoutErr);
+      }
+      this.rejectAll(timeoutErr);
+      this.scheduleWarmRespawn();
+    }, ms);
+  }
+
+  private terminateCurrentWorker(): void {
+    if (this.worker) {
+      this.worker.onmessage = null;
+      this.worker.onerror = null;
+      this.worker.terminate();
+      this.worker = null;
+    }
+  }
+
+  private scheduleWarmRespawn(): void {
+    if (this.compiledModule) {
+      this.initPromise = this.spawnFreshWorker().catch(() => {
+        this.initPromise = null;
+      });
+    } else {
+      this.initPromise = null;
+    }
+  }
+
   private async spawnFreshWorker(): Promise<void> {
     if (!this.compiledModule) {
       throw new Error('WASM module not compiled');
     }
-    if (this.worker) {
-      this.worker.terminate();
-      this.worker = null;
-    }
+    this.terminateCurrentWorker();
 
-    const worker = new WasmWorker();
-    worker.onmessage = (event: MessageEvent<WorkerResponse>) => this.handleMessage(event.data);
+    const worker = this.workerFactory();
+    worker.onmessage = (event: MessageEvent<WorkerResponse>) => this.handleMessage(worker, event.data);
     worker.onerror = (event: ErrorEvent) => {
+      if (this.worker !== worker) return;
       const err = new Error(event.message || 'Ошибка Web Worker WASM');
+      this.terminateCurrentWorker();
       this.rejectAll(err);
+      this.scheduleWarmRespawn();
     };
     this.worker = worker;
 
     const reqId = this.nextReqId++;
     await new Promise<void>((resolve, reject) => {
-      this.pending.set(reqId, {
+      const entry: PendingRequest = {
         kind: 'INIT',
         resolve: () => resolve(),
         reject,
-      });
+      };
+      this.pending.set(reqId, entry);
+      this.armTimeout(reqId, entry, this.initTimeoutMs, 'инициализация');
       worker.postMessage({
         type: 'INIT',
         reqId,
@@ -95,35 +183,152 @@ export class WasmWorkerRunner implements IWasmRunner {
     });
   }
 
-  private handleMessage(msg: WorkerResponse): void {
+  private handleWorkerTrap(
+    reqId: number,
+    entry: PendingRequest,
+    caseId: string | undefined,
+    rawMessage: string,
+    isStackOverflow: boolean,
+  ): void {
+    this.pending.delete(reqId);
+    this.clearTimeoutFor(entry);
+    this.terminateCurrentWorker();
+
+    const trapMessage = formatTrapMessage(rawMessage, isStackOverflow);
+
+    // Reject any unrelated requests that were queued on the dead worker
+    for (const [otherId, otherEntry] of Array.from(this.pending.entries())) {
+      this.pending.delete(otherId);
+      this.clearTimeoutFor(otherEntry);
+      if (otherEntry.kind === 'RUN_SUITE') {
+        otherEntry.resolve({
+          check: otherEntry.suiteCheck ?? { ok: false, diagnostics: [], generated_rust: '' },
+          results: otherEntry.suiteResults ?? [],
+          cancelled: true,
+        });
+      } else {
+        otherEntry.reject(new Error(trapMessage));
+      }
+    }
+
+    if (
+      entry.kind === 'RUN_SUITE' &&
+      caseId &&
+      entry.suiteCases &&
+      entry.suiteBlockName !== undefined &&
+      entry.suiteSource !== undefined
+    ) {
+      const trappedIdx = entry.suiteCases.findIndex((c) => c.id === caseId);
+      const trappedCase = trappedIdx >= 0 ? entry.suiteCases[trappedIdx] : undefined;
+      if (trappedCase) {
+        const failedResult: CaseExecutionResult = {
+          caseId: trappedCase.id,
+          label: trappedCase.label,
+          kind: trappedCase.kind,
+          partFilter: trappedCase.partFilter,
+          status: 'error',
+          setupMs: 0,
+          setupOutput: null,
+          part1: null,
+          part2: null,
+          runtimeError: trapMessage,
+          runtimeErrorLine: null,
+        };
+        entry.suiteResults?.push(failedResult);
+        entry.handlers?.onCaseDone?.(failedResult);
+      }
+
+      const remainingCases =
+        trappedIdx >= 0 ? entry.suiteCases.slice(trappedIdx + 1) : [];
+      const capturedEpoch = this.epoch;
+
+      const respawnPromise = this.spawnFreshWorker();
+      this.initPromise = respawnPromise.catch(() => {
+        this.initPromise = null;
+      });
+
+      void respawnPromise.then(
+        () => {
+          if (capturedEpoch !== this.epoch || !this.worker) {
+            entry.resolve({
+              check: entry.suiteCheck ?? { ok: true, diagnostics: [], generated_rust: '' },
+              results: entry.suiteResults ?? [],
+              cancelled: true,
+            });
+            return;
+          }
+          if (remainingCases.length === 0) {
+            entry.resolve({
+              check: entry.suiteCheck ?? { ok: true, diagnostics: [], generated_rust: '' },
+              results: entry.suiteResults ?? [],
+              cancelled: false,
+            });
+            return;
+          }
+
+          const nextReqId = this.nextReqId++;
+          entry.suiteCases = remainingCases;
+          this.pending.set(nextReqId, entry);
+          this.armTimeout(nextReqId, entry, this.caseTimeoutMs, 'выполнение теста');
+          this.worker.postMessage({
+            type: 'RUN_SUITE',
+            reqId: nextReqId,
+            blockName: entry.suiteBlockName!,
+            source: entry.suiteSource!,
+            cases: remainingCases,
+            skipCompiledEvent: Boolean(entry.suiteCheck),
+          } satisfies WorkerRequest);
+        },
+        (respawnErr) => {
+          entry.reject(
+            respawnErr instanceof Error
+              ? respawnErr
+              : new Error('Не удалось перезапустить WASM-воркер после ловушки'),
+          );
+        },
+      );
+      return;
+    }
+
+    entry.reject(new Error(trapMessage));
+    this.scheduleWarmRespawn();
+  }
+
+  private handleMessage(sourceWorker: Worker, msg: WorkerResponse): void {
+    if (sourceWorker !== this.worker) return;
     const entry = this.pending.get(msg.reqId);
     if (!entry) return;
 
     if (msg.type === 'INIT_OK') {
       this.pending.delete(msg.reqId);
+      this.clearTimeoutFor(entry);
       entry.resolve(undefined);
       return;
     }
 
     if (msg.type === 'LINT_OK') {
       this.pending.delete(msg.reqId);
+      this.clearTimeoutFor(entry);
       entry.resolve(msg.data);
       return;
     }
 
     if (msg.type === 'CHECK_OK') {
       this.pending.delete(msg.reqId);
+      this.clearTimeoutFor(entry);
       entry.resolve(msg.data);
       return;
     }
 
     if (msg.type === 'SUITE_COMPILED') {
       entry.suiteCheck = msg.check;
+      this.armTimeout(msg.reqId, entry, this.caseTimeoutMs, 'выполнение теста');
       entry.handlers?.onCompiled?.(msg.check);
       return;
     }
 
     if (msg.type === 'CASE_START') {
+      this.armTimeout(msg.reqId, entry, this.caseTimeoutMs, `тест ${msg.caseId}`);
       entry.handlers?.onCaseStart?.(msg.caseId);
       return;
     }
@@ -136,6 +341,7 @@ export class WasmWorkerRunner implements IWasmRunner {
 
     if (msg.type === 'SUITE_DONE') {
       this.pending.delete(msg.reqId);
+      this.clearTimeoutFor(entry);
       entry.resolve({
         check: entry.suiteCheck ?? { ok: false, diagnostics: [], generated_rust: '' },
         results: entry.suiteResults ?? [],
@@ -144,15 +350,28 @@ export class WasmWorkerRunner implements IWasmRunner {
       return;
     }
 
+    if (msg.type === 'WORKER_TRAP') {
+      this.handleWorkerTrap(
+        msg.reqId,
+        entry,
+        msg.caseId,
+        msg.message,
+        msg.isStackOverflow,
+      );
+      return;
+    }
+
     if (msg.type === 'ERROR') {
       this.pending.delete(msg.reqId);
+      this.clearTimeoutFor(entry);
       entry.reject(new Error(msg.message));
     }
   }
 
   private rejectAll(err: Error): void {
-    for (const [id, entry] of this.pending.entries()) {
+    for (const [id, entry] of Array.from(this.pending.entries())) {
       this.pending.delete(id);
+      this.clearTimeoutFor(entry);
       if (entry.kind === 'RUN_SUITE') {
         entry.resolve({
           check: entry.suiteCheck ?? { ok: false, diagnostics: [], generated_rust: '' },
@@ -167,13 +386,16 @@ export class WasmWorkerRunner implements IWasmRunner {
 
   async lint(blockName: string, source: string): Promise<WasmLintResult> {
     await this.init();
+    if (!this.worker) await this.spawnFreshWorker();
     const reqId = this.nextReqId++;
     return new Promise<WasmLintResult>((resolve, reject) => {
-      this.pending.set(reqId, {
+      const entry: PendingRequest = {
         kind: 'LINT',
         resolve: (v) => resolve(v as WasmLintResult),
         reject,
-      });
+      };
+      this.pending.set(reqId, entry);
+      this.armTimeout(reqId, entry, this.lintCheckTimeoutMs, 'проверка типов');
       this.worker!.postMessage({
         type: 'LINT',
         reqId,
@@ -185,13 +407,16 @@ export class WasmWorkerRunner implements IWasmRunner {
 
   async check(blockName: string, source: string): Promise<WasmCheckResult> {
     await this.init();
+    if (!this.worker) await this.spawnFreshWorker();
     const reqId = this.nextReqId++;
     return new Promise<WasmCheckResult>((resolve, reject) => {
-      this.pending.set(reqId, {
+      const entry: PendingRequest = {
         kind: 'CHECK',
         resolve: (v) => resolve(v as WasmCheckResult),
         reject,
-      });
+      };
+      this.pending.set(reqId, entry);
+      this.armTimeout(reqId, entry, this.lintCheckTimeoutMs, 'генерация Rust');
       this.worker!.postMessage({
         type: 'CHECK',
         reqId,
@@ -212,9 +437,10 @@ export class WasmWorkerRunner implements IWasmRunner {
     cancelled: boolean;
   }> {
     await this.init();
+    if (!this.worker) await this.spawnFreshWorker();
     const reqId = this.nextReqId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(reqId, {
+      const entry: PendingRequest = {
         kind: 'RUN_SUITE',
         resolve: (v) =>
           resolve(
@@ -226,8 +452,13 @@ export class WasmWorkerRunner implements IWasmRunner {
           ),
         reject,
         handlers,
+        suiteBlockName: blockName,
+        suiteSource: source,
+        suiteCases: cases.slice(),
         suiteResults: [],
-      });
+      };
+      this.pending.set(reqId, entry);
+      this.armTimeout(reqId, entry, this.caseTimeoutMs, 'компиляция и запуск');
       this.worker!.postMessage({
         type: 'RUN_SUITE',
         reqId,
@@ -243,13 +474,12 @@ export class WasmWorkerRunner implements IWasmRunner {
    * and respawns a warm replacement worker from the cached `WebAssembly.Module` (`<3ms`).
    */
   kill(): void {
-    if (this.worker) {
-      this.worker.terminate();
-      this.worker = null;
-    }
+    this.epoch += 1;
+    this.terminateCurrentWorker();
 
-    for (const [id, entry] of this.pending.entries()) {
+    for (const [id, entry] of Array.from(this.pending.entries())) {
       this.pending.delete(id);
+      this.clearTimeoutFor(entry);
       if (entry.kind === 'RUN_SUITE') {
         entry.resolve({
           check: entry.suiteCheck ?? { ok: true, diagnostics: [], generated_rust: '' },
@@ -261,19 +491,16 @@ export class WasmWorkerRunner implements IWasmRunner {
       }
     }
 
-    if (this.compiledModule) {
-      this.initPromise = this.spawnFreshWorker();
-    } else {
-      this.initPromise = null;
-    }
+    this.scheduleWarmRespawn();
   }
 
   dispose(): void {
-    if (this.worker) {
-      this.worker.terminate();
-      this.worker = null;
+    this.epoch += 1;
+    this.terminateCurrentWorker();
+    for (const [id, entry] of Array.from(this.pending.entries())) {
+      this.pending.delete(id);
+      this.clearTimeoutFor(entry);
     }
-    this.pending.clear();
     this.initPromise = null;
   }
 }

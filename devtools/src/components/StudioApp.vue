@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, useTemplateRef, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from 'vue';
 import { HARNESS_CLIENT_KEY, usePort } from '@/di/keys';
 import { useStudioState } from '@/composables/useStudioState';
 import { useTheme } from '@/composables/useTheme';
@@ -9,7 +9,9 @@ import SplitPane from './SplitPane.vue';
 import TestBenchPane from './TestBenchPane.vue';
 import TopBar from './TopBar.vue';
 
-const { resolvedTheme, toggleTheme } = useTheme();
+const NARROW_BREAKPOINT_PX = 960;
+
+const { preference: themePreference, resolvedTheme, toggleTheme } = useTheme();
 const studio = useStudioState();
 const harnessClient = usePort(HARNESS_CLIENT_KEY);
 
@@ -17,8 +19,41 @@ const scenarios = computed(() => harnessClient?.getScenarios() ?? []);
 const activeScenarioId = ref<string | null>(harnessClient?.getScenarioId() ?? null);
 const narrowTab = ref<'brief' | 'code' | 'tests'>('brief');
 const editorExpanded = ref(false);
+const isNarrow = ref(false);
+const workspaceRef = useTemplateRef<HTMLElement>('workspace');
 const widePlaygroundRef = useTemplateRef<InstanceType<typeof PlaygroundPane>>('widePlayground');
 const narrowPlaygroundRef = useTemplateRef<InstanceType<typeof PlaygroundPane>>('narrowPlayground');
+
+let resizeObserver: ResizeObserver | null = null;
+
+function syncLayoutWidth(width: number): void {
+  // In happy-dom unit tests layout width is 0; default to wide layout
+  if (width <= 0) {
+    isNarrow.value = false;
+    return;
+  }
+  isNarrow.value = width < NARROW_BREAKPOINT_PX;
+}
+
+onMounted(() => {
+  const el = workspaceRef.value;
+  if (!el) return;
+  syncLayoutWidth(el.getBoundingClientRect().width);
+  if (typeof ResizeObserver !== 'undefined') {
+    resizeObserver = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect;
+      if (rect) {
+        syncLayoutWidth(rect.width);
+      }
+    });
+    resizeObserver.observe(el);
+  }
+});
+
+onBeforeUnmount(() => {
+  resizeObserver?.disconnect();
+  resizeObserver = null;
+});
 
 function onSelectScenario(id: string): void {
   if (!harnessClient) return;
@@ -59,6 +94,28 @@ function onRunSingleCase(caseId: string): void {
   narrowTab.value = 'code';
   void studio.runExampleSuite(caseId);
 }
+
+function onNarrowTabKeyDown(event: KeyboardEvent): void {
+  const order: Array<'brief' | 'code' | 'tests'> = ['brief', 'code', 'tests'];
+  const curIdx = order.indexOf(narrowTab.value);
+  let nextIdx = -1;
+  if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+    nextIdx = (curIdx + 1) % order.length;
+  } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+    nextIdx = (curIdx - 1 + order.length) % order.length;
+  } else if (event.key === 'Home') {
+    nextIdx = 0;
+  } else if (event.key === 'End') {
+    nextIdx = order.length - 1;
+  }
+  if (nextIdx >= 0) {
+    event.preventDefault();
+    narrowTab.value = order[nextIdx]!;
+    const parent = (event.currentTarget as HTMLElement | null)?.parentElement;
+    const tabs = parent?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+    tabs?.[nextIdx]?.focus();
+  }
+}
 </script>
 
 <template>
@@ -73,6 +130,7 @@ function onRunSingleCase(caseId: string): void {
       :navigating-to-day="studio.navigatingToDay.value"
       :block-name="studio.blockName.value"
       :theme="resolvedTheme"
+      :theme-preference="themePreference"
       :wasm-ready="studio.wasmReady.value"
       :scenarios="scenarios"
       :active-scenario-id="activeScenarioId"
@@ -85,14 +143,40 @@ function onRunSingleCase(caseId: string): void {
       @select-day="studio.selectDay"
     />
 
-    <div v-if="studio.wasmBootError.value || studio.pageError.value" class="error-banner" role="alert">
-      {{ studio.wasmBootError.value ?? studio.pageError.value }}
+    <div
+      v-if="studio.wasmBootError.value || studio.pageError.value"
+      class="error-banner"
+      role="alert"
+      data-testid="error-banner"
+    >
+      <span>{{ studio.wasmBootError.value ?? studio.pageError.value }}</span>
     </div>
 
-    <main class="workspace-container">
-      <!-- WIDE / DOCKED-BOTTOM LAYOUT (>= 960px container width) -->
-      <div class="layout-wide" data-testid="layout-wide">
-        <SplitPane :initial-ratios="[32, 40, 28]" :center-expanded="editorExpanded">
+    <div
+      v-if="studio.saveError.value"
+      class="error-banner save-error-banner"
+      role="alert"
+      data-testid="save-error-banner"
+    >
+      <span>{{ studio.saveError.value }}</span>
+      <button
+        type="button"
+        class="retry-save-btn"
+        data-testid="retry-save-btn"
+        @click="studio.retryCodeSave()"
+      >
+        Повторить сохранение
+      </button>
+    </div>
+
+    <main ref="workspace" class="workspace-container">
+      <!-- WIDE / DOCKED-BOTTOM LAYOUT (>= 960px container width) — mounts single CodeEditor -->
+      <div v-if="!isNarrow" class="layout-wide" data-testid="layout-wide">
+        <SplitPane
+          :initial-ratios="studio.splitRatios.value"
+          :center-expanded="editorExpanded"
+          @update-ratios="(r, persist) => studio.setSplitRatios(r, persist)"
+        >
           <template #left>
             <LeftSidebar
               :snapshot="studio.snapshot.value"
@@ -121,6 +205,7 @@ function onRunSingleCase(caseId: string): void {
               :block-name="studio.blockName.value"
               :theme="resolvedTheme"
               :diagnostics="studio.diagnostics.value"
+              :warnings="studio.warnings.value"
               :symbols="studio.liveSymbols.value"
               :lint-ok="studio.lintOk.value"
               :is-running="studio.isRunning.value"
@@ -158,10 +243,13 @@ function onRunSingleCase(caseId: string): void {
               :submitted-answers="studio.submittedAnswers.value"
               :submitting-part="studio.submittingPart.value"
               :last-submit-notice="studio.lastSubmitNotice.value"
+              :modified-extracted-ids="studio.modifiedExtractedIds.value"
               @run-case="onRunSingleCase($event)"
               @run-personal="studio.runOnPersonalInput()"
               @add-custom-test="studio.addCustomTest($event)"
               @remove-custom-test="studio.removeCustomTest($event)"
+              @reset-extracted-test="studio.resetExtractedTest($event)"
+              @promote-extracted-test="studio.promoteExtractedTestToCustom($event)"
               @update-test="(id, patch) => studio.updateTestCase(id, patch)"
               @fill-answer="(part, val) => studio.fillAnswerOnPage(part, val)"
               @submit-answer="(part, val) => studio.submitAnswerOnPage(part, val)"
@@ -172,7 +260,7 @@ function onRunSingleCase(caseId: string): void {
       </div>
 
       <!-- NARROW / DOCKED-RIGHT LAYOUT (< 960px container width) -->
-      <div class="layout-narrow" data-testid="layout-narrow">
+      <div v-else class="layout-narrow" data-testid="layout-narrow">
         <nav
           v-show="!editorExpanded"
           class="narrow-tabs"
@@ -181,28 +269,40 @@ function onRunSingleCase(caseId: string): void {
         >
           <button
             type="button"
+            role="tab"
             class="narrow-tab"
             :class="{ active: narrowTab === 'brief' }"
+            :aria-selected="narrowTab === 'brief'"
+            :tabindex="narrowTab === 'brief' ? 0 : -1"
             data-testid="narrow-tab-brief"
             @click="narrowTab = 'brief'"
+            @keydown="onNarrowTabKeyDown"
           >
             1. Суть и Алгоритмы
           </button>
           <button
             type="button"
+            role="tab"
             class="narrow-tab"
             :class="{ active: narrowTab === 'code' }"
+            :aria-selected="narrowTab === 'code'"
+            :tabindex="narrowTab === 'code' ? 0 : -1"
             data-testid="narrow-tab-code"
             @click="narrowTab = 'code'"
+            @keydown="onNarrowTabKeyDown"
           >
             2. Код aoc-lang
           </button>
           <button
             type="button"
+            role="tab"
             class="narrow-tab"
             :class="{ active: narrowTab === 'tests' }"
+            :aria-selected="narrowTab === 'tests'"
+            :tabindex="narrowTab === 'tests' ? 0 : -1"
             data-testid="narrow-tab-tests"
             @click="narrowTab = 'tests'"
+            @keydown="onNarrowTabKeyDown"
           >
             3. Тесты ({{ studio.testSummary.value.passed }}/{{ studio.testSummary.value.total }})
           </button>
@@ -236,6 +336,7 @@ function onRunSingleCase(caseId: string): void {
             :block-name="studio.blockName.value"
             :theme="resolvedTheme"
             :diagnostics="studio.diagnostics.value"
+            :warnings="studio.warnings.value"
             :symbols="studio.liveSymbols.value"
             :lint-ok="studio.lintOk.value"
             :is-running="studio.isRunning.value"
@@ -272,10 +373,13 @@ function onRunSingleCase(caseId: string): void {
             :submitted-answers="studio.submittedAnswers.value"
             :submitting-part="studio.submittingPart.value"
             :last-submit-notice="studio.lastSubmitNotice.value"
+            :modified-extracted-ids="studio.modifiedExtractedIds.value"
             @run-case="onRunSingleCase($event)"
             @run-personal="studio.runOnPersonalInput()"
             @add-custom-test="studio.addCustomTest($event)"
             @remove-custom-test="studio.removeCustomTest($event)"
+            @reset-extracted-test="studio.resetExtractedTest($event)"
+            @promote-extracted-test="studio.promoteExtractedTestToCustom($event)"
             @update-test="(id, patch) => studio.updateTestCase(id, patch)"
             @fill-answer="(part, val) => studio.fillAnswerOnPage(part, val)"
             @submit-answer="(part, val) => studio.submitAnswerOnPage(part, val)"
@@ -332,11 +436,32 @@ function onRunSingleCase(caseId: string): void {
 }
 
 .error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
   padding: 0.45rem 0.85rem;
   background: var(--accent-danger-soft);
   border-bottom: 1px solid var(--accent-danger);
   color: var(--accent-danger);
   font-size: var(--fs-ui);
+}
+
+.retry-save-btn {
+  padding: 0.22rem 0.65rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--btn-danger-bg);
+  background: var(--btn-danger-bg);
+  color: var(--btn-on-accent);
+  font-size: var(--fs-meta);
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.retry-save-btn:hover {
+  background: var(--btn-danger-hover);
+  border-color: var(--btn-danger-hover);
 }
 
 .workspace-container {
@@ -356,21 +481,11 @@ function onRunSingleCase(caseId: string): void {
 }
 
 .layout-narrow {
-  display: none;
+  display: flex;
   flex-direction: column;
   flex: 1;
   min-height: 0;
   width: 100%;
-}
-
-@container workspace (max-width: 959px) {
-  .layout-wide {
-    display: none;
-  }
-
-  .layout-narrow {
-    display: flex;
-  }
 }
 
 .narrow-tabs {

@@ -216,10 +216,10 @@ describe('Stylized YearSelector & DaySelector Dropdowns', () => {
     expect(wrapper.get('[data-testid="day-badge"]').text()).toContain('День 1');
     expect(wrapper.get('[data-testid="stars-badge"]').text()).toContain('Решено');
 
-    // Verify Day 3's edited code was flushed under 2026-03 and did NOT overwrite 2026-01
-    const savedCodes = await vault.get('codeByDay');
-    expect(savedCodes?.['2026-03']).toContain('part1:');
-    expect(savedCodes?.['2026-01']).toBeUndefined();
+    // Verify Day 3's edited code was flushed atomically under code:2026-03 and did NOT overwrite 2026-01
+    expect(await vault.getRecord('code', '2026-03')).toContain('part1:');
+    expect(await vault.getRecord('code', '2026-01')).toBeUndefined();
+    expect(await vault.get('codeByDay')).toBeUndefined();
 
     // Test keyboard navigation on day trigger: ArrowDown opens menu, ArrowDown -> Day 2, Enter selects
     await dayTrigger.trigger('keydown', { key: 'ArrowDown' });

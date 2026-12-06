@@ -15,7 +15,15 @@ export default defineConfig({
     include: ['tests/unit/**/*.spec.ts'],
     coverage: {
       provider: 'v8',
-      include: ['src/core/**/*.ts'],
+      include: [
+        'entrypoints/**/*.ts',
+        'src/adapters/**/*.ts',
+        'src/composables/**/*.ts',
+        'src/core/**/*.ts',
+        'src/editor/**/*.ts',
+        'src/components/**/*.vue',
+      ],
+      exclude: ['src/adapters/wasm-pkg/**'],
     },
   },
 });

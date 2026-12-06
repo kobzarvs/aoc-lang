@@ -157,6 +157,16 @@ export type TranslatorAvailability =
   | 'downloading'
   | 'fallback';
 
+export interface CachedTranslationEntry {
+  blockId: string;
+  translatedHtml: string;
+  translatedText: string;
+  engine: 'chrome-builtin' | 'fallback-glossary';
+  glossaryHits: Array<{ en: string; ru: string }>;
+  originalHtml?: string;
+  originalText?: string;
+}
+
 export interface TranslatedBlock {
   blockId: string;
   originalHtml: string;
@@ -165,6 +175,13 @@ export interface TranslatedBlock {
   translatedText: string;
   engine: 'chrome-builtin' | 'fallback-glossary';
   glossaryHits: Array<{ en: string; ru: string }>;
+}
+
+export interface ExtractedTestOverride {
+  input?: string;
+  expectedAnswer?: string;
+  part?: 1 | 2;
+  label?: string;
 }
 
 export interface TranslationProgress {
@@ -291,6 +308,7 @@ export const LintResultSchema = z.object({
   ok: z.boolean(),
   block_name: z.string(),
   diagnostics: z.array(DiagnosticSchema),
+  warnings: z.array(DiagnosticSchema).optional(),
   symbols: z.array(SymbolInfoSchema),
 });
 export type WasmLintResult = z.infer<typeof LintResultSchema>;
@@ -298,6 +316,7 @@ export type WasmLintResult = z.infer<typeof LintResultSchema>;
 export const CheckResultSchema = z.object({
   ok: z.boolean(),
   diagnostics: z.array(DiagnosticSchema),
+  warnings: z.array(DiagnosticSchema).optional(),
   generated_rust: z.string(),
 });
 export type WasmCheckResult = z.infer<typeof CheckResultSchema>;
@@ -312,6 +331,7 @@ export type WasmPartResult = z.infer<typeof PartResultSchema>;
 export const RunResultSchema = z.object({
   ok: z.boolean(),
   diagnostics: z.array(DiagnosticSchema),
+  warnings: z.array(DiagnosticSchema).optional(),
   generated_rust: z.string(),
   setup_ms: z.number().default(0),
   setup_output: z.string().nullable().optional(),
@@ -371,40 +391,76 @@ export interface VaultSchema {
   codeByDay: Record<string, string>;
   customTestsByDay: Record<string, TestCase[]>;
   personalInputByKey: Record<string, string>;
-  translationCache: Record<string, TranslatedBlock>;
+  personalInputOrder: string[];
+  translationCache: Record<string, CachedTranslationEntry>;
   dayTitlesByKey: Record<string, string>;
   submittedAnswersByKey: Record<string, SubmittedAnswerRecord[]>;
   leftSidebarSections: { brief: boolean; advisor: boolean };
 }
 
-export const PageMessageSchema = z.discriminatedUnion('type', [
-  z.object({ type: z.literal('AOC_PING') }),
-  z.object({ type: z.literal('AOC_GET_SNAPSHOT') }),
-  z.object({
-    type: z.literal('AOC_FETCH_INPUT'),
-    year: z.number().int(),
-    day: z.number().int(),
-  }),
-  z.object({
-    type: z.literal('AOC_FETCH_AVAILABLE_DAYS'),
-    year: z.number().int().min(2015).max(2100),
-  }),
-  z.object({
-    type: z.literal('AOC_FETCH_AVAILABLE_YEARS'),
-  }),
-  z.object({
-    type: z.literal('AOC_HIGHLIGHT_BLOCK'),
-    blockId: z.string().nullable(),
-  }),
-  z.object({
-    type: z.literal('AOC_FILL_ANSWER'),
-    part: z.union([z.literal(1), z.literal(2)]),
-    value: z.string(),
-  }),
-  z.object({
-    type: z.literal('AOC_SUBMIT_ANSWER'),
-    part: z.union([z.literal(1), z.literal(2)]),
-    value: z.string().min(1),
-  }),
-]);
+export interface RecordVaultSchema {
+  code: string;
+  customTests: TestCase[];
+  extractedOverrides: Record<string, ExtractedTestOverride>;
+  personalInput: string;
+  submittedAnswers: SubmittedAnswerRecord[];
+  dayTitle: string;
+}
+
+export type RecordNamespace = keyof RecordVaultSchema;
+
+const AocYearSchema = z.number().int().min(2015).max(2100);
+const AocDaySchema = z.number().int().min(1).max(25);
+
+export const PageMessageSchema = z
+  .discriminatedUnion('type', [
+    z.object({ type: z.literal('AOC_PING') }),
+    z.object({ type: z.literal('AOC_GET_SNAPSHOT') }),
+    z.object({
+      type: z.literal('AOC_FETCH_INPUT'),
+      year: AocYearSchema,
+      day: AocDaySchema,
+    }),
+    z.object({
+      type: z.literal('AOC_FETCH_AVAILABLE_DAYS'),
+      year: AocYearSchema,
+    }),
+    z.object({
+      type: z.literal('AOC_FETCH_AVAILABLE_YEARS'),
+    }),
+    z.object({
+      type: z.literal('AOC_HIGHLIGHT_BLOCK'),
+      blockId: z.string().nullable(),
+    }),
+    z.object({
+      type: z.literal('AOC_FILL_ANSWER'),
+      year: AocYearSchema,
+      day: AocDaySchema,
+      part: z.union([z.literal(1), z.literal(2)]),
+      value: z.string(),
+    }),
+    z.object({
+      type: z.literal('AOC_SUBMIT_ANSWER'),
+      year: AocYearSchema,
+      day: AocDaySchema,
+      part: z.union([z.literal(1), z.literal(2)]),
+      value: z.string().min(1),
+    }),
+  ])
+  .superRefine((msg, ctx) => {
+    if (
+      msg.type === 'AOC_FETCH_INPUT' ||
+      msg.type === 'AOC_FILL_ANSWER' ||
+      msg.type === 'AOC_SUBMIT_ANSWER'
+    ) {
+      const maxDays = msg.year >= 2025 ? 12 : 25;
+      if (msg.day > maxDays) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['day'],
+          message: `День ${msg.day} превышает максимум (${maxDays}) для ${msg.year} года`,
+        });
+      }
+    }
+  });
 export type PageMessage = z.infer<typeof PageMessageSchema>;

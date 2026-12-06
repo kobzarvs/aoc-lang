@@ -56,7 +56,7 @@ const PART1_REUSE_RE =
   /\b(above example|example above|example from before|same example|previous example|earlier example|example list above)\b/i;
 
 const UL_EXAMPLE_HEADER_RE =
-  /^(?:for example:|here are (?:a few more|the other|the first positions of [\w\s-]+ for all of the above) examples[^:]*:)$/i;
+  /^(?:for example(?:,\s*suppose[^:]*)?:|here are (?:some|a few(?: more)?|more|the other|several|the first positions of [\w\s-]+ for all of the above) examples[^:]*:)$/i;
 
 const LEGACY_VERB_RE =
   /\b(?:both\s+)?(?:also\s+)?(?:produces?(?:\s+a\s+\w+\s+of)?|results?\s+in(?:\s+\w+)?|becomes?|causes\s+.*?\s+position)\s*$/i;
@@ -116,8 +116,10 @@ export function extractInlineAnswerHighlights(root: Element): string[] {
 
 export function isPlausibleAnswerToken(val: string): boolean {
   if (!val || val.length > 64) return false;
-  if (val.includes(' ') || val.includes('\n')) return false;
+  if (/\s/.test(val)) return false;
   if (/^-?\d+(?:,-?\d+)*$/.test(val)) return true;
+  if (/^[A-Za-z0-9_-]+(?:,[A-Za-z0-9_-]+)+$/.test(val)) return true;
+  if (/^[A-Za-z]$/.test(val)) return true;
   if (/^[A-Za-z0-9_-]{2,}$/.test(val) && !EXCLUDED_ANSWER_TOKENS.has(val)) return true;
   return false;
 }
@@ -201,8 +203,14 @@ function extractLegacyLiCases(liEl: Element): Array<{ input: string; expected: s
 }
 
 function readPreInputText(preEl: Element): string {
-  const codeEl = preEl.querySelector('code');
-  const raw = (codeEl ?? preEl).textContent ?? '';
+  const nonWs = getNonWhitespaceChildNodes(preEl);
+  const soleCode =
+    nonWs.length === 1 &&
+    nonWs[0]?.nodeType === 1 &&
+    (nonWs[0] as Element).tagName.toLowerCase() === 'code'
+      ? (nonWs[0] as Element)
+      : null;
+  const raw = (soleCode ?? preEl).textContent ?? '';
   return raw.replace(/\r/g, '').replace(/\n$/, '');
 }
 
@@ -558,7 +566,14 @@ export class DeterministicBriefPurifier implements IBriefPurifier {
 
     for (const { part, heading, element } of parsedArticles) {
       fullText += ` ${element.textContent ?? ''}`;
-      const blocks = classifyArticleBlocks(element, part, snapshot.isFinalDay);
+      const blocks = classifyArticleBlocks(
+        element,
+        part,
+        snapshot.isFinalDay,
+        snapshot.year,
+        snapshot.day,
+        snapshot.url,
+      );
       const hiddenLoreBlocks = blocks.filter((b) => !b.keep).length;
       const isStoryEpilogue =
         blocks.length > 0 && blocks.every((b) => b.role === 'fluff-epilogue');

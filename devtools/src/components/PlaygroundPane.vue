@@ -21,6 +21,7 @@ const props = withDefaults(
     blockName: string;
     theme: 'dark' | 'light';
     diagnostics: WasmDiagnostic[];
+    warnings?: WasmDiagnostic[];
     symbols: WasmSymbolInfo[];
     lintOk: boolean;
     isRunning: boolean;
@@ -33,6 +34,7 @@ const props = withDefaults(
     outputSplitPct?: number;
   }>(),
   {
+    warnings: () => [],
     expanded: false,
     inspectedTestCase: null,
     inspectedResult: null,
@@ -183,6 +185,28 @@ function jumpToDiagnostic(line: number): void {
   editorRef.value?.jumpToLine(line);
 }
 
+function onEditorTabKeyDown(event: KeyboardEvent): void {
+  const tabs: Array<'aoc' | 'rust'> = ['aoc', 'rust'];
+  const curIdx = tabs.indexOf(activeTab.value);
+  let nextIdx = -1;
+  if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+    nextIdx = (curIdx + 1) % tabs.length;
+  } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+    nextIdx = (curIdx - 1 + tabs.length) % tabs.length;
+  } else if (event.key === 'Home') {
+    nextIdx = 0;
+  } else if (event.key === 'End') {
+    nextIdx = tabs.length - 1;
+  }
+  if (nextIdx >= 0) {
+    event.preventDefault();
+    activeTab.value = tabs[nextIdx]!;
+    const parent = (event.currentTarget as HTMLElement | null)?.parentElement;
+    const buttons = parent?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+    buttons?.[nextIdx]?.focus();
+  }
+}
+
 onBeforeUnmount(() => {
   draggingOutput.value = false;
   cleanupOutputDragListeners();
@@ -194,22 +218,30 @@ defineExpose({ jumpToDiagnostic });
 <template>
   <section class="playground-pane" data-testid="playground-pane">
     <div class="toolbar">
-      <div class="tabs" role="tablist">
+      <div class="tabs" role="tablist" aria-label="Вкладки редактора">
         <button
           type="button"
+          role="tab"
           class="tab-btn"
           :class="{ active: activeTab === 'aoc' }"
+          :aria-selected="activeTab === 'aoc'"
+          :tabindex="activeTab === 'aoc' ? 0 : -1"
           data-testid="tab-aoc"
           @click="activeTab = 'aoc'"
+          @keydown="onEditorTabKeyDown"
         >
           {{ blockName }}.aoc
         </button>
         <button
           type="button"
+          role="tab"
           class="tab-btn"
           :class="{ active: activeTab === 'rust' }"
+          :aria-selected="activeTab === 'rust'"
+          :tabindex="activeTab === 'rust' ? 0 : -1"
           data-testid="tab-rust"
           @click="activeTab = 'rust'"
+          @keydown="onEditorTabKeyDown"
         >
           generated.rs
         </button>
@@ -222,6 +254,13 @@ defineExpose({ jumpToDiagnostic });
           data-testid="lint-status"
         >
           {{ lintOk ? '✓ Типы ОК' : `✕ Ошибок: ${diagnostics.length}` }}
+        </span>
+        <span
+          v-if="warnings.length > 0"
+          class="lint-pill lint-warn"
+          data-testid="warnings-status"
+        >
+          ⚠ Предупр.: {{ warnings.length }}
         </span>
 
         <button
@@ -331,6 +370,7 @@ defineExpose({ jumpToDiagnostic });
             :model-value="code"
             :theme="theme"
             :diagnostics="diagnostics"
+            :warnings="warnings"
             :symbols="symbols"
             aria-label="Редактор решения на языке aoc-lang"
             @update:model-value="emit('update:code', $event)"
@@ -347,10 +387,10 @@ defineExpose({ jumpToDiagnostic });
           />
         </div>
 
-        <div v-if="diagnostics.length > 0" class="diag-tray" data-testid="diagnostics-tray">
+        <div v-if="diagnostics.length > 0 || warnings.length > 0" class="diag-tray" data-testid="diagnostics-tray">
           <button
             v-for="(diag, idx) in diagnostics"
-            :key="idx"
+            :key="`err-${idx}`"
             type="button"
             class="diag-row"
             @click="jumpToDiagnostic(diag.line)"
@@ -359,6 +399,19 @@ defineExpose({ jumpToDiagnostic });
               Строка {{ diag.line }}<template v-if="diag.col">:{{ diag.col }}</template>
             </span>
             <span class="diag-msg">{{ diag.message }}</span>
+          </button>
+          <button
+            v-for="(warn, idx) in warnings"
+            :key="`warn-${idx}`"
+            type="button"
+            class="diag-row diag-row-warn"
+            data-testid="warning-row"
+            @click="jumpToDiagnostic(warn.line)"
+          >
+            <span class="diag-loc diag-loc-warn">
+              ⚠ Строка {{ warn.line }}<template v-if="warn.col">:{{ warn.col }}</template>
+            </span>
+            <span class="diag-msg">{{ warn.message }}</span>
           </button>
         </div>
       </div>
@@ -466,6 +519,11 @@ defineExpose({ jumpToDiagnostic });
 .lint-err {
   background: var(--accent-danger-soft);
   color: var(--accent-danger);
+}
+
+.lint-warn {
+  background: var(--accent-amber-soft);
+  color: var(--accent-amber);
 }
 
 .btn-primary,
@@ -589,12 +647,23 @@ defineExpose({ jumpToDiagnostic });
   height: 7px;
   flex: 0 0 7px;
   cursor: row-resize;
+  touch-action: none;
   background: var(--border-subtle);
   position: relative;
+  z-index: 4;
   display: flex;
   align-items: center;
   justify-content: center;
   transition: background-color 120ms ease;
+}
+
+.output-sash::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -4px;
+  bottom: -4px;
 }
 
 .output-sash::after {
@@ -651,12 +720,25 @@ defineExpose({ jumpToDiagnostic });
   background: rgba(248, 113, 113, 0.12);
 }
 
+.diag-row-warn {
+  background: var(--accent-amber-soft);
+  border-bottom-color: rgba(251, 191, 36, 0.25);
+}
+
+.diag-row-warn:hover {
+  background: rgba(251, 191, 36, 0.2);
+}
+
 .diag-loc {
   font-family: var(--font-mono);
   font-size: var(--fs-meta);
   font-weight: 700;
   color: var(--accent-danger);
   white-space: nowrap;
+}
+
+.diag-loc-warn {
+  color: var(--accent-amber);
 }
 
 .diag-msg {

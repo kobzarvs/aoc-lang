@@ -4,20 +4,26 @@ import type { MockScenario } from '@/adapters/mockAocPageClient';
 import DaySelector from './DaySelector.vue';
 import YearSelector from './YearSelector.vue';
 
-const props = defineProps<{
-  snapshot: RawPuzzleSnapshot | null;
-  availableYears: AvailableYear[];
-  availableYearsLoading: boolean;
-  navigatingToYear: number | null;
-  availableDays: AvailableDay[];
-  availableDaysLoading: boolean;
-  navigatingToDay: number | null;
-  blockName: string;
-  theme: 'dark' | 'light';
-  wasmReady: boolean;
-  scenarios: MockScenario[];
-  activeScenarioId: string | null;
-}>();
+const props = withDefaults(
+  defineProps<{
+    snapshot: RawPuzzleSnapshot | null;
+    availableYears: AvailableYear[];
+    availableYearsLoading: boolean;
+    navigatingToYear: number | null;
+    availableDays: AvailableDay[];
+    availableDaysLoading: boolean;
+    navigatingToDay: number | null;
+    blockName: string;
+    theme: 'dark' | 'light';
+    themePreference?: 'auto' | 'dark' | 'light';
+    wasmReady: boolean;
+    scenarios: MockScenario[];
+    activeScenarioId: string | null;
+  }>(),
+  {
+    themePreference: 'auto',
+  },
+);
 
 const emit = defineEmits<{
   toggleTheme: [];
@@ -129,10 +135,22 @@ function onScenarioChange(event: Event): void {
         type="button"
         class="btn btn-ghost"
         data-testid="theme-toggle-btn"
-        :title="theme === 'dark' ? 'Переключить на светлую тему' : 'Переключить на тёмную тему'"
+        :title="
+          themePreference === 'auto'
+            ? 'Автотема (как в DevTools/ОС) · нажмите для переключения'
+            : themePreference === 'dark'
+              ? 'Тёмная тема · нажмите для переключения'
+              : 'Светлая тема · нажмите для переключения'
+        "
         @click="emit('toggleTheme')"
       >
-        {{ theme === 'dark' ? '☀ Светлая' : '☾ Тёмная' }}
+        {{
+          themePreference === 'auto'
+            ? '⚙ Авто'
+            : themePreference === 'dark'
+              ? '☾ Тёмная'
+              : '☀ Светлая'
+        }}
       </button>
     </div>
   </header>

@@ -20,13 +20,11 @@ const KEYWORDS = new Set([
   'or',
   'not',
   'it',
-  'use',
 ]);
 const ATOMS = new Set([
   'true',
   'false',
   'null',
-  'None',
   'NORTH',
   'EAST',
   'SOUTH',
@@ -43,43 +41,50 @@ const ATOMS = new Set([
 ]);
 
 interface AocLangState {
-  inBlockComment: boolean;
-  inString: boolean;
+  inString: false | '"' | "'";
 }
 
 export const aoclangLanguage = StreamLanguage.define<AocLangState>({
   name: 'aoclang',
   startState(): AocLangState {
-    return { inBlockComment: false, inString: false };
+    return { inString: false };
   },
   token(stream: StringStream, state: AocLangState): string | null {
-    if (state.inBlockComment) {
-      while (!stream.eol()) {
-        if (stream.match('*/')) {
-          state.inBlockComment = false;
-          break;
-        }
-        stream.next();
-      }
-      return 'comment';
+    // aoclang strings are single-line: never let an unclosed quote bleed onto subsequent lines
+    if (stream.sol()) {
+      state.inString = false;
     }
 
     if (state.inString) {
-      if (stream.match(/\\./)) return 'escape';
-      if (stream.match(/\{\{|\}\}/)) return 'escape';
+      const quote = state.inString;
+      if (stream.match(/\\./)) {
+        if (stream.eol()) state.inString = false;
+        return 'escape';
+      }
+      if (stream.match(/\{\{|\}\}/)) {
+        if (stream.eol()) state.inString = false;
+        return 'escape';
+      }
       if (stream.match(/\{(?:int|uint|float|ident|word|char|rest|ws|_)\}/)) {
+        if (stream.eol()) state.inString = false;
         return 'meta';
       }
-      if (stream.eat('{')) return 'string';
+      if (stream.eat('{')) {
+        if (stream.eol()) state.inString = false;
+        return 'string';
+      }
       while (!stream.eol()) {
         const ch = stream.peek();
-        if (ch === '"') {
+        if (ch === quote) {
           stream.next();
           state.inString = false;
           return 'string';
         }
         if (ch === '\\' || ch === '{') break;
         stream.next();
+      }
+      if (stream.eol()) {
+        state.inString = false;
       }
       return 'string';
     }
@@ -90,22 +95,26 @@ export const aoclangLanguage = StreamLanguage.define<AocLangState>({
       stream.skipToEnd();
       return 'comment';
     }
-    if (stream.match('/*')) {
-      state.inBlockComment = true;
-      return 'comment';
-    }
 
-    if (stream.peek() === '"') {
+    const peek = stream.peek();
+    if (peek === '"' || peek === "'") {
       stream.next();
-      state.inString = true;
+      state.inString = peek;
+      if (stream.eol()) {
+        state.inString = false;
+      }
       return 'string';
     }
 
-    if (stream.match(/^\d+\.\d+(?:[eE][+-]?\d+)?/) || stream.match(/^\d+(?:_\d+)*/)) {
+    if (stream.match(/^\d+(?:_\d+)*(?:\.\d+(?:_\d+)*)?(?:[eE][+-]?\d+(?:_\d+)*)?/)) {
       return 'number';
     }
 
-    if (stream.match(/^(?:\|\?>>|\|\?>|\|>>|\|>|=>|\.\.=|\.\.|\?\?|\+\+|--|\*\*|==|!=|<=|>=|\+=|-=|\*=|\/=|%=|<<|>>)/)) {
+    if (
+      stream.match(
+        /^(?:\|\?>>|\|\?>|\|>>|\|>|=>|\.\.=|\.\.|\?\?|\+\+|--|\*\*|==|!=|<=|>=|\+=|-=|\*=|\/=|%=|<<|>>)/,
+      )
+    ) {
       return 'operator';
     }
 
@@ -120,6 +129,13 @@ export const aoclangLanguage = StreamLanguage.define<AocLangState>({
     if (stream.match(/^[A-Za-z_][A-Za-z0-9_]*!?/)) {
       const word = stream.current();
       if (word === 'aoc!') return 'meta';
+      if (
+        word === 'use' &&
+        /^\s*$/.test(stream.string.slice(0, stream.start)) &&
+        /^\s+aoclang::/.test(stream.string.slice(stream.pos))
+      ) {
+        return 'keyword';
+      }
       if (SECTIONS.has(word) && /^\s*:/.test(stream.string.slice(stream.pos))) {
         return 'definitionKeyword';
       }
@@ -141,7 +157,7 @@ export const aoclangLanguage = StreamLanguage.define<AocLangState>({
     return null;
   },
   languageData: {
-    commentTokens: { line: '//', block: { open: '/*', close: '*/' } },
+    commentTokens: { line: '//' },
     indentOnInput: /^\s*(?:elif|else|case)\b/,
   },
 });

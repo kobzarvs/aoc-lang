@@ -298,8 +298,8 @@ export class MockAocPageClient implements IAocPageClient {
   private readonly listeners = new Set<(snapshot: RawPuzzleSnapshot) => void>();
   private currentScenario: MockScenario;
   public lastHighlightedBlockId: string | null = null;
-  public lastFilledAnswer: { part: 1 | 2; value: string } | null = null;
-  public lastSubmittedAnswer: { part: 1 | 2; value: string } | null = null;
+  public lastFilledAnswer: { year: number; day: number; part: 1 | 2; value: string } | null = null;
+  public lastSubmittedAnswer: { year: number; day: number; part: 1 | 2; value: string } | null = null;
   public lastNavigatedTarget: { year: number; day: number | null; url: string } | null = null;
   public nextSubmitResponse: AnswerSubmitResult | null = null;
 
@@ -400,8 +400,9 @@ export class MockAocPageClient implements IAocPageClient {
     for (const fn of this.listeners) fn(snap);
   }
 
-  async fetchPersonalInput(_year: number, _day: number): Promise<string> {
-    return this.currentScenario.personalInput;
+  async fetchPersonalInput(_userHash: string, year: number, day: number): Promise<string> {
+    const matched = MOCK_SCENARIOS.find((s) => s.id === `${year}-day${day}`);
+    return matched?.personalInput ?? this.currentScenario.personalInput;
   }
 
   async highlightSourceNode(blockId: string | null): Promise<void> {
@@ -409,19 +410,40 @@ export class MockAocPageClient implements IAocPageClient {
   }
 
   async fillAnswerInput(
+    year: number,
+    day: number,
     part: 1 | 2,
     value: string,
   ): Promise<{ ok: boolean; reason?: string }> {
     const snap = this.buildCurrentSnapshot();
+    if (snap.year !== year || snap.day !== day) {
+      return {
+        ok: false,
+        reason: `На странице открыт другой день (${snap.year ?? '?'}/day/${snap.day ?? '?'}) вместо ${year}/day/${day}.`,
+      };
+    }
     if (snap.activeSubmitLevel === null) {
       return { ok: false, reason: 'Обе части уже решены — активного поля ввода на странице нет.' };
     }
-    this.lastFilledAnswer = { part, value };
+    this.lastFilledAnswer = { year, day, part, value };
     return { ok: true };
   }
 
-  async submitAnswer(part: 1 | 2, value: string): Promise<AnswerSubmitResult> {
+  async submitAnswer(
+    year: number,
+    day: number,
+    part: 1 | 2,
+    value: string,
+  ): Promise<AnswerSubmitResult> {
     const snap = this.buildCurrentSnapshot();
+    if (snap.year !== year || snap.day !== day) {
+      return {
+        ok: false,
+        verdict: 'unknown',
+        message: '',
+        reason: `На странице открыт другой день (${snap.year ?? '?'}/day/${snap.day ?? '?'}) вместо ${year}/day/${day} — отправка отменена.`,
+      };
+    }
     if (snap.activeSubmitLevel === null) {
       return {
         ok: false,
@@ -438,7 +460,7 @@ export class MockAocPageClient implements IAocPageClient {
         reason: `На странице открыта форма для Части ${snap.activeSubmitLevel}, а выбрана Часть ${part}.`,
       };
     }
-    this.lastSubmittedAnswer = { part, value };
+    this.lastSubmittedAnswer = { year, day, part, value };
     if (this.nextSubmitResponse) {
       const custom = this.nextSubmitResponse;
       this.nextSubmitResponse = null;
@@ -456,5 +478,9 @@ export class MockAocPageClient implements IAocPageClient {
     return () => {
       this.listeners.delete(listener);
     };
+  }
+
+  dispose(): void {
+    this.listeners.clear();
   }
 }

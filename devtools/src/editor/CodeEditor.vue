@@ -25,12 +25,14 @@ const props = withDefaults(
     theme: 'dark' | 'light';
     readOnly?: boolean;
     diagnostics?: WasmDiagnostic[];
+    warnings?: WasmDiagnostic[];
     symbols?: WasmSymbolInfo[];
     ariaLabel?: string;
   }>(),
   {
     readOnly: false,
     diagnostics: () => [],
+    warnings: () => [],
     symbols: () => [],
     ariaLabel: 'Редактор кода aoc-lang',
   },
@@ -49,9 +51,13 @@ const viewRef = shallowRef<EditorView | null>(null);
 const themeCompartment = new Compartment();
 const readOnlyCompartment = new Compartment();
 
-function applyDiagnostics(view: EditorView, items: WasmDiagnostic[]): void {
+function applyDiagnostics(
+  view: EditorView,
+  errors: WasmDiagnostic[],
+  warnings: WasmDiagnostic[],
+): void {
   const doc = view.state.doc;
-  const cmItems: CmDiagnostic[] = items.map((d) => {
+  const toCm = (d: WasmDiagnostic, severity: 'error' | 'warning'): CmDiagnostic => {
     const lineNo = Math.min(Math.max(1, d.line || 1), doc.lines);
     const line = doc.line(lineNo);
     const colOffset = d.col && d.col > 0 ? Math.min(d.col - 1, line.length) : 0;
@@ -60,11 +66,15 @@ function applyDiagnostics(view: EditorView, items: WasmDiagnostic[]): void {
     return {
       from,
       to,
-      severity: 'error',
+      severity,
       message: d.message,
       source: d.stage ? `aoc-lang (${d.stage})` : 'aoc-lang',
     };
-  });
+  };
+  const cmItems: CmDiagnostic[] = [
+    ...errors.map((d) => toCm(d, 'error')),
+    ...warnings.map((d) => toCm(d, 'warning')),
+  ];
   view.dispatch(setDiagnostics(view.state, cmItems));
 }
 
@@ -125,8 +135,8 @@ onMounted(() => {
     parent: hostEl.value,
   });
   viewRef.value = view;
-  if (props.diagnostics.length > 0) {
-    applyDiagnostics(view, props.diagnostics);
+  if (props.diagnostics.length > 0 || props.warnings.length > 0) {
+    applyDiagnostics(view, props.diagnostics, props.warnings);
   }
 });
 
@@ -170,11 +180,11 @@ watch(
 );
 
 watch(
-  () => props.diagnostics,
-  (nextDiags) => {
+  () => [props.diagnostics, props.warnings] as const,
+  ([nextDiags, nextWarnings]) => {
     const view = viewRef.value;
     if (!view) return;
-    applyDiagnostics(view, nextDiags);
+    applyDiagnostics(view, nextDiags, nextWarnings);
   },
   { deep: true },
 );

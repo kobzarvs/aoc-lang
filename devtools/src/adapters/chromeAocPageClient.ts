@@ -19,6 +19,9 @@ interface PanelRelayResponse<T = unknown> {
 }
 
 const CALENDAR_CACHE_TTL_MS = 120_000;
+const MAX_CACHED_PERSONAL_INPUTS = 25;
+const PORT_RECONNECT_BASE_MS = 350;
+const PORT_RECONNECT_MAX_MS = 8_000;
 
 function normalizeAocUrl(rawUrl: string): string {
   try {
@@ -43,6 +46,10 @@ export class ChromeAocPageClient implements IAocPageClient {
   private port: chrome.runtime.Port | null = null;
   private lastSnapshot: RawPuzzleSnapshot | null = null;
   private navFallbackTimer: number | undefined;
+  private reconnectTimer: number | undefined;
+  private reconnectAttempts = 0;
+  private disposed = false;
+  private onNavigatedListener: ((url: string) => void) | null = null;
 
   constructor(private readonly vault: IStorageVault) {
     this.connectPort();
@@ -54,19 +61,38 @@ export class ChromeAocPageClient implements IAocPageClient {
   }
 
   private ensurePortConnected(): void {
-    if (this.port) return;
+    if (this.disposed || this.port) return;
     this.connectPort();
   }
 
+  private schedulePortReconnect(): void {
+    if (this.disposed) return;
+    window.clearTimeout(this.reconnectTimer);
+    const delay = Math.min(
+      PORT_RECONNECT_MAX_MS,
+      PORT_RECONNECT_BASE_MS * Math.pow(2, Math.min(this.reconnectAttempts, 5)),
+    );
+    this.reconnectAttempts += 1;
+    this.reconnectTimer = window.setTimeout(() => {
+      if (!this.disposed && !this.port) {
+        this.connectPort();
+      }
+    }, delay);
+  }
+
   private connectPort(): void {
+    if (this.disposed) return;
     if (typeof chrome === 'undefined' || !chrome.runtime?.connect || !chrome.runtime.id) return;
     const tabId = this.getTabId();
     if (tabId < 0) return;
 
     try {
-      this.port = chrome.runtime.connect({ name: 'aoc-studio-panel' });
-      this.port.postMessage({ type: 'PANEL_INIT', tabId });
-      this.port.onMessage.addListener((msg: unknown) => {
+      const port = chrome.runtime.connect({ name: 'aoc-studio-panel' });
+      this.port = port;
+      this.reconnectAttempts = 0;
+      port.postMessage({ type: 'PANEL_INIT', tabId });
+      port.onMessage.addListener((msg: unknown) => {
+        if (this.disposed) return;
         if (
           msg &&
           typeof msg === 'object' &&
@@ -80,17 +106,26 @@ export class ChromeAocPageClient implements IAocPageClient {
           for (const fn of this.listeners) fn(snap);
         }
       });
-      this.port.onDisconnect.addListener(() => {
-        this.port = null;
+      port.onDisconnect.addListener(() => {
+        if (this.port === port) {
+          this.port = null;
+        }
+        if (!this.disposed) {
+          this.schedulePortReconnect();
+        }
       });
     } catch {
       this.port = null;
+      if (!this.disposed) {
+        this.schedulePortReconnect();
+      }
     }
   }
 
   private bindNavigationListener(): void {
     if (typeof chrome === 'undefined' || !chrome.devtools?.network?.onNavigated) return;
-    chrome.devtools.network.onNavigated.addListener((url) => {
+    this.onNavigatedListener = (url: string) => {
+      if (this.disposed) return;
       if (!url.startsWith('https://adventofcode.com')) return;
       this.ensurePortConnected();
       const targetKey = normalizeAocUrl(url);
@@ -100,11 +135,13 @@ export class ChromeAocPageClient implements IAocPageClient {
 
       window.clearTimeout(this.navFallbackTimer);
       const attemptSync = (attempt: number) => {
+        if (this.disposed) return;
         if (this.lastSnapshot && normalizeAocUrl(this.lastSnapshot.url) === targetKey) {
           return;
         }
         this.getSnapshot()
           .then((snap) => {
+            if (this.disposed) return;
             if (normalizeAocUrl(snap.url) === targetKey || attempt >= 3) {
               for (const fn of this.listeners) fn(snap);
             } else {
@@ -112,14 +149,15 @@ export class ChromeAocPageClient implements IAocPageClient {
             }
           })
           .catch(() => {
-            if (attempt < 4) {
+            if (!this.disposed && attempt < 4) {
               this.navFallbackTimer = window.setTimeout(() => attemptSync(attempt + 1), 400);
             }
           });
       };
 
       this.navFallbackTimer = window.setTimeout(() => attemptSync(0), 500);
-    });
+    };
+    chrome.devtools.network.onNavigated.addListener(this.onNavigatedListener);
   }
 
   private syncSnapshotIntoCache(snap: RawPuzzleSnapshot): void {
@@ -285,13 +323,61 @@ export class ChromeAocPageClient implements IAocPageClient {
     }
   }
 
-  async fetchPersonalInput(year: number, day: number): Promise<string> {
-    const userHash = this.lastSnapshot?.userHash ?? 'auth';
-    const cacheKey = `${userHash}:${year}:${day}`;
-    const existing = (await this.vault.get('personalInputByKey')) ?? {};
-    const cached = existing[cacheKey];
-    if (cached !== undefined && cached.length > 0) {
-      return cached;
+  private async cachePersonalInput(cacheKey: string, inputText: string): Promise<void> {
+    try {
+      const knownOrder = (await this.vault.get('personalInputOrder').catch(() => undefined)) ?? [];
+      const existingIds = (await this.vault.listRecordIds?.('personalInput').catch(() => [])) ?? [];
+      const order: string[] = [];
+      const seen = new Set<string>();
+      for (const id of [...knownOrder, ...existingIds]) {
+        if (id && id !== cacheKey && !seen.has(id)) {
+          seen.add(id);
+          order.push(id);
+        }
+      }
+
+      // Proactively keep personal input cache bounded
+      while (order.length >= MAX_CACHED_PERSONAL_INPUTS) {
+        const oldest = order.shift();
+        if (oldest) {
+          await this.vault.removeRecord('personalInput', oldest).catch(() => undefined);
+        }
+      }
+
+      // Write atomically; on quota error evict oldest cached inputs and retry
+      let saved = false;
+      while (!saved) {
+        try {
+          await this.vault.setRecord('personalInput', cacheKey, inputText);
+          saved = true;
+        } catch {
+          const oldest = order.shift();
+          if (!oldest) {
+            break;
+          }
+          await this.vault.removeRecord('personalInput', oldest).catch(() => undefined);
+        }
+      }
+
+      if (saved) {
+        order.push(cacheKey);
+        await this.vault.set('personalInputOrder', order).catch(() => undefined);
+      }
+    } catch {
+      // Never fail personal input fetch when local cache write hits quota or sandbox limits
+    }
+  }
+
+  async fetchPersonalInput(userHash: string, year: number, day: number): Promise<string> {
+    const effectiveHash = userHash || this.lastSnapshot?.userHash || 'auth';
+    const cacheKey = `${effectiveHash}:${year}:${day}`;
+    try {
+      const cached = await this.vault.getRecord('personalInput', cacheKey);
+      if (cached !== undefined && cached.length > 0) {
+        return cached;
+      }
+    } catch {
+      // Fall through to live fetch if storage read fails
     }
 
     const inputText = await this.relay<string>({
@@ -299,10 +385,7 @@ export class ChromeAocPageClient implements IAocPageClient {
       year,
       day,
     });
-    await this.vault.set('personalInputByKey', {
-      ...existing,
-      [cacheKey]: inputText,
-    });
+    await this.cachePersonalInput(cacheKey, inputText);
     return inputText;
   }
 
@@ -318,19 +401,30 @@ export class ChromeAocPageClient implements IAocPageClient {
   }
 
   async fillAnswerInput(
+    year: number,
+    day: number,
     part: 1 | 2,
     value: string,
   ): Promise<{ ok: boolean; reason?: string }> {
     return this.relay<{ ok: boolean; reason?: string }>({
       type: 'AOC_FILL_ANSWER',
+      year,
+      day,
       part,
       value,
     });
   }
 
-  async submitAnswer(part: 1 | 2, value: string): Promise<AnswerSubmitResult> {
+  async submitAnswer(
+    year: number,
+    day: number,
+    part: 1 | 2,
+    value: string,
+  ): Promise<AnswerSubmitResult> {
     return this.relay<AnswerSubmitResult>({
       type: 'AOC_SUBMIT_ANSWER',
+      year,
+      day,
       part,
       value,
     });
@@ -341,5 +435,28 @@ export class ChromeAocPageClient implements IAocPageClient {
     return () => {
       this.listeners.delete(listener);
     };
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    window.clearTimeout(this.navFallbackTimer);
+    window.clearTimeout(this.reconnectTimer);
+    if (this.onNavigatedListener && typeof chrome !== 'undefined') {
+      try {
+        chrome.devtools?.network?.onNavigated?.removeListener?.(this.onNavigatedListener);
+      } catch {
+        // Ignore teardown errors
+      }
+      this.onNavigatedListener = null;
+    }
+    if (this.port) {
+      try {
+        this.port.disconnect();
+      } catch {
+        // Ignore teardown errors
+      }
+      this.port = null;
+    }
+    this.listeners.clear();
   }
 }

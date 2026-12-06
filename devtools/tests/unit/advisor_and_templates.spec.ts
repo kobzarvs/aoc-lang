@@ -6,9 +6,9 @@ import {
   compile_program,
   initSync,
 } from '@/adapters/wasm-pkg/aoclang_wasm';
-import { OfflineAlgorithmAdvisor } from '@/core/advisor/archetypes';
+import { ARCHETYPES, OfflineAlgorithmAdvisor } from '@/core/advisor/archetypes';
 import { computeInputShape } from '@/core/advisor/inputShape';
-import { AOCLANG_TEMPLATES } from '@/core/advisor/templates';
+import { AOCLANG_TEMPLATES, TEMPLATE_BY_ID } from '@/core/advisor/templates';
 import { normalizeAnswerOutput } from '@/core/domain/answer';
 import { CheckResultSchema, RunResultSchema } from '@/core/domain/schemas';
 import { DomPuzzleExtractor } from '@/core/extractor/domExtractor';
@@ -74,8 +74,18 @@ describe('OfflineAlgorithmAdvisor & All 20 aoc-lang Templates (Real WASM)', () =
     expect(cycleRecs[0]!.archetypeId).toBe('sim-cycle-glider');
   });
 
-  it('compiles and executes all 20 bundled aoc-lang templates in real WASM with exact outputs', () => {
-    expect(AOCLANG_TEMPLATES).toHaveLength(20);
+  it('compiles and executes all 22 bundled aoc-lang templates in real WASM with exact outputs and satisfies all ARCHETYPES templateIds', () => {
+    expect(AOCLANG_TEMPLATES).toHaveLength(22);
+
+    // Б11 integrity check: every templateId referenced by any archetype must exist in TEMPLATE_BY_ID
+    for (const arch of ARCHETYPES) {
+      for (const tplId of arch.templateIds) {
+        expect(
+          TEMPLATE_BY_ID.has(tplId),
+          `Archetype ${arch.id} references missing templateId "${tplId}"`,
+        ).toBe(true);
+      }
+    }
 
     for (const tpl of AOCLANG_TEMPLATES) {
       const compiled = compile_program(tpl.blockName, tpl.code);
@@ -101,5 +111,21 @@ describe('OfflineAlgorithmAdvisor & All 20 aoc-lang Templates (Real WASM)', () =
         compiled.free();
       }
     }
+  });
+
+  it('does not falsely match sparse-vec-comb on unrelated VM/graph puzzles mentioning "program" or "color"', () => {
+    const graphSnap = extractor.extract(
+      new DOMParser().parseFromString(
+        `<main><article class="day-desc"><h2>--- Day 7: Colored Dependencies ---</h2>
+        <p>Your puzzle input is a directed dependency list with color labels for each program module.</p>
+        <p>Step A must be finished before step B can begin. How many different paths exist?</p>
+        </article></main>`,
+        'text/html',
+      ),
+      'https://adventofcode.com/2024/day/7',
+    );
+    const recs = advisor.recommend(graphSnap, purifier.purify(graphSnap));
+    expect(recs[0]!.archetypeId).toBe('dag-topo-paths');
+    expect(recs.some((r) => r.archetypeId === 'sparse-vec-comb')).toBe(false);
   });
 });

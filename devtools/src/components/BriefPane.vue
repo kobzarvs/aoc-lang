@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue';
+import { ref, watch } from 'vue';
 import type {
   PurifiedBrief,
   RawPuzzleSnapshot,
@@ -32,6 +32,37 @@ const emit = defineEmits<{
 
 const expandedLore = ref<Record<string, boolean>>({});
 const hoveredBlockId = ref<string | null>(null);
+
+watch(
+  () => [props.brief?.year, props.brief?.day, props.snapshot?.url],
+  () => {
+    expandedLore.value = {};
+    hoveredBlockId.value = null;
+  },
+);
+
+function onModeTabKeyDown(event: KeyboardEvent): void {
+  const modes: BriefViewMode[] = ['ru', 'en'];
+  const curIdx = modes.indexOf(props.viewMode);
+  let nextIdx = -1;
+  if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+    nextIdx = (curIdx + 1) % modes.length;
+  } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+    nextIdx = (curIdx - 1 + modes.length) % modes.length;
+  } else if (event.key === 'Home') {
+    nextIdx = 0;
+  } else if (event.key === 'End') {
+    nextIdx = modes.length - 1;
+  }
+  if (nextIdx >= 0) {
+    event.preventDefault();
+    const nextMode = modes[nextIdx]!;
+    emit('setViewMode', nextMode);
+    const parent = (event.currentTarget as HTMLElement | null)?.parentElement;
+    const tabs = parent?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+    tabs?.[nextIdx]?.focus();
+  }
+}
 
 function toggleLore(id: string): void {
   expandedLore.value = {
@@ -108,19 +139,27 @@ function loreLabel(role: string, count: number): string {
       >
         <button
           type="button"
+          role="tab"
           class="seg-btn"
           :class="{ active: viewMode === 'ru' }"
+          :aria-selected="viewMode === 'ru'"
+          :tabindex="viewMode === 'ru' ? 0 : -1"
           data-testid="mode-ru"
           @click="emit('setViewMode', 'ru')"
+          @keydown="onModeTabKeyDown"
         >
           Суть RU
         </button>
         <button
           type="button"
+          role="tab"
           class="seg-btn"
           :class="{ active: viewMode === 'en' }"
+          :aria-selected="viewMode === 'en'"
+          :tabindex="viewMode === 'en' ? 0 : -1"
           data-testid="mode-en"
           @click="emit('setViewMode', 'en')"
+          @keydown="onModeTabKeyDown"
         >
           Чистый EN
         </button>
@@ -185,7 +224,12 @@ function loreLabel(role: string, count: number): string {
               <span class="lore-action">{{ expandedLore[item.id] ? 'Свернуть ▲' : 'Показать ▼' }}</span>
             </button>
             <div v-if="expandedLore[item.id]" class="lore-body">
-              <p v-for="blk in item.blocks" :key="blk.id" class="lore-para" v-html="blk.html" />
+              <template v-for="blk in item.blocks" :key="blk.id">
+                <pre v-if="blk.tag === 'pre'" class="code-sample"><code v-html="blk.html" /></pre>
+                <ul v-else-if="blk.tag === 'ul'" class="rule-list lore-list" v-html="blk.html" />
+                <ol v-else-if="blk.tag === 'ol'" class="rule-list lore-list" v-html="blk.html" />
+                <p v-else class="lore-para" v-html="blk.html" />
+              </template>
             </div>
           </div>
 
@@ -209,6 +253,16 @@ function loreLabel(role: string, count: number): string {
 
             <ul
               v-else-if="item.block.tag === 'ul'"
+              class="rule-list"
+              v-html="
+                viewMode === 'en'
+                  ? item.block.html
+                  : translatedBlocks[item.block.id]?.translatedHtml ?? item.block.html
+              "
+            />
+
+            <ol
+              v-else-if="item.block.tag === 'ol'"
               class="rule-list"
               v-html="
                 viewMode === 'en'
@@ -539,6 +593,15 @@ function loreLabel(role: string, count: number): string {
 
 .rule-list :deep(li) {
   margin: 0.25rem 0;
+}
+
+.lore-list {
+  color: var(--text-muted);
+}
+
+.brief-pane :deep(a) {
+  color: var(--accent-sky);
+  text-decoration: underline;
 }
 
 .code-sample {

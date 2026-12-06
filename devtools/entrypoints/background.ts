@@ -1,8 +1,32 @@
+import {
+  isAllowedAocTabUrl,
+  isTrustedExtensionSender,
+  sendToAocTabWithPolicy,
+  type TabMessagingAdapter,
+} from '@/core/messaging/mv3Policy';
+
 export default defineBackground(() => {
   const panelPorts = new Map<number, chrome.runtime.Port>();
 
+  const tabAdapter: TabMessagingAdapter = {
+    sendMessage: (tabId, payload) => chrome.tabs.sendMessage(tabId, payload),
+    injectContentScript: chrome.scripting?.executeScript
+      ? async (tabId) => {
+          await chrome.scripting.executeScript({
+            target: { tabId },
+            files: ['content-scripts/aoc.js'],
+          });
+        }
+      : undefined,
+  };
+
   chrome.runtime.onConnect.addListener((port) => {
     if (port.name !== 'aoc-studio-panel') return;
+    if (port.sender?.id && !isTrustedExtensionSender(port.sender.id, chrome.runtime.id)) {
+      port.disconnect();
+      return;
+    }
+
     let boundTabId: number | null = null;
 
     port.onMessage.addListener((msg: unknown) => {
@@ -24,34 +48,14 @@ export default defineBackground(() => {
     });
   });
 
-  async function sendToAocTab(tabId: number, payload: unknown): Promise<unknown> {
-    try {
-      return await chrome.tabs.sendMessage(tabId, payload);
-    } catch (firstErr) {
-      // After clicking Reload on chrome://extensions, existing AoC tabs lose their content script;
-      // re-inject `content-scripts/aoc.js` on demand so the user does not even have to refresh the tab.
-      if (chrome.scripting?.executeScript) {
-        try {
-          await chrome.scripting.executeScript({
-            target: { tabId },
-            files: ['content-scripts/aoc.js'],
-          });
-          return await chrome.tabs.sendMessage(tabId, payload);
-        } catch {
-          // Fall through to original error
-        }
-      }
-      throw firstErr;
-    }
-  }
-
   chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
+    if (!isTrustedExtensionSender(sender.id, chrome.runtime.id)) return false;
     if (!message || typeof message !== 'object') return false;
     const msg = message as Record<string, unknown>;
 
     // 1. Strict DevTools Gatekeeper check: ping content script on inspected tab
     if (msg.type === 'AOC_TAB_CHECK' && typeof msg.tabId === 'number') {
-      sendToAocTab(msg.tabId, { type: 'AOC_PING' })
+      sendToAocTabWithPolicy(tabAdapter, msg.tabId, { type: 'AOC_PING' })
         .then((resp) => {
           sendResponse({ isAoc: Boolean((resp as { ok?: boolean } | undefined)?.ok) });
         })
@@ -61,9 +65,9 @@ export default defineBackground(() => {
       return true;
     }
 
-    // 2. Relay Panel -> Content Script RPC
+    // 2. Relay Panel -> Content Script RPC (strictly enforces А10 no-retry on AOC_SUBMIT_ANSWER)
     if (msg.type === 'PANEL_RELAY' && typeof msg.tabId === 'number' && msg.payload) {
-      sendToAocTab(msg.tabId, msg.payload)
+      sendToAocTabWithPolicy(tabAdapter, msg.tabId, msg.payload)
         .then((resp) => {
           sendResponse(resp ?? { ok: false, error: 'Пустой ответ от страницы AoC' });
         })
@@ -78,6 +82,10 @@ export default defineBackground(() => {
 
     // 3. Push live snapshot updates from Content Script -> open DevTools Panel
     if (msg.type === 'AOC_SNAPSHOT_PUSH' && sender.tab?.id !== undefined) {
+      if (!isAllowedAocTabUrl(sender.tab.url)) {
+        sendResponse({ ok: false, error: 'Недопустимый источник снимка AoC' });
+        return false;
+      }
       const targetPort = panelPorts.get(sender.tab.id);
       if (targetPort) {
         try {

@@ -103,6 +103,9 @@ function baseEditorTheme(isDark: boolean): Extension {
         fontSize: 'max(0.75rem, 0.9em)',
         opacity: '0.85',
       },
+      '.cm-completionIcon-text::after': {
+        fontSize: 'max(0.75rem, 0.875em)',
+      },
       '.cm-completionDetail': {
         color: 'var(--text-muted)',
         fontSize: 'max(0.75rem, 0.75rem)',
@@ -115,9 +118,70 @@ function baseEditorTheme(isDark: boolean): Extension {
         lineHeight: '1.45',
         color: 'var(--text-secondary)',
       },
+      '.cm-tooltip-lint': {
+        fontSize: 'max(0.75rem, 0.875rem)',
+      },
       '.cm-diagnostic': {
         padding: '6px 10px',
         fontSize: 'max(0.75rem, 0.875rem)',
+      },
+      '.cm-diagnostic-warning': {
+        borderLeft: '4px solid var(--accent-amber)',
+      },
+      '.cm-diagnosticText': {
+        fontSize: 'max(0.75rem, 0.875em)',
+      },
+      '.cm-diagnosticSource': {
+        fontSize: 'max(0.75rem, 0.875em)',
+        opacity: '0.85',
+        marginTop: '2px',
+      },
+      '.cm-diagnosticAction': {
+        fontSize: 'max(0.75rem, 0.875em)',
+      },
+      '.cm-panel': {
+        backgroundColor: 'var(--bg-surface)',
+        color: 'var(--text-primary)',
+        fontSize: 'var(--fs-ui)',
+      },
+      '.cm-panel.cm-search': {
+        padding: '6px 8px',
+        fontSize: 'var(--fs-ui)',
+        display: 'flex',
+        flexWrap: 'wrap',
+        alignItems: 'center',
+        gap: '6px',
+      },
+      '.cm-panel.cm-search label, .cm-dialog label': {
+        fontSize: 'max(0.75rem, 0.875em)',
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: '4px',
+      },
+      '.cm-button': {
+        fontSize: 'max(0.75rem, 0.875em)',
+        padding: '3px 8px',
+        backgroundImage: 'none',
+        backgroundColor: 'var(--bg-elevated)',
+        color: 'var(--text-primary)',
+        border: '1px solid var(--border-strong)',
+        borderRadius: '4px',
+        cursor: 'pointer',
+      },
+      '.cm-textfield': {
+        fontSize: 'max(0.75rem, 0.875em)',
+        padding: '3px 6px',
+        backgroundColor: 'var(--bg-code)',
+        color: 'var(--text-primary)',
+        border: '1px solid var(--border-strong)',
+        borderRadius: '4px',
+      },
+      '.cm-panel.cm-search [name=close]': {
+        fontSize: 'max(0.75rem, 1rem)',
+        color: 'var(--text-muted)',
+        backgroundColor: 'transparent',
+        border: 'none',
+        cursor: 'pointer',
       },
       '.aoc-cm-hover': {
         padding: '8px 10px',

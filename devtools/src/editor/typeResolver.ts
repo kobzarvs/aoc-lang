@@ -24,6 +24,7 @@ export type AocType =
   | { kind: 'Sphere' }
   | { kind: 'Unit' }
   | { kind: 'Null' }
+  | { kind: 'Never' }
   | { kind: 'Unknown' }
   | { kind: 'List'; item: AocType }
   | { kind: 'Set'; item: AocType }
@@ -83,6 +84,7 @@ const T_CIRCLE: AocType = { kind: 'Circle' };
 const T_SPHERE: AocType = { kind: 'Sphere' };
 const T_UNIT: AocType = { kind: 'Unit' };
 const T_NULL: AocType = { kind: 'Null' };
+const T_NEVER: AocType = { kind: 'Never' };
 const T_UNKNOWN: AocType = { kind: 'Unknown' };
 const T_POINT: AocType = { kind: 'Tuple', items: [T_INT, T_INT] };
 const T_POINT3: AocType = { kind: 'Tuple', items: [T_INT, T_INT, T_INT] };
@@ -131,7 +133,6 @@ const BUILTIN_CONST_TYPES: Record<string, AocType> = {
   true: T_BOOL,
   false: T_BOOL,
   null: T_NULL,
-  None: T_NULL,
 };
 
 const RESERVED_CONST_KEYWORDS = new Set(['it', 'true', 'false', 'null', 'X', 'Y', 'Z']);
@@ -171,7 +172,7 @@ function splitTopLevel(input: string, sep: string): string[] {
   let depthBracket = 0;
   let depthBrace = 0;
   let depthAngle = 0;
-  let inString = false;
+  let inString: false | '"' | "'" = false;
   let start = 0;
 
   for (let i = 0; i < input.length; i += 1) {
@@ -179,13 +180,13 @@ function splitTopLevel(input: string, sep: string): string[] {
     if (inString) {
       if (ch === '\\') {
         i += 1;
-      } else if (ch === '"') {
+      } else if (ch === inString) {
         inString = false;
       }
       continue;
     }
-    if (ch === '"') {
-      inString = true;
+    if (ch === '"' || ch === "'") {
+      inString = ch;
       continue;
     }
     if (ch === '(') depthParen += 1;
@@ -227,11 +228,12 @@ function findMatchingOpen(text: string, closeIdx: number): number {
   let depth = 0;
   for (let i = closeIdx; i >= 0; i -= 1) {
     const ch = text[i]!;
-    if (ch === '"') {
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
       // Walk backward over string literal
       i -= 1;
       while (i >= 0) {
-        if (text[i] === '"') {
+        if (text[i] === quote) {
           let backslashes = 0;
           let k = i - 1;
           while (k >= 0 && text[k] === '\\') {
@@ -259,16 +261,16 @@ function findMatchingClose(text: string, openIdx: number): number {
   if (!closeCh) return -1;
 
   let depth = 0;
-  let inString = false;
+  let inString: false | '"' | "'" = false;
   for (let i = openIdx; i < text.length; i += 1) {
     const ch = text[i]!;
     if (inString) {
       if (ch === '\\') i += 1;
-      else if (ch === '"') inString = false;
+      else if (ch === inString) inString = false;
       continue;
     }
-    if (ch === '"') {
-      inString = true;
+    if (ch === '"' || ch === "'") {
+      inString = ch;
       continue;
     }
     if (ch === openCh) depth += 1;
@@ -355,6 +357,8 @@ export function parseAocType(raw: string): AocType {
       return T_UNIT;
     case 'Null':
       return T_NULL;
+    case 'Never':
+      return T_NEVER;
     default:
       break;
   }
@@ -411,6 +415,7 @@ export function formatAocType(ty: AocType): string {
     case 'Sphere':
     case 'Unit':
     case 'Null':
+    case 'Never':
       return ty.kind;
     case 'Unknown':
       return '?';
@@ -440,6 +445,7 @@ export function typeSpecificity(ty: AocType): number {
   switch (ty.kind) {
     case 'Unknown':
     case 'Null':
+    case 'Never':
       return 0;
     case 'List':
     case 'Set':
@@ -462,8 +468,8 @@ export function typeSpecificity(ty: AocType): number {
 }
 
 export function moreSpecificType(a: AocType, b: AocType): AocType {
-  if (a.kind === 'Unknown' || a.kind === 'Null') return b;
-  if (b.kind === 'Unknown' || b.kind === 'Null') return a;
+  if (a.kind === 'Unknown' || a.kind === 'Null' || a.kind === 'Never') return b;
+  if (b.kind === 'Unknown' || b.kind === 'Null' || b.kind === 'Never') return a;
   if (a.kind === 'List' && b.kind === 'List') {
     return tList(moreSpecificType(a.item, b.item));
   }
@@ -485,7 +491,7 @@ export function moreSpecificType(a: AocType, b: AocType): AocType {
 export function isInsideCommentOrString(docText: string, pos: number): boolean {
   let inBlockComment = false;
   let inLineComment = false;
-  let inString = false;
+  let inString: false | '"' | "'" = false;
 
   const limit = Math.min(pos, docText.length);
   for (let i = 0; i < limit; i += 1) {
@@ -506,7 +512,7 @@ export function isInsideCommentOrString(docText: string, pos: number): boolean {
     if (inString) {
       if (ch === '\\') {
         i += 1;
-      } else if (ch === '"' || ch === '\n') {
+      } else if (ch === inString || ch === '\n') {
         inString = false;
       }
       continue;
@@ -518,25 +524,25 @@ export function isInsideCommentOrString(docText: string, pos: number): boolean {
     } else if (ch === '/' && next === '*') {
       inBlockComment = true;
       i += 1;
-    } else if (ch === '"') {
-      inString = true;
+    } else if (ch === '"' || ch === "'") {
+      inString = ch;
     }
   }
 
-  return inBlockComment || inLineComment || inString;
+  return inBlockComment || inLineComment || inString !== false;
 }
 
 function stripLineComment(line: string): string {
-  let inString = false;
+  let inString: false | '"' | "'" = false;
   for (let i = 0; i < line.length; i += 1) {
     const ch = line[i]!;
     if (inString) {
       if (ch === '\\') i += 1;
-      else if (ch === '"') inString = false;
+      else if (ch === inString) inString = false;
       continue;
     }
-    if (ch === '"') {
-      inString = true;
+    if (ch === '"' || ch === "'") {
+      inString = ch;
       continue;
     }
     if (ch === '/' && line[i + 1] === '/') {
@@ -655,7 +661,7 @@ export function extractReceiverBeforeDot(lineBeforeDot: string): {
       // If `(...)` or `[...]` is immediately preceded by an identifier/chain/bracket/string,
       // absorb the callee or indexed object (unless the preceding identifier is a keyword like `if(...)`);
       // `{...}` is always a primary literal.
-      if (ch !== '}' && i >= 0 && /[A-Za-z0-9_!)\]}"]/.test(lineBeforeDot[i]!)) {
+      if (ch !== '}' && i >= 0 && /[A-Za-z0-9_!)\]}"']/.test(lineBeforeDot[i]!)) {
         if (/[A-Za-z0-9_]/.test(lineBeforeDot[i]!)) {
           let kwStart = i;
           while (kwStart > 0 && /[A-Za-z0-9_]/.test(lineBeforeDot[kwStart - 1]!)) {
@@ -671,11 +677,12 @@ export function extractReceiverBeforeDot(lineBeforeDot: string): {
       break;
     }
 
-    if (ch === '"') {
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
       // Walk backward to matching opening quote
       let openQuote = i - 1;
       while (openQuote >= 0) {
-        if (lineBeforeDot[openQuote] === '"') {
+        if (lineBeforeDot[openQuote] === quote) {
           let backslashes = 0;
           let k = openQuote - 1;
           while (k >= 0 && lineBeforeDot[k] === '\\') {
@@ -783,7 +790,8 @@ function inferIntersectReturnType(leftRaw: AocType, rightRaw: AocType): AocType 
 function inferParseTemplateType(argRaw: string | undefined, isScan: boolean): AocType {
   if (!argRaw) return isScan ? tList(T_UNKNOWN) : tOpt(T_UNKNOWN);
   const trimmed = argRaw.trim();
-  if (!trimmed.startsWith('"') || !trimmed.endsWith('"') || trimmed.length < 2) {
+  const quote = trimmed[0];
+  if ((quote !== '"' && quote !== "'") || !trimmed.endsWith(quote) || trimmed.length < 2) {
     return isScan ? tList(T_UNKNOWN) : tOpt(T_UNKNOWN);
   }
   const tpl = trimmed.slice(1, -1);
@@ -824,6 +832,7 @@ function inferMethodReturnType(
   methodName: string,
   firstArgTy: AocType = T_UNKNOWN,
   argExprs: string[] = [],
+  secondArgTy: AocType = T_UNKNOWN,
 ): AocType {
   const { type } = unwrapOpt(recv);
   switch (type.kind) {
@@ -913,8 +922,13 @@ function inferMethodReturnType(
         case 'map':
         case 'flat_map':
         case 'filter_map':
-        case 'scan':
           return tList(T_UNKNOWN);
+        case 'scan':
+          return tList(firstArgTy);
+        case 'fold':
+          return firstArgTy;
+        case 'reduce':
+          return secondArgTy;
         case 'windows':
         case 'chunks':
           return tList(type);
@@ -986,8 +1000,9 @@ function inferMethodReturnType(
         case 'map':
         case 'flat_map':
         case 'filter_map':
-        case 'scan':
           return tList(T_UNKNOWN);
+        case 'scan':
+          return tList(firstArgTy);
         case 'windows':
         case 'chunks':
           return tList(tList(type.item));
@@ -1006,6 +1021,8 @@ function inferMethodReturnType(
           return T_STR;
         case 'fold':
           return firstArgTy;
+        case 'reduce':
+          return secondArgTy;
         default:
           return T_UNKNOWN;
       }
@@ -1564,22 +1581,25 @@ function findTopLevelBinaryOp(expr: string, ops: readonly string[]): { idx: numb
   let depthParen = 0;
   let depthBracket = 0;
   let depthBrace = 0;
-  let inString = false;
+  let inString: false | '"' | "'" = false;
 
   // Scan right-to-left for left-associative split
   for (let i = expr.length - 1; i >= 0; i -= 1) {
     const ch = expr[i]!;
-    if (ch === '"') {
+    if (ch === '"' || ch === "'") {
       let backslashes = 0;
       let k = i - 1;
       while (k >= 0 && expr[k] === '\\') {
         backslashes += 1;
         k -= 1;
       }
-      if (backslashes % 2 === 0) inString = !inString;
+      if (backslashes % 2 === 0) {
+        if (inString === false) inString = ch;
+        else if (inString === ch) inString = false;
+      }
       continue;
     }
-    if (inString) continue;
+    if (inString !== false) continue;
     if (ch === ')') depthParen += 1;
     else if (ch === '(') depthParen = Math.max(0, depthParen - 1);
     else if (ch === ']') depthBracket += 1;
@@ -1660,17 +1680,17 @@ function endsWithPipeCont(trimmed: string): boolean {
 }
 
 function containsPipeItOutsideStrings(expr: string): boolean {
-  let inString = false;
+  let inString: false | '"' | "'" = false;
   let parenDepth = 0;
   for (let i = 0; i < expr.length; i += 1) {
     const ch = expr[i]!;
     if (inString) {
       if (ch === '\\') i += 1;
-      else if (ch === '"') inString = false;
+      else if (ch === inString) inString = false;
       continue;
     }
-    if (ch === '"') {
-      inString = true;
+    if (ch === '"' || ch === "'") {
+      inString = ch;
       continue;
     }
     if (ch === '(') {
@@ -1911,7 +1931,16 @@ function inferPipeStepOutput(
                 depth + 1,
               )
             : T_UNKNOWN;
-        const methTy = inferMethodReturnType(stepIn, head, firstArgTy, argExprs);
+        const secondArgTy =
+          argExprs[1] !== undefined
+            ? inferExprTypeInternal(
+                argExprs[1].replace(/^[A-Za-z_][A-Za-z0-9_]*\s*=(?!=)\s*/, ''),
+                env,
+                fnEnv,
+                depth + 1,
+              )
+            : T_UNKNOWN;
+        const methTy = inferMethodReturnType(stepIn, head, firstArgTy, argExprs, secondArgTy);
         if (methTy.kind !== 'Unknown') {
           baseTy = methTy;
           if (
@@ -2127,14 +2156,18 @@ function inferExprTypeInternal(
     return unwrapOpt(inner).type;
   }
 
-  // Literals
-  if (expr.startsWith('"') && expr.endsWith('"') && expr.length >= 2) {
+  // Literals (double-quoted and single-quoted strings)
+  if (
+    expr.length >= 2 &&
+    ((expr.startsWith('"') && expr.endsWith('"')) || (expr.startsWith("'") && expr.endsWith("'")))
+  ) {
+    const quote = expr[0]!;
     // Verify it is a single string literal (not `"a" + "b"`, already handled above, or `"a".foo`)
     let endQuote = -1;
     for (let i = 1; i < expr.length; i += 1) {
       if (expr[i] === '\\') {
         i += 1;
-      } else if (expr[i] === '"') {
+      } else if (expr[i] === quote) {
         endQuote = i;
         break;
       }
@@ -2200,7 +2233,12 @@ function inferExprTypeInternal(
   }
 
   if (/^-?\d[\d_]*$/.test(expr)) return T_INT;
-  if (/^-?\d[\d_]*\.\d[\d_]*(?:[eE][+-]?\d+)?$/.test(expr)) return T_FLOAT;
+  if (
+    /^-?\d[\d_]*\.\d[\d_]*(?:[eE][+-]?\d[\d_]*)?$/.test(expr) ||
+    /^-?\d[\d_]*[eE][+-]?\d[\d_]*$/.test(expr)
+  ) {
+    return T_FLOAT;
+  }
 
   // Postfix indexing `base[idx]` or slicing `base[a:b]`
   if (expr.endsWith(']')) {
@@ -2249,7 +2287,8 @@ function inferExprTypeInternal(
         }
         const baseTy = inferExprTypeInternal(recvRaw, env, fnEnv, depth + 1);
         const firstArgTy =
-          (methodName === 'intersect' || methodName === 'fold') && argExprs[0]
+          (methodName === 'intersect' || methodName === 'fold' || methodName === 'scan') &&
+          argExprs[0]
             ? inferExprTypeInternal(
                 argExprs[0].replace(/^[A-Za-z_][A-Za-z0-9_]*\s*=(?!=)\s*/, ''),
                 env,
@@ -2257,7 +2296,22 @@ function inferExprTypeInternal(
                 depth + 1,
               )
             : T_UNKNOWN;
-        const inferred = inferMethodReturnType(baseTy, methodName, firstArgTy, argExprs);
+        const secondArgTy =
+          methodName === 'reduce' && argExprs[1]
+            ? inferExprTypeInternal(
+                argExprs[1].replace(/^[A-Za-z_][A-Za-z0-9_]*\s*=(?!=)\s*/, ''),
+                env,
+                fnEnv,
+                depth + 1,
+              )
+            : T_UNKNOWN;
+        const inferred = inferMethodReturnType(
+          baseTy,
+          methodName,
+          firstArgTy,
+          argExprs,
+          secondArgTy,
+        );
         // Refine `list/set.map(...)`, `filter_map(...)`, and `flat_map(...)` return type for lambdas and UFCS
         if (
           inferred.kind === 'List' &&
@@ -2357,17 +2411,17 @@ function matchUnwrapCondHeader(trimmed: string): { pat: string; rhs: string } | 
   let depthParen = 0;
   let depthBracket = 0;
   let depthBrace = 0;
-  let inString = false;
+  let inString: false | '"' | "'" = false;
 
   for (let i = 0; i < cond.length; i += 1) {
     const ch = cond[i]!;
     if (inString) {
       if (ch === '\\') i += 1;
-      else if (ch === '"') inString = false;
+      else if (ch === inString) inString = false;
       continue;
     }
-    if (ch === '"') {
-      inString = true;
+    if (ch === '"' || ch === "'") {
+      inString = ch;
       continue;
     }
     if (ch === '(') depthParen += 1;
@@ -2412,16 +2466,16 @@ function bindSingleLineUnwrapCond(
   let depthParen = 0;
   let depthBracket = 0;
   let depthBrace = 0;
-  let inString = false;
+  let inString: false | '"' | "'" = false;
   for (let i = 0; i < trimmedStart.length; i += 1) {
     const ch = trimmedStart[i]!;
     if (inString) {
       if (ch === '\\') i += 1;
-      else if (ch === '"') inString = false;
+      else if (ch === inString) inString = false;
       continue;
     }
-    if (ch === '"') {
-      inString = true;
+    if (ch === '"' || ch === "'") {
+      inString = ch;
       continue;
     }
     if (ch === '(') depthParen += 1;
@@ -2674,16 +2728,16 @@ function stripLeadingStmtPrefix(raw: string): string {
   let depthParen = 0;
   let depthBracket = 0;
   let depthBrace = 0;
-  let inString = false;
+  let inString: false | '"' | "'" = false;
   for (let i = 0; i < s.length; i += 1) {
     const ch = s[i]!;
     if (inString) {
       if (ch === '\\') i += 1;
-      else if (ch === '"') inString = false;
+      else if (ch === inString) inString = false;
       continue;
     }
-    if (ch === '"') {
-      inString = true;
+    if (ch === '"' || ch === "'") {
+      inString = ch;
       continue;
     }
     if (ch === '(') depthParen += 1;
@@ -2791,6 +2845,250 @@ export function extractPipeContext(
   };
 }
 
+function stripMatchGuard(rawPat: string): string {
+  const ifSplit = findTopLevelBinaryOp(rawPat, ['if']);
+  return ifSplit ? rawPat.slice(0, ifSplit.idx).trim() : rawPat.trim();
+}
+
+function bindMatchPattern(env: Map<string, AocType>, rawPat: string, subjectType: AocType): void {
+  const pat = stripMatchGuard(rawPat);
+  if (!pat || pat === '_') return;
+
+  // OR-pattern `p1 | p2`: bind names from the first branch
+  const orParts = splitTopLevel(pat, '|');
+  if (orParts.length > 1) {
+    bindMatchPattern(env, orParts[0]!, subjectType);
+    return;
+  }
+
+  // `parse("tpl", innerPat)` or `parse('tpl', innerPat)`
+  const parseMatch = pat.match(/^parse\s*\(([\s\S]+)\)$/);
+  if (parseMatch) {
+    const args = splitTopLevel(parseMatch[1]!, ',');
+    if (args.length >= 2) {
+      const tplTy = unwrapOpt(inferParseTemplateType(args[0], false)).type;
+      const innerPat = args.slice(1).join(',').trim();
+      bindMatchPattern(env, innerPat, tplTy);
+    }
+    return;
+  }
+
+  // Literal / range patterns bind no variables
+  if (
+    pat === 'null' ||
+    pat === 'true' ||
+    pat === 'false' ||
+    /^-?\d/.test(pat) ||
+    pat.startsWith('"') ||
+    pat.startsWith("'") ||
+    findTopLevelBinaryOp(pat, ['..=', '..']) !== null
+  ) {
+    return;
+  }
+
+  // List destructuring pattern `[p1, p2, ..rest]`
+  if (pat.startsWith('[') && pat.endsWith(']') && findMatchingClose(pat, 0) === pat.length - 1) {
+    const inner = pat.slice(1, -1).trim();
+    if (!inner) return;
+    const unwrapped = unwrapOpt(subjectType).type;
+    const elemTy =
+      unwrapped.kind === 'List'
+        ? unwrapped.item
+        : unwrapped.kind === 'Str'
+          ? T_CHAR
+          : T_UNKNOWN;
+    const restTy = unwrapped.kind === 'Str' ? T_STR : unwrapped.kind === 'List' ? unwrapped : tList(T_UNKNOWN);
+    for (const rawElem of splitTopLevel(inner, ',')) {
+      const elem = rawElem.trim();
+      if (!elem || elem === '..' || elem === '_') continue;
+      if (elem.startsWith('..')) {
+        const restName = elem.slice(2).trim();
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(restName) && restName !== '_') {
+          env.set(restName, restTy);
+        }
+      } else {
+        bindMatchPattern(env, elem, elemTy);
+      }
+    }
+    return;
+  }
+
+  // Parenthesized pattern `(p1, p2)` or `(inner)`
+  if (pat.startsWith('(') && pat.endsWith(')') && findMatchingClose(pat, 0) === pat.length - 1) {
+    bindMatchPattern(env, pat.slice(1, -1), subjectType);
+    return;
+  }
+
+  // Bare tuple pattern `a, b`
+  const tupleParts = splitTopLevel(pat, ',').map((p) => p.trim());
+  if (tupleParts.length > 1) {
+    const unwrapped = unwrapOpt(subjectType).type;
+    if (unwrapped.kind === 'Tuple' && unwrapped.items.length === tupleParts.length) {
+      tupleParts.forEach((p, i) => bindMatchPattern(env, p, unwrapped.items[i]!));
+    } else if (unwrapped.kind === 'List') {
+      tupleParts.forEach((p) => bindMatchPattern(env, p, unwrapped.item));
+    } else {
+      tupleParts.forEach((p) => bindMatchPattern(env, p, T_UNKNOWN));
+    }
+    return;
+  }
+
+  // Plain identifier pattern
+  if (
+    /^[A-Za-z_][A-Za-z0-9_]*$/.test(pat) &&
+    !NON_RECEIVER_KEYWORDS.has(pat) &&
+    !(pat in BUILTIN_CONST_TYPES)
+  ) {
+    const boundTy = subjectType.kind === 'Opt' ? subjectType.inner : subjectType;
+    env.set(pat, boundTy);
+  }
+}
+
+function parseMatchHeader(
+  trimmed: string,
+  env: ReadonlyMap<string, AocType>,
+  fnEnv: ReadonlyMap<string, AocType>,
+): { subjectType: AocType; hasSubject: boolean; isBrace: boolean } | null {
+  // Piped match: `expr |> match:` / `expr |?> match:` / `expr |>> match:` / `expr |?>> match:`
+  const pipeMatch = trimmed.match(/^([\s\S]+?)\s*(\|\?>>|\|\?>|\|>>|\|>)\s*match\s*:\s*$/);
+  if (pipeMatch) {
+    const lhsRaw = stripLeadingStmtPrefix(pipeMatch[1]!);
+    const op = pipeMatch[2] as PipeOpStr;
+    const lhsTy = inferExprTypeInternal(lhsRaw, env, fnEnv, 0);
+    const stepIn =
+      op === '|>'
+        ? lhsTy
+        : op === '|?>'
+          ? unwrapOpt(lhsTy).type
+          : listItemOf(lhsTy);
+    return { subjectType: stepIn, hasSubject: true, isBrace: false };
+  }
+
+  const rhsOnly = stripLeadingStmtPrefix(trimmed);
+  // Subjectless `match:`
+  if (/^match\s*:\s*$/.test(rhsOnly)) {
+    return { subjectType: T_UNKNOWN, hasSubject: false, isBrace: false };
+  }
+  // Indented `match <subj>:`
+  const colonMatch = rhsOnly.match(/^match\s+([\s\S]+?)\s*:\s*$/);
+  if (colonMatch) {
+    return {
+      subjectType: inferExprTypeInternal(colonMatch[1]!, env, fnEnv, 0),
+      hasSubject: true,
+      isBrace: false,
+    };
+  }
+  // Multi-line brace `match <subj> {`
+  const braceMatch = rhsOnly.match(/^match\s+([\s\S]+?)\s*\{\s*$/);
+  if (braceMatch) {
+    return {
+      subjectType: inferExprTypeInternal(braceMatch[1]!, env, fnEnv, 0),
+      hasSubject: true,
+      isBrace: true,
+    };
+  }
+  return null;
+}
+
+function extractMatchArmHeaderPattern(trimmed: string): string | null {
+  // `case <pat>:` (multi-line arm)
+  if (/^case\s+/.test(trimmed) && trimmed.endsWith(':')) {
+    return trimmed.slice(4, -1).trim();
+  }
+  // `case <pat> =>` or `<pat> =>` (multi-line arrow arm with empty RHS on this line)
+  if (trimmed.endsWith('=>')) {
+    const before = trimmed.slice(0, -2).trim();
+    if (!before) return null;
+    if (/^case\s+/.test(before)) return before.slice(4).trim();
+    return before;
+  }
+  return null;
+}
+
+function bindInlineMatchArm(
+  linePrefix: string,
+  matchStack: ReadonlyArray<{ indent: number; subjectType: AocType; hasSubject: boolean }>,
+  env: Map<string, AocType>,
+  fnEnv: ReadonlyMap<string, AocType>,
+): void {
+  const code = stripLineComment(linePrefix).trimStart();
+  if (!code) return;
+
+  // 1. Single-line brace match: `match <subj> { pat1 => ..., pat2 => <cursor>`
+  const rhsOnly = stripLeadingStmtPrefix(code);
+  const braceHeader = rhsOnly.match(/^match\s+([\s\S]+?)\s*\{([\s\S]*)$/);
+  if (braceHeader) {
+    const subjTy = inferExprTypeInternal(braceHeader[1]!, env, fnEnv, 0);
+    const body = braceHeader[2]!;
+    // Find the last top-level arm segment (after `,` or `;` at depth 0 inside `{ ...`)
+    const segs = splitTopLevel(body, ';');
+    const lastSemi = segs[segs.length - 1] ?? '';
+    const commaSegs = splitTopLevel(lastSemi, ',');
+    // Rejoin comma segments that belong to a tuple pattern before `=>`
+    let currentArm = '';
+    for (let i = commaSegs.length - 1; i >= 0; i -= 1) {
+      const piece = commaSegs[i]!;
+      currentArm = currentArm ? `${piece},${currentArm}` : piece;
+      if (findTopLevelBinaryOp(currentArm, ['=>']) !== null) {
+        break;
+      }
+    }
+    const arrow = findTopLevelBinaryOp(currentArm, ['=>']);
+    if (arrow) {
+      let patRaw = currentArm.slice(0, arrow.idx).trim();
+      if (/^case\s+/.test(patRaw)) patRaw = patRaw.slice(4).trim();
+      bindMatchPattern(env, patRaw, subjTy);
+    }
+    return;
+  }
+
+  // 2. Indented/multi-line match arm on cursor line: `[case] <pat> [if <guard>] => <rhs_before_cursor>`
+  const topMatch = matchStack[matchStack.length - 1];
+  if (!topMatch || !topMatch.hasSubject) return;
+
+  // Look for a top-level `=>` on the current line (not inside `(...)` or `[...]`)
+  let depthParen = 0;
+  let depthBracket = 0;
+  let depthBrace = 0;
+  let inString: false | '"' | "'" = false;
+  let firstTopArrow = -1;
+  for (let i = 0; i < code.length - 1; i += 1) {
+    const ch = code[i]!;
+    if (inString) {
+      if (ch === '\\') i += 1;
+      else if (ch === inString) inString = false;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inString = ch;
+      continue;
+    }
+    if (ch === '(') depthParen += 1;
+    else if (ch === ')') depthParen = Math.max(0, depthParen - 1);
+    else if (ch === '[') depthBracket += 1;
+    else if (ch === ']') depthBracket = Math.max(0, depthBracket - 1);
+    else if (ch === '{') depthBrace += 1;
+    else if (ch === '}') depthBrace = Math.max(0, depthBrace - 1);
+    else if (
+      depthParen === 0 &&
+      depthBracket === 0 &&
+      depthBrace === 0 &&
+      ch === '=' &&
+      code[i + 1] === '>'
+    ) {
+      firstTopArrow = i;
+      break;
+    }
+  }
+  if (firstTopArrow <= 0) return;
+
+  let patRaw = code.slice(0, firstTopArrow).trim();
+  if (/^case\s+/.test(patRaw)) {
+    patRaw = patRaw.slice(4).trim();
+  }
+  bindMatchPattern(env, patRaw, topMatch.subjectType);
+}
+
 export function buildTypeEnvironment(
   docText: string,
   pos: number,
@@ -2825,6 +3123,7 @@ export function buildTypeEnvironment(
   let curSection: SectionName | null = null;
   const fnStack: Array<{ name: string; indent: number }> = [];
   const loopStack: Array<{ indent: number; names: Array<[string, AocType | undefined]> }> = [];
+  const matchStack: Array<{ indent: number; subjectType: AocType; hasSubject: boolean }> = [];
   const localAssigned = new Set<string>();
 
   const isSectionVisible = (sec: SectionName | null): boolean => {
@@ -2846,6 +3145,7 @@ export function buildTypeEnvironment(
     if (secMatch) {
       curSection = secMatch[1] as SectionName;
       fnStack.length = 0;
+      matchStack.length = 0;
       while (loopStack.length > 0) {
         const popped = loopStack.pop()!;
         for (const [n, old] of popped.names) {
@@ -2858,6 +3158,9 @@ export function buildTypeEnvironment(
 
     while (fnStack.length > 0 && lineIndent <= fnStack[fnStack.length - 1]!.indent) {
       fnStack.pop();
+    }
+    while (matchStack.length > 0 && lineIndent <= matchStack[matchStack.length - 1]!.indent) {
+      matchStack.pop();
     }
     while (loopStack.length > 0 && lineIndent <= loopStack[loopStack.length - 1]!.indent) {
       const popped = loopStack.pop()!;
@@ -2880,6 +3183,38 @@ export function buildTypeEnvironment(
     const activeFn = fnStack.length > 0 ? fnStack[fnStack.length - 1]!.name : null;
     if (!isSectionVisible(curSection)) continue;
     if (activeFn !== null && activeFn !== scope.fnName) continue;
+
+    // `match <subj>:`, `lhs = match <subj>:`, `expr |> match:`, `match:`, `match <subj> {`
+    const matchCandidate = startsWithPipeCont(trimmed)
+      ? collectLogicalCursorExpr(lines, idx).trim()
+      : trimmed;
+    const matchHeader = parseMatchHeader(matchCandidate, env, fnEnv);
+    if (matchHeader) {
+      matchStack.push({
+        indent: lineIndent,
+        subjectType: matchHeader.subjectType,
+        hasSubject: matchHeader.hasSubject,
+      });
+      continue;
+    }
+
+    // Multi-line `match` arm header (`case <pat>:` or `<pat> =>`)
+    const topMatch = matchStack[matchStack.length - 1];
+    if (topMatch && topMatch.hasSubject) {
+      const armPat = extractMatchArmHeaderPattern(trimmed);
+      if (armPat) {
+        const temp = new Map<string, AocType>();
+        bindMatchPattern(temp, armPat, topMatch.subjectType);
+        const saved: Array<[string, AocType | undefined]> = [];
+        for (const [name, ty] of temp.entries()) {
+          const prev = env.get(name);
+          saved.push([name, prev]);
+          env.set(name, ty.kind !== 'Unknown' ? ty : !localAssigned.has(name) && prev ? prev : ty);
+        }
+        loopStack.push({ indent: lineIndent, names: saved });
+        continue;
+      }
+    }
 
     // `if` / `elif` / `else if` / `while pat = opt_expr:`
     const unwrapCond = matchUnwrapCondHeader(trimmed);
@@ -2951,7 +3286,10 @@ export function buildTypeEnvironment(
     }
   }
 
-  // Pop any loops that ended before the cursor line's indentation
+  // Pop any match/loop blocks that ended before the cursor line's indentation
+  while (matchStack.length > 0 && cursorIndent <= matchStack[matchStack.length - 1]!.indent) {
+    matchStack.pop();
+  }
   while (loopStack.length > 0 && cursorIndent <= loopStack[loopStack.length - 1]!.indent) {
     const popped = loopStack.pop()!;
     for (const [n, old] of popped.names) {
@@ -2960,10 +3298,11 @@ export function buildTypeEnvironment(
     }
   }
 
-  // Single-line `if pat = opt: ...`, pipeline topic `it`, and inline lambda parameters on the cursor line
+  // Single-line `if pat = opt: ...`, inline `match` arm, pipeline topic `it`, and inline lambda params
   const cursorLinePrefix = lines[cursorLineIdx] ?? '';
   const logicalCursorLine = collectLogicalCursorExpr(lines, cursorLineIdx);
   bindSingleLineUnwrapCond(cursorLinePrefix, env, fnEnv);
+  bindInlineMatchArm(cursorLinePrefix, matchStack, env, fnEnv);
   bindPipeTopicIt(logicalCursorLine, env, fnEnv);
   bindInlineLambdaParams(logicalCursorLine, env, fnEnv);
 
@@ -3041,6 +3380,136 @@ export function isReceiverKindWithMembers(ty: AocType): ty is Extract<
   );
 }
 
+function buildDeduplicatedUnknownMembers(): ResolvedMember[] {
+  const byNameOrder: string[] = [];
+  const seen = new Set<string>();
+  for (const [, docs] of MEMBERS_BY_RECEIVER.entries()) {
+    for (const doc of docs) {
+      if (!seen.has(doc.name)) {
+        seen.add(doc.name);
+        byNameOrder.push(doc.name);
+      }
+    }
+  }
+
+  const merged: ResolvedMember[] = [];
+  for (const name of byNameOrder) {
+    const docs = MEMBERS_BY_NAME.get(name) ?? [];
+    if (docs.length === 0) continue;
+
+    // Sub-group receivers by `(params, returnType)` so identical signatures collapse cleanly
+    const groups: Array<{
+      receivers: ReceiverKind[];
+      kind: 'method' | 'property';
+      params: string;
+      returnType: string;
+      summaryRu: string;
+    }> = [];
+    const groupIdxBySig = new Map<string, number>();
+
+    for (const d of docs) {
+      const sigKey = `${d.kind}::${d.params}::${d.returnType}`;
+      const existingIdx = groupIdxBySig.get(sigKey);
+      if (existingIdx !== undefined) {
+        const g = groups[existingIdx]!;
+        if (!g.receivers.includes(d.receiver)) {
+          g.receivers.push(d.receiver);
+        }
+      } else {
+        groupIdxBySig.set(sigKey, groups.length);
+        groups.push({
+          receivers: [d.receiver],
+          kind: d.kind,
+          params: d.params,
+          returnType: d.returnType,
+          summaryRu: d.summaryRu,
+        });
+      }
+    }
+
+    const first = docs[0]!;
+    const takesArgsValues = new Set(docs.map((d) => d.takesArgs).filter(Boolean));
+    const unifiedTakesArgs: MemberDoc['takesArgs'] =
+      first.kind === 'property'
+        ? undefined
+        : takesArgsValues.size === 1
+          ? Array.from(takesArgsValues)[0]
+          : 'optional';
+
+    const maxBoost = docs.reduce((acc, d) => Math.max(acc, d.boost ?? 0), 0);
+    const allMutate = docs.every((d) => Boolean(d.mutates));
+
+    let detail: string;
+    let signature: string;
+    let summaryRu: string;
+    let returnType: string;
+
+    if (groups.length === 1) {
+      const g = groups[0]!;
+      const recvLabel = g.receivers.join(' | ');
+      returnType = g.returnType;
+      detail =
+        g.kind === 'property'
+          ? `${recvLabel} · ${g.returnType}`
+          : `${recvLabel} · ${g.params} -> ${g.returnType}`;
+      signature =
+        g.kind === 'property'
+          ? `${g.receivers.length > 1 ? `(${recvLabel})` : recvLabel}.${name} -> ${g.returnType}`
+          : `${g.receivers.length > 1 ? `(${recvLabel})` : recvLabel}.${name}${g.params} -> ${g.returnType}`;
+      summaryRu = g.summaryRu;
+    } else {
+      const distinctReturns = Array.from(new Set(groups.map((g) => g.returnType)));
+      returnType = distinctReturns.join(' | ');
+      detail = groups
+        .map((g) =>
+          g.kind === 'property'
+            ? `${g.receivers.join('|')}: ${g.returnType}`
+            : `${g.receivers.join('|')}${g.params} -> ${g.returnType}`,
+        )
+        .join(' · ');
+      signature = groups
+        .map((g) =>
+          g.kind === 'property'
+            ? `${g.receivers.join('|')}.${name} -> ${g.returnType}`
+            : `${g.receivers.join('|')}.${name}${g.params} -> ${g.returnType}`,
+        )
+        .join(' | ');
+      summaryRu = groups
+        .map((g) =>
+          g.kind === 'property'
+            ? `${g.receivers.join(' | ')}: ${g.returnType} — ${g.summaryRu}`
+            : `${g.receivers.join(' | ')}: ${g.params} -> ${g.returnType} — ${g.summaryRu}`,
+        )
+        .join('\n');
+    }
+
+    const mergedDoc: MemberDoc = {
+      name,
+      receiver: first.receiver,
+      kind: first.kind,
+      params: groups.length === 1 ? groups[0]!.params : '(...)',
+      returnType,
+      takesArgs: unifiedTakesArgs,
+      mutates: allMutate,
+      boost: maxBoost,
+      summaryRu,
+    };
+
+    merged.push({
+      doc: mergedDoc,
+      returnType,
+      detail,
+      signature,
+    });
+  }
+  return merged;
+}
+
+const UNKNOWN_RECEIVER_MEMBERS: readonly ResolvedMember[] = buildDeduplicatedUnknownMembers();
+const UNKNOWN_RECEIVER_MEMBER_BY_NAME: ReadonlyMap<string, ResolvedMember> = new Map(
+  UNKNOWN_RECEIVER_MEMBERS.map((m) => [m.doc.name, m]),
+);
+
 export function getMembersForType(receiverType: AocType): {
   resolvedReceiver: AocType;
   wasOpt: boolean;
@@ -3068,57 +3537,25 @@ export function getMembersForType(receiverType: AocType): {
     };
   }
 
-  // Known concrete types that have NO dot-members in aoc-lang (Tuple, Bool, Float, Unit, Null, Func)
+  // Known concrete types that have NO dot-members in aoc-lang (Tuple, Bool, Float, Unit, Null, Never, Func)
   if (type.kind !== 'Unknown') {
     return { resolvedReceiver: type, wasOpt, members: [] };
   }
 
-  // Unknown receiver type (e.g. uncalled `fn foo(x): x.`): offer deduplicated methods with receiver hint
-  const all: ResolvedMember[] = [];
-  for (const [, docs] of MEMBERS_BY_RECEIVER.entries()) {
-    for (const doc of docs) {
-      all.push({
-        doc,
-        returnType: doc.returnType,
-        detail:
-          doc.kind === 'property'
-            ? `${doc.receiver} · ${doc.returnType}`
-            : `${doc.receiver}${doc.params} -> ${doc.returnType}`,
-        signature:
-          doc.kind === 'property'
-            ? `${doc.receiver}.${doc.name} -> ${doc.returnType}`
-            : `${doc.receiver}.${doc.name}${doc.params} -> ${doc.returnType}`,
-      });
-    }
-  }
-  return { resolvedReceiver: type, wasOpt, members: all };
+  // Unknown receiver type (e.g. uncalled `fn foo(x): x.`): return deduplicated 123 unique names with overload summary
+  return { resolvedReceiver: type, wasOpt, members: [...UNKNOWN_RECEIVER_MEMBERS] };
 }
 
 export function findMemberDocForType(
   receiverType: AocType,
   memberName: string,
 ): ResolvedMember | null {
-  const { members } = getMembersForType(receiverType);
-  const exact = members.find((m) => m.doc.name === memberName);
-  if (exact) return exact;
-
-  // Fallback by name if receiver was unknown or partially typed
-  if (unwrapOpt(receiverType).type.kind === 'Unknown') {
-    const candidates = MEMBERS_BY_NAME.get(memberName);
-    if (candidates && candidates.length === 1) {
-      const doc = candidates[0]!;
-      return {
-        doc,
-        returnType: doc.returnType,
-        detail: doc.kind === 'property' ? doc.returnType : `${doc.params} -> ${doc.returnType}`,
-        signature:
-          doc.kind === 'property'
-            ? `${doc.receiver}.${doc.name} -> ${doc.returnType}`
-            : `${doc.receiver}.${doc.name}${doc.params} -> ${doc.returnType}`,
-      };
-    }
+  const { type } = unwrapOpt(receiverType);
+  if (type.kind === 'Unknown') {
+    return UNKNOWN_RECEIVER_MEMBER_BY_NAME.get(memberName) ?? null;
   }
-  return null;
+  const { members } = getMembersForType(receiverType);
+  return members.find((m) => m.doc.name === memberName) ?? null;
 }
 
 export function receiverSectionLabel(receiverType: AocType): string {

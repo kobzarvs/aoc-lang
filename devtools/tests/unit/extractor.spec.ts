@@ -23,7 +23,7 @@ describe('DomPuzzleExtractor & DeterministicBriefPurifier', () => {
     expect(snap.stars).toBe(0);
     expect(snap.activeSubmitLevel).toBe(1);
     expect(snap.title).toBe('Foggy Forest');
-    expect(doc.querySelector('[data-aoc-block-id="p1-b0"]')).not.toBeNull();
+    expect(doc.querySelector('[data-aoc-block-id="2026-3-p1-b0"]')).not.toBeNull();
 
     const brief = purifier.purify(snap);
     expect(brief.parts[0]!.hiddenLoreBlocks).toBe(2);

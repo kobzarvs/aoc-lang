@@ -24,6 +24,7 @@ export type WorkerRequest =
       blockName: string;
       source: string;
       cases: SuiteTestCaseInput[];
+      skipCompiledEvent?: boolean;
     };
 
 export type WorkerResponse =
@@ -34,27 +35,27 @@ export type WorkerResponse =
   | { type: 'CASE_START'; reqId: number; caseId: string }
   | { type: 'CASE_DONE'; reqId: number; result: CaseExecutionResult }
   | { type: 'SUITE_DONE'; reqId: number }
+  | {
+      type: 'WORKER_TRAP';
+      reqId: number;
+      caseId?: string;
+      message: string;
+      isStackOverflow: boolean;
+    }
   | { type: 'ERROR'; reqId: number; message: string };
 
-let cachedModule: WebAssembly.Module | null = null;
 let initialized = false;
 
-function ensureWasmReady(): void {
-  if (!initialized) {
-    if (!cachedModule) {
-      throw new Error('WASM module has not been initialized yet');
-    }
-    initSync({ module: cachedModule });
-    initialized = true;
-  }
-}
-
-function recoverWasmInstance(): void {
-  initialized = false;
-  if (cachedModule) {
-    initSync({ module: cachedModule });
-    initialized = true;
-  }
+function classifyTrap(err: unknown): { isTrap: boolean; isStackOverflow: boolean; message: string } {
+  const message = err instanceof Error ? err.message : String(err);
+  const isStackOverflow =
+    err instanceof RangeError ||
+    /call stack|stack size|too much recursion|maximum call stack/i.test(message);
+  const isTrap =
+    isStackOverflow ||
+    err instanceof WebAssembly.RuntimeError ||
+    /unreachable|memory access out of bounds|table index is out of bounds/i.test(message);
+  return { isTrap, isStackOverflow, message };
 }
 
 function post(msg: WorkerResponse): void {
@@ -65,14 +66,15 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
   const req = event.data;
   try {
     if (req.type === 'INIT') {
-      cachedModule = req.module;
       initSync({ module: req.module });
       initialized = true;
       post({ type: 'INIT_OK', reqId: req.reqId });
       return;
     }
 
-    ensureWasmReady();
+    if (!initialized) {
+      throw new Error('WASM module has not been initialized yet');
+    }
 
     if (req.type === 'LINT') {
       const raw = lint_program(req.blockName, req.source);
@@ -90,10 +92,13 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
 
     if (req.type === 'RUN_SUITE') {
       let compiled: CompiledProgram | null = null;
+      let trapped = false;
       try {
         compiled = compile_program(req.blockName, req.source);
         const check = CheckResultSchema.parse(JSON.parse(compiled.check_json()));
-        post({ type: 'SUITE_COMPILED', reqId: req.reqId, check });
+        if (!req.skipCompiledEvent) {
+          post({ type: 'SUITE_COMPILED', reqId: req.reqId, check });
+        }
 
         if (!check.ok) {
           post({ type: 'SUITE_DONE', reqId: req.reqId });
@@ -108,31 +113,18 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
             const raw = compiled.run_case(tc.input, tc.partFilter, tc.maxSteps);
             runParsed = RunResultSchema.parse(JSON.parse(raw));
           } catch (trapErr) {
-            // Trap recovery (e.g. WebAssembly.RuntimeError unreachable / stack overflow)
-            compiled.free();
-            compiled = null;
-            recoverWasmInstance();
-            compiled = compile_program(req.blockName, req.source);
-
-            const errMsg =
-              trapErr instanceof Error
-                ? `WASM trap (инстанс восстановлен): ${trapErr.message}`
-                : 'Неожиданная ошибка WASM (инстанс восстановлен)';
-            const failedResult: CaseExecutionResult = {
+            // NEVER call `compiled.free()` or `initSync` on a trapped wasm32 instance (`panic = "abort"`
+            // leaves `__stack_pointer` and allocator state poisoned). Notify host to terminate & respawn.
+            trapped = true;
+            const info = classifyTrap(trapErr);
+            post({
+              type: 'WORKER_TRAP',
+              reqId: req.reqId,
               caseId: tc.id,
-              label: tc.label,
-              kind: tc.kind,
-              partFilter: tc.partFilter,
-              status: 'error',
-              setupMs: 0,
-              setupOutput: null,
-              part1: null,
-              part2: null,
-              runtimeError: errMsg,
-              runtimeErrorLine: null,
-            };
-            post({ type: 'CASE_DONE', reqId: req.reqId, result: failedResult });
-            continue;
+              message: info.message,
+              isStackOverflow: info.isStackOverflow,
+            });
+            return;
           }
 
           const p1Ans = normalizeAnswerOutput(runParsed.part1?.output);
@@ -192,17 +184,26 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
 
         post({ type: 'SUITE_DONE', reqId: req.reqId });
       } finally {
-        compiled?.free();
+        if (!trapped) {
+          compiled?.free();
+        }
       }
     }
   } catch (err) {
-    if (err instanceof WebAssembly.RuntimeError) {
-      recoverWasmInstance();
+    const info = classifyTrap(err);
+    if (info.isTrap) {
+      post({
+        type: 'WORKER_TRAP',
+        reqId: req.reqId,
+        message: info.message,
+        isStackOverflow: info.isStackOverflow,
+      });
+      return;
     }
     post({
       type: 'ERROR',
       reqId: req.reqId,
-      message: err instanceof Error ? err.message : String(err),
+      message: info.message,
     });
   }
 };

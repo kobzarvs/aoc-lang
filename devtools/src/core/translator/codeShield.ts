@@ -1,3 +1,5 @@
+import { sanitizePuzzleHtml } from '../extractor/htmlSanitizer';
+
 export interface ShieldedPayload {
   maskedText: string;
   codeTokens: Array<{ placeholder: string; html: string; text: string }>;
@@ -88,7 +90,7 @@ export function shieldInlineCode(html: string): ShieldedPayload {
       const placeholder = `[[C${idx}]]`;
       codeTokens.push({
         placeholder,
-        html: el.outerHTML,
+        html: sanitizePuzzleHtml(el.outerHTML),
         text: el.textContent ?? '',
       });
       return placeholder;
@@ -103,7 +105,7 @@ export function shieldInlineCode(html: string): ShieldedPayload {
         const placeholder = `[[C${idx}]]`;
         codeTokens.push({
           placeholder,
-          html: el.outerHTML,
+          html: sanitizePuzzleHtml(el.outerHTML),
           text: el.textContent ?? '',
         });
         return placeholder;
@@ -138,10 +140,12 @@ export function unshieldTranslatedText(
 
   for (let i = 0; i < codeTokens.length; i += 1) {
     const tok = codeTokens[i]!;
+    const sanitizedTokHtml = sanitizePuzzleHtml(tok.html);
     // Handle minor whitespace insertion by machine translators around brackets: `[[ C0 ]]`
     const fuzzyRe = new RegExp(`\\[\\s*\\[\\s*C${i}\\s*\\]\\s*\\]`, 'gi');
-    html = html.replace(fuzzyRe, tok.html);
-    text = text.replace(fuzzyRe, tok.text);
+    // Callback avoids String.prototype.replace interpreting `$&`, `$'`, `$$` inside inline code
+    html = html.replace(fuzzyRe, () => sanitizedTokHtml);
+    text = text.replace(fuzzyRe, () => tok.text);
   }
 
   return { html, text };

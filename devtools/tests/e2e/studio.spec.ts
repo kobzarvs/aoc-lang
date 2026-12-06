@@ -137,13 +137,13 @@ test.describe('AoC Studio E2E, Live WASM Worker & Typography Audit', () => {
     await expect(page.getByTestId('algo-card-sparse-vec-comb').first()).toBeVisible();
 
     // Hover a purified rule block to trigger AoC page DOM highlight without duplicating EN quote
-    const ruleBlock = page.locator('[data-testid="layout-wide"] [data-block-id="p1-b2"]');
+    const ruleBlock = page.locator('[data-testid="layout-wide"] [data-block-id="2026-3-p1-b2"]');
     await ruleBlock.hover();
     const highlighted = await page.evaluate(() =>
       (window as unknown as { __AOC_STUDIO_HARNESS__: { getLastHighlightedBlockId: () => string | null } })
         .__AOC_STUDIO_HARNESS__.getLastHighlightedBlockId(),
     );
-    expect(highlighted).toBe('p1-b2');
+    expect(highlighted).toBe('2026-3-p1-b2');
     await expect(page.locator('.en-quote')).toHaveCount(0);
     await expect(
       page.locator('[data-testid="layout-wide"] [data-testid="brief-pane"]'),
@@ -587,7 +587,7 @@ test.describe('AoC Studio E2E, Live WASM Worker & Typography Audit', () => {
     await page.getByTestId('narrow-tab-tests').click();
     await auditTypography(page, `narrow-${oppositeTheme}-tests`);
 
-    // 4. Narrow — back to initial theme
+    // 4. Narrow — back to initial theme, then 3rd click returns to `⚙ Авто`
     await page.getByTestId('theme-toggle-btn').click();
     await expect(page.locator('html')).toHaveAttribute('data-theme', initialTheme);
     await auditTypography(page, `narrow-${initialTheme}-tests`);
@@ -596,6 +596,66 @@ test.describe('AoC Studio E2E, Live WASM Worker & Typography Audit', () => {
       '[data-testid="layout-narrow"] .bar-primary',
       `narrow-${initialTheme}-bar-primary`,
     );
+    await page.getByTestId('theme-toggle-btn').click();
+    await expect(page.getByTestId('theme-toggle-btn')).toContainText('⚙ Авто');
+
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test('enforces >= 12px typography on CodeMirror lint tooltips & Mod-F search panel in dark/light themes and mounts only 1 CodeEditor (NEW-D1)', async ({
+    page,
+  }) => {
+    const consoleErrors: string[] = [];
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('pageerror', (err) => consoleErrors.push(err.message));
+
+    await page.setViewportSize({ width: 1280, height: 680 });
+    await page.goto('/harness.html?scenario=2026-day3');
+    await expect(page.getByTestId('wasm-status')).toContainText('WASM готов');
+
+    // Only 1 CodeEditor mounted in wide viewport (v-if, no duplicate narrow CodeMirror)
+    await expect(page.getByTestId('code-editor')).toHaveCount(1);
+
+    const editorContent = page.locator(
+      '[data-testid="layout-wide"] [data-testid="code-editor"] .cm-content',
+    );
+    await editorContent.click();
+    await page.keyboard.press(process.platform === 'darwin' ? 'Meta+A' : 'Control+A');
+    await page.keyboard.insertText('part1:\n    x = 1 +\n    print(x)\n');
+
+    // Wait for WASM lint error gutter marker + range and open Mod-F search panel
+    const lintMarker = page.locator('.cm-lint-marker-error').first();
+    await expect(lintMarker).toBeVisible();
+    await page.keyboard.press(process.platform === 'darwin' ? 'Meta+f' : 'Control+f');
+    const searchPanel = page.locator('.cm-panel.cm-search');
+    await expect(searchPanel).toBeVisible();
+
+    // Hover lint marker to display `.cm-tooltip-lint` + `.cm-diagnosticSource`
+    await lintMarker.hover();
+    const lintTooltip = page.locator('.cm-tooltip-lint');
+    await expect(lintTooltip).toBeVisible();
+    const diagSourceSize = await page
+      .locator('.cm-tooltip-lint .cm-diagnosticSource')
+      .first()
+      .evaluate((el) => Number.parseFloat(getComputedStyle(el).fontSize));
+    expect(diagSourceSize).toBeGreaterThanOrEqual(12);
+
+    await auditTypography(page, 'cm-lint-and-search-initial-theme');
+
+    // Toggle theme and re-audit search panel + lint tooltip in opposite theme
+    await page.getByTestId('theme-toggle-btn').click();
+    await lintMarker.hover();
+    await expect(lintTooltip).toBeVisible();
+    await expect(searchPanel).toBeVisible();
+    await auditTypography(page, 'cm-lint-and-search-opposite-theme');
+
+    // Switch to narrow viewport -> still only 1 CodeEditor mounted
+    await page.setViewportSize({ width: 500, height: 900 });
+    await expect(page.getByTestId('layout-narrow')).toBeVisible();
+    await page.getByTestId('narrow-tab-code').click();
+    await expect(page.getByTestId('code-editor')).toHaveCount(1);
 
     expect(consoleErrors).toEqual([]);
   });
@@ -653,7 +713,7 @@ test.describe('AoC Studio E2E, Live WASM Worker & Typography Audit', () => {
 
     // Filter to `append` and accept with Enter -> inserts `append()` with cursor inside parens
     await page.keyboard.type('app');
-    await expect(menu).toContainText('append');
+    await expect(menu.locator('[aria-selected="true"]')).toContainText('append');
     await page.keyboard.press('Enter');
     await expect(menu).toHaveCount(0);
     await page.keyboard.type('cur');
@@ -787,7 +847,7 @@ test.describe('AoC Studio E2E, Live WASM Worker & Typography Audit', () => {
 
       await page.goto('https://adventofcode.com/2026/day/3', { waitUntil: 'domcontentloaded' });
       await expect(page.locator('html')).toHaveAttribute('data-aoc-studio-active', 'true');
-      await expect(page.locator('[data-aoc-block-id="p1-b0"]')).toBeVisible();
+      await expect(page.locator('[data-aoc-block-id="2026-3-p1-b0"]')).toBeVisible();
 
       // Verify real MV3 background + content script calendar fetch, year fetch, answer submit & tab navigation
       const aocTabId = await serviceWorker.evaluate(async () => {
@@ -839,12 +899,24 @@ test.describe('AoC Studio E2E, Live WASM Worker & Typography Audit', () => {
         },
       });
 
-      // Real POST answer submission through MV3 content script
+      // Wrong-day submission guard (NEW-D2): must reject before issuing any POST!
+      const wrongDaySubmit = await extHelperPage.evaluate(async (tabId) => {
+        return chrome.runtime.sendMessage({
+          type: 'PANEL_RELAY',
+          tabId,
+          payload: { type: 'AOC_SUBMIT_ANSWER', year: 2026, day: 4, part: 1, value: '999' },
+        });
+      }, aocTabId);
+      expect(wrongDaySubmit.ok).toBe(true);
+      expect(wrongDaySubmit.data.ok).toBe(false);
+      expect(submittedPostBody).toBe('');
+
+      // Real POST answer submission through MV3 content script (matching year & day)
       const submitRes = await extHelperPage.evaluate(async (tabId) => {
         return chrome.runtime.sendMessage({
           type: 'PANEL_RELAY',
           tabId,
-          payload: { type: 'AOC_SUBMIT_ANSWER', part: 1, value: '999' },
+          payload: { type: 'AOC_SUBMIT_ANSWER', year: 2026, day: 3, part: 1, value: '999' },
         });
       }, aocTabId);
       expect(submittedPostBody).toBe('level=1&answer=999');
@@ -885,7 +957,7 @@ test.describe('AoC Studio E2E, Live WASM Worker & Typography Audit', () => {
       await expect(page).toHaveURL('https://adventofcode.com/2026/day/1');
       await expect(page.locator('h2')).toContainText('Day 1: Dusty Shed');
       await expect(page.locator('html')).toHaveAttribute('data-aoc-studio-active', 'true');
-      await expect(page.locator('[data-aoc-block-id="p1-b0"]')).toBeVisible();
+      await expect(page.locator('[data-aoc-block-id="2026-1-p1-b0"]')).toBeVisible();
 
       // Valid year navigation changes the actual adventofcode.com tab URL to /2025
       const yearNav = await extHelperPage.evaluate(async (tabId) => {

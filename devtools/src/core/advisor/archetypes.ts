@@ -36,7 +36,7 @@ function testWeighted(ctx: ScoringContext, re: RegExp, basePts: number): number 
   return pts;
 }
 
-const ARCHETYPES: ArchetypeDefinition[] = [
+export const ARCHETYPES: ArchetypeDefinition[] = [
   {
     id: 'grid-bfs-regions',
     titleRu: 'BFS по 2D-сетке, заливка и связные области',
@@ -402,7 +402,7 @@ const ARCHETYPES: ArchetypeDefinition[] = [
       }
       const lex = testWeighted(
         ctx,
-        /\b(squares?|four (?:trees|points|corners)|rotated|tilted|most common|least common|frequency|hex|pairs|combinations|permutations|sliding window|color|program|distance between)\b/i,
+        /\b(squares?|four (?:trees|points|corners)|rotated square|tilted|most common|least common|frequency|hex|pairs|combinations|permutations|sliding window)\b/i,
         24,
       );
       if (lex > 0) {

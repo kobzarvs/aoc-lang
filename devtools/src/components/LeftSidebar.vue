@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, useTemplateRef } from 'vue';
+import { onBeforeUnmount, ref, useTemplateRef } from 'vue';
 import type {
   AlgoRecommendation,
   InputShape,
@@ -12,7 +12,7 @@ import type { BriefViewMode } from '@/composables/useStudioState';
 import AlgoAdvisorPanel from './AlgoAdvisorPanel.vue';
 import BriefPane from './BriefPane.vue';
 
-const props = defineProps<{
+defineProps<{
   snapshot: RawPuzzleSnapshot | null;
   brief: PurifiedBrief | null;
   viewMode: BriefViewMode;
@@ -34,30 +34,70 @@ const emit = defineEmits<{
 }>();
 
 const DEFAULT_SPLIT_PCT = 56;
+const MIN_SPLIT_PCT = 20;
+const MAX_SPLIT_PCT = 80;
+
 const splitPct = ref(DEFAULT_SPLIT_PCT);
 const stackRef = useTemplateRef<HTMLDivElement>('stack');
-let dragging = false;
+const dragging = ref(false);
+
+let dragStartY = 0;
+let dragStartPct = DEFAULT_SPLIT_PCT;
+let activePointerId: number | null = null;
+let activeSashEl: HTMLElement | null = null;
 
 function clampSplit(next: number): void {
-  splitPct.value = Math.max(20, Math.min(80, Number(next.toFixed(2))));
+  splitPct.value = Math.max(MIN_SPLIT_PCT, Math.min(MAX_SPLIT_PCT, Number(next.toFixed(2))));
 }
 
-function startDrag(event: PointerEvent): void {
-  const target = event.currentTarget as HTMLElement | null;
-  target?.setPointerCapture(event.pointerId);
-  dragging = true;
-}
-
-function onPointerMove(event: PointerEvent): void {
-  if (!dragging || !stackRef.value) return;
+function onWindowPointerMove(event: PointerEvent): void {
+  if (!dragging.value || !stackRef.value) return;
   const height = stackRef.value.getBoundingClientRect().height;
   if (height <= 0) return;
-  const deltaPct = (event.movementY / height) * 100;
-  clampSplit(splitPct.value + deltaPct);
+  const deltaPct = ((event.clientY - dragStartY) / height) * 100;
+  clampSplit(dragStartPct + deltaPct);
+}
+
+function cleanupDragListeners(): void {
+  window.removeEventListener('pointermove', onWindowPointerMove);
+  window.removeEventListener('pointerup', stopDrag);
+  window.removeEventListener('pointercancel', stopDrag);
+  if (activeSashEl && activePointerId !== null) {
+    try {
+      if (activeSashEl.hasPointerCapture?.(activePointerId)) {
+        activeSashEl.releasePointerCapture?.(activePointerId);
+      }
+    } catch {
+      // Ignore synthetic pointer capture release errors
+    }
+  }
+  activeSashEl = null;
+  activePointerId = null;
 }
 
 function stopDrag(): void {
-  dragging = false;
+  if (!dragging.value) return;
+  dragging.value = false;
+  cleanupDragListeners();
+}
+
+function startDrag(event: PointerEvent): void {
+  if (event.pointerType === 'mouse' && event.button !== 0) return;
+  event.preventDefault();
+  const target = event.currentTarget as HTMLElement | null;
+  activeSashEl = target;
+  activePointerId = event.pointerId;
+  try {
+    target?.setPointerCapture?.(event.pointerId);
+  } catch {
+    // Ignore synthetic PointerEvents without active pointer capture
+  }
+  dragging.value = true;
+  dragStartY = event.clientY;
+  dragStartPct = splitPct.value;
+  window.addEventListener('pointermove', onWindowPointerMove);
+  window.addEventListener('pointerup', stopDrag);
+  window.addEventListener('pointercancel', stopDrag);
 }
 
 function onResizerKeyDown(event: KeyboardEvent): void {
@@ -76,16 +116,19 @@ function onResizerKeyDown(event: KeyboardEvent): void {
 function resetSplit(): void {
   splitPct.value = DEFAULT_SPLIT_PCT;
 }
+
+onBeforeUnmount(() => {
+  dragging.value = false;
+  cleanupDragListeners();
+});
 </script>
 
 <template>
   <div
     ref="stack"
     class="left-sidebar"
+    :class="{ 'is-dragging': dragging }"
     data-testid="left-sidebar"
-    @pointermove="onPointerMove"
-    @pointerup="stopDrag"
-    @pointercancel="stopDrag"
   >
     <div
       class="sidebar-slot"
@@ -116,10 +159,14 @@ function resetSplit(): void {
     <div
       v-if="sectionsOpen.brief && sectionsOpen.advisor"
       class="sidebar-sash"
+      :class="{ 'is-dragging': dragging }"
       role="separator"
       tabindex="0"
       aria-orientation="horizontal"
       aria-label="Изменить высоту секций условия и алгоритмов"
+      :aria-valuenow="Math.round(splitPct)"
+      :aria-valuemin="MIN_SPLIT_PCT"
+      :aria-valuemax="MAX_SPLIT_PCT"
       data-testid="left-sidebar-resizer"
       @pointerdown="startDrag"
       @dblclick="resetSplit"
@@ -163,6 +210,11 @@ function resetSplit(): void {
   background: var(--bg-surface);
 }
 
+.left-sidebar.is-dragging {
+  user-select: none;
+  cursor: row-resize;
+}
+
 .sidebar-slot {
   display: flex;
   flex-direction: column;
@@ -193,12 +245,25 @@ function resetSplit(): void {
   height: 5px;
   flex: 0 0 5px;
   cursor: row-resize;
+  touch-action: none;
   background: var(--border-subtle);
+  position: relative;
+  z-index: 4;
   transition: background-color 120ms ease;
 }
 
+.sidebar-sash::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -5px;
+  bottom: -4px;
+}
+
 .sidebar-sash:hover,
-.sidebar-sash:focus-visible {
+.sidebar-sash:focus-visible,
+.sidebar-sash.is-dragging {
   background: var(--accent-emerald);
 }
 </style>

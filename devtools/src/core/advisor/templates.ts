@@ -358,7 +358,7 @@ part1:
   },
 
   // =========================================================================
-  // 12 Core Presets from `docs/src/data/presets.json`
+  // Core Presets from `docs/src/data/presets.json`
   // =========================================================================
   {
     id: 'tour-depths',
@@ -698,6 +698,62 @@ part2:
     sampleInput: `3,4,3,1,2`,
     expectedPart1: '5934',
     expectedPart2: '26984457539',
+  },
+  {
+    id: 'ex-y2022d01',
+    title: 'Калории эльфов (AoC 2022/01)',
+    category: 'Примеры AoC',
+    archetypeId: 'sparse-vec-comb',
+    blockName: 'y2022d01',
+    description:
+      'Разбиение входа на абзацы .blocks(), списковое включение, max() и срез отсортированного списка.',
+    code: `common:
+    elves = input().blocks()
+    calories = [sum(elf.nums()) for elf in elves]
+
+part1:
+    print(max(calories))
+
+part2:
+    print(sum(sorted(calories, reverse=true)[:3]))`,
+    sampleInput: `1000\n2000\n3000\n\n4000\n\n5000\n6000\n\n7000\n8000\n9000\n\n10000`,
+    expectedPart1: '24000',
+    expectedPart2: '45000',
+  },
+  {
+    id: 'ex-y2020d03',
+    title: 'Спуск через лес по тору (AoC 2020/03)',
+    category: 'Сетки',
+    archetypeId: 'grid-bfs-regions',
+    blockName: 'y2020d03',
+    description:
+      'Периодическая индексация сетки Grid по модулю ширины g.w и проверка пяти наклонов траектории.',
+    code: `common:
+    g = Grid(input())
+
+part1:
+    trees = 0
+    for y in range(g.h):
+        if g[(y * 3) % g.w, y] == "#":
+            trees += 1
+    print(trees)
+
+part2:
+    total = 1
+    for dx, dy in [(1, 1), (3, 1), (5, 1), (7, 1), (1, 2)]:
+        trees = 0
+        x = 0
+        y = 0
+        while y < g.h:
+            if g[x % g.w, y] == "#":
+                trees += 1
+            x += dx
+            y += dy
+        total *= trees
+    print(total)`,
+    sampleInput: `..##.......\n#...#...#..\n.#....#..#.\n..#.#...#.#\n.#...##..#.\n..#.##.....\n.#.#.#....#\n.#........#\n#.##...#...\n#...##....#\n.#..#...#.#`,
+    expectedPart1: '7',
+    expectedPart2: '336',
   },
 ];
 

@@ -239,7 +239,7 @@ function fnv1aHash(input: string): string {
   return (hash >>> 0).toString(16).padStart(8, '0');
 }
 
-function resolveYearAndDay(doc: Document, url: string): { year: number | null; day: number | null } {
+export function resolveYearAndDay(doc: Document, url: string): { year: number | null; day: number | null } {
   let pathname = '/';
   try {
     pathname = new URL(url, 'https://adventofcode.com').pathname;
@@ -373,7 +373,10 @@ export class DomPuzzleExtractor implements IPuzzleExtractor {
           const tag = child.tagName.toLowerCase();
           if (tag === 'h2') continue;
           if ((child.textContent?.trim() ?? '') === '') continue;
-          child.setAttribute('data-aoc-block-id', `p${partNum}-b${blockIdx}`);
+          child.setAttribute(
+            'data-aoc-block-id',
+            `${year ?? 0}-${day ?? 0}-p${partNum}-b${blockIdx}`,
+          );
           blockIdx += 1;
         }
       }

@@ -20,7 +20,7 @@ const darkHighlight = HighlightStyle.define([
 ]);
 
 const lightHighlight = HighlightStyle.define([
-  { tag: t.comment, color: '#64748b', fontStyle: 'italic' },
+  { tag: t.comment, color: '#475569', fontStyle: 'italic' },
   { tag: t.definitionKeyword, color: '#b45309', fontWeight: '700' },
   { tag: t.keyword, color: '#047857', fontWeight: '600' },
   { tag: t.meta, color: '#c2410c', fontWeight: '700' },

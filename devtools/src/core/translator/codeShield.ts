@@ -3,6 +3,7 @@ import { sanitizePuzzleHtml } from '../extractor/htmlSanitizer';
 export interface ShieldedPayload {
   maskedText: string;
   codeTokens: Array<{ placeholder: string; html: string; text: string }>;
+  tokenTag?: string;
 }
 
 export interface GlossaryTerm {
@@ -73,8 +74,15 @@ export function shieldInlineCode(html: string): ShieldedPayload {
   const root = doc.getElementById('root');
   const codeTokens: Array<{ placeholder: string; html: string; text: string }> = [];
 
+  // Н-28: choose an ASCII sentinel guaranteed absent from both prose and code literals
+  const upperHtml = html.toUpperCase();
+  let tokenTag = 'AOCCODE';
+  while (upperHtml.includes(tokenTag)) {
+    tokenTag += 'X';
+  }
+
   if (!root) {
-    return { maskedText: html, codeTokens };
+    return { maskedText: html, codeTokens, tokenTag };
   }
 
   const walk = (node: Node): string => {
@@ -87,7 +95,7 @@ export function shieldInlineCode(html: string): ShieldedPayload {
 
     if (tag === 'code') {
       const idx = codeTokens.length;
-      const placeholder = `[[C${idx}]]`;
+      const placeholder = `[[${tokenTag}_${idx}]]`;
       codeTokens.push({
         placeholder,
         html: sanitizePuzzleHtml(el.outerHTML),
@@ -102,7 +110,7 @@ export function shieldInlineCode(html: string): ShieldedPayload {
       );
       if (nonWs.length === 1 && nonWs[0]?.nodeType === 1 && (nonWs[0] as Element).tagName.toLowerCase() === 'code') {
         const idx = codeTokens.length;
-        const placeholder = `[[C${idx}]]`;
+        const placeholder = `[[${tokenTag}_${idx}]]`;
         codeTokens.push({
           placeholder,
           html: sanitizePuzzleHtml(el.outerHTML),
@@ -120,7 +128,7 @@ export function shieldInlineCode(html: string): ShieldedPayload {
   };
 
   const maskedText = walk(root).replace(/\s+/g, ' ').trim();
-  return { maskedText, codeTokens };
+  return { maskedText, codeTokens, tokenTag };
 }
 
 /**
@@ -129,24 +137,36 @@ export function shieldInlineCode(html: string): ShieldedPayload {
 export function unshieldTranslatedText(
   translatedMasked: string,
   codeTokens: ShieldedPayload['codeTokens'],
+  tokenTag?: string,
 ): { html: string; text: string } {
   let polished = translatedMasked;
   for (const [pattern, replacement] of RU_POST_FIXES) {
     polished = polished.replace(pattern, replacement);
   }
 
-  let html = escapeHtml(polished);
-  let text = polished;
-
-  for (let i = 0; i < codeTokens.length; i += 1) {
-    const tok = codeTokens[i]!;
-    const sanitizedTokHtml = sanitizePuzzleHtml(tok.html);
-    // Handle minor whitespace insertion by machine translators around brackets: `[[ C0 ]]`
-    const fuzzyRe = new RegExp(`\\[\\s*\\[\\s*C${i}\\s*\\]\\s*\\]`, 'gi');
-    // Callback avoids String.prototype.replace interpreting `$&`, `$'`, `$$` inside inline code
-    html = html.replace(fuzzyRe, () => sanitizedTokHtml);
-    text = text.replace(fuzzyRe, () => tok.text);
+  const escaped = escapeHtml(polished);
+  if (codeTokens.length === 0) {
+    return { html: escaped, text: polished };
   }
+
+  const inferredTag =
+    tokenTag ??
+    codeTokens[0]?.placeholder.match(/^\[\[([A-Z]+)_?0\]\]$/i)?.[1] ??
+    'C';
+  const safeTag = inferredTag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  // Н-28: single-pass replacement prevents cascading substitutions when code tokens contain bracketed text
+  const fuzzyRe = new RegExp(`\\[\\s*\\[\\s*${safeTag}\\s*_?\\s*(\\d+)\\s*\\]\\s*\\]`, 'gi');
+
+  const html = escaped.replace(fuzzyRe, (match, rawIdx: string) => {
+    const idx = Number(rawIdx);
+    const tok = codeTokens[idx];
+    return tok ? sanitizePuzzleHtml(tok.html) : match;
+  });
+  const text = polished.replace(fuzzyRe, (match, rawIdx: string) => {
+    const idx = Number(rawIdx);
+    const tok = codeTokens[idx];
+    return tok ? tok.text : match;
+  });
 
   return { html, text };
 }

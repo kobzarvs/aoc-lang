@@ -15,6 +15,8 @@ import { FallbackGlossaryTranslator } from './fallbackTranslator';
 
 const MAX_CACHE_ENTRIES = 150;
 const MAX_CACHE_BYTES = 512 * 1024;
+const CREATE_TIMEOUT_MS = 10_000;
+const TRANSLATE_TIMEOUT_MS = 8_000;
 const textEncoder = new TextEncoder();
 
 interface ChromeTranslatorInstance {
@@ -203,27 +205,30 @@ export class ChromeBuiltInTranslator implements ITranslator {
           return p;
         }
 
-        this.instance = await api.create({
-          sourceLanguage: 'en',
-          targetLanguage: 'ru',
-          monitor: (monitor) => {
-            monitor.addEventListener('downloadprogress', (evt) => {
-              const pct =
-                typeof evt.loaded === 'number'
-                  ? Math.round(evt.loaded <= 1 ? evt.loaded * 100 : evt.loaded)
-                  : null;
-              this.lastProgress = {
-                availability: 'downloading',
-                downloadPercent: pct,
-                engineLabel:
-                  pct !== null
-                    ? `Загрузка Chrome TranslateKit: ${pct}%`
-                    : 'Загрузка Chrome TranslateKit…',
-              };
-              onProgress?.(this.lastProgress);
-            });
-          },
-        });
+        this.instance = await withTimeout(
+          api.create({
+            sourceLanguage: 'en',
+            targetLanguage: 'ru',
+            monitor: (monitor) => {
+              monitor.addEventListener('downloadprogress', (evt) => {
+                const pct =
+                  typeof evt.loaded === 'number'
+                    ? Math.round(evt.loaded <= 1 ? evt.loaded * 100 : evt.loaded)
+                    : null;
+                this.lastProgress = {
+                  availability: 'downloading',
+                  downloadPercent: pct,
+                  engineLabel:
+                    pct !== null
+                      ? `Загрузка Chrome TranslateKit: ${pct}%`
+                      : 'Загрузка Chrome TranslateKit…',
+                };
+                onProgress?.(this.lastProgress);
+              });
+            },
+          }),
+          CREATE_TIMEOUT_MS,
+        );
 
         this.lastProgress = {
           availability: 'ready',
@@ -264,11 +269,22 @@ export class ChromeBuiltInTranslator implements ITranslator {
 
     for (const li of directItems) {
       const inlineClone = li.cloneNode(true) as Element;
-      const nestedLists: Element[] = [];
+      // Н-29: preserve both nested lists AND `<pre>` code blocks untouched (never machine-translated)
+      const extractedChildren: Array<
+        | { kind: 'list'; el: Element }
+        | { kind: 'pre'; html: string; text: string }
+      > = [];
       for (const child of Array.from(inlineClone.children)) {
         const tag = child.tagName.toLowerCase();
         if (tag === 'ul' || tag === 'ol') {
-          nestedLists.push(child);
+          extractedChildren.push({ kind: 'list', el: child });
+          child.remove();
+        } else if (tag === 'pre') {
+          extractedChildren.push({
+            kind: 'pre',
+            html: sanitizePuzzleHtml(child.outerHTML),
+            text: child.textContent ?? '',
+          });
           child.remove();
         }
       }
@@ -277,10 +293,13 @@ export class ChromeBuiltInTranslator implements ITranslator {
       let restoredText = '';
       const inlineHtml = inlineClone.innerHTML.trim();
       if (inlineHtml.length > 0) {
-        const { maskedText, codeTokens } = shieldInlineCode(inlineHtml);
+        const { maskedText, codeTokens, tokenTag } = shieldInlineCode(inlineHtml);
         if (maskedText.length > 0) {
-          const rawRu = await this.instance!.translate(maskedText);
-          const restored = unshieldTranslatedText(rawRu, codeTokens);
+          const rawRu = await withTimeout(
+            this.instance!.translate(maskedText),
+            TRANSLATE_TIMEOUT_MS,
+          );
+          const restored = unshieldTranslatedText(rawRu, codeTokens, tokenTag);
           restoredHtml = restored.html;
           restoredText = restored.text;
         }
@@ -288,11 +307,16 @@ export class ChromeBuiltInTranslator implements ITranslator {
 
       const nestedHtmlParts: string[] = [];
       const nestedTextParts: string[] = [];
-      for (const nested of nestedLists) {
-        const nestedTag = nested.tagName.toLowerCase() === 'ol' ? 'ol' : 'ul';
-        const sub = await this.translateListElement(nested, depth + 1);
-        nestedHtmlParts.push(`<${nestedTag}>${sub.html}</${nestedTag}>`);
-        if (sub.text) nestedTextParts.push(sub.text);
+      for (const child of extractedChildren) {
+        if (child.kind === 'pre') {
+          nestedHtmlParts.push(child.html);
+          if (child.text) nestedTextParts.push(child.text);
+        } else {
+          const nestedTag = child.el.tagName.toLowerCase() === 'ol' ? 'ol' : 'ul';
+          const sub = await this.translateListElement(child.el, depth + 1);
+          nestedHtmlParts.push(`<${nestedTag}>${sub.html}</${nestedTag}>`);
+          if (sub.text) nestedTextParts.push(sub.text);
+        }
       }
 
       translatedLis.push(`<li>${restoredHtml}${nestedHtmlParts.join('')}</li>`);
@@ -401,9 +425,12 @@ export class ChromeBuiltInTranslator implements ITranslator {
           glossaryHits,
         };
       } else {
-        const { maskedText, codeTokens } = shieldInlineCode(safeOrigHtml);
-        const rawRu = await this.instance.translate(maskedText);
-        const restored = unshieldTranslatedText(rawRu, codeTokens);
+        const { maskedText, codeTokens, tokenTag } = shieldInlineCode(safeOrigHtml);
+        const rawRu = await withTimeout(
+          this.instance.translate(maskedText),
+          TRANSLATE_TIMEOUT_MS,
+        );
+        const restored = unshieldTranslatedText(rawRu, codeTokens, tokenTag);
         result = {
           blockId: block.id,
           originalHtml: safeOrigHtml,
@@ -426,18 +453,23 @@ export class ChromeBuiltInTranslator implements ITranslator {
   }
 
   async flushCache(): Promise<void> {
-    const batch = this.pendingCacheWrites;
+    const batch = { ...this.pendingCacheWrites };
     const batchKeys = Object.keys(batch);
     if (batchKeys.length === 0) return;
-    this.pendingCacheWrites = {};
 
     try {
       const prev = (await this.vault.get('translationCache')) ?? {};
       const merged: Record<string, CachedTranslationEntry> = { ...prev, ...batch };
       const trimmed = trimTranslationCache(merged);
       await this.vault.set('translationCache', trimmed);
+      // Н-34: clear only after vault.set succeeds, preserving entries updated concurrently
+      for (const key of batchKeys) {
+        if (this.pendingCacheWrites[key] === batch[key]) {
+          delete this.pendingCacheWrites[key];
+        }
+      }
     } catch {
-      // Ignore storage quota errors cleanly
+      // Retain pendingCacheWrites so transient storage failures are not lost
     }
   }
 }

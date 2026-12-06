@@ -127,7 +127,12 @@ function onKeyDown(handleIdx: 0 | 1, event: KeyboardEvent): void {
     emit('updateRatios', [...ratios.value], true);
   } else if (event.key === 'Home') {
     event.preventDefault();
-    resetRatios();
+    ratios.value = computeClampedPair(ratios.value, handleIdx, -100);
+    emit('updateRatios', [...ratios.value], true);
+  } else if (event.key === 'End') {
+    event.preventDefault();
+    ratios.value = computeClampedPair(ratios.value, handleIdx, 100);
+    emit('updateRatios', [...ratios.value], true);
   }
 }
 

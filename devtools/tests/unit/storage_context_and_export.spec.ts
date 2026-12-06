@@ -199,6 +199,48 @@ describe('А1 & Б12: Atomic Per-Day Storage, Legacy Fallback, Dirty Save Queue 
     wrapper.unmount();
   });
 
+  it('Н-24: allows continuing without saving when storage quota stays permanently full', async () => {
+    const innerVault = new InMemoryStorageVault();
+    const brokenVault: IStorageVault = {
+      get: (k) => innerVault.get(k),
+      set: (k, v) => innerVault.set(k, v),
+      getRecord: (ns, id) => innerVault.getRecord(ns, id),
+      removeRecord: (ns, id) => innerVault.removeRecord(ns, id),
+      listRecordIds: (ns) => innerVault.listRecordIds(ns),
+      setRecord: async (ns, id, val) => {
+        if (ns === 'code') {
+          throw new Error('QUOTA_BYTES quota exceeded');
+        }
+        return innerVault.setRecord(ns, id, val);
+      },
+    };
+
+    const mockClient = new MockAocPageClient('2026-day3');
+    const { wrapper } = mountStudio({ vault: brokenVault, pageClient: mockClient });
+    await flushPromises();
+
+    await wrapper
+      .get('[data-testid="layout-wide"] [data-testid="insert-template-tpl-sparse-vec2d"]')
+      .trigger('click');
+
+    // Attempt switching to Day 1 -> blocked by permanent quota failure
+    await wrapper.get('[data-testid="day-trigger"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-testid="day-option-1"]').trigger('click');
+    await flushPromises();
+
+    expect(mockClient.lastNavigatedTarget).toBeNull();
+    expect(wrapper.find('[data-testid="discard-save-btn"]').exists()).toBe(true);
+
+    // Clicking "Продолжить без сохранения" drops the blocked draft and completes navigation to Day 1
+    await wrapper.get('[data-testid="discard-save-btn"]').trigger('click');
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="save-error-banner"]').exists()).toBe(false);
+    expect(mockClient.lastNavigatedTarget?.day).toBe(1);
+    wrapper.unmount();
+  });
+
   it('evicts oldest cached personal inputs on quota error without failing fetchPersonalInput', async () => {
     const store = new Map<string, unknown>();
     let rejectFirstWrite = true;
@@ -457,6 +499,94 @@ describe('А2 & NEW-D3: Immutable PuzzleContext Across Async Flows & No Cross-Da
 
     resolveDay1Translate?.('РУССКИЙ_ДЕНЬ_1');
     await flushPromises();
+    wrapper.unmount();
+  });
+
+  it('Н-17 (Studio): drops stale personal inputs across rapid Day 3 -> Day 1 -> Day 2 switches and userHash changes on the same day', async () => {
+    const vault = new InMemoryStorageVault();
+    const mockClient = new MockAocPageClient('2026-day3');
+    const externalListeners: Array<(snap: Awaited<ReturnType<MockAocPageClient['getSnapshot']>>) => void> = [];
+    const origOnSnapshot = mockClient.onSnapshotChanged.bind(mockClient);
+    vi.spyOn(mockClient, 'onSnapshotChanged').mockImplementation((listener) => {
+      externalListeners.push(listener);
+      return origOnSnapshot(listener);
+    });
+    const emitExternal = (snap: Awaited<ReturnType<MockAocPageClient['getSnapshot']>>) => {
+      for (const fn of externalListeners) fn(snap);
+    };
+
+    let resolveDay3!: (val: string) => void;
+    let resolveDay1!: (val: string) => void;
+    let resolveUserA!: (val: string) => void;
+
+    vi.spyOn(mockClient, 'fetchPersonalInput').mockImplementation((userHash, _year, day) => {
+      if (day === 3) {
+        return new Promise<string>((resolve) => {
+          resolveDay3 = resolve;
+        });
+      }
+      if (day === 1) {
+        return new Promise<string>((resolve) => {
+          resolveDay1 = resolve;
+        });
+      }
+      if (userHash === 'user-a') {
+        return new Promise<string>((resolve) => {
+          resolveUserA = resolve;
+        });
+      }
+      return Promise.resolve(`input-${userHash}-day${day}\n`);
+    });
+
+    const wasm = makeStubWasm();
+    const { wrapper } = mountStudio({ vault, pageClient: mockClient, wasmRunner: wasm });
+    await flushPromises();
+
+    // Rapid double switch: start fetch on Day 3 -> switch to Day 1 & start fetch -> switch to Day 2
+    await wrapper
+      .get('[data-testid="layout-wide"] [data-testid="run-personal-btn"]')
+      .trigger('click');
+    mockClient.selectScenario('2026-day1');
+    await flushPromises();
+    await wrapper
+      .get('[data-testid="layout-wide"] [data-testid="run-personal-btn"]')
+      .trigger('click');
+
+    // Emit Day 2 snapshot with user-a
+    const day1Snap = await mockClient.getSnapshot();
+    const day2UserA = {
+      ...day1Snap,
+      url: 'https://adventofcode.com/2026/day/2',
+      day: 2,
+      title: 'Day 2',
+      userHash: 'user-a',
+      userLabel: 'Alice',
+    };
+    emitExternal(day2UserA);
+    await flushPromises();
+
+    // Resolve stale Day 3 & Day 1 inputs -> must NOT run on Day 2!
+    resolveDay3('STALE_DAY3');
+    resolveDay1('STALE_DAY1');
+    await flushPromises();
+    expect(wasm.runSuite).not.toHaveBeenCalled();
+
+    // Start personal fetch for user-a on Day 2, then switch to user-b on the SAME (2026, day 2)
+    await wrapper
+      .get('[data-testid="layout-wide"] [data-testid="run-personal-btn"]')
+      .trigger('click');
+    emitExternal({
+      ...day2UserA,
+      userHash: 'user-b',
+      userLabel: 'Bob',
+    });
+    await flushPromises();
+
+    // Resolve user-a's input -> must NOT bleed into user-b!
+    resolveUserA('SECRET_ALICE_INPUT');
+    await flushPromises();
+    expect(wasm.runSuite).not.toHaveBeenCalled();
+
     wrapper.unmount();
   });
 });

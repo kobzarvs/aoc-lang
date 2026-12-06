@@ -713,6 +713,7 @@ test.describe('AoC Studio E2E, Live WASM Worker & Typography Audit', () => {
 
     // Filter to `append` and accept with Enter -> inserts `append()` with cursor inside parens
     await page.keyboard.type('app');
+    await expect(menu).not.toContainText('pop');
     await expect(menu.locator('[aria-selected="true"]')).toContainText('append');
     await page.keyboard.press('Enter');
     await expect(menu).toHaveCount(0);

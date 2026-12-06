@@ -278,9 +278,21 @@ function formatError(err: unknown): string {
 }
 
 export const DEFAULT_SPLIT_RATIOS: [number, number, number] = [32, 40, 28];
+export const DEFAULT_LEFT_SIDEBAR_SPLIT_PCT = 56;
+export const MIN_LEFT_SIDEBAR_SPLIT_PCT = 20;
+export const MAX_LEFT_SIDEBAR_SPLIT_PCT = 80;
 export const DEFAULT_EXAMPLE_OUTPUT_SPLIT_PCT = 38;
 export const MIN_EXAMPLE_OUTPUT_SPLIT_PCT = 18;
 export const MAX_EXAMPLE_OUTPUT_SPLIT_PCT = 78;
+const PERSONAL_CASE_TIMEOUT_MS = 180_000;
+
+function clampLeftSidebarSplitPct(pct: number): number {
+  if (!Number.isFinite(pct)) return DEFAULT_LEFT_SIDEBAR_SPLIT_PCT;
+  return Math.max(
+    MIN_LEFT_SIDEBAR_SPLIT_PCT,
+    Math.min(MAX_LEFT_SIDEBAR_SPLIT_PCT, Number(pct.toFixed(2))),
+  );
+}
 
 function clampExampleOutputSplitPct(pct: number): number {
   if (!Number.isFinite(pct)) return DEFAULT_EXAMPLE_OUTPUT_SPLIT_PCT;
@@ -392,6 +404,7 @@ export function useStudioState() {
   const activeRunningCaseId = ref<string | null>(null);
   const inspectedCaseId = ref<string | null>(null);
   const exampleOutputCollapsed = ref(false);
+  const leftSidebarSplitPct = ref(DEFAULT_LEFT_SIDEBAR_SPLIT_PCT);
   const exampleOutputSplitPct = ref(DEFAULT_EXAMPLE_OUTPUT_SPLIT_PCT);
   const toastMessage = ref<string | null>(null);
 
@@ -406,6 +419,11 @@ export function useStudioState() {
   let submitSeq = 0;
   let codeRev = 0;
   let suppressCodeWatch = false;
+  let deferredLintAfterRun = false;
+  let pendingNavAction:
+    | { kind: 'year'; year: number }
+    | { kind: 'day'; day: number }
+    | null = null;
   const dirtyCodeByDay = new Map<string, { code: string; rev: number }>();
   let unsubscribeSnapshot: (() => void) | null = null;
 
@@ -527,9 +545,27 @@ export function useStudioState() {
   async function retryCodeSave(): Promise<boolean> {
     const ok = await flushPendingCodeSave();
     if (ok) {
+      pendingNavAction = null;
       showToast('Решение сохранено');
     }
     return ok;
+  }
+
+  async function discardUnsavedAndContinue(): Promise<void> {
+    window.clearTimeout(saveTimer);
+    dirtyCodeByDay.clear();
+    saveError.value = null;
+    const pending = pendingNavAction;
+    pendingNavAction = null;
+    if (pending?.kind === 'year') {
+      await selectYear(pending.year);
+      return;
+    }
+    if (pending?.kind === 'day') {
+      await selectDay(pending.day);
+      return;
+    }
+    showToast('Несохранённые изменения сброшены из очереди записи');
   }
 
   function rebuildExtractedTestsWithOverrides(): void {
@@ -729,6 +765,10 @@ export function useStudioState() {
       if (isActiveContext(activeCtx)) {
         translatedBlocks.value = nextMap;
       }
+    } catch {
+      if (isActiveContext(activeCtx)) {
+        showToast('Не удалось перевести условие — используется исходный текст');
+      }
     } finally {
       await translator.flushCache?.().catch(() => undefined);
       if (isActiveContext(activeCtx)) {
@@ -739,11 +779,22 @@ export function useStudioState() {
 
   async function activateBuiltInTranslator(): Promise<void> {
     const ctx = captureContext();
-    translationProgress.value = await translator.ensureReady((p) => {
-      translationProgress.value = p;
-    });
-    if (ctx && isActiveContext(ctx)) {
-      await translateCurrentBrief(ctx);
+    try {
+      translationProgress.value = await translator.ensureReady((p) => {
+        translationProgress.value = p;
+      });
+      if (ctx && isActiveContext(ctx)) {
+        await translateCurrentBrief(ctx);
+      }
+    } catch {
+      if (!ctx || isActiveContext(ctx)) {
+        translationProgress.value = {
+          availability: 'fallback',
+          downloadPercent: null,
+          engineLabel: 'Офлайн-глоссарий (EN + RU)',
+        };
+        showToast('Не удалось запустить локальный переводчик Chrome');
+      }
     }
   }
 
@@ -879,7 +930,11 @@ export function useStudioState() {
     // Kick off lint + translation + available years/days in parallel
     void triggerLintNow();
     if (activeCtx) {
-      void translateCurrentBrief(activeCtx);
+      void translateCurrentBrief(activeCtx).catch(() => {
+        if (isActiveContext(activeCtx)) {
+          translating.value = false;
+        }
+      });
     }
     void loadAvailableYears(snap, seq, forceRefreshDays);
     void loadAvailableDays(snap, seq, forceRefreshDays);
@@ -902,8 +957,10 @@ export function useStudioState() {
     const s = snapshot.value;
     if (s?.year === year) return;
 
+    pendingNavAction = { kind: 'year', year };
     try {
       await flushPendingCodeSave({ throwOnError: true });
+      pendingNavAction = null;
     } catch {
       return;
     }
@@ -942,8 +999,10 @@ export function useStudioState() {
     if (!s || s.year === null) return;
     if (s.isPuzzlePage && s.day === day) return;
 
+    pendingNavAction = { kind: 'day', day };
     try {
       await flushPendingCodeSave({ throwOnError: true });
+      pendingNavAction = null;
     } catch {
       return;
     }
@@ -978,6 +1037,11 @@ export function useStudioState() {
 
   async function triggerLintNow(): Promise<void> {
     if (!wasmReady.value) return;
+    // Н-01: do not queue LINT behind an active RUN_SUITE in the single-threaded WASM worker
+    if (isRunning.value) {
+      deferredLintAfterRun = true;
+      return;
+    }
     const ctx = captureContext();
     const myLintSeq = ++lintSeq;
     const capturedBlock = ctx?.blockName ?? blockName.value;
@@ -1268,6 +1332,10 @@ export function useStudioState() {
       if (isStillCurrent()) {
         isRunning.value = false;
         activeRunningCaseId.value = null;
+        if (deferredLintAfterRun && wasmReady.value) {
+          deferredLintAfterRun = false;
+          void triggerLintNow();
+        }
       }
     }
   }
@@ -1351,6 +1419,7 @@ export function useStudioState() {
         capturedCode,
         suiteInputs,
         {
+          caseTimeoutMs: PERSONAL_CASE_TIMEOUT_MS,
           onCompiled: (chk) => {
             if (!isStillCurrent()) return;
             lintOk.value = chk.ok;
@@ -1381,6 +1450,10 @@ export function useStudioState() {
       if (isStillCurrent()) {
         isRunning.value = false;
         activeRunningCaseId.value = null;
+        if (deferredLintAfterRun && wasmReady.value) {
+          deferredLintAfterRun = false;
+          void triggerLintNow();
+        }
       }
     }
   }
@@ -1547,6 +1620,18 @@ export function useStudioState() {
     exampleOutputCollapsed.value = false;
   }
 
+  async function setLeftSidebarSplitPct(pct: number, persist = false): Promise<void> {
+    const clamped = clampLeftSidebarSplitPct(pct);
+    leftSidebarSplitPct.value = clamped;
+    if (persist) {
+      try {
+        await vault.set('leftSidebarSplitPct', clamped);
+      } catch {
+        // Ignore UI preference storage errors
+      }
+    }
+  }
+
   async function setExampleOutputSplitPct(pct: number, persist = false): Promise<void> {
     const clamped = clampExampleOutputSplitPct(pct);
     exampleOutputSplitPct.value = clamped;
@@ -1605,9 +1690,18 @@ export function useStudioState() {
     });
 
     // Probe Chrome built-in translator asynchronously so Mojo IPC never delays WASM or DOM snapshot
-    void translator.getProgress().then((progress) => {
-      translationProgress.value = progress;
-    });
+    void translator
+      .getProgress()
+      .then((progress) => {
+        translationProgress.value = progress;
+      })
+      .catch(() => {
+        translationProgress.value = {
+          availability: 'fallback',
+          downloadPercent: null,
+          engineLabel: 'Офлайн-глоссарий (EN + RU)',
+        };
+      });
 
     const loadMode = vault
       .get('briefViewMode')
@@ -1645,6 +1739,15 @@ export function useStudioState() {
       })
       .catch(() => undefined);
 
+    const loadLeftSidebarSplit = vault
+      .get('leftSidebarSplitPct')
+      .then((savedPct) => {
+        if (typeof savedPct === 'number' && Number.isFinite(savedPct)) {
+          leftSidebarSplitPct.value = clampLeftSidebarSplitPct(savedPct);
+        }
+      })
+      .catch(() => undefined);
+
     const loadOutputSplit = vault
       .get('exampleOutputSplitPct')
       .then((savedPct) => {
@@ -1670,6 +1773,7 @@ export function useStudioState() {
       loadMode,
       loadSidebarSections,
       loadSplitRatios,
+      loadLeftSidebarSplit,
       loadOutputSplit,
       bootWasm,
       refreshSnapshot(false),
@@ -1734,6 +1838,7 @@ export function useStudioState() {
     inspectedTestCase,
     inspectedCaseResult,
     exampleOutputCollapsed,
+    leftSidebarSplitPct,
     exampleOutputSplitPct,
     toastMessage,
     blockName,
@@ -1742,10 +1847,12 @@ export function useStudioState() {
     activateBuiltInTranslator,
     refreshSnapshot,
     retryCodeSave,
+    discardUnsavedAndContinue,
     selectYear,
     selectDay,
     toggleLeftSection,
     setSplitRatios,
+    setLeftSidebarSplitPct,
     toggleExampleOutputCollapse,
     closeExampleOutput,
     setExampleOutputSplitPct,

@@ -270,7 +270,8 @@ export function aoclangCompletionSource(
 export function createAoclangCompletion(getSymbols: () => WasmSymbolInfo[]) {
   return autocompletion({
     activateOnTyping: true,
-    activateOnTypingDelay: 50,
+    activateOnTypingDelay: 25,
+    interactionDelay: 0,
     override: [(context) => aoclangCompletionSource(context, getSymbols)],
   });
 }

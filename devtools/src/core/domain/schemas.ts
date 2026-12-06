@@ -387,6 +387,7 @@ export interface VaultSchema {
   theme: 'auto' | 'dark' | 'light';
   briefViewMode: 'ru' | 'en';
   splitRatios: [number, number, number];
+  leftSidebarSplitPct: number;
   exampleOutputSplitPct: number;
   codeByDay: Record<string, string>;
   customTestsByDay: Record<string, TestCase[]>;
@@ -411,6 +412,41 @@ export type RecordNamespace = keyof RecordVaultSchema;
 
 const AocYearSchema = z.number().int().min(2015).max(2100);
 const AocDaySchema = z.number().int().min(1).max(25);
+const PuzzleStarStateSchema = z.union([z.literal(0), z.literal(1), z.literal(2)]);
+
+export const AvailableDaySchema = z.object({
+  day: AocDaySchema,
+  stars: PuzzleStarStateSchema,
+  title: z.string().optional(),
+});
+
+export const RawPartSnapshotSchema = z.object({
+  part: z.union([z.literal(1), z.literal(2)]),
+  heading: z.string(),
+  html: z.string(),
+});
+
+export const RawPuzzleSnapshotSchema: z.ZodType<RawPuzzleSnapshot> = z.object({
+  url: z.string(),
+  isPuzzlePage: z.boolean(),
+  isCalendarPage: z.boolean(),
+  year: AocYearSchema.nullable(),
+  day: AocDaySchema.nullable(),
+  maxDays: z.union([z.literal(12), z.literal(25)]),
+  isFinalDay: z.boolean(),
+  title: z.string(),
+  userLabel: z.string().nullable(),
+  userHash: z.string(),
+  stars: PuzzleStarStateSchema,
+  solvedAnswers: z.object({
+    part1: z.string().nullable(),
+    part2: z.string().nullable(),
+  }),
+  activeSubmitLevel: z.union([z.literal(1), z.literal(2)]).nullable(),
+  hasInputLink: z.boolean(),
+  parts: z.array(RawPartSnapshotSchema),
+  calendarDays: z.array(AvailableDaySchema).optional(),
+});
 
 export const PageMessageSchema = z
   .discriminatedUnion('type', [

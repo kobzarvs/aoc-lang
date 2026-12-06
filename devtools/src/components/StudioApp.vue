@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from 'vue';
 import { HARNESS_CLIENT_KEY, usePort } from '@/di/keys';
 import { useStudioState } from '@/composables/useStudioState';
 import { useTheme } from '@/composables/useTheme';
@@ -79,8 +79,9 @@ function onToggleEditorExpand(): void {
   }
 }
 
-function onJumpToLine(line: number): void {
+async function onJumpToLine(line: number): Promise<void> {
   narrowTab.value = 'code';
+  await nextTick();
   widePlaygroundRef.value?.jumpToDiagnostic(line);
   narrowPlaygroundRef.value?.jumpToDiagnostic(line);
 }
@@ -159,14 +160,24 @@ function onNarrowTabKeyDown(event: KeyboardEvent): void {
       data-testid="save-error-banner"
     >
       <span>{{ studio.saveError.value }}</span>
-      <button
-        type="button"
-        class="retry-save-btn"
-        data-testid="retry-save-btn"
-        @click="studio.retryCodeSave()"
-      >
-        Повторить сохранение
-      </button>
+      <div class="save-error-actions">
+        <button
+          type="button"
+          class="retry-save-btn"
+          data-testid="retry-save-btn"
+          @click="studio.retryCodeSave()"
+        >
+          Повторить сохранение
+        </button>
+        <button
+          type="button"
+          class="discard-save-btn"
+          data-testid="discard-save-btn"
+          @click="studio.discardUnsavedAndContinue()"
+        >
+          Продолжить без сохранения
+        </button>
+      </div>
     </div>
 
     <main ref="workspace" class="workspace-container">
@@ -189,11 +200,13 @@ function onNarrowTabKeyDown(event: KeyboardEvent): void {
               :recommendations="studio.recommendations.value"
               :expects-ascii-art="Boolean(studio.brief.value?.expectsAsciiArt)"
               :sections-open="studio.leftSectionsOpen.value"
+              :split-pct="studio.leftSidebarSplitPct.value"
               @set-view-mode="studio.setBriefViewMode"
               @activate-translator="studio.activateBuiltInTranslator"
               @hover-block="studio.highlightBlock"
               @insert-template="onInsertTemplate"
               @toggle-section="studio.toggleLeftSection"
+              @update-split-pct="(pct, persist) => studio.setLeftSidebarSplitPct(pct, persist)"
             />
           </template>
 
@@ -321,11 +334,13 @@ function onNarrowTabKeyDown(event: KeyboardEvent): void {
             :recommendations="studio.recommendations.value"
             :expects-ascii-art="Boolean(studio.brief.value?.expectsAsciiArt)"
             :sections-open="studio.leftSectionsOpen.value"
+            :split-pct="studio.leftSidebarSplitPct.value"
             @set-view-mode="studio.setBriefViewMode"
             @activate-translator="studio.activateBuiltInTranslator"
             @hover-block="studio.highlightBlock"
             @insert-template="onInsertTemplate"
             @toggle-section="studio.toggleLeftSection"
+            @update-split-pct="(pct, persist) => studio.setLeftSidebarSplitPct(pct, persist)"
           />
 
           <PlaygroundPane
@@ -447,13 +462,20 @@ function onNarrowTabKeyDown(event: KeyboardEvent): void {
   font-size: var(--fs-ui);
 }
 
+.save-error-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-shrink: 0;
+}
+
 .retry-save-btn {
   padding: 0.22rem 0.65rem;
   border-radius: var(--radius-sm);
   border: 1px solid var(--btn-danger-bg);
   background: var(--btn-danger-bg);
   color: var(--btn-on-accent);
-  font-size: var(--fs-meta);
+  font-size: max(0.75rem, var(--fs-meta));
   font-weight: 700;
   cursor: pointer;
   white-space: nowrap;
@@ -462,6 +484,23 @@ function onNarrowTabKeyDown(event: KeyboardEvent): void {
 .retry-save-btn:hover {
   background: var(--btn-danger-hover);
   border-color: var(--btn-danger-hover);
+}
+
+.discard-save-btn {
+  padding: 0.22rem 0.65rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: max(0.75rem, var(--fs-meta));
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.discard-save-btn:hover {
+  border-color: var(--accent-danger);
+  color: var(--accent-danger);
 }
 
 .workspace-container {

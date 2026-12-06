@@ -262,6 +262,25 @@ describe('UI Regressions: Theme 3-State Cycle, Extracted Overrides, Single Edito
     await leftResizer.trigger('keydown', { key: 'ArrowDown' });
     await flushPromises();
     expect(leftResizer.attributes('aria-valuenow')).toBe('60');
+    // Н-33: LeftSidebar split ratio persists to storage
+    expect(await vault.get('leftSidebarSplitPct')).toBe(60);
+
+    // Н-32: Home & End keys move both SplitPane and LeftSidebar separators to min/max bounds
+    await resizer0.trigger('keydown', { key: 'End' });
+    await flushPromises();
+    expect(Number(resizer0.attributes('aria-valuenow'))).toBeGreaterThanOrEqual(50);
+    await resizer0.trigger('keydown', { key: 'Home' });
+    await flushPromises();
+    expect(resizer0.attributes('aria-valuenow')).toBe('18');
+
+    await leftResizer.trigger('keydown', { key: 'End' });
+    await flushPromises();
+    expect(leftResizer.attributes('aria-valuenow')).toBe('80');
+    expect(await vault.get('leftSidebarSplitPct')).toBe(80);
+    await leftResizer.trigger('keydown', { key: 'Home' });
+    await flushPromises();
+    expect(leftResizer.attributes('aria-valuenow')).toBe('20');
+    expect(await vault.get('leftSidebarSplitPct')).toBe(20);
 
     // Playground tablist has role="tab", aria-selected, and arrow-key navigation
     const tabAoc = wrapper.get('[data-testid="tab-aoc"]');
@@ -296,5 +315,110 @@ describe('UI Regressions: Theme 3-State Cycle, Extracted Overrides, Single Edito
     expect(await vault.getRecord('extractedOverrides', '2026-03')).toBeUndefined();
 
     wrapper.unmount();
+  });
+
+  it('Н-30 & Н-33: narrow layout waits for nextTick on jump-to-line and preserves LeftSidebar split across tab switches', async () => {
+    const prevResizeObserver = globalThis.ResizeObserver;
+    const observerCallbacks: Array<(entries: Array<{ contentRect: { width: number } }>) => void> = [];
+    class MockResizeObserver {
+      constructor(cb: (entries: Array<{ contentRect: { width: number } }>) => void) {
+        observerCallbacks.push(cb);
+      }
+      observe() {}
+      disconnect() {}
+    }
+    (globalThis as unknown as Record<string, unknown>).ResizeObserver = MockResizeObserver;
+
+    try {
+      const vault = new InMemoryStorageVault();
+      const mockClient = new MockAocPageClient('2026-day3');
+      const wasmRunner: IWasmRunner = {
+        init: vi.fn(async () => {}),
+        lint: vi.fn(async () => ({
+          ok: true,
+          block_name: 'day03',
+          diagnostics: [],
+          warnings: [],
+          symbols: [],
+        })),
+        check: vi.fn(async () => ({ ok: true, diagnostics: [], warnings: [], generated_rust: '' })),
+        runSuite: vi.fn(async (_block, _src, cases, handlers) => {
+          const check = { ok: true, diagnostics: [], warnings: [], generated_rust: '' };
+          handlers?.onCompiled?.(check);
+          const result = {
+            caseId: cases[0]!.id,
+            label: cases[0]!.label,
+            kind: cases[0]!.kind,
+            partFilter: cases[0]!.partFilter,
+            status: 'error' as const,
+            setupMs: 0,
+            setupOutput: null,
+            part1: null,
+            part2: null,
+            runtimeError: 'деление на ноль',
+            runtimeErrorLine: 2,
+          };
+          handlers?.onCaseDone?.(result);
+          return { check, results: [result], cancelled: false };
+        }),
+        kill: vi.fn(),
+        dispose: vi.fn(),
+      };
+
+      const wrapper = mount(StudioApp, {
+        global: {
+          provide: {
+            [EXTRACTOR_KEY as symbol]: new DomPuzzleExtractor(),
+            [PURIFIER_KEY as symbol]: new DeterministicBriefPurifier(),
+            [TRANSLATOR_KEY as symbol]: new FallbackGlossaryTranslator(),
+            [ADVISOR_KEY as symbol]: new OfflineAlgorithmAdvisor(),
+            [WASM_RUNNER_KEY as symbol]: wasmRunner,
+            [PAGE_CLIENT_KEY as symbol]: mockClient,
+            [VAULT_KEY as symbol]: vault,
+            [HARNESS_CLIENT_KEY as symbol]: mockClient,
+          },
+        },
+      });
+      await flushPromises();
+
+      // Switch to narrow layout (< 960px)
+      for (const cb of observerCallbacks) {
+        cb([{ contentRect: { width: 640 } }]);
+      }
+      await flushPromises();
+      expect(wrapper.find('[data-testid="layout-narrow"]').exists()).toBe(true);
+
+      // Adjust LeftSidebar split -> switch away to code -> switch back to brief -> split is preserved!
+      const narrowLeftResizer = wrapper.get('[data-testid="left-sidebar-resizer"]');
+      await narrowLeftResizer.trigger('keydown', { key: 'End' });
+      await flushPromises();
+      expect(narrowLeftResizer.attributes('aria-valuenow')).toBe('80');
+
+      await wrapper.get('[data-testid="narrow-tab-code"]').trigger('click');
+      await flushPromises();
+      await wrapper.get('[data-testid="narrow-tab-brief"]').trigger('click');
+      await flushPromises();
+      expect(
+        wrapper.get('[data-testid="left-sidebar-resizer"]').attributes('aria-valuenow'),
+      ).toBe('80');
+
+      // Switch to tests tab, trigger runtime error with line 2, click jump-to-line -> mounts code editor cleanly!
+      await wrapper.get('[data-testid="narrow-tab-tests"]').trigger('click');
+      await flushPromises();
+      await wrapper.get('[data-testid="personal-card-run-btn"]').trigger('click');
+      await flushPromises();
+      const jumpBtn = wrapper.get('.runtime-err-btn');
+      expect(jumpBtn.text()).toContain('деление на ноль');
+      await jumpBtn.trigger('click');
+      await flushPromises();
+      expect(wrapper.find('[data-testid="playground-pane"]').exists()).toBe(true);
+      expect(wrapper.get('[data-testid="narrow-tab-code"]').attributes('aria-selected')).toBe(
+        'true',
+      );
+
+      wrapper.unmount();
+    } finally {
+      globalThis.ResizeObserver = prevResizeObserver;
+    }
   });
 });

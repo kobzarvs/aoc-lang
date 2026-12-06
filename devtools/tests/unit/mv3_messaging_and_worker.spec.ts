@@ -4,7 +4,11 @@ import { InMemoryStorageVault } from '@/adapters/chromeStorageVault';
 import { MockAocPageClient } from '@/adapters/mockAocPageClient';
 import { WasmWorkerRunner } from '@/adapters/wasmWorkerRunner';
 import type { WorkerRequest, WorkerResponse } from '@/adapters/workers/wasm.worker';
-import { PageMessageSchema, type SuiteTestCaseInput } from '@/core/domain/schemas';
+import {
+  PageMessageSchema,
+  RawPuzzleSnapshotSchema,
+  type SuiteTestCaseInput,
+} from '@/core/domain/schemas';
 import {
   isAllowedAocTabUrl,
   isMissingReceiverError,
@@ -337,5 +341,162 @@ describe('WasmWorkerRunner: Fresh Worker Respawn on Trap, Continuation & Timeout
     runner.kill();
     await new Promise((r) => setTimeout(r, 80));
     runner.dispose();
+  });
+
+  it('Н-01 & Н-26: LINT/CHECK timeout never terminates active RUN_SUITE and personal timeout override works', async () => {
+    vi.useFakeTimers();
+    try {
+      const workers: FakeWorker[] = [];
+      let suiteReqId = -1;
+      const runner = new WasmWorkerRunner({
+        compiledModule: {} as WebAssembly.Module,
+        lintCheckTimeoutMs: 5_000,
+        caseTimeoutMs: 30_000,
+        workerFactory: () => {
+          const w = new FakeWorker((req, self) => {
+            if (req.type === 'INIT') {
+              self.emit({ type: 'INIT_OK', reqId: req.reqId });
+              return;
+            }
+            if (req.type === 'RUN_SUITE') {
+              suiteReqId = req.reqId;
+              self.emit({
+                type: 'SUITE_COMPILED',
+                reqId: req.reqId,
+                check: { ok: true, diagnostics: [], generated_rust: 'fn main() {}' },
+              });
+              self.emit({ type: 'CASE_START', reqId: req.reqId, caseId: 'personal-input' });
+            }
+            // Intentionally hold RUN_SUITE and never reply to CHECK
+          });
+          workers.push(w);
+          return w as unknown as Worker;
+        },
+      });
+
+      const cases: SuiteTestCaseInput[] = [
+        {
+          id: 'personal-input',
+          label: 'Мой input.txt',
+          kind: 'personal',
+          partFilter: 0,
+          input: '1\n2',
+          maxSteps: 1_000_000_000,
+        },
+      ];
+
+      let suiteSettled = false;
+      const suitePromise = runner
+        .runSuite('day01', 'part1:\n    print(42)', cases, { caseTimeoutMs: 180_000 })
+        .then((res) => {
+          suiteSettled = true;
+          return res;
+        });
+
+      await vi.advanceTimersByTimeAsync(10);
+      expect(workers).toHaveLength(1);
+      expect(suiteReqId).toBeGreaterThan(0);
+
+      // Live lint during active RUN_SUITE is rejected immediately without touching worker
+      await expect(runner.lint('day01', 'part1:\n    print(1)')).rejects.toThrow(/отложена/);
+      expect(workers[0]!.terminated).toBe(false);
+
+      // Manual check() times out at 5s -> ONLY check rejects; worker stays alive and RUN_SUITE keeps running
+      const checkPromise = runner.check('day01', 'part1:\n    print(1)');
+      const checkRejection = expect(checkPromise).rejects.toThrow(/Превышено время ожидания/);
+      await vi.advanceTimersByTimeAsync(5_100);
+      await checkRejection;
+      expect(workers[0]!.terminated).toBe(false);
+      expect(suiteSettled).toBe(false);
+
+      // Н-26: advancing past 30s (default example timeout) must NOT abort 180s personal run
+      await vi.advanceTimersByTimeAsync(35_000);
+      expect(workers[0]!.terminated).toBe(false);
+      expect(suiteSettled).toBe(false);
+
+      // Finish RUN_SUITE cleanly
+      workers[0]!.emit({
+        type: 'CASE_DONE',
+        reqId: suiteReqId,
+        result: {
+          caseId: 'personal-input',
+          label: 'Мой input.txt',
+          kind: 'personal',
+          partFilter: 0,
+          status: 'pass',
+          setupMs: 1,
+          setupOutput: null,
+          part1: {
+            output: '42\n',
+            answer: '42',
+            ms: 10,
+            interrupted: false,
+          },
+          part2: null,
+          runtimeError: null,
+          runtimeErrorLine: null,
+        },
+      });
+      workers[0]!.emit({ type: 'SUITE_DONE', reqId: suiteReqId });
+
+      const finalRes = await suitePromise;
+      expect(finalRes.cancelled).toBe(false);
+      expect(finalRes.results[0]?.part1?.answer).toBe('42');
+      runner.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('Н-27: RawPuzzleSnapshotSchema rejects malformed snapshots in ChromeAocPageClient', async () => {
+    expect(RawPuzzleSnapshotSchema.safeParse({ url: 'https://adventofcode.com/2026/day/1' }).success).toBe(
+      false,
+    );
+
+    const prevChrome = (globalThis as Record<string, unknown>).chrome;
+    const portCallbacks: Array<(msg: unknown) => void> = [];
+    (globalThis as Record<string, unknown>).chrome = {
+      devtools: {
+        inspectedWindow: { tabId: 42 },
+        network: {
+          onNavigated: { addListener: vi.fn(), removeListener: vi.fn() },
+        },
+      },
+      runtime: {
+        id: 'ext-snap',
+        connect: vi.fn(() => ({
+          postMessage: vi.fn(),
+          disconnect: vi.fn(),
+          onMessage: {
+            addListener: (cb: (msg: unknown) => void) => {
+              portCallbacks.push(cb);
+            },
+          },
+          onDisconnect: { addListener: vi.fn() },
+        })),
+        sendMessage: vi.fn(async () => ({
+          ok: true,
+          data: { broken: true },
+        })),
+      },
+    };
+
+    try {
+      const client = new ChromeAocPageClient(new InMemoryStorageVault());
+      const listener = vi.fn();
+      client.onSnapshotChanged(listener);
+
+      // Malformed push over port is silently ignored
+      for (const cb of portCallbacks) {
+        cb({ type: 'AOC_SNAPSHOT_UPDATED', snapshot: { url: 123 } });
+      }
+      expect(listener).not.toHaveBeenCalled();
+
+      // Malformed response to getSnapshot throws a clear Russian error
+      await expect(client.getSnapshot()).rejects.toThrow(/повреждённый снимок/i);
+      client.dispose();
+    } finally {
+      (globalThis as Record<string, unknown>).chrome = prevChrome;
+    }
   });
 });

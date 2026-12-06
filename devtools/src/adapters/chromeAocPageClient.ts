@@ -1,10 +1,11 @@
-import type {
-  AnswerSubmitResult,
-  AvailableDay,
-  AvailableDaysFetchResult,
-  AvailableYear,
-  AvailableYearsFetchResult,
-  RawPuzzleSnapshot,
+import {
+  RawPuzzleSnapshotSchema,
+  type AnswerSubmitResult,
+  type AvailableDay,
+  type AvailableDaysFetchResult,
+  type AvailableYear,
+  type AvailableYearsFetchResult,
+  type RawPuzzleSnapshot,
 } from '../core/domain/schemas';
 import {
   computeFallbackAvailableDays,
@@ -22,6 +23,7 @@ const CALENDAR_CACHE_TTL_MS = 120_000;
 const MAX_CACHED_PERSONAL_INPUTS = 25;
 const PORT_RECONNECT_BASE_MS = 350;
 const PORT_RECONNECT_MAX_MS = 8_000;
+const RELAY_TIMEOUT_MS = 15_000;
 
 function normalizeAocUrl(rawUrl: string): string {
   try {
@@ -97,10 +99,14 @@ export class ChromeAocPageClient implements IAocPageClient {
           msg &&
           typeof msg === 'object' &&
           (msg as { type?: string }).type === 'AOC_SNAPSHOT_UPDATED' &&
-          (msg as { snapshot?: RawPuzzleSnapshot }).snapshot
+          'snapshot' in msg
         ) {
+          const parsed = RawPuzzleSnapshotSchema.safeParse(
+            (msg as { snapshot?: unknown }).snapshot,
+          );
+          if (!parsed.success) return;
           window.clearTimeout(this.navFallbackTimer);
-          const snap = (msg as { snapshot: RawPuzzleSnapshot }).snapshot;
+          const snap = parsed.data;
           this.lastSnapshot = snap;
           this.syncSnapshotIntoCache(snap);
           for (const fn of this.listeners) fn(snap);
@@ -197,11 +203,27 @@ export class ChromeAocPageClient implements IAocPageClient {
     if (tabId < 0) {
       throw new Error('Вкладка Advent of Code не обнаружена');
     }
-    const resp = (await chrome.runtime.sendMessage({
-      type: 'PANEL_RELAY',
-      tabId,
-      payload,
-    })) as PanelRelayResponse<T>;
+    const resp = await new Promise<PanelRelayResponse<T>>((resolve, reject) => {
+      const timer = globalThis.setTimeout(() => {
+        reject(new Error('Превышено время ожидания ответа от вкладки Advent of Code'));
+      }, RELAY_TIMEOUT_MS);
+      chrome.runtime
+        .sendMessage({
+          type: 'PANEL_RELAY',
+          tabId,
+          payload,
+        })
+        .then(
+          (val) => {
+            globalThis.clearTimeout(timer);
+            resolve(val as PanelRelayResponse<T>);
+          },
+          (err) => {
+            globalThis.clearTimeout(timer);
+            reject(err);
+          },
+        );
+    });
 
     if (!resp?.ok) {
       throw new Error(resp?.error ?? 'Не удалось связаться со страницей adventofcode.com');
@@ -210,7 +232,12 @@ export class ChromeAocPageClient implements IAocPageClient {
   }
 
   async getSnapshot(): Promise<RawPuzzleSnapshot> {
-    const snap = await this.relay<RawPuzzleSnapshot>({ type: 'AOC_GET_SNAPSHOT' });
+    const raw = await this.relay<unknown>({ type: 'AOC_GET_SNAPSHOT' });
+    const parsed = RawPuzzleSnapshotSchema.safeParse(raw);
+    if (!parsed.success) {
+      throw new Error('Получен повреждённый снимок страницы Advent of Code');
+    }
+    const snap = parsed.data;
     this.lastSnapshot = snap;
     this.syncSnapshotIntoCache(snap);
     return snap;

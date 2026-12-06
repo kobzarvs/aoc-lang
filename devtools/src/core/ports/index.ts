@@ -51,6 +51,7 @@ export interface SuiteRunHandlers {
   onCompiled?: (check: WasmCheckResult) => void;
   onCaseStart?: (caseId: string) => void;
   onCaseDone?: (result: CaseExecutionResult) => void;
+  caseTimeoutMs?: number;
 }
 
 export interface IWasmRunner {

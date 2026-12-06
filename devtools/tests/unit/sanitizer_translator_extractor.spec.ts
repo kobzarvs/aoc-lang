@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { InMemoryStorageVault } from '@/adapters/chromeStorageVault';
 import BriefPane from '@/components/BriefPane.vue';
 import type { ArticleBlock, PurifiedBrief, RawPuzzleSnapshot } from '@/core/domain/schemas';
+import type { IStorageVault } from '@/core/ports';
 import { DomPuzzleExtractor } from '@/core/extractor/domExtractor';
 import { sanitizePuzzleHtml } from '@/core/extractor/htmlSanitizer';
 import {
@@ -63,9 +64,11 @@ describe('Б13, NEW-D4, NEW-D5, NEW-D6: HTML Sanitizer, Translator, BriefPane & 
     const shielded = shieldInlineCode(html);
     expect(shielded.codeTokens).toHaveLength(4);
 
+    const [t0, t1, t2, t3] = shielded.codeTokens.map((t) => t.placeholder);
     const restored = unshieldTranslatedText(
-      'Выполните [[C0]], затем проверьте [[C1]], [[C2]] и [[C3]].',
+      `Выполните ${t0}, затем проверьте ${t1}, ${t2} и ${t3}.`,
       shielded.codeTokens,
+      shielded.tokenTag,
     );
     expect(restored.html).toContain('<code>$ cd ..</code>');
     expect(restored.html).toContain("<code>$'</code>");
@@ -318,5 +321,103 @@ describe('Б13, NEW-D4, NEW-D5, NEW-D6: HTML Sanitizer, Translator, BriefPane & 
     const ulCase = brief.testCases.find((tc) => tc.source === 'ul-li+code-em');
     expect(ulCase?.input).toBe('abc');
     expect(ulCase?.expectedAnswer).toBe('A');
+  });
+
+  it('Н-28: avoids placeholder collisions with literal [[C0]] prose and prevents cascading replacement inside <code>', () => {
+    const html = 'Literal [[C0]] stays intact, while <code>[[C1]]</code> and <code>x</code> stay distinct.';
+    const { maskedText, codeTokens, tokenTag } = shieldInlineCode(html);
+    expect(maskedText).toContain('[[C0]]');
+    expect(codeTokens).toHaveLength(2);
+
+    const restored = unshieldTranslatedText(maskedText, codeTokens, tokenTag);
+    expect(restored.html).toContain('Literal [[C0]] stays intact');
+    expect(restored.html).toContain('<code>[[C1]]</code>');
+    expect(restored.html).toContain('<code>x</code>');
+    expect(restored.text).toBe('Literal [[C0]] stays intact, while [[C1]] and x stay distinct.');
+  });
+
+  it('Н-29, Н-25 & Н-34: keeps <pre> inside <li> untranslated, falls back on translate timeout, and preserves cache writes on vault error', async () => {
+    const innerVault = new InMemoryStorageVault();
+    let failCacheSave = true;
+    const flakyVault: IStorageVault = {
+      get: (k) => innerVault.get(k),
+      set: async (k, v) => {
+        if (k === 'translationCache' && failCacheSave) {
+          throw new Error('QuotaExceededError');
+        }
+        return innerVault.set(k, v);
+      },
+      getRecord: (ns, id) => innerVault.getRecord(ns, id),
+      setRecord: (ns, id, val) => innerVault.setRecord(ns, id, val),
+      removeRecord: (ns, id) => innerVault.removeRecord(ns, id),
+      listRecordIds: (ns) => innerVault.listRecordIds(ns),
+    };
+
+    const translateCalls: string[] = [];
+    (globalThis as Record<string, unknown>).Translator = {
+      availability: vi.fn(async () => 'available'),
+      create: vi.fn(async () => ({
+        translate: vi.fn(async (input: string) => {
+          translateCalls.push(input);
+          if (input.includes('HANG_FOREVER')) {
+            return new Promise<string>(() => {
+              // intentionally never settles
+            });
+          }
+          return `RU(${input})`;
+        }),
+      })),
+    };
+
+    const tr = new ChromeBuiltInTranslator(flakyVault);
+    await tr.ensureReady();
+
+    // Н-29: <pre> inside <li> must NOT be sent to translator and must keep multiline formatting
+    const liWithPre: ArticleBlock = {
+      id: '2026-4-p1-b1',
+      idx: 1,
+      tag: 'ul',
+      html: '<li>For example:<pre>1 2\n3 4</pre></li>',
+      text: 'For example:\n1 2\n3 4',
+      role: 'example-or-list',
+      keep: true,
+      easterEggs: [],
+    };
+    const translated = await tr.translateBlock(liWithPre, 'li-pre-key', {
+      deferCacheWrite: true,
+    });
+    expect(translateCalls.every((c) => !c.includes('1 2'))).toBe(true);
+    expect(translated.translatedHtml).toContain('RU(For example:)');
+    expect(translated.translatedHtml).toContain('<pre>1 2\n3 4</pre>');
+
+    // Н-34: failed flushCache keeps pending writes so next flush persists them
+    await tr.flushCache();
+    expect(await innerVault.get('translationCache')).toBeUndefined();
+    failCacheSave = false;
+    await tr.flushCache();
+    const persisted = await innerVault.get('translationCache');
+    expect(persisted?.['li-pre-key']?.translatedHtml).toContain('<pre>1 2\n3 4</pre>');
+
+    // Н-25: hung translate() times out cleanly and falls back to offline glossary
+    vi.useFakeTimers();
+    try {
+      const hangBlk: ArticleBlock = {
+        id: '2026-4-p1-b2',
+        idx: 2,
+        tag: 'p',
+        html: 'For example, HANG_FOREVER in your puzzle input.',
+        text: 'For example, HANG_FOREVER in your puzzle input.',
+        role: 'rule',
+        keep: true,
+        easterEggs: [],
+      };
+      const pending = tr.translateBlock(hangBlk, 'hang-key');
+      await vi.advanceTimersByTimeAsync(8_500);
+      const fallbackRes = await pending;
+      expect(fallbackRes.engine).toBe('fallback-glossary');
+      expect(fallbackRes.translatedHtml).toContain('Например,');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

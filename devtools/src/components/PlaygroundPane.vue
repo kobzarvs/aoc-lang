@@ -172,7 +172,12 @@ function onOutputResizerKeyDown(event: KeyboardEvent): void {
     emit('updateOutputSplitPct', next, true);
   } else if (event.key === 'Home') {
     event.preventDefault();
-    emit('updateOutputSplitPct', DEFAULT_EXAMPLE_OUTPUT_SPLIT_PCT, true);
+    const next = usableHeight > 0 ? computeClampedOutputPct(0, usableHeight) : 18;
+    emit('updateOutputSplitPct', next, true);
+  } else if (event.key === 'End') {
+    event.preventDefault();
+    const next = usableHeight > 0 ? computeClampedOutputPct(100, usableHeight) : 72;
+    emit('updateOutputSplitPct', next, true);
   }
 }
 

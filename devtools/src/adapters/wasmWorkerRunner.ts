@@ -37,6 +37,7 @@ interface PendingRequest {
   reject: (reason?: unknown) => void;
   timeoutId?: ReturnType<typeof setTimeout>;
   handlers?: SuiteRunHandlers;
+  suiteTimeoutMs?: number;
   suiteBlockName?: string;
   suiteSource?: string;
   suiteCases?: SuiteTestCaseInput[];
@@ -111,6 +112,13 @@ export class WasmWorkerRunner implements IWasmRunner {
     }
   }
 
+  private hasActiveSuiteRun(): boolean {
+    for (const entry of this.pending.values()) {
+      if (entry.kind === 'RUN_SUITE') return true;
+    }
+    return false;
+  }
+
   private armTimeout(reqId: number, entry: PendingRequest, ms: number, label: string): void {
     this.clearTimeoutFor(entry);
     entry.timeoutId = globalThis.setTimeout(() => {
@@ -119,12 +127,13 @@ export class WasmWorkerRunner implements IWasmRunner {
       this.pending.delete(reqId);
       this.clearTimeoutFor(current);
       const timeoutErr = new Error(`Превышено время ожидания WASM (${label}, ${ms} мс)`);
-      this.terminateCurrentWorker();
-      if (current.kind === 'RUN_SUITE') {
+      // Н-01: LINT / CHECK timeout must NEVER terminate an active worker or abort RUN_SUITE.
+      if (current.kind === 'LINT' || current.kind === 'CHECK') {
         current.reject(timeoutErr);
-      } else {
-        current.reject(timeoutErr);
+        return;
       }
+      this.terminateCurrentWorker();
+      current.reject(timeoutErr);
       this.rejectAll(timeoutErr);
       this.scheduleWarmRespawn();
     }, ms);
@@ -269,7 +278,12 @@ export class WasmWorkerRunner implements IWasmRunner {
           const nextReqId = this.nextReqId++;
           entry.suiteCases = remainingCases;
           this.pending.set(nextReqId, entry);
-          this.armTimeout(nextReqId, entry, this.caseTimeoutMs, 'выполнение теста');
+          this.armTimeout(
+            nextReqId,
+            entry,
+            entry.suiteTimeoutMs ?? this.caseTimeoutMs,
+            'выполнение теста',
+          );
           this.worker.postMessage({
             type: 'RUN_SUITE',
             reqId: nextReqId,
@@ -322,13 +336,23 @@ export class WasmWorkerRunner implements IWasmRunner {
 
     if (msg.type === 'SUITE_COMPILED') {
       entry.suiteCheck = msg.check;
-      this.armTimeout(msg.reqId, entry, this.caseTimeoutMs, 'выполнение теста');
+      this.armTimeout(
+        msg.reqId,
+        entry,
+        entry.suiteTimeoutMs ?? this.caseTimeoutMs,
+        'выполнение теста',
+      );
       entry.handlers?.onCompiled?.(msg.check);
       return;
     }
 
     if (msg.type === 'CASE_START') {
-      this.armTimeout(msg.reqId, entry, this.caseTimeoutMs, `тест ${msg.caseId}`);
+      this.armTimeout(
+        msg.reqId,
+        entry,
+        entry.suiteTimeoutMs ?? this.caseTimeoutMs,
+        `тест ${msg.caseId}`,
+      );
       entry.handlers?.onCaseStart?.(msg.caseId);
       return;
     }
@@ -385,7 +409,13 @@ export class WasmWorkerRunner implements IWasmRunner {
   }
 
   async lint(blockName: string, source: string): Promise<WasmLintResult> {
+    if (this.hasActiveSuiteRun()) {
+      throw new Error('Проверка типов отложена на время выполнения запуска');
+    }
     await this.init();
+    if (this.hasActiveSuiteRun()) {
+      throw new Error('Проверка типов отложена на время выполнения запуска');
+    }
     if (!this.worker) await this.spawnFreshWorker();
     const reqId = this.nextReqId++;
     return new Promise<WasmLintResult>((resolve, reject) => {
@@ -452,13 +482,19 @@ export class WasmWorkerRunner implements IWasmRunner {
           ),
         reject,
         handlers,
+        suiteTimeoutMs: handlers?.caseTimeoutMs,
         suiteBlockName: blockName,
         suiteSource: source,
         suiteCases: cases.slice(),
         suiteResults: [],
       };
       this.pending.set(reqId, entry);
-      this.armTimeout(reqId, entry, this.caseTimeoutMs, 'компиляция и запуск');
+      this.armTimeout(
+        reqId,
+        entry,
+        entry.suiteTimeoutMs ?? this.caseTimeoutMs,
+        'компиляция и запуск',
+      );
       this.worker!.postMessage({
         type: 'RUN_SUITE',
         reqId,

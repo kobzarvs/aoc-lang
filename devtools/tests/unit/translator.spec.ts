@@ -14,13 +14,13 @@ describe('Code Shield & ChromeBuiltInTranslator', () => {
       'Find all squares formed by <code>#</code> tiles; in this example the total is <em><code>186276</code></em>.';
     const shielded = shieldInlineCode(html);
     expect(shielded.codeTokens).toHaveLength(2);
-    expect(shielded.maskedText).toContain('[[C0]]');
-    expect(shielded.maskedText).toContain('[[C1]]');
+    expect(shielded.maskedText).toContain(shielded.codeTokens[0]!.placeholder);
+    expect(shielded.maskedText).toContain(shielded.codeTokens[1]!.placeholder);
 
     // Simulate translator adding spaces around placeholder and using clumsy phrasing
-    const fakeRu =
-      'Найдите все квадраты из [[ C0 ]] клеток; ваш ввод головоломки даёт [[ C1 ]].';
-    const restored = unshieldTranslatedText(fakeRu, shielded.codeTokens);
+    const tag = shielded.tokenTag ?? 'AOCCODE';
+    const fakeRu = `Найдите все квадраты из [[ ${tag}_0 ]] клеток; ваш ввод головоломки даёт [[ ${tag}_1 ]].`;
+    const restored = unshieldTranslatedText(fakeRu, shielded.codeTokens, shielded.tokenTag);
     expect(restored.html).toContain('<code>#</code>');
     expect(restored.html).toContain('<em><code>186276</code></em>');
     expect(restored.html).toContain('ваши входные данные');

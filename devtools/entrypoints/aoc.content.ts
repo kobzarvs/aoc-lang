@@ -170,6 +170,7 @@ async function submitAnswerOnPage(
           'Content-Type': 'application/x-www-form-urlencoded',
         },
         body: params.toString(),
+        signal: AbortSignal.timeout(15_000),
       });
       if (!resp.ok) {
         return {
@@ -301,7 +302,7 @@ export default defineContentScript({
           return false;
         }
 
-        fetch('/events', { credentials: 'same-origin' })
+        fetch('/events', { credentials: 'same-origin', signal: AbortSignal.timeout(15_000) })
           .then(async (resp) => {
             if (!resp.ok) {
               throw new Error(`HTTP ${resp.status}: не удалось загрузить список лет AoC`);
@@ -331,7 +332,7 @@ export default defineContentScript({
         }
 
         const calendarUrl = `/${msg.year}`;
-        fetch(calendarUrl, { credentials: 'same-origin' })
+        fetch(calendarUrl, { credentials: 'same-origin', signal: AbortSignal.timeout(15_000) })
           .then(async (resp) => {
             if (!resp.ok) {
               throw new Error(`HTTP ${resp.status}: не удалось загрузить календарь ${msg.year}`);
@@ -352,7 +353,7 @@ export default defineContentScript({
 
       if (msg.type === 'AOC_FETCH_INPUT') {
         const inputUrl = `/${msg.year}/day/${msg.day}/input`;
-        fetch(inputUrl, { credentials: 'same-origin' })
+        fetch(inputUrl, { credentials: 'same-origin', signal: AbortSignal.timeout(15_000) })
           .then(async (resp) => {
             if (!resp.ok) {
               throw new Error(`HTTP ${resp.status}: войдите в аккаунт Advent of Code`);

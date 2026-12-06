@@ -1,3 +1,4 @@
+import { RawPuzzleSnapshotSchema } from '@/core/domain/schemas';
 import {
   isAllowedAocTabUrl,
   isTrustedExtensionSender,
@@ -86,12 +87,17 @@ export default defineBackground(() => {
         sendResponse({ ok: false, error: 'Недопустимый источник снимка AoC' });
         return false;
       }
+      const parsedSnapshot = RawPuzzleSnapshotSchema.safeParse(msg.snapshot);
+      if (!parsedSnapshot.success) {
+        sendResponse({ ok: false, error: 'Некорректный формат снимка задачи AoC' });
+        return false;
+      }
       const targetPort = panelPorts.get(sender.tab.id);
       if (targetPort) {
         try {
           targetPort.postMessage({
             type: 'AOC_SNAPSHOT_UPDATED',
-            snapshot: msg.snapshot,
+            snapshot: parsedSnapshot.data,
           });
         } catch {
           panelPorts.delete(sender.tab.id);

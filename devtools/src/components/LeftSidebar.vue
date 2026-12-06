@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref, useTemplateRef } from 'vue';
+import { onBeforeUnmount, ref, useTemplateRef, watch } from 'vue';
 import type {
   AlgoRecommendation,
   InputShape,
@@ -12,18 +12,24 @@ import type { BriefViewMode } from '@/composables/useStudioState';
 import AlgoAdvisorPanel from './AlgoAdvisorPanel.vue';
 import BriefPane from './BriefPane.vue';
 
-defineProps<{
-  snapshot: RawPuzzleSnapshot | null;
-  brief: PurifiedBrief | null;
-  viewMode: BriefViewMode;
-  translationProgress: TranslationProgress;
-  translatedBlocks: Record<string, TranslatedBlock>;
-  translating: boolean;
-  inputShape: InputShape | null;
-  recommendations: AlgoRecommendation[];
-  expectsAsciiArt: boolean;
-  sectionsOpen: { brief: boolean; advisor: boolean };
-}>();
+const props = withDefaults(
+  defineProps<{
+    snapshot: RawPuzzleSnapshot | null;
+    brief: PurifiedBrief | null;
+    viewMode: BriefViewMode;
+    translationProgress: TranslationProgress;
+    translatedBlocks: Record<string, TranslatedBlock>;
+    translating: boolean;
+    inputShape: InputShape | null;
+    recommendations: AlgoRecommendation[];
+    expectsAsciiArt: boolean;
+    sectionsOpen: { brief: boolean; advisor: boolean };
+    splitPct?: number;
+  }>(),
+  {
+    splitPct: 56,
+  },
+);
 
 const emit = defineEmits<{
   setViewMode: [mode: BriefViewMode];
@@ -31,23 +37,40 @@ const emit = defineEmits<{
   hoverBlock: [blockId: string | null];
   insertTemplate: [templateId: string];
   toggleSection: [section: 'brief' | 'advisor'];
+  updateSplitPct: [pct: number, persist: boolean];
 }>();
 
 const DEFAULT_SPLIT_PCT = 56;
 const MIN_SPLIT_PCT = 20;
 const MAX_SPLIT_PCT = 80;
 
-const splitPct = ref(DEFAULT_SPLIT_PCT);
+const localSplitPct = ref(
+  Math.max(MIN_SPLIT_PCT, Math.min(MAX_SPLIT_PCT, Number(props.splitPct.toFixed(2)))),
+);
 const stackRef = useTemplateRef<HTMLDivElement>('stack');
 const dragging = ref(false);
 
 let dragStartY = 0;
 let dragStartPct = DEFAULT_SPLIT_PCT;
+let didDragMove = false;
 let activePointerId: number | null = null;
 let activeSashEl: HTMLElement | null = null;
 
-function clampSplit(next: number): void {
-  splitPct.value = Math.max(MIN_SPLIT_PCT, Math.min(MAX_SPLIT_PCT, Number(next.toFixed(2))));
+watch(
+  () => props.splitPct,
+  (next) => {
+    if (dragging.value || typeof next !== 'number' || !Number.isFinite(next)) return;
+    const clamped = Math.max(MIN_SPLIT_PCT, Math.min(MAX_SPLIT_PCT, Number(next.toFixed(2))));
+    if (clamped !== localSplitPct.value) {
+      localSplitPct.value = clamped;
+    }
+  },
+);
+
+function clampSplit(next: number, persist = false): void {
+  const clamped = Math.max(MIN_SPLIT_PCT, Math.min(MAX_SPLIT_PCT, Number(next.toFixed(2))));
+  localSplitPct.value = clamped;
+  emit('updateSplitPct', clamped, persist);
 }
 
 function onWindowPointerMove(event: PointerEvent): void {
@@ -55,7 +78,8 @@ function onWindowPointerMove(event: PointerEvent): void {
   const height = stackRef.value.getBoundingClientRect().height;
   if (height <= 0) return;
   const deltaPct = ((event.clientY - dragStartY) / height) * 100;
-  clampSplit(dragStartPct + deltaPct);
+  didDragMove = true;
+  clampSplit(dragStartPct + deltaPct, false);
 }
 
 function cleanupDragListeners(): void {
@@ -79,6 +103,9 @@ function stopDrag(): void {
   if (!dragging.value) return;
   dragging.value = false;
   cleanupDragListeners();
+  if (didDragMove) {
+    emit('updateSplitPct', localSplitPct.value, true);
+  }
 }
 
 function startDrag(event: PointerEvent): void {
@@ -94,7 +121,8 @@ function startDrag(event: PointerEvent): void {
   }
   dragging.value = true;
   dragStartY = event.clientY;
-  dragStartPct = splitPct.value;
+  dragStartPct = localSplitPct.value;
+  didDragMove = false;
   window.addEventListener('pointermove', onWindowPointerMove);
   window.addEventListener('pointerup', stopDrag);
   window.addEventListener('pointercancel', stopDrag);
@@ -103,18 +131,21 @@ function startDrag(event: PointerEvent): void {
 function onResizerKeyDown(event: KeyboardEvent): void {
   if (event.key === 'ArrowUp') {
     event.preventDefault();
-    clampSplit(splitPct.value - 4);
+    clampSplit(localSplitPct.value - 4, true);
   } else if (event.key === 'ArrowDown') {
     event.preventDefault();
-    clampSplit(splitPct.value + 4);
+    clampSplit(localSplitPct.value + 4, true);
   } else if (event.key === 'Home') {
     event.preventDefault();
-    splitPct.value = DEFAULT_SPLIT_PCT;
+    clampSplit(MIN_SPLIT_PCT, true);
+  } else if (event.key === 'End') {
+    event.preventDefault();
+    clampSplit(MAX_SPLIT_PCT, true);
   }
 }
 
 function resetSplit(): void {
-  splitPct.value = DEFAULT_SPLIT_PCT;
+  clampSplit(DEFAULT_SPLIT_PCT, true);
 }
 
 onBeforeUnmount(() => {
@@ -139,7 +170,7 @@ onBeforeUnmount(() => {
             : 'slot-fill'
           : 'slot-collapsed'
       "
-      :style="sectionsOpen.brief && sectionsOpen.advisor ? { flexBasis: `${splitPct}%` } : undefined"
+      :style="sectionsOpen.brief && sectionsOpen.advisor ? { flexBasis: `${localSplitPct}%` } : undefined"
     >
       <BriefPane
         :snapshot="snapshot"
@@ -164,7 +195,7 @@ onBeforeUnmount(() => {
       tabindex="0"
       aria-orientation="horizontal"
       aria-label="Изменить высоту секций условия и алгоритмов"
-      :aria-valuenow="Math.round(splitPct)"
+      :aria-valuenow="Math.round(localSplitPct)"
       :aria-valuemin="MIN_SPLIT_PCT"
       :aria-valuemax="MAX_SPLIT_PCT"
       data-testid="left-sidebar-resizer"
@@ -184,7 +215,7 @@ onBeforeUnmount(() => {
       "
       :style="
         sectionsOpen.brief && sectionsOpen.advisor
-          ? { flexBasis: `${100 - splitPct}%` }
+          ? { flexBasis: `${100 - localSplitPct}%` }
           : undefined
       "
     >

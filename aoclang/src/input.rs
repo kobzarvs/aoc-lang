@@ -34,6 +34,18 @@ fn cached(key: CacheKey, loader: impl FnOnce() -> String) -> String {
     text
 }
 
+fn resolve_crate_dir(env_project_dir: Option<&str>, crate_dir: &str) -> PathBuf {
+    match env_project_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => PathBuf::from(crate_dir),
+    }
+}
+
+fn effective_crate_dir(crate_dir: &str) -> PathBuf {
+    let env_dir = std::env::var("AOC_PROJECT_DIR").ok();
+    resolve_crate_dir(env_dir.as_deref(), crate_dir)
+}
+
 /// Весь файл ввода одной строкой (с завершающим переводом, если он есть в файле).
 pub fn read(name: &'static str, crate_dir: &'static str, line: u32) -> String {
     cached(CacheKey::Default, || load(name, crate_dir, line))
@@ -44,11 +56,12 @@ pub fn read(name: &'static str, crate_dir: &'static str, line: u32) -> String {
 pub fn read_year(name: &'static str, crate_dir: &'static str, year: i64, line: u32) -> String {
     cached(CacheKey::Year(year), || {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let project_dir = effective_crate_dir(crate_dir);
         let env_input = std::env::var("AOC_INPUT").ok();
         let env_session = std::env::var("AOC_SESSION").ok();
         load_year_with(
             &cwd,
-            Path::new(crate_dir),
+            &project_dir,
             env_input.as_deref(),
             env_session.as_deref(),
             name,
@@ -64,8 +77,8 @@ pub fn read_year(name: &'static str, crate_dir: &'static str, year: i64, line: u
 pub fn read_file(crate_dir: &'static str, file: &str, line: u32) -> String {
     cached(CacheKey::File(file.to_string()), || {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        load_explicit_file(&cwd, Path::new(crate_dir), file)
-            .unwrap_or_else(|message| fail(line, message))
+        let project_dir = effective_crate_dir(crate_dir);
+        load_explicit_file(&cwd, &project_dir, file).unwrap_or_else(|message| fail(line, message))
     })
 }
 
@@ -142,8 +155,9 @@ fn load_with(
 
 fn load(name: &str, crate_dir: &str, line: u32) -> String {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let project_dir = effective_crate_dir(crate_dir);
     let env_input = std::env::var("AOC_INPUT").ok();
-    load_with(&cwd, Path::new(crate_dir), env_input.as_deref(), name)
+    load_with(&cwd, &project_dir, env_input.as_deref(), name)
         .unwrap_or_else(|message| fail(line, message))
 }
 
@@ -751,5 +765,21 @@ mod tests {
         assert_eq!(year_text, "789\n");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_crate_dir_prefers_non_empty_project_dir() {
+        assert_eq!(
+            resolve_crate_dir(Some("/tmp/aoc-2026"), "/tmp/.aocbuild"),
+            PathBuf::from("/tmp/aoc-2026")
+        );
+        assert_eq!(
+            resolve_crate_dir(Some("   "), "/tmp/.aocbuild"),
+            PathBuf::from("/tmp/.aocbuild")
+        );
+        assert_eq!(
+            resolve_crate_dir(None, "/tmp/.aocbuild"),
+            PathBuf::from("/tmp/.aocbuild")
+        );
     }
 }

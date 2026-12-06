@@ -1,8 +1,8 @@
 {
   "name": "aoclang-syntax",
-  "displayName": "aoclang Syntax Highlighting",
-  "description": "Syntax highlighting for aoc! { ... } and aoc! { name r#\"...\"# } blocks in Rust files (const/common/part1/part2, pipelines |>, single/double strings, X/Y/Z, NORTH..BACK, and built-in types).",
-  "version": "0.2.0",
+  "displayName": "aoclang",
+  "description": "Syntax highlighting, live diagnostics, and runner commands for standalone .aoc files and aoc! { ... } macro blocks in Rust.",
+  "version": "0.3.0",
   "publisher": "aoclang",
   "engines": {
     "vscode": "^1.80.0"
@@ -10,8 +10,30 @@
   "categories": [
     "Programming Languages"
   ],
+  "activationEvents": [
+    "onLanguage:aoclang"
+  ],
+  "main": "./extension.js",
   "contributes": {
+    "languages": [
+      {
+        "id": "aoclang",
+        "aliases": [
+          "aoclang",
+          "aoc"
+        ],
+        "extensions": [
+          ".aoc"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
     "grammars": [
+      {
+        "language": "aoclang",
+        "scopeName": "source.aoclang",
+        "path": "./syntaxes/aoclang.tmLanguage.json"
+      },
       {
         "scopeName": "aoclang.injection",
         "path": "./syntaxes/aoclang.injection.json",
@@ -19,6 +41,56 @@
           "source.rust"
         ]
       }
-    ]
+    ],
+    "commands": [
+      {
+        "command": "aoclang.runFile",
+        "title": "Run .aoc File",
+        "category": "aoclang",
+        "icon": "$(play)"
+      },
+      {
+        "command": "aoclang.runFileRelease",
+        "title": "Run .aoc File (Release)",
+        "category": "aoclang",
+        "icon": "$(rocket)"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "when": "resourceLangId == aoclang",
+          "command": "aoclang.runFile",
+          "group": "navigation"
+        }
+      ],
+      "editor/context": [
+        {
+          "when": "resourceLangId == aoclang",
+          "command": "aoclang.runFile",
+          "group": "navigation"
+        },
+        {
+          "when": "resourceLangId == aoclang",
+          "command": "aoclang.runFileRelease",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "aoclang",
+      "properties": {
+        "aoclang.cliPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the `aoc` CLI binary (auto-detected from PATH and ~/.cargo/bin when empty)."
+        },
+        "aoclang.diagnostics.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable live error diagnostics for .aoc files via `aoc check --json`."
+        }
+      }
+    }
   }
 }

@@ -3,5 +3,9 @@ name = "aoclang"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = ["macros"]
+macros = ["dep:aoclang-macros"]
+
 [dependencies]
-aoclang-macros = { path = "../aoclang-macros" }
+aoclang-macros = { path = "../aoclang-macros", optional = true }

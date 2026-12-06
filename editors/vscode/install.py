@@ -23,11 +23,15 @@ ROOT = pathlib.Path(__file__).resolve().parent
 EXTENSION_FILES = (
     "package.json",
     "README.md",
+    "extension.js",
+    "language-configuration.json",
     "syntaxes/aoclang.injection.json",
+    "syntaxes/aoclang.tmLanguage.json",
 )
 
 CONTENT_TYPES = """<?xml version="1.0" encoding="utf-8"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension=".js" ContentType="application/javascript"/>
   <Default Extension=".json" ContentType="application/json"/>
   <Default Extension=".md" ContentType="text/markdown"/>
   <Default Extension=".vsixmanifest" ContentType="text/xml"/>
@@ -67,10 +71,21 @@ def load_and_validate() -> tuple[dict, dict]:
         if not isinstance(pkg.get(key), str) or not pkg[key].strip():
             raise SystemExit(f"package.json: обязательное поле {key!r} отсутствует или пусто.")
 
-    grammar_path = ROOT / "syntaxes" / "aoclang.injection.json"
-    grammar = json.loads(grammar_path.read_text(encoding="utf-8"))
-    if not isinstance(grammar.get("scopeName"), str) or not grammar.get("repository"):
-        raise SystemExit("syntaxes/aoclang.injection.json: некорректная структура TextMate-грамматики.")
+    for grammar_name in ("aoclang.injection.json", "aoclang.tmLanguage.json"):
+        grammar_path = ROOT / "syntaxes" / grammar_name
+        grammar = json.loads(grammar_path.read_text(encoding="utf-8"))
+        if not isinstance(grammar.get("scopeName"), str) or not grammar.get("repository"):
+            raise SystemExit(
+                f"syntaxes/{grammar_name}: некорректная структура TextMate-грамматики."
+            )
+
+    lang_cfg = json.loads((ROOT / "language-configuration.json").read_text(encoding="utf-8"))
+    if not isinstance(lang_cfg.get("comments"), dict):
+        raise SystemExit("language-configuration.json: некорректная конфигурация языка.")
+
+    ext_js = ROOT / "extension.js"
+    if not ext_js.is_file() or not ext_js.read_text(encoding="utf-8").strip():
+        raise SystemExit("extension.js отсутствует или пуст.")
 
     return pkg, grammar
 

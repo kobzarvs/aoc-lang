@@ -1,0 +1,12 @@
+[package]
+name = "aoclang-cli"
+version = "0.1.0"
+edition = "2024"
+description = "Компилятор и раннер для автономных файлов .aoc"
+
+[[bin]]
+name = "aoc"
+path = "src/main.rs"
+
+[dependencies]
+aoclang-core = { path = "../aoclang-core" }

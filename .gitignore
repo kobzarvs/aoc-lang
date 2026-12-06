@@ -1,5 +1,7 @@
 # Сборка Cargo, временные проекты тестов и пакеты расширения
 target/
+.aocbuild/
+.worktrees/
 *.vsix
 __pycache__/
 *.pyc

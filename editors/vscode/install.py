@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Packages the aoclang VS Code / Antigravity IDE syntax extension into a .vsix and installs it."""
 
+from __future__ import annotations
+
 import argparse
 import glob
 import json
@@ -12,6 +14,9 @@ import tempfile
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape as xml_escape
 import zipfile
+
+if sys.version_info < (3, 9):
+    raise SystemExit("Требуется Python 3.9 или новее для запуска editors/vscode/install.py.")
 
 ROOT = pathlib.Path(__file__).resolve().parent
 

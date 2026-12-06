@@ -136,6 +136,10 @@
         {
           "name": "keyword.other.section.aoclang",
           "match": "(?<!\\.)\\b(const|common|part1|part2)\\b"
+        },
+        {
+          "name": "keyword.other.fn.aoclang storage.type.function.aoclang",
+          "match": "(?<!\\.)\\b(fn)\\b"
         }
       ]
     },

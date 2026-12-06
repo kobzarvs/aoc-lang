@@ -104,8 +104,10 @@ jobs:
             docs/package-lock.json
             devtools/package-lock.json
 
-      - name: Sync and verify devtools WASM TypeScript bindings
-        run: npm --prefix devtools run sync:wasm && git diff --exit-code devtools/src/adapters/wasm-pkg/aoclang_wasm.d.ts
+      - name: Verify devtools WASM bundle freshness and bindings parity
+        run: |
+          npm --prefix devtools run verify:wasm
+          git diff --exit-code devtools/src/adapters/wasm-pkg/aoclang_wasm.d.ts devtools/src/adapters/wasm-pkg/aoclang_wasm.js devtools/public/wasm/aoclang_wasm.js devtools/public/wasm/aoclang_wasm.src-sha256
 
       - name: Install, typecheck, test, and build DevTools Studio
         working-directory: devtools

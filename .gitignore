@@ -27,6 +27,10 @@ session.txt
 .idea/
 .vscode/
 
+# Локальное состояние ZCode (планы сессий и другое); определения агентов в .zcode/agents/ можно коммитить
+.zcode/*
+!.zcode/agents/
+
 # Локальные инструкции агентов
 /AGENTS.md
 /GEMINI.md

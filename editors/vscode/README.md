@@ -9,6 +9,8 @@ TextMate-инъекция для подсветки блоков `aoc! { day01 {
 
 ## Сборка `.vsix` и установка
 
+Требуется `Python 3.9+` (версия пакета `0.2.0`):
+
 ```sh
 python3 editors/vscode/install.py
 ```

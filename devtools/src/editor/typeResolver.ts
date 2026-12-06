@@ -1324,6 +1324,7 @@ function inferBuiltinCallReturnType(
     case 'roll!':
       return T_UNIT;
     case 'dbg':
+      return argExprs.length <= 1 ? argType(0) : T_STR;
     case 'tap':
       return argType(0);
     case 'set':
@@ -2040,6 +2041,29 @@ function inferExprTypeInternal(
       return tTuple(parts.map((p) => inferExprTypeInternal(p, env, fnEnv, depth + 1)));
     }
     return inferExprTypeInternal(inner, env, fnEnv, depth + 1);
+  }
+
+  // Block expression `do { ... }`
+  if (/^do\s*\{/.test(expr)) {
+    const braceIdx = expr.indexOf('{');
+    if (braceIdx !== -1 && findMatchingClose(expr, braceIdx) === expr.length - 1) {
+      const body = expr.slice(braceIdx + 1, -1).trim();
+      if (!body || body.endsWith(';')) return T_UNIT;
+      const semiParts = splitTopLevel(body, ';').filter((p) => p.trim().length > 0);
+      const lastChunk = (semiParts[semiParts.length - 1] ?? '').trim();
+      const lastLines = lastChunk
+        .split('\n')
+        .map((l) => l.replace(/\/\/.*$/, '').trim())
+        .filter((l) => l.length > 0);
+      const tail = lastLines[lastLines.length - 1] ?? '';
+      if (!tail || /^(?:if|elif|else|for|while|pass|break|continue|return|assert)\b/.test(tail)) {
+        return T_UNIT;
+      }
+      if (/^[A-Za-z_][A-Za-z0-9_]*\s*(?:=(?!=)|[+\-*/%]=)/.test(tail)) {
+        return T_UNIT;
+      }
+      return inferExprTypeInternal(tail, env, fnEnv, depth + 1);
+    }
   }
 
   // Ternary expression `then_expr if cond else else_expr`

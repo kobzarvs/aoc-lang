@@ -527,7 +527,7 @@ describe('Context-aware aoc-lang completion, hover & WASM symbol recovery', () =
       '    seg = Segment((0, 0), (3, 4))',
       '    xs = [1, 2, 3]',
       '    a = seg |> len',
-      '    b = xs |> len |> dbg("n") |> tap(print)',
+      '    b = xs |> len |> dbg |> tap(print)',
       '    c = g |> neighbors((0, 0))',
       '    d = "1,2\\n3,4" |> lines |?>> parse("{int},{int}")',
       '    d.¦',
@@ -540,7 +540,7 @@ describe('Context-aware aoc-lang completion, hover & WASM symbol recovery', () =
     };
     expect(hoverAt('seg |> len', 7)?.signature).toBe('Segment.len -> Float');
     expect(hoverAt('xs |> len', 6)?.signature).toBe('len(xs) -> Int');
-    expect(hoverAt('dbg("n")', 1)?.signature).toBe('dbg(x[, label]) -> T');
+    expect(hoverAt('|> dbg', 3)?.signature).toBe('dbg(x) -> T | dbg(a, b, ...) -> Str');
     expect(hoverAt('tap(print)', 1)?.signature).toBe('tap(x, f) -> T');
     expect(hoverAt('g |> neighbors', 5)?.signature).toBe('Grid.neighbors(pos, [diag=false]) -> List<(Int, Int)>');
     // `d` inferred via `|?>> parse("{int},{int}")` as `List<(Int, Int)>`

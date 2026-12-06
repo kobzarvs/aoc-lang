@@ -23,6 +23,9 @@ const MAX_DEBUG_KEY_BYTES: usize = 512;
 pub enum EvalError {
     Runtime { line: u32, message: String },
     StepLimit { max_steps: u32 },
+    BreakSignal,
+    ContinueSignal,
+    ReturnSignal,
 }
 
 impl EvalError {
@@ -54,6 +57,9 @@ impl EvalError {
                 format!(
                     "aoc! {name}: превышен лимит шагов выполнения ({max_steps}) — возможен бесконечный цикл"
                 )
+            }
+            Self::BreakSignal | Self::ContinueSignal | Self::ReturnSignal => {
+                format!("aoc! {name}: неожиданный выход из блока управления")
             }
         }
     }

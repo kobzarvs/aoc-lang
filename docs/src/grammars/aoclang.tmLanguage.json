@@ -126,6 +126,10 @@
           "match": "(?<!\\.)\\b(if|elif|else|match|case|while|for|return|break|continue|pass|assert)\\b"
         },
         {
+          "name": "keyword.control.flow.aoclang",
+          "match": "(?<!\\.)\\bdo(?=\\s*\\{)"
+        },
+        {
           "name": "keyword.operator.logical.aoclang",
           "match": "(?<!\\.)\\b(in|and|or|not)\\b"
         },

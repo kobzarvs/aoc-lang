@@ -192,6 +192,11 @@
           "match": "(?<!\\.)\\b(if|elif|else|match|case|while|for|return|break|continue|pass|assert)\\b"
         },
         {
+          "comment": "contextual block-expression keyword",
+          "name": "keyword.control.flow.aoclang",
+          "match": "(?<!\\.)\\bdo(?=\\s*\\{)"
+        },
+        {
           "comment": "standalone fn keyword (when not yet followed by function name)",
           "name": "keyword.other.fn.aoclang storage.type.function.aoclang",
           "match": "(?<!\\.)\\b(fn)\\b"

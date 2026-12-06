@@ -296,6 +296,15 @@ pub(super) fn replace_pipe_it(expr: &Expr, var_name: &str) -> Expr {
                 })
                 .collect(),
         },
+        ExprKind::DoBlock { stmts, result } => ExprKind::DoBlock {
+            stmts: stmts
+                .iter()
+                .map(|s| replace_pipe_it_stmt(s, var_name))
+                .collect(),
+            result: result
+                .as_ref()
+                .map(|e| Box::new(replace_pipe_it(e, var_name))),
+        },
         ExprKind::Int(_)
         | ExprKind::Float(_)
         | ExprKind::Str(_)
@@ -307,6 +316,105 @@ pub(super) fn replace_pipe_it(expr: &Expr, var_name: &str) -> Expr {
         id: expr.id,
         line: expr.line,
         col: expr.col,
+        kind,
+    }
+}
+
+fn replace_pipe_it_cond(cond: &Cond, var_name: &str) -> Cond {
+    match cond {
+        Cond::Expr(e) => Cond::Expr(replace_pipe_it(e, var_name)),
+        Cond::Let { pattern, value } => Cond::Let {
+            pattern: pattern.clone(),
+            value: replace_pipe_it(value, var_name),
+        },
+    }
+}
+
+fn replace_pipe_it_stmt(stmt: &Stmt, var_name: &str) -> Stmt {
+    let kind = match &stmt.kind {
+        StmtKind::Assign { targets, value } => StmtKind::Assign {
+            targets: targets
+                .iter()
+                .map(|t| replace_pipe_it(t, var_name))
+                .collect(),
+            value: replace_pipe_it(value, var_name),
+        },
+        StmtKind::AugAssign { target, op, value } => StmtKind::AugAssign {
+            target: replace_pipe_it(target, var_name),
+            op: *op,
+            value: replace_pipe_it(value, var_name),
+        },
+        StmtKind::Expr(e) => StmtKind::Expr(replace_pipe_it(e, var_name)),
+        StmtKind::Assert(e) => StmtKind::Assert(replace_pipe_it(e, var_name)),
+        StmtKind::Return(opt) => {
+            StmtKind::Return(opt.as_ref().map(|e| replace_pipe_it(e, var_name)))
+        }
+        StmtKind::If { arms, otherwise } => StmtKind::If {
+            arms: arms
+                .iter()
+                .map(|(c, body)| {
+                    (
+                        replace_pipe_it_cond(c, var_name),
+                        body.iter()
+                            .map(|s| replace_pipe_it_stmt(s, var_name))
+                            .collect(),
+                    )
+                })
+                .collect(),
+            otherwise: otherwise.as_ref().map(|body| {
+                body.iter()
+                    .map(|s| replace_pipe_it_stmt(s, var_name))
+                    .collect()
+            }),
+        },
+        StmtKind::Match { subject, arms } => StmtKind::Match {
+            subject: replace_pipe_it(subject, var_name),
+            arms: arms
+                .iter()
+                .map(|arm| MatchStmtArm {
+                    line: arm.line,
+                    pat: arm.pat.clone(),
+                    guard: arm.guard.as_ref().map(|g| replace_pipe_it(g, var_name)),
+                    body: arm
+                        .body
+                        .iter()
+                        .map(|s| replace_pipe_it_stmt(s, var_name))
+                        .collect(),
+                })
+                .collect(),
+        },
+        StmtKind::While { cond, body } => StmtKind::While {
+            cond: replace_pipe_it_cond(cond, var_name),
+            body: body
+                .iter()
+                .map(|s| replace_pipe_it_stmt(s, var_name))
+                .collect(),
+        },
+        StmtKind::For {
+            pattern,
+            iter,
+            body,
+        } => StmtKind::For {
+            pattern: pattern.clone(),
+            iter: replace_pipe_it(iter, var_name),
+            body: body
+                .iter()
+                .map(|s| replace_pipe_it_stmt(s, var_name))
+                .collect(),
+        },
+        StmtKind::FnDef { name, params, body } => StmtKind::FnDef {
+            name: name.clone(),
+            params: params.clone(),
+            body: body
+                .iter()
+                .map(|s| replace_pipe_it_stmt(s, var_name))
+                .collect(),
+        },
+        StmtKind::Break | StmtKind::Continue | StmtKind::Pass => stmt.kind.clone(),
+    };
+    Stmt {
+        id: stmt.id,
+        line: stmt.line,
         kind,
     }
 }

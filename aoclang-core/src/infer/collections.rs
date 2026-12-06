@@ -1648,6 +1648,9 @@ impl<'a> Infer<'a> {
         let mut pushed: Vec<String> = Vec::new();
         let mut meta: Vec<(Vec<String>, Type)> = Vec::new();
         let mut ok = true;
+        let saved_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
+        let saved_break_states = std::mem::take(&mut self.break_states);
+        let saved_continue_states = std::mem::take(&mut self.continue_states);
         for (idx, clause) in clauses.iter().enumerate() {
             if let ExprKind::Name(n) = &clause.iter.kind
                 && self.find_var(scope, n).is_none()
@@ -1696,6 +1699,9 @@ impl<'a> Infer<'a> {
         } else {
             None
         };
+        self.loop_depth = saved_loop_depth;
+        self.break_states = saved_break_states;
+        self.continue_states = saved_continue_states;
         for source in pushed.into_iter().rev() {
             self.pop_binding(scope, &source);
         }
@@ -2216,7 +2222,21 @@ impl<'a> Infer<'a> {
             inner.local_nonnull.remove(param);
             types.push(ty);
         }
+        self.lambda_params.insert(
+            lambda_scope.clone(),
+            params
+                .iter()
+                .filter(|p| p.as_str() != "_")
+                .cloned()
+                .collect(),
+        );
+        let saved_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
+        let saved_break_states = std::mem::take(&mut self.break_states);
+        let saved_continue_states = std::mem::take(&mut self.continue_states);
         let ret = self.expr(&lambda_scope, body, &inner);
+        self.loop_depth = saved_loop_depth;
+        self.break_states = saved_break_states;
+        self.continue_states = saved_continue_states;
         // захваченные значения «может отсутствовать»: при вызове сохранённой функции они должны быть проверены
         let mut refs: Vec<(usize, String)> = Vec::new();
         let mut bound_lambdas = Vec::new();

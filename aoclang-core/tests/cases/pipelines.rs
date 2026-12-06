@@ -231,25 +231,36 @@ part2:
 "#,
         "[3, 12]\n[[\"a\", \"b\"], [\"c\", \"d\"]]\n[(1, 2), (3, 4)]\n[\"hi\", \"pear\", \"apple\"]\n9\n(0, 3)\n[0, 1, 2, 3]\n[11, 7, 7]\n[(1, 10), (3, 4)]\n[(5, 2), (3, 4), (1, 10)]\n2\n[5, 26]\n34\n47\n",
     ),
-    // 7. Отладка конвейеров: dbg(x), dbg(x, label), dbg на Opt/null, tap(x, f)
+    // 7. Отладка конвейеров: dbg(x), dbg(a, b, ...), dbg на Opt/null, tap(x, f)
     Program::new(
         "pipe_dbg_and_tap",
         r#"part1:
     res = [3, 1, 2]
         |> sorted
         |> dbg
-        |> dbg("after sort")
+        |> tap(_ => dbg("\n"))
+        |> tap(xs => dbg("after sort: ", xs, "\n"))
         |> tap(print)
         |> tap(xs => print("len =", len(xs)))
         |> sum
     print("sum =", res)
 
-    opt_some = "7" |> parse("{int}") |> dbg("some")
-    opt_none = "x" |> parse("{int}") |> dbg("none")
+    opt_some = "7" |> parse("{int}") |> dbg
+    dbg(" ")
+    opt_none = "x" |> parse("{int}") |> dbg
+    dbg(" ")
     pure_null = null |> dbg
+    dbg("\n")
     print(opt_some ?? 0, opt_none ?? -1, pure_null == null)
+
+    n = 42
+    s1 = dbg(">" + str(n))
+    dbg(" | ")
+    eq = dbg("left", "right") == "leftright"
+    dbg("\n")
+    print(s1, eq)
 "#,
-        "[1, 2, 3]\nafter sort: [1, 2, 3]\n[1, 2, 3]\nlen = 3\nsum = 6\nsome: 7\nnone: null\nnull\n7 -1 true\n",
+        "[1, 2, 3]\nafter sort: [1, 2, 3]\n[1, 2, 3]\nlen = 3\nsum = 6\n7 null null\n7 -1 true\n>42 | leftright\n>42 true\n",
     ),
     // 8. Связанные методы в конвейерах (`"".join`, `sep.join`, `g.find!`) и коллбэках (`map`, `filter`, `path`)
     Program::new(
@@ -356,6 +367,132 @@ part2:
     print(",".join(["p", "q"]), "," |> join(["p", "q"]))
 "#,
         "11 11 1-1 1,1\nabc a,b,c\nxyz x-y-z\ntrue,false 1.5 2.0\n(1, 2); (3, 4) [1, 2] | [3, 4]\n{\"a\": 1}, {\"b\": 2}\ntrue\ntrue true true\n10,20,30\n[\"12\", \"34\"] [\"1-2\", \"3-4\"]\n[\"12\", \"34\"] [\"1:2\", \"3:4\"]\n4-5-6 empty\np,q p,q\n",
+    ),
+    // 10. Блок-выражения `do { ... }` (однострочные и многострочные) и сквозной `dbg(...)`
+    Program::new(
+        "do_block_and_dbg_stream",
+        r#"common:
+    common_hits = 0
+    common_log = []
+    fn record_common(x):
+        return do {
+            common_log.append(x)
+            len(common_log)
+        }
+
+part1:
+    // Сценарий пользователя: однострочный и многострочный do { ... } внутри find
+    g = {"a": [1], "b": [1, 2], "c": [1, 2, 3]}
+    c0 = g.keys().find(v => do { print(v); len(g[v]) == 2 })!
+    print("c0 =", c0)
+    c1 = g.keys().find(v => do {
+        dbg("[", v, "]")
+        len(g[v]) == 2
+    })!
+    dbg("\n")
+    print("c1 =", c1)
+
+    // Вложенные if / for / while / match и вложенные do { ... }
+    val = do {
+        acc = 0
+        for x in 1..=5:
+            acc += do {
+                r = 0
+                if x % 2 == 0:
+                    r = x * 10
+                else:
+                    r = x
+                r
+            }
+        w = 0
+        while w < 2:
+            w += 1
+        match acc:
+            69 =>
+                w += 1
+            _ =>
+                w = 0
+        match acc { 69 => acc + w, _ => -1 }
+    }
+    print("val =", val)
+
+    // Изоляция локальных переменных блока (разные типы с тем же именем в соседних блоках)
+    a = do {
+        tmp = 10
+        tmp + 5
+    }
+    b = do {
+        tmp = "ok"
+        tmp + "!"
+    }
+    print(a, b)
+
+    // Контекстный идентификатор `do`, не стоящий перед `{`, остаётся обычным именем
+    do = 7
+    print("do_var =", do + 1)
+
+    // Пустой do {} и завершающая `;` возвращают Unit
+    do {}
+    do { x = 1; x + 2; }
+    out = [1, 2, 3] |> tap(xs => do { dbg("len=", len(xs), ";"); })
+    dbg("\n")
+    print("out =", out)
+
+part2:
+    // Мутация внешней переменной в inline-лямбде, в сохранённой лямбде, в common и переприсваивание параметра
+    steps = 0
+    ys = [10, 20, 30].map(v => do { steps += 1; v + steps })
+    print("steps =", steps, ys)
+
+    f = v => do { steps += 10; v + steps }
+    print("stored =", f(1), f(1), "outer =", steps)
+
+    bumped = [1, 2, 3].map(v => do { common_hits += v; common_hits })
+    print("common =", bumped, record_common(4), common_log, common_hits)
+
+    rebound = [1, 2, 3].map(v => do { v = v * 2; v + 1 })
+    pairs = [(1, 2), (3, 4)].map((a, b) => do { a += 10; a + b })
+    direct = (xs => do { xs = [9, 9]; len(xs) })([1, 2, 3])
+    print("params =", rebound, pairs, direct)
+
+    // do { ... } в конвейере с it
+    piped = [2, 3, 4] |>> do { dbg(it, ","); it * it }
+    dbg("\n")
+    print("piped =", piped)
+
+    // break / continue / return внутри do { ... } в циклах и функциях
+    fn early(n):
+        y = do {
+            if n < 0:
+                return -1
+            n * 2
+        }
+        return y + 1
+
+    seen = []
+    for i in 0..8:
+        picked = do {
+            if i == 5:
+                break
+            if i % 2 == 0:
+                continue
+            i * 10
+        }
+        seen.append(picked)
+    print("flow =", early(-3), early(4), seen)
+
+    // Внутренний цикл внутри do { ... } внутри включения разрешён
+    comp = [do {
+        s = 0
+        for j in 0..5:
+            if j == x:
+                break
+            s += j
+        s
+    } for x in 1..=3]
+    print("comp =", comp)
+"#,
+        "a\nb\nc0 = b\n[a][b]\nc1 = b\nval = 72\n15 ok!\ndo_var = 8\nlen=3;\nout = [1, 2, 3]\nsteps = 3 [11, 22, 33]\nstored = 14 24 outer = 3\ncommon = [1, 3, 6] 1 [4] 6\nparams = [3, 5, 7] [13, 17] 2\n2,3,4,\npiped = [4, 9, 16]\nflow = -1 9 [10, 30]\ncomp = [0, 1, 3]\n",
     ),
 ];
 
@@ -481,5 +618,56 @@ pub const BROKEN: &[Broken] = &[
         name: "list_join_typo_suggests_join",
         source: "part1:\n    print([1, 2].jion(\",\"))\n",
         messages: &["строка 2: у списка нет метода «jion»; может, «join»?"],
+    },
+    Broken {
+        name: "do_return_in_lambda_rejected",
+        source: "part1:\n    xs = [1, 2].map(v => do { return v + 1 })\n    print(xs)\n",
+        messages: &[
+            "строка 2: return недопустим внутри стрелочной функции: укажите результат последним выражением блока «do { ... }»",
+        ],
+    },
+    Broken {
+        name: "do_break_in_lambda_rejected",
+        source: "part1:\n    for i in 0..3:\n        xs = [1, 2].map(v => do { break; v })\n        print(xs)\n",
+        messages: &["строка 3: «break» может стоять только внутри цикла"],
+    },
+    Broken {
+        name: "do_break_in_comprehension_rejected",
+        source: "part1:\n    for i in 0..3:\n        xs = [do { break; x } for x in 0..3]\n        print(xs)\n",
+        messages: &["строка 3: «break» может стоять только внутри цикла"],
+    },
+    Broken {
+        name: "do_fn_inside_rejected",
+        source: "part1:\n    x = do {\n        fn f(a):\n            return a + 1\n        f(2)\n    }\n    print(x)\n",
+        messages: &[
+            "строка 3: объявление «fn» внутри «do { ... }» не поддерживается — используйте стрелочную функцию",
+        ],
+    },
+    Broken {
+        name: "do_local_does_not_leak",
+        source: "part1:\n    x = do { tmp = 1; tmp + 1 }\n    print(tmp)\n",
+        messages: &["строка 3: имя «tmp» принадлежит блоку «do { ... }»: снаружи оно не видно"],
+    },
+    Broken {
+        name: "do_cannot_clear_outer_nonnull",
+        source: "part1:\n    x = \"7\".parse(\"{int}\")\n    if x != null:\n        y = do { x = null; 1 }\n        print(x + y)\n",
+        messages: &[
+            "строка 4: нельзя присваивать null проверенной внешней переменной «x» внутри выражения «do { ... }»",
+        ],
+    },
+    Broken {
+        name: "dbg_zero_args_rejected",
+        source: "part1:\n    dbg()\n",
+        messages: &["строка 2: «dbg» требует хотя бы один аргумент"],
+    },
+    Broken {
+        name: "dbg_unit_arg_rejected",
+        source: "part1:\n    dbg(print(1))\n",
+        messages: &["строка 2: нельзя передать отсутствие значения в dbg"],
+    },
+    Broken {
+        name: "dbg_named_arg_rejected",
+        source: "part1:\n    dbg(1, label=\"x\")\n",
+        messages: &["строка 2: у «dbg» нет именованного аргумента «label»"],
     },
 ];

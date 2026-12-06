@@ -132,6 +132,10 @@ pub struct Analysis {
     pub lowered: HashMap<usize, Expr>,
     /// Номера `ExprKind::Lambda`, принимающих один кортеж и автоматически распаковывающих его в параметры.
     pub tuple_lambdas: HashSet<usize>,
+    /// Исходные имена блочно-локальных переменных внутри каждого `ExprKind::DoBlock` по `expr.id`.
+    pub do_local_names: HashMap<usize, Vec<String>>,
+    /// Параметры стрелочных функций, которым присваивается новое значение внутри `do { ... }`.
+    pub mutated_lambda_params: HashSet<(Scope, String)>,
     /// Нефатальные предупреждения компилятора (например, неявное дробное деление переменной из целого литерала).
     pub warnings: Vec<CompileError>,
 }
@@ -221,6 +225,9 @@ fn run(program: &Program, previous: Option<&Analysis>) -> (Analysis, Vec<Compile
         pre_inferred: HashMap::new(),
         lowered: HashMap::new(),
         tuple_lambdas: HashSet::new(),
+        do_local_names: HashMap::new(),
+        lambda_params: HashMap::new(),
+        mutated_lambda_params: HashSet::new(),
         int_lit_vars: HashSet::new(),
         div_var_uses: Vec::new(),
     }
@@ -468,6 +475,9 @@ struct Infer<'a> {
     int_lit_vars: HashSet<(Scope, String)>,
     /// Использование переменных в `/` или `%` без явного дробного операнда (для предупреждения Б7).
     pub(super) div_var_uses: Vec<DivVarUse>,
+    pub(super) do_local_names: HashMap<usize, Vec<String>>,
+    pub(super) lambda_params: HashMap<Scope, HashSet<String>>,
+    pub(super) mutated_lambda_params: HashSet<(Scope, String)>,
 }
 
 pub(super) struct DivVarUse {
@@ -1367,6 +1377,8 @@ impl<'a> Infer<'a> {
             constants: self.constants,
             lowered: self.lowered,
             tuple_lambdas: self.tuple_lambdas,
+            do_local_names: self.do_local_names,
+            mutated_lambda_params: self.mutated_lambda_params,
             warnings,
         };
         (analysis, errors)
@@ -1867,6 +1879,13 @@ impl<'a> Infer<'a> {
                 true
             }
             StmtKind::Return(value) => {
+                if is_lambda(scope) {
+                    self.error(
+                        stmt.line,
+                        "return недопустим внутри стрелочной функции: укажите результат последним выражением блока «do { ... }»",
+                    );
+                    return true;
+                }
                 if *scope == Scope::Common {
                     self.error(
                         stmt.line,
@@ -2211,6 +2230,10 @@ impl<'a> Infer<'a> {
                         .fn_params
                         .get(&self.lambda_root(scope))
                         .is_some_and(|ps| ps.contains(name))
+                    && !self
+                        .lambda_params
+                        .get(scope)
+                        .is_some_and(|ps| ps.contains(name))
                 {
                     self.error(
                         target.line,
@@ -2218,6 +2241,42 @@ impl<'a> Infer<'a> {
                             "константу «{name}» нельзя изменять — скопируйте её в другую переменную"
                         ),
                     );
+                }
+                // Внутри стрелочной функции присваивание уже существующей внешней переменной
+                // меняет именно её (а не создаёт скрытую локальную копию с тем же именем).
+                if is_lambda(scope)
+                    && internal == *name
+                    && !self.vars.contains_key(&(scope.clone(), internal.clone()))
+                    && let Some((owner, owner_internal, _)) = self.find_var(scope, name)
+                    && (owner != Scope::Common
+                        || !matches!(self.lambda_root(scope), Scope::Fn { .. }))
+                {
+                    if owner == Scope::Common {
+                        self.mutated.insert((Scope::Common, owner_internal.clone()));
+                        self.mutated_where
+                            .entry(scope.clone())
+                            .or_default()
+                            .insert(owner_internal.clone());
+                    }
+                    self.names.insert(target.id, owner_internal.clone());
+                    return self.define_internal(
+                        &owner,
+                        name,
+                        &owner_internal,
+                        value,
+                        value_expr,
+                        state,
+                    );
+                }
+                if is_lambda(scope)
+                    && internal == *name
+                    && self
+                        .lambda_params
+                        .get(scope)
+                        .is_some_and(|ps| ps.contains(name))
+                {
+                    self.mutated_lambda_params
+                        .insert((scope.clone(), name.to_string()));
                 }
                 self.names.insert(target.id, internal);
                 self.define(scope, name, value, value_expr, state)
@@ -3005,7 +3064,59 @@ impl<'a> Infer<'a> {
                 value,
                 clauses,
             } => self.dict_comp(scope, expr, key, value, clauses, state),
+            ExprKind::DoBlock { stmts, result } => {
+                self.do_block(scope, expr, stmts, result.as_deref(), state)
+            }
         }
+    }
+
+    fn do_block(
+        &mut self,
+        scope: &Scope,
+        expr: &Expr,
+        stmts: &[Stmt],
+        result: Option<&Expr>,
+        state: &FlowState,
+    ) -> Type {
+        let mut candidates: Vec<String> = assigned_names(stmts).into_iter().collect();
+        candidates.sort();
+        let mut local_names = Vec::new();
+        let in_user_fn = matches!(self.lambda_root(scope), Scope::Fn { .. });
+        for name in candidates {
+            let has_writable_outer = self
+                .find_var(scope, &name)
+                .is_some_and(|(owner, _, _)| owner != Scope::Common || !in_user_fn);
+            if !state.defined.contains(&name)
+                && !has_writable_outer
+                && !self.constants.contains(&name)
+            {
+                self.push_binding(scope, &name);
+                local_names.push(name);
+            }
+        }
+        if !local_names.is_empty() {
+            self.do_local_names.insert(expr.id, local_names.clone());
+        }
+        let mut body_state = state.clone();
+        let diverged = self.block(scope, stmts, &mut body_state);
+        for outer in &state.nonnull {
+            if !local_names.contains(outer) && !body_state.nonnull.contains(outer) {
+                self.error(
+                    expr.line,
+                    format!(
+                        "нельзя присваивать null проверенной внешней переменной «{outer}» внутри выражения «do {{ ... }}»"
+                    ),
+                );
+            }
+        }
+        let res_ty = match result {
+            Some(tail) => self.expr(scope, tail, &body_state),
+            None => Type::Unit,
+        };
+        for name in local_names.iter().rev() {
+            self.pop_binding(scope, name);
+        }
+        if diverged { Type::Never } else { res_ty }
     }
 
     fn unwrap_expr(&mut self, scope: &Scope, expr: &Expr, inner: &Expr, state: &FlowState) -> Type {
@@ -3846,6 +3957,15 @@ impl<'a> Infer<'a> {
                 .any(|cs| cs.iter().any(|(vs, _)| vs.iter().any(|v| v == internal)))
             {
                 "включению"
+            } else if !p
+                .loop_vars
+                .values()
+                .any(|vs| vs.iter().any(|v| v == internal))
+                && p.do_local_names
+                    .values()
+                    .any(|vs| vs.iter().any(|v| v == name))
+            {
+                "блоку «do { ... }»"
             } else {
                 "циклу for"
             };
@@ -4062,19 +4182,35 @@ impl<'a> Infer<'a> {
                 Type::Unit
             }
             "dbg" => {
-                if !self.arity(expr.line, "dbg", args, 1..=2, &[]) {
-                    return Type::Error;
+                if args.is_empty() {
+                    return self.error_expr(expr, "«dbg» требует хотя бы один аргумент");
                 }
-                let val_ty = self.text_argument(scope, &args[0].value, state);
-                if self.resolved(&val_ty, Some(&args[0].value)) == Type::Unit {
-                    return self
-                        .error_expr(&args[0].value, "нельзя передать отсутствие значения в dbg");
+                if args.len() == 1 {
+                    let val_ty = self.text_argument(scope, &args[0].value, state);
+                    if self.resolved(&val_ty, Some(&args[0].value)) == Type::Unit {
+                        return self.error_expr(
+                            &args[0].value,
+                            "нельзя передать отсутствие значения в dbg",
+                        );
+                    }
+                    val_ty
+                } else {
+                    let mut any_never = false;
+                    for arg in args {
+                        let arg_ty = self.text_argument(scope, &arg.value, state);
+                        let res = self.resolved(&arg_ty, Some(&arg.value));
+                        if res == Type::Unit {
+                            return self.error_expr(
+                                &arg.value,
+                                "нельзя передать отсутствие значения в dbg",
+                            );
+                        }
+                        if res == Type::Never {
+                            any_never = true;
+                        }
+                    }
+                    if any_never { Type::Never } else { Type::Str }
                 }
-                if args.len() == 2 {
-                    let (lbl_expr, lbl_ty) = self.arg(scope, args, 1, state);
-                    self.expect_str(lbl_expr.line, &lbl_expr, &lbl_ty);
-                }
-                val_ty
             }
             "tap" => {
                 if !self.arity(expr.line, "tap", args, 2..=2, &[]) {

@@ -672,61 +672,111 @@ impl<'a> Gen<'a> {
     }
 
     fn inline_args_mutate_var(&self, args: &[Arg], target: &Expr) -> bool {
+        args.iter()
+            .any(|arg| self.lambda_mutates_var(&arg.value, target))
+    }
+
+    fn lambda_mutates_var(&self, candidate: &Expr, target: &Expr) -> bool {
         let Some(root) = crate::params::place_root(target, &self.analysis.lowered) else {
             return false;
         };
+        let node = self
+            .analysis
+            .lowered
+            .get(&candidate.id)
+            .unwrap_or(candidate);
+        if !(matches!(node.kind, ExprKind::Lambda { .. })
+            && !self.analysis.stored_lambdas.contains(&node.id))
+        {
+            return false;
+        }
         let mut found = false;
-        for arg in args {
-            let node = self
-                .analysis
-                .lowered
-                .get(&arg.value.id)
-                .unwrap_or(&arg.value);
-            if matches!(node.kind, ExprKind::Lambda { .. })
-                && !self.analysis.stored_lambdas.contains(&node.id)
-            {
-                crate::params::walk_expr(node, &self.analysis.lowered, &mut |n| {
-                    if found {
-                        return;
+        crate::params::walk_expr(node, &self.analysis.lowered, &mut |n| {
+            if found {
+                return;
+            }
+            match &n.kind {
+                ExprKind::Method { recv, name, .. }
+                    if data::MUTATING.contains(&name.as_str())
+                        && crate::params::place_root(recv, &self.analysis.lowered)
+                            == Some(root) =>
+                {
+                    found = true;
+                }
+                ExprKind::DoBlock { stmts, .. } => {
+                    fn hits_target(
+                        ss: &[Stmt],
+                        root: &str,
+                        lowered: &std::collections::HashMap<usize, Expr>,
+                    ) -> bool {
+                        for s in ss {
+                            match &s.kind {
+                                StmtKind::Assign { targets, .. } => {
+                                    if targets.iter().any(|t| {
+                                        crate::params::place_root(t, lowered) == Some(root)
+                                    }) {
+                                        return true;
+                                    }
+                                }
+                                StmtKind::AugAssign { target, .. } => {
+                                    if crate::params::place_root(target, lowered) == Some(root) {
+                                        return true;
+                                    }
+                                }
+                                StmtKind::If { arms, otherwise } => {
+                                    if arms.iter().any(|(_, b)| hits_target(b, root, lowered))
+                                        || otherwise
+                                            .as_deref()
+                                            .is_some_and(|b| hits_target(b, root, lowered))
+                                    {
+                                        return true;
+                                    }
+                                }
+                                StmtKind::Match { arms, .. } => {
+                                    if arms.iter().any(|a| hits_target(&a.body, root, lowered)) {
+                                        return true;
+                                    }
+                                }
+                                StmtKind::While { body, .. } | StmtKind::For { body, .. }
+                                    if hits_target(body, root, lowered) =>
+                                {
+                                    return true;
+                                }
+                                _ => {}
+                            }
+                        }
+                        false
                     }
-                    match &n.kind {
-                        ExprKind::Method { recv, name, .. }
-                            if data::MUTATING.contains(&name.as_str())
-                                && crate::params::place_root(recv, &self.analysis.lowered)
-                                    == Some(root) =>
+                    if hits_target(stmts, root, &self.analysis.lowered) {
+                        found = true;
+                    }
+                }
+                ExprKind::Call { func, args: cargs } => {
+                    if let ExprKind::Name(name) = &func.kind {
+                        if matches!(
+                            name.as_str(),
+                            "rotate!" | "roll!" | "rotate_to!" | "roll_to!" | "sorted!"
+                        ) && cargs.iter().find(|a| a.name.is_none()).and_then(|a| {
+                            crate::params::place_root(&a.value, &self.analysis.lowered)
+                        }) == Some(root)
+                        {
+                            found = true;
+                        } else if !self.analysis.names.contains_key(&func.id)
+                            && let Some(key) = self.function_key(name)
+                            && let Some(modes) = self.analysis.param_modes.get(&key)
+                            && cargs.iter().zip(modes).any(|(a, m)| {
+                                *m == ParamMode::Mutate
+                                    && crate::params::place_root(&a.value, &self.analysis.lowered)
+                                        == Some(root)
+                            })
                         {
                             found = true;
                         }
-                        ExprKind::Call { func, args: cargs } => {
-                            if let ExprKind::Name(name) = &func.kind {
-                                if matches!(
-                                    name.as_str(),
-                                    "rotate!" | "roll!" | "rotate_to!" | "roll_to!" | "sorted!"
-                                ) && cargs.iter().find(|a| a.name.is_none()).and_then(|a| {
-                                    crate::params::place_root(&a.value, &self.analysis.lowered)
-                                }) == Some(root)
-                                {
-                                    found = true;
-                                } else if !self.analysis.names.contains_key(&func.id)
-                                    && let Some(key) = self.function_key(name)
-                                    && let Some(modes) = self.analysis.param_modes.get(&key)
-                                    && cargs.iter().zip(modes).any(|(a, m)| {
-                                        *m == ParamMode::Mutate
-                                            && crate::params::place_root(
-                                                &a.value,
-                                                &self.analysis.lowered,
-                                            ) == Some(root)
-                                    })
-                                {
-                                    found = true;
-                                }
-                            }
-                        }
-                        _ => {}
                     }
-                });
+                }
+                _ => {}
             }
-        }
+        });
         found
     }
 
@@ -2562,6 +2612,9 @@ impl<'a> Gen<'a> {
                 value,
                 clauses,
             } => self.dict_comp(expr, key, value, clauses),
+            ExprKind::DoBlock { stmts, result } => {
+                self.do_block(expr, stmts, result.as_deref(), hint)
+            }
             ExprKind::PipeBind(pb) if !pb.optional => {
                 let input = &pb.input;
                 let internal = &pb.internal;
@@ -3110,6 +3163,9 @@ impl<'a> Gen<'a> {
                 };
                 if args.len() == 1 {
                     let v = self.expr_as(&args[0].value, Some(&effective_ty));
+                    if v.ty == Type::Never {
+                        return self.never_code_from(v.pre.clone(), &[v], effective_ty);
+                    }
                     let mut pre = v.pre.clone();
                     let tmp = self.fresh();
                     let stored_v = self.stored(&effective_ty, &v);
@@ -3117,7 +3173,7 @@ impl<'a> Gen<'a> {
                         "let mut {tmp}: {} = {stored_v};",
                         rust_type(&effective_ty)
                     )));
-                    pre.push(stmt_line(format!("aoclang::print(&[&{tmp}]);")));
+                    pre.push(stmt_line(format!("aoclang::dbg_write(&{tmp});")));
                     Code {
                         pre,
                         val: Val::Owned(tmp),
@@ -3125,23 +3181,22 @@ impl<'a> Gen<'a> {
                         deferred_effect: false,
                     }
                 } else {
-                    let v = self.expr_as(&args[0].value, Some(&effective_ty));
-                    let lbl = self.expr(&args[1].value);
-                    let (mut pre, [v, lbl]) = self.materialize_pair(v, lbl);
+                    let raw: Vec<Code> = args.iter().map(|arg| self.expr(&arg.value)).collect();
+                    let (mut pre, codes) = self.materialize(raw);
+                    if codes.iter().any(|c| c.ty == Type::Never) {
+                        return self.never_code_from(pre, &codes, Type::Str);
+                    }
+                    let shown: Vec<String> = codes.iter().map(Code::refer).collect();
                     let tmp = self.fresh();
-                    let stored_v = self.stored(&effective_ty, &v);
                     pre.push(stmt_line(format!(
-                        "let mut {tmp}: {} = {stored_v};",
-                        rust_type(&effective_ty)
-                    )));
-                    pre.push(stmt_line(format!(
-                        "aoclang::print(&[&format!(\"{{}}:\", {}), &{tmp}]);",
-                        lbl.place()
+                        "let mut {tmp}: String = aoclang::dbg_concat(&[{}], {});",
+                        shown.join(", "),
+                        expr.line
                     )));
                     Code {
                         pre,
                         val: Val::Owned(tmp),
-                        ty: effective_ty,
+                        ty: Type::Str,
                         deferred_effect: false,
                     }
                 }
@@ -3610,6 +3665,7 @@ impl<'a> Gen<'a> {
                 let c = if !matches!(c.val, Val::Place(_))
                     || is_copy(&c.ty)
                     || (needs_mut_ctx && self.touches_common_place(&c))
+                    || self.lambda_mutates_var(func, &arg.value)
                 {
                     self.snapshot(c)
                 } else {
@@ -3936,6 +3992,67 @@ impl<'a> Gen<'a> {
         } else {
             let res = self.fresh();
             pre.push(stmt_line(format!("let mut {res} = {label}: {{")));
+            pre.extend(body_lines);
+            pre.push(stmt_line("};"));
+            Code {
+                pre,
+                val: Val::Owned(res),
+                ty: effective_ty,
+                deferred_effect: false,
+            }
+        }
+    }
+
+    fn do_block(
+        &mut self,
+        expr: &Expr,
+        stmts: &[Stmt],
+        result: Option<&Expr>,
+        hint: Option<&Type>,
+    ) -> Code {
+        let ty = self.ty(expr);
+        let effective_ty = if ty == Type::Null {
+            hint.cloned().unwrap_or(Type::Null)
+        } else {
+            ty.clone()
+        };
+        let saved_out = std::mem::take(&mut self.out);
+        let saved_indent = self.indent;
+        self.indent = 1;
+        let diverged = self.stmts(stmts);
+        let mut tail_never = false;
+        if !diverged && let Some(res_expr) = result {
+            let res_code = self.expr_as(res_expr, Some(&effective_ty));
+            self.emit(&res_code);
+            if effective_ty == Type::Unit {
+                if res_code.ty != Type::Unit && res_code.ty != Type::Never {
+                    self.line(&format!("let _ = {};", res_code.value()));
+                }
+            } else if res_code.ty == Type::Never {
+                tail_never = true;
+            } else {
+                let val = self.stored(&effective_ty, &res_code);
+                self.line(&val);
+            }
+        }
+        self.indent = saved_indent;
+        let body_buf = std::mem::replace(&mut self.out, saved_out);
+        let body_lines = lines_from_buffer(&body_buf);
+
+        let mut pre = Vec::new();
+        if diverged || tail_never || effective_ty == Type::Never {
+            pre.push(stmt_line("{"));
+            pre.extend(body_lines);
+            pre.push(stmt_line("}"));
+            self.never_code(pre, effective_ty)
+        } else if effective_ty == Type::Unit || result.is_none() {
+            pre.push(stmt_line("{"));
+            pre.extend(body_lines);
+            pre.push(stmt_line("}"));
+            Code::unit(pre)
+        } else {
+            let res = self.fresh();
+            pre.push(stmt_line(format!("let mut {res} = {{")));
             pre.extend(body_lines);
             pre.push(stmt_line("};"));
             Code {

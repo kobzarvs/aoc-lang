@@ -139,6 +139,10 @@ export const aoclangLanguage = StreamLanguage.define<AocLangState>({
       if (SECTIONS.has(word) && /^\s*:/.test(stream.string.slice(stream.pos))) {
         return 'definitionKeyword';
       }
+      const afterDot = stream.start > 0 && stream.string[stream.start - 1] === '.';
+      if (!afterDot && word === 'do' && /^\s*\{/.test(stream.string.slice(stream.pos))) {
+        return 'keyword';
+      }
       if (KEYWORDS.has(word)) return 'keyword';
       if (ATOMS.has(word)) return 'atom';
       if (word === 'Grid' || /^[A-Z][A-Za-z0-9_]*$/.test(word)) return 'typeName';

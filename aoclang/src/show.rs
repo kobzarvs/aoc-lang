@@ -36,6 +36,31 @@ pub fn print(args: &[&dyn Show]) {
     let _ = stdout.flush();
 }
 
+/// `dbg(x)`: печатает значение без перевода строки в конце.
+pub fn dbg_write(value: &dyn Show) {
+    let mut out = String::new();
+    value.show_top(&mut out);
+    use std::io::Write as _;
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(out.as_bytes());
+    let _ = stdout.flush();
+}
+
+/// `dbg(a, b, …)`: склеивает строковые представления аргументов без разделителя и без `\n`,
+/// печатает получившуюся строку в stdout и возвращает её.
+pub fn dbg_concat(args: &[&dyn Show], line: u32) -> String {
+    let mut out = String::new();
+    for arg in args {
+        arg.show_top(&mut out);
+        crate::rt::check_alloc_at::<u8>(out.len() as u128, 0, "dbg", line);
+    }
+    use std::io::Write as _;
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(out.as_bytes());
+    let _ = stdout.flush();
+    out
+}
+
 fn quoted(text: &str, quote: char, out: &mut String) {
     out.push(quote);
     for c in text.chars() {

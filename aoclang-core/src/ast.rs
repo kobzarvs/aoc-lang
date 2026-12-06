@@ -134,6 +134,11 @@ pub enum ExprKind {
         value: Box<Expr>,
         clauses: Vec<CompClause>,
     },
+    /// Блок-выражение: `do { stmt; ...; [expr] }` (однострочное или многострочное).
+    DoBlock {
+        stmts: Vec<Stmt>,
+        result: Option<Box<Expr>>,
+    },
 }
 
 impl ExprKind {
@@ -235,6 +240,14 @@ impl ExprKind {
                 for arm in arms {
                     arm.guard.iter().for_each(&mut *visit);
                     visit(&arm.body);
+                }
+            }
+            ExprKind::DoBlock { stmts, result } => {
+                for stmt in stmts {
+                    stmt.for_each_expr(&mut *visit);
+                }
+                if let Some(res) = result {
+                    visit(res);
                 }
             }
             ExprKind::Int(_)
@@ -387,6 +400,69 @@ pub struct Stmt {
     pub id: usize,
     pub line: u32,
     pub kind: StmtKind,
+}
+
+impl Stmt {
+    pub(crate) fn for_each_expr(&self, visit: &mut impl FnMut(&Expr)) {
+        match &self.kind {
+            StmtKind::Assign { targets, value } => {
+                targets.iter().for_each(&mut *visit);
+                visit(value);
+            }
+            StmtKind::AugAssign { target, value, .. } => {
+                visit(target);
+                visit(value);
+            }
+            StmtKind::Expr(e) | StmtKind::Assert(e) => visit(e),
+            StmtKind::Return(opt) => {
+                if let Some(e) = opt {
+                    visit(e);
+                }
+            }
+            StmtKind::If { arms, otherwise } => {
+                for (cond, body) in arms {
+                    visit(cond.expr());
+                    for s in body {
+                        s.for_each_expr(&mut *visit);
+                    }
+                }
+                if let Some(body) = otherwise {
+                    for s in body {
+                        s.for_each_expr(&mut *visit);
+                    }
+                }
+            }
+            StmtKind::Match { subject, arms } => {
+                visit(subject);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        visit(g);
+                    }
+                    for s in &arm.body {
+                        s.for_each_expr(&mut *visit);
+                    }
+                }
+            }
+            StmtKind::While { cond, body } => {
+                visit(cond.expr());
+                for s in body {
+                    s.for_each_expr(&mut *visit);
+                }
+            }
+            StmtKind::For { iter, body, .. } => {
+                visit(iter);
+                for s in body {
+                    s.for_each_expr(&mut *visit);
+                }
+            }
+            StmtKind::FnDef { body, .. } => {
+                for s in body {
+                    s.for_each_expr(&mut *visit);
+                }
+            }
+            StmtKind::Break | StmtKind::Continue | StmtKind::Pass => {}
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -202,7 +202,7 @@ function highlightAocLineRaw(line: string): string {
         out += `<span class="tok-sec">${escapeHtml(word)}</span>`;
       } else if (!afterDot && AOC_KW_SECTIONS.has(word) && beforeTrim === '' && /^\s*:/.test(restAfter)) {
         out += `<span class="tok-sec">${escapeHtml(word)}</span>`;
-      } else if (!afterDot && AOC_KW_FLOW.has(word)) {
+      } else if (!afterDot && (AOC_KW_FLOW.has(word) || (word === 'do' && /^\s*\{/.test(restAfter)))) {
         out += `<span class="tok-kw">${escapeHtml(word)}</span>`;
       } else if (!afterDot && AOC_KW_CONST.has(word)) {
         out += `<span class="tok-const">${escapeHtml(word)}</span>`;

@@ -156,6 +156,7 @@ pub struct Evaluator<'a> {
     loop_watchers: Vec<LoopSourceWatcher>,
     rect_loop_frames: Vec<RectLoopFrame>,
     loop_mod_cache: HashMap<usize, Rc<HashSet<String>>>,
+    pending_return: Option<(Option<Value>, u32)>,
     stdout: String,
 }
 
@@ -193,6 +194,7 @@ impl<'a> Evaluator<'a> {
             loop_watchers: Vec::new(),
             rect_loop_frames: Vec::new(),
             loop_mod_cache: HashMap::new(),
+            pending_return: None,
             stdout: String::new(),
         };
 
@@ -315,7 +317,13 @@ impl<'a> Evaluator<'a> {
             });
 
             let t0 = now_ms();
-            let res = ev.exec_stmts(&sec.body);
+            let res = match ev.exec_stmts(&sec.body) {
+                Err(EvalError::ReturnSignal) => {
+                    ev.pending_return = None;
+                    Ok(Control::None)
+                }
+                other => other,
+            };
             let elapsed = (now_ms() - t0).max(0.0);
 
             ev.frames.clear();
@@ -828,6 +836,23 @@ impl<'a> Evaluator<'a> {
                 self.walk_free_captures(&pb.body, owner_section, bound, free_names, uses_common_fn);
                 bound.truncate(saved);
             }
+            ExprKind::DoBlock { stmts, result } => {
+                let saved = bound.len();
+                if let Some(locals) = self.analysis.do_local_names.get(&expr.id) {
+                    bound.extend(locals.iter().cloned());
+                }
+                self.walk_free_captures_stmts(
+                    stmts,
+                    owner_section,
+                    bound,
+                    free_names,
+                    uses_common_fn,
+                );
+                if let Some(res) = result {
+                    self.walk_free_captures(res, owner_section, bound, free_names, uses_common_fn);
+                }
+                bound.truncate(saved);
+            }
             ExprKind::Int(_)
             | ExprKind::Float(_)
             | ExprKind::Str(_)
@@ -835,6 +860,169 @@ impl<'a> Evaluator<'a> {
             | ExprKind::Null
             | ExprKind::It
             | ExprKind::Pipe { .. } => {}
+        }
+    }
+
+    fn walk_free_captures_stmts(
+        &self,
+        stmts: &[Stmt],
+        owner_section: SectionKind,
+        bound: &mut Vec<String>,
+        free_names: &mut Vec<String>,
+        uses_common_fn: &mut bool,
+    ) {
+        for stmt in stmts {
+            match &stmt.kind {
+                StmtKind::Assign { targets, value } => {
+                    for t in targets {
+                        self.walk_free_captures(
+                            t,
+                            owner_section,
+                            bound,
+                            free_names,
+                            uses_common_fn,
+                        );
+                    }
+                    self.walk_free_captures(
+                        value,
+                        owner_section,
+                        bound,
+                        free_names,
+                        uses_common_fn,
+                    );
+                }
+                StmtKind::AugAssign { target, value, .. } => {
+                    self.walk_free_captures(
+                        target,
+                        owner_section,
+                        bound,
+                        free_names,
+                        uses_common_fn,
+                    );
+                    self.walk_free_captures(
+                        value,
+                        owner_section,
+                        bound,
+                        free_names,
+                        uses_common_fn,
+                    );
+                }
+                StmtKind::Expr(e) | StmtKind::Assert(e) => {
+                    self.walk_free_captures(e, owner_section, bound, free_names, uses_common_fn);
+                }
+                StmtKind::Return(opt) => {
+                    if let Some(e) = opt {
+                        self.walk_free_captures(
+                            e,
+                            owner_section,
+                            bound,
+                            free_names,
+                            uses_common_fn,
+                        );
+                    }
+                }
+                StmtKind::If { arms, otherwise } => {
+                    for (cond, body) in arms {
+                        self.walk_free_captures(
+                            cond.expr(),
+                            owner_section,
+                            bound,
+                            free_names,
+                            uses_common_fn,
+                        );
+                        let saved = bound.len();
+                        if let Cond::Let { pattern, .. } = cond {
+                            collect_pattern_names(pattern, bound);
+                        }
+                        self.walk_free_captures_stmts(
+                            body,
+                            owner_section,
+                            bound,
+                            free_names,
+                            uses_common_fn,
+                        );
+                        bound.truncate(saved);
+                    }
+                    if let Some(body) = otherwise {
+                        self.walk_free_captures_stmts(
+                            body,
+                            owner_section,
+                            bound,
+                            free_names,
+                            uses_common_fn,
+                        );
+                    }
+                }
+                StmtKind::Match { subject, arms } => {
+                    self.walk_free_captures(
+                        subject,
+                        owner_section,
+                        bound,
+                        free_names,
+                        uses_common_fn,
+                    );
+                    for arm in arms {
+                        let saved = bound.len();
+                        collect_match_pat_names(&arm.pat, bound);
+                        if let Some(g) = &arm.guard {
+                            self.walk_free_captures(
+                                g,
+                                owner_section,
+                                bound,
+                                free_names,
+                                uses_common_fn,
+                            );
+                        }
+                        self.walk_free_captures_stmts(
+                            &arm.body,
+                            owner_section,
+                            bound,
+                            free_names,
+                            uses_common_fn,
+                        );
+                        bound.truncate(saved);
+                    }
+                }
+                StmtKind::While { cond, body } => {
+                    self.walk_free_captures(
+                        cond.expr(),
+                        owner_section,
+                        bound,
+                        free_names,
+                        uses_common_fn,
+                    );
+                    let saved = bound.len();
+                    if let Cond::Let { pattern, .. } = cond {
+                        collect_pattern_names(pattern, bound);
+                    }
+                    self.walk_free_captures_stmts(
+                        body,
+                        owner_section,
+                        bound,
+                        free_names,
+                        uses_common_fn,
+                    );
+                    bound.truncate(saved);
+                }
+                StmtKind::For {
+                    pattern,
+                    iter,
+                    body,
+                } => {
+                    self.walk_free_captures(iter, owner_section, bound, free_names, uses_common_fn);
+                    let saved = bound.len();
+                    collect_pattern_names(pattern, bound);
+                    self.walk_free_captures_stmts(
+                        body,
+                        owner_section,
+                        bound,
+                        free_names,
+                        uses_common_fn,
+                    );
+                    bound.truncate(saved);
+                }
+                StmtKind::FnDef { .. } | StmtKind::Break | StmtKind::Continue | StmtKind::Pass => {}
+            }
         }
     }
 
@@ -862,13 +1050,20 @@ impl<'a> Evaluator<'a> {
         }
         let value = value.fork_if_shared();
         let frame_idx = self.frames.len() - 1;
-        // 1. Check inner lexical scopes (loop/match/comp/lambda params) top-down.
+        // 1. Check inner lexical scopes (loop/match/comp/lambda/do-block) top-down.
         for si in (1..self.frames[frame_idx].scopes.len()).rev() {
             if self.frames[frame_idx].scopes[si].contains_key(name) {
                 self.notify_rebind(frame_idx, Some(si), name);
                 self.frames[frame_idx].scopes[si].insert(name.to_string(), value);
                 return;
             }
+        }
+        // 1b. Stored lambda captured locals (`move` snapshot).
+        if let Some(locals_rc) = self.frames[frame_idx].captured_locals.clone()
+            && locals_rc.borrow().contains_key(name)
+        {
+            locals_rc.borrow_mut().insert(name.to_string(), value);
+            return;
         }
         // 2. If in `common` (not a function), OR in `part1`/`part2` (not a function) where `name`
         //    already exists in `common_vars` and not in part's base scope, write to `common_vars`.
@@ -1113,6 +1308,15 @@ impl<'a> Evaluator<'a> {
     // -----------------------------------------------------------------------
 
     #[inline]
+    fn catch_loop_signal(res: EvalResult<Control>) -> EvalResult<Control> {
+        match res {
+            Err(EvalError::BreakSignal) => Ok(Control::Break),
+            Err(EvalError::ContinueSignal) => Ok(Control::Continue),
+            other => other,
+        }
+    }
+
+    #[inline]
     fn exec_stmts(&mut self, stmts: &[Stmt]) -> EvalResult<Control> {
         for stmt in stmts {
             let ctrl = self.exec_stmt(stmt)?;
@@ -1304,7 +1508,7 @@ impl<'a> Evaluator<'a> {
             Cond::Expr(expr) => {
                 while ev.eval_truth(expr)? {
                     ev.tick()?;
-                    match ev.exec_stmts(body)? {
+                    match Self::catch_loop_signal(ev.exec_stmts(body))? {
                         Control::None | Control::Continue => {}
                         Control::Break => break,
                         ctrl @ Control::Return { .. } => return Ok(ctrl),
@@ -1325,7 +1529,7 @@ impl<'a> Evaluator<'a> {
                     if pushed {
                         ev.frames.last_mut().unwrap().scopes.push(scope);
                     }
-                    let step = ev.exec_stmts(body);
+                    let step = Self::catch_loop_signal(ev.exec_stmts(body));
                     if pushed {
                         ev.frames.last_mut().unwrap().scopes.pop();
                     }
@@ -1667,7 +1871,7 @@ impl<'a> Evaluator<'a> {
                     bind_simple_pattern(pattern, Value::Int(cur_i64), &mut scope, stmt.line)?;
                 }
                 self.frames.last_mut().unwrap().scopes.push(scope);
-                let ctrl = self.exec_stmts(body);
+                let ctrl = Self::catch_loop_signal(self.exec_stmts(body));
                 self.frames.last_mut().unwrap().scopes.pop();
                 match ctrl? {
                     Control::None | Control::Continue => {}
@@ -1799,7 +2003,7 @@ impl<'a> Evaluator<'a> {
                     bind_loop_pattern(pattern, &elem_ty, idx as i64, item, &mut scope, stmt.line)?;
                     idx += 1;
                     self.frames.last_mut().unwrap().scopes.push(scope);
-                    let ctrl = self.exec_stmts(body);
+                    let ctrl = Self::catch_loop_signal(self.exec_stmts(body));
                     self.frames.last_mut().unwrap().scopes.pop();
                     match ctrl? {
                         Control::None | Control::Continue => {}
@@ -1821,7 +2025,7 @@ impl<'a> Evaluator<'a> {
             let mut scope = HashMap::new();
             bind_loop_pattern(pattern, &elem_ty, idx as i64, item, &mut scope, stmt.line)?;
             self.frames.last_mut().unwrap().scopes.push(scope);
-            let ctrl = self.exec_stmts(body);
+            let ctrl = Self::catch_loop_signal(self.exec_stmts(body));
             self.frames.last_mut().unwrap().scopes.pop();
             match ctrl? {
                 Control::None | Control::Continue => {}
@@ -2324,6 +2528,9 @@ impl<'a> Evaluator<'a> {
             ExprKind::PipeBind(pb) => {
                 self.eval_pipe_bind(expr, &pb.input, pb.optional, &pb.var, &pb.body)
             }
+            ExprKind::DoBlock { stmts, result } => {
+                self.eval_do_block(expr.id, stmts, result.as_deref())
+            }
             ExprKind::Pipe { .. } => {
                 let low = Self::resolve_lowered(self.analysis, expr);
                 self.eval_expr(low)
@@ -2333,6 +2540,45 @@ impl<'a> Evaluator<'a> {
             }
             _ => unreachable!(),
         }
+    }
+
+    #[inline(never)]
+    fn eval_do_block(
+        &mut self,
+        expr_id: usize,
+        stmts: &[Stmt],
+        result: Option<&Expr>,
+    ) -> EvalResult<Value> {
+        let pushed = if let Some(locals) = self.analysis.do_local_names.get(&expr_id)
+            && !locals.is_empty()
+        {
+            let mut scope = self.scope_pool.pop().unwrap_or_default();
+            scope.clear();
+            for name in locals {
+                scope.insert(name.clone(), Value::Null);
+            }
+            self.frames.last_mut().unwrap().scopes.push(scope);
+            true
+        } else {
+            false
+        };
+        let out = match self.exec_stmts(stmts) {
+            Ok(Control::None) => match result {
+                Some(tail) => self.eval_expr(tail),
+                None => Ok(Value::Unit),
+            },
+            Ok(Control::Break) => Err(EvalError::BreakSignal),
+            Ok(Control::Continue) => Err(EvalError::ContinueSignal),
+            Ok(Control::Return { value, line }) => {
+                self.pending_return = Some((value, line));
+                Err(EvalError::ReturnSignal)
+            }
+            Err(e) => Err(e),
+        };
+        if pushed && let Some(popped) = self.frames.last_mut().unwrap().scopes.pop() {
+            self.recycle_scope(popped);
+        }
+        out
     }
 
     #[inline(never)]
@@ -3601,6 +3847,13 @@ impl<'a> Evaluator<'a> {
         writebacks: Vec<(String, ResolvedPlace)>,
         exec_res: EvalResult<Control>,
     ) -> EvalResult<Value> {
+        let exec_res = match exec_res {
+            Err(EvalError::ReturnSignal) => {
+                let (value, line) = self.pending_return.take().unwrap_or((None, 0));
+                Ok(Control::Return { value, line })
+            }
+            other => other,
+        };
         if exec_res.is_err() {
             for (pname, place) in &writebacks {
                 if place.steps.is_empty()
@@ -3903,17 +4156,19 @@ impl<'a> Evaluator<'a> {
                 Ok(Value::Unit)
             }
             "dbg" => {
-                if pos.len() == 2 {
-                    let lbl = pos[1].as_str(line)?;
-                    push_str_bounded(&mut self.stdout, lbl, line)?;
-                    push_str_bounded(&mut self.stdout, ": ", line)?;
+                if pos.len() == 1 {
                     pos[0].try_show_top(&mut self.stdout, line)?;
-                    push_char_bounded(&mut self.stdout, '\n', line)?;
+                    Ok(pos.into_iter().next().unwrap())
                 } else {
-                    pos[0].try_show_top(&mut self.stdout, line)?;
-                    push_char_bounded(&mut self.stdout, '\n', line)?;
+                    let mut out = String::new();
+                    for arg in &pos {
+                        arg.try_show_top(&mut out, line)?;
+                        check_single_alloc(out.len(), "dbg", line)?;
+                    }
+                    self.reserve_bytes(out.len(), "dbg", line)?;
+                    push_str_bounded(&mut self.stdout, &out, line)?;
+                    Ok(Value::str(out))
                 }
-                Ok(pos.into_iter().next().unwrap())
             }
             "input" => Ok(Value::str(self.input_text)),
             "fail" => {

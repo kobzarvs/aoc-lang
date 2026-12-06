@@ -17,5 +17,6 @@ pub use geom::{AABox, Ball, Line, Ray, Segment};
 pub use grid::Grid;
 pub use rect::RectIndex;
 
+#[cfg(feature = "macros")]
 pub use aoclang_macros::aoc;
-pub use show::{Show, print, to_str};
+pub use show::{Show, dbg_concat, dbg_write, print, to_str};

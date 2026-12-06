@@ -89,14 +89,54 @@ fn base_indent(source: &str) -> u32 {
 
 pub(crate) const MAX_NESTING: usize = 32;
 
+enum GroupKind {
+    Bracket,
+    DoBrace {
+        saved_indents: Vec<u32>,
+        saved_last_line: u32,
+        base_set: bool,
+    },
+}
+
+struct LexState {
+    indents: Vec<u32>,
+    last_line: u32,
+    groups: Vec<(GroupKind, u32)>,
+}
+
+impl LexState {
+    fn in_do_brace(&self) -> bool {
+        matches!(self.groups.last(), Some((GroupKind::DoBrace { .. }, _)))
+    }
+
+    fn in_stmt_mode(&self) -> bool {
+        self.groups.is_empty() || self.in_do_brace()
+    }
+}
+
+fn is_do_open(out: &[Token]) -> bool {
+    let mut idx = out.len();
+    while idx > 0 && out[idx - 1].tok == Tok::Newline {
+        idx -= 1;
+    }
+    if idx == 0 {
+        return false;
+    }
+    if idx >= 2 && out[idx - 2].tok == Tok::Punct(".") {
+        return false;
+    }
+    matches!(&out[idx - 1].tok, Tok::Ident(w) if w == "do")
+}
+
 pub fn lex(source: &str) -> Result<Vec<Token>, CompileError> {
     let mut out: Vec<Token> = Vec::new();
     // блок обычно записан с отступом внутри вызова aoc!: отступ первой строки считается нулевым
     let base = base_indent(source);
-    let mut indents: Vec<u32> = vec![0];
-    let mut depth = 0usize; // вложенность скобок: внутри скобок перевод строки не заканчивает оператор
-    let mut open_line = 0u32; // строка, где открыта первая незакрытая скобка
-    let mut last_line = 0u32; // строка последнего законченного оператора
+    let mut state = LexState {
+        indents: vec![0],
+        last_line: 0,
+        groups: Vec::new(),
+    };
     for (index, raw) in source.split('\n').enumerate() {
         let line = index as u32 + 1;
         let raw = raw.trim_end_matches('\r');
@@ -106,103 +146,139 @@ pub fn lex(source: &str) -> Result<Vec<Token>, CompileError> {
         if rest_blank || is_comment(&chars, start) {
             continue; // пустые строки и комментарии не влияют на отступы
         }
-        if depth == 0 {
+        if state.groups.is_empty() {
             let indent = width.checked_sub(base).ok_or_else(|| {
                 CompileError::new(line, "отступ не совпадает ни с одним из открытых блоков")
             })?;
-            let trailing_pipe = matches!(
-                out.last(),
-                Some(Token { tok: Tok::Punct(p), .. }) if is_pipe_punct(p)
-            );
-            let leading_pipe = last_line > 0
-                && starts_with_pipe(&chars, start)
-                && !matches!(
-                    out.last(),
-                    Some(Token {
-                        tok: Tok::Punct(":"),
+            emit_line_indent(&mut state, &mut out, &chars, start, line, indent)?;
+        } else if matches!(state.groups.last(), Some((GroupKind::DoBrace { .. }, _)))
+            && chars.get(start) != Some(&'}')
+        {
+            let needs_base = matches!(
+                state.groups.last(),
+                Some((
+                    GroupKind::DoBrace {
+                        base_set: false,
                         ..
-                    })
-                );
-            if trailing_pipe || leading_pipe {
-                if indent < top(&indents) {
-                    return Err(CompileError::new(
-                        line,
-                        "отступ продолжения конвейера меньше отступа текущего блока",
-                    ));
+                    },
+                    _
+                ))
+            );
+            if needs_base {
+                if let Some((GroupKind::DoBrace { base_set, .. }, _)) = state.groups.last_mut() {
+                    *base_set = true;
                 }
-                last_line = line;
+                state.indents = vec![width];
+                state.last_line = line;
             } else {
-                if last_line > 0 {
-                    out.push(Token {
-                        tok: Tok::Newline,
-                        line: last_line,
-                        col: 1,
-                    });
-                }
-                last_line = line;
-                if indent > top(&indents) {
-                    indents.push(indent);
-                    out.push(Token {
-                        tok: Tok::Indent,
-                        line,
-                        col: 1,
-                    });
-                } else {
-                    while indent < top(&indents) {
-                        indents.pop();
-                        out.push(Token {
-                            tok: Tok::Dedent,
-                            line,
-                            col: 1,
-                        });
-                    }
-                    if indent != top(&indents) {
-                        return Err(CompileError::new(
-                            line,
-                            "отступ не совпадает ни с одним из открытых блоков",
-                        ));
-                    }
-                }
+                emit_line_indent(&mut state, &mut out, &chars, start, line, width)?;
             }
         }
-        let new_depth = lex_line(&chars, start, line, &mut out, depth)?;
-        if depth == 0 && new_depth > 0 {
-            open_line = line;
-        }
-        depth = new_depth;
+        lex_line(&chars, start, width, line, &mut out, &mut state)?;
     }
-    if depth > 0 {
-        return Err(CompileError::new(open_line, "не закрыта скобка"));
+    if let Some((_, open_line)) = state.groups.first() {
+        return Err(CompileError::new(*open_line, "не закрыта скобка"));
     }
-    if last_line > 0 {
+    if state.last_line > 0 {
         out.push(Token {
             tok: Tok::Newline,
-            line: last_line,
+            line: state.last_line,
             col: 1,
         });
     }
-    for _ in 1..indents.len() {
+    for _ in 1..state.indents.len() {
         out.push(Token {
             tok: Tok::Dedent,
-            line: last_line,
+            line: state.last_line,
             col: 1,
         });
     }
     out.push(Token {
         tok: Tok::Eof,
-        line: last_line + 1,
+        line: state.last_line + 1,
         col: 1,
     });
     Ok(out)
 }
 
-fn lex_line(
+fn emit_line_indent(
+    state: &mut LexState,
+    out: &mut Vec<Token>,
     chars: &[char],
     start: usize,
     line: u32,
+    indent: u32,
+) -> Result<(), CompileError> {
+    let trailing_pipe = matches!(
+        out.last(),
+        Some(Token { tok: Tok::Punct(p), .. }) if is_pipe_punct(p)
+    );
+    let leading_pipe = state.last_line > 0
+        && starts_with_pipe(chars, start)
+        && !matches!(
+            out.last(),
+            Some(Token {
+                tok: Tok::Punct(":"),
+                ..
+            })
+        );
+    if trailing_pipe || leading_pipe {
+        if indent < top(&state.indents) {
+            return Err(CompileError::new(
+                line,
+                "отступ продолжения конвейера меньше отступа текущего блока",
+            ));
+        }
+        state.last_line = line;
+    } else {
+        if state.last_line > 0
+            && !matches!(
+                out.last().map(|t| &t.tok),
+                Some(Tok::Newline | Tok::Punct(";"))
+            )
+        {
+            out.push(Token {
+                tok: Tok::Newline,
+                line: state.last_line,
+                col: 1,
+            });
+        }
+        state.last_line = line;
+        if indent > top(&state.indents) {
+            state.indents.push(indent);
+            out.push(Token {
+                tok: Tok::Indent,
+                line,
+                col: 1,
+            });
+        } else {
+            while state.indents.len() > 1 && indent < top(&state.indents) {
+                state.indents.pop();
+                out.push(Token {
+                    tok: Tok::Dedent,
+                    line,
+                    col: 1,
+                });
+            }
+            if indent != top(&state.indents) {
+                return Err(CompileError::new(
+                    line,
+                    "отступ не совпадает ни с одним из открытых блоков",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn lex_line(
+    chars: &[char],
+    start: usize,
+    line_width: u32,
+    line: u32,
     out: &mut Vec<Token>,
-    mut depth: usize,
-) -> Result<usize, CompileError> {
+    state: &mut LexState,
+) -> Result<(), CompileError> {
     let mut i = start;
     while i < chars.len() {
         let c = chars[i];
@@ -213,6 +289,24 @@ fn lex_line(
         }
         if is_comment(chars, i) {
             break;
+        }
+        if c != '}'
+            && matches!(
+                state.groups.last(),
+                Some((
+                    GroupKind::DoBrace {
+                        base_set: false,
+                        ..
+                    },
+                    _
+                ))
+            )
+        {
+            if let Some((GroupKind::DoBrace { base_set, .. }, _)) = state.groups.last_mut() {
+                *base_set = true;
+            }
+            state.indents = vec![line_width];
+            state.last_line = line;
         }
         let (tok, next) = if c == '"' || c == '\'' {
             let (text, next) = lex_string(chars, i, line)?;
@@ -253,19 +347,87 @@ fn lex_line(
             })?;
             match punct {
                 "(" | "[" | "{" => {
-                    depth += 1;
-                    if depth > MAX_NESTING {
+                    if state.groups.len() >= MAX_NESTING {
                         return Err(CompileError::with_col(
                             line,
                             col,
                             "слишком глубокая вложенность скобок",
                         ));
                     }
+                    if punct == "{" && is_do_open(out) {
+                        let saved_indents = std::mem::take(&mut state.indents);
+                        let saved_last_line = state.last_line;
+                        state.last_line = 0;
+                        state.groups.push((
+                            GroupKind::DoBrace {
+                                saved_indents,
+                                saved_last_line,
+                                base_set: false,
+                            },
+                            line,
+                        ));
+                    } else {
+                        state.groups.push((GroupKind::Bracket, line));
+                    }
                 }
-                ")" | "]" | "}" => {
-                    depth = depth.checked_sub(1).ok_or_else(|| {
-                        CompileError::with_col(line, col, "лишняя закрывающая скобка")
-                    })?;
+                "}" => {
+                    let Some((kind, _)) = state.groups.pop() else {
+                        return Err(CompileError::with_col(
+                            line,
+                            col,
+                            "лишняя закрывающая скобка",
+                        ));
+                    };
+                    if let GroupKind::DoBrace {
+                        saved_indents,
+                        saved_last_line,
+                        ..
+                    } = kind
+                    {
+                        if state.indents.len() > 1
+                            || (state.last_line > 0 && state.last_line != line)
+                        {
+                            if !matches!(
+                                out.last().map(|t| &t.tok),
+                                Some(Tok::Punct("{") | Tok::Punct(";") | Tok::Newline)
+                            ) {
+                                out.push(Token {
+                                    tok: Tok::Newline,
+                                    line: state.last_line,
+                                    col: 1,
+                                });
+                            }
+                            for _ in 1..state.indents.len() {
+                                out.push(Token {
+                                    tok: Tok::Dedent,
+                                    line,
+                                    col,
+                                });
+                            }
+                        }
+                        state.indents = saved_indents;
+                        state.last_line = if state.in_stmt_mode() {
+                            line
+                        } else {
+                            saved_last_line
+                        };
+                    }
+                }
+                ")" | "]" => {
+                    if state.in_do_brace() {
+                        return Err(CompileError::with_col(
+                            line,
+                            col,
+                            "ожидалась «}» для закрытия блока «do {»",
+                        ));
+                    }
+                    if state.groups.pop().is_none() {
+                        return Err(CompileError::with_col(
+                            line,
+                            col,
+                            "лишняя закрывающая скобка",
+                        ));
+                    }
                 }
                 _ => {}
             }
@@ -274,7 +436,7 @@ fn lex_line(
         out.push(Token { tok, line, col });
         i = next;
     }
-    Ok(depth)
+    Ok(())
 }
 
 /// Число: `42`, `1_000`, `3.14`, `2e9`, `1.5e-3`.

@@ -24,6 +24,8 @@ pub fn parse(tokens: &[Token]) -> PResult<Program> {
         depths: Vec::new(),
         nesting: 0,
         next_stmt_id: 0,
+        do_depth: 0,
+        last_stmt_semi: false,
     }
     .program()
 }
@@ -35,6 +37,8 @@ struct Parser<'a> {
     depths: Vec<u8>,
     nesting: usize,
     next_stmt_id: usize,
+    do_depth: usize,
+    last_stmt_semi: bool,
 }
 
 fn describe(tok: &Tok) -> String {
@@ -156,7 +160,29 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Конец оператора. Лексер ставит перевод строки после каждого законченного оператора.
+    /// Конец оператора. Лексер ставит перевод строки после каждого законченного оператора;
+    /// внутри `do { ... }` разделителем также служит `;`, а закрывающая `}` завершает последний оператор.
+    fn at_stmt_end(&self) -> bool {
+        self.at(&Tok::Newline) || (self.do_depth > 0 && (self.at_punct(";") || self.at_punct("}")))
+    }
+
+    fn expect_stmt_end(&mut self) -> PResult<()> {
+        if self.at(&Tok::Newline) {
+            self.bump();
+            self.last_stmt_semi = false;
+            Ok(())
+        } else if self.do_depth > 0 && self.at_punct(";") {
+            self.bump();
+            self.last_stmt_semi = true;
+            Ok(())
+        } else if self.do_depth > 0 && self.at_punct("}") {
+            self.last_stmt_semi = false;
+            Ok(())
+        } else {
+            self.expected("конец строки")
+        }
+    }
+
     fn expect_newline(&mut self) -> PResult<()> {
         if self.at(&Tok::Newline) {
             self.bump();
@@ -238,7 +264,7 @@ impl<'a> Parser<'a> {
                 p.next_stmt_id += 1;
                 let stmt_line = p.peek().line;
                 let kind = p.simple_stmt()?;
-                p.expect_newline()?;
+                p.expect_stmt_end()?;
                 Ok(vec![Stmt {
                     id: stmt_id,
                     line: stmt_line,
@@ -304,7 +330,7 @@ impl<'a> Parser<'a> {
             Some(kind) => kind,
             None => {
                 let kind = self.simple_stmt()?;
-                self.expect_newline()?;
+                self.expect_stmt_end()?;
                 kind
             }
         };
@@ -964,7 +990,7 @@ impl<'a> Parser<'a> {
         let line = self.peek().line;
         if self.at_kw("return") {
             self.bump();
-            if self.at(&Tok::Newline) {
+            if self.at_stmt_end() {
                 return Ok(StmtKind::Return(None));
             }
             if self.at_kw("if") {
@@ -1076,7 +1102,7 @@ impl<'a> Parser<'a> {
                 )?;
                 return Ok((ternary, None));
             }
-            if self.at(&Tok::Newline) {
+            if self.at_stmt_end() {
                 return Ok((first, Some(cond)));
             }
             return self.expected("«else»");
@@ -2045,6 +2071,7 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
+            Tok::Ident(ref name) if name == "do" && self.is_do_block_start() => self.do_block()?,
             Tok::Ident(name) => {
                 self.bump();
                 ExprKind::Name(name)
@@ -2152,6 +2179,65 @@ impl<'a> Parser<'a> {
         };
         self.mk(line, col, kind)
     }
+
+    fn is_do_block_start(&self) -> bool {
+        if self.pending_newline.is_some() {
+            return false;
+        }
+        let mut idx = self.pos + 1;
+        while idx < self.toks.len() && self.toks[idx].tok == Tok::Newline {
+            idx += 1;
+        }
+        matches!(self.toks.get(idx).map(|t| &t.tok), Some(Tok::Punct("{")))
+    }
+
+    fn do_block(&mut self) -> PResult<ExprKind> {
+        self.nested(|p| {
+            p.bump(); // "do"
+            p.eat_newlines();
+            p.expect_punct("{")?;
+            p.do_depth += 1;
+            let res = (|| -> PResult<ExprKind> {
+                let mut stmts = Vec::new();
+                let mut trailing_semi = false;
+                loop {
+                    p.eat_newlines();
+                    if p.eat_punct(";") {
+                        trailing_semi = true;
+                        continue;
+                    }
+                    if p.at_punct("}") || p.at(&Tok::Eof) {
+                        break;
+                    }
+                    p.last_stmt_semi = false;
+                    let s = p.stmt()?;
+                    if matches!(s.kind, StmtKind::FnDef { .. }) {
+                        return Err(CompileError::with_col(
+                            s.line,
+                            1,
+                            "объявление «fn» внутри «do { ... }» не поддерживается — используйте стрелочную функцию",
+                        ));
+                    }
+                    trailing_semi = p.last_stmt_semi;
+                    stmts.push(s);
+                }
+                p.expect_punct("}")?;
+                let result = if !trailing_semi
+                    && matches!(stmts.last(), Some(Stmt { kind: StmtKind::Expr(_), .. }))
+                {
+                    match stmts.pop().expect("последний оператор существует").kind {
+                        StmtKind::Expr(tail) => Some(Box::new(tail)),
+                        _ => unreachable!(),
+                    }
+                } else {
+                    None
+                };
+                Ok(ExprKind::DoBlock { stmts, result })
+            })();
+            p.do_depth -= 1;
+            res
+        })
+    }
 }
 
 fn parse_i64_literal(text: &str, neg: bool, line: u32, col: u32) -> PResult<i64> {
@@ -2258,6 +2344,8 @@ mod tests {
             depths: Vec::new(),
             nesting: 0,
             next_stmt_id: 0,
+            do_depth: 0,
+            last_stmt_semi: false,
         };
         let expr = parser.expression().expect("разбор выражения");
         assert_eq!(
@@ -2449,6 +2537,11 @@ mod tests {
                 pb.var,
                 show(&pb.input),
                 show(&pb.body)
+            ),
+            DoBlock { stmts, result } => format!(
+                "(do {} {:?})",
+                stmts.len(),
+                result.as_ref().map(|e| show(e))
             ),
         }
     }

@@ -1376,8 +1376,22 @@ impl<'a> Gen<'a> {
                 .collect();
             self.line(&format!("let ({}) = *__tup;", pats.join(", ")));
         }
-        // имена включений и match внутри стрелочной функции — локальные переменные замыкания
         let lambda_scope = self.scope();
+        for (param, ty) in params.iter().zip(param_types) {
+            if param != "_"
+                && self
+                    .analysis
+                    .mutated_lambda_params
+                    .contains(&(lambda_scope.clone(), param.clone()))
+            {
+                self.line(&format!(
+                    "let mut v_{param}: {} = (*v_{param}).clone();",
+                    rust_type(ty)
+                ));
+                self.by_ref.remove(param);
+            }
+        }
+        // имена включений и match внутри стрелочной функции — локальные переменные замыкания
         let locals = self.locals(&lambda_scope);
         for (key, ty) in locals {
             if params.contains(&key) {
@@ -1653,6 +1667,17 @@ impl<'a> Gen<'a> {
                 self.collect_free_captures(&pb.body, bound, out, uses_common_fn);
                 bound.truncate(saved);
             }
+            ExprKind::DoBlock { stmts, result } => {
+                let saved = bound.len();
+                if let Some(locals) = self.analysis.do_local_names.get(&expr.id) {
+                    bound.extend(locals.iter().cloned());
+                }
+                self.collect_free_captures_stmts(stmts, bound, out, uses_common_fn);
+                if let Some(res) = result {
+                    self.collect_free_captures(res, bound, out, uses_common_fn);
+                }
+                bound.truncate(saved);
+            }
             ExprKind::Int(_)
             | ExprKind::Float(_)
             | ExprKind::Str(_)
@@ -1660,6 +1685,109 @@ impl<'a> Gen<'a> {
             | ExprKind::Null
             | ExprKind::It
             | ExprKind::Pipe { .. } => {}
+        }
+    }
+
+    fn collect_free_captures_stmts(
+        &self,
+        stmts: &[Stmt],
+        bound: &mut Vec<String>,
+        out: &mut Vec<(Scope, String)>,
+        uses_common_fn: &mut bool,
+    ) {
+        fn push_pat(pat: &Pattern, bound: &mut Vec<String>) {
+            match pat {
+                Pattern::Wild => {}
+                Pattern::Name(n) => bound.push(n.clone()),
+                Pattern::Tuple { parts, .. } => parts.iter().for_each(|p| push_pat(p, bound)),
+            }
+        }
+        fn push_mpat(pat: &MatchPat, bound: &mut Vec<String>) {
+            match pat {
+                MatchPat::Name(n) => bound.push(n.clone()),
+                MatchPat::Tuple(ps) | MatchPat::Or(ps) => {
+                    ps.iter().for_each(|p| push_mpat(p, bound))
+                }
+                MatchPat::List { prefix, rest } => {
+                    prefix.iter().for_each(|p| push_mpat(p, bound));
+                    if let Some(r) = rest {
+                        push_mpat(r, bound);
+                    }
+                }
+                MatchPat::Parse { inner: Some(p), .. } => {
+                    push_mpat(p, bound);
+                }
+                _ => {}
+            }
+        }
+        for stmt in stmts {
+            match &stmt.kind {
+                StmtKind::Assign { targets, value } => {
+                    for t in targets {
+                        self.collect_free_captures(t, bound, out, uses_common_fn);
+                    }
+                    self.collect_free_captures(value, bound, out, uses_common_fn);
+                }
+                StmtKind::AugAssign { target, value, .. } => {
+                    self.collect_free_captures(target, bound, out, uses_common_fn);
+                    self.collect_free_captures(value, bound, out, uses_common_fn);
+                }
+                StmtKind::Expr(e) | StmtKind::Assert(e) => {
+                    self.collect_free_captures(e, bound, out, uses_common_fn);
+                }
+                StmtKind::Return(opt) => {
+                    if let Some(e) = opt {
+                        self.collect_free_captures(e, bound, out, uses_common_fn);
+                    }
+                }
+                StmtKind::If { arms, otherwise } => {
+                    for (cond, body) in arms {
+                        self.collect_free_captures(cond.expr(), bound, out, uses_common_fn);
+                        let saved = bound.len();
+                        if let Cond::Let { pattern, .. } = cond {
+                            push_pat(pattern, bound);
+                        }
+                        self.collect_free_captures_stmts(body, bound, out, uses_common_fn);
+                        bound.truncate(saved);
+                    }
+                    if let Some(body) = otherwise {
+                        self.collect_free_captures_stmts(body, bound, out, uses_common_fn);
+                    }
+                }
+                StmtKind::Match { subject, arms } => {
+                    self.collect_free_captures(subject, bound, out, uses_common_fn);
+                    for arm in arms {
+                        let saved = bound.len();
+                        push_mpat(&arm.pat, bound);
+                        if let Some(g) = &arm.guard {
+                            self.collect_free_captures(g, bound, out, uses_common_fn);
+                        }
+                        self.collect_free_captures_stmts(&arm.body, bound, out, uses_common_fn);
+                        bound.truncate(saved);
+                    }
+                }
+                StmtKind::While { cond, body } => {
+                    self.collect_free_captures(cond.expr(), bound, out, uses_common_fn);
+                    let saved = bound.len();
+                    if let Cond::Let { pattern, .. } = cond {
+                        push_pat(pattern, bound);
+                    }
+                    self.collect_free_captures_stmts(body, bound, out, uses_common_fn);
+                    bound.truncate(saved);
+                }
+                StmtKind::For {
+                    pattern,
+                    iter,
+                    body,
+                } => {
+                    self.collect_free_captures(iter, bound, out, uses_common_fn);
+                    let saved = bound.len();
+                    push_pat(pattern, bound);
+                    self.collect_free_captures_stmts(body, bound, out, uses_common_fn);
+                    bound.truncate(saved);
+                }
+                StmtKind::FnDef { .. } | StmtKind::Break | StmtKind::Continue | StmtKind::Pass => {}
+            }
         }
     }
 

@@ -42,7 +42,18 @@ pub fn analyze(
     for (_, scope, params) in &signatures {
         let key = fn_key(scope);
         let body = body_of(program, scope);
-        let assigned = assigned_names(body);
+        let mut assigned = assigned_names(body);
+        // Присваивания параметрам внутри выражений `do { ... }` также требуют `ParamMode::Value`.
+        let mut bound = Vec::new();
+        walk_statements_scoped(body, lowered, &mut bound, &mut |sub, _| {
+            if let ExprKind::DoBlock { stmts, .. } = &sub.kind {
+                for n in assigned_names(stmts) {
+                    if params.contains(&n) {
+                        assigned.insert(n);
+                    }
+                }
+            }
+        });
         for (index, param) in params.iter().enumerate() {
             if mutated.contains(&(scope.clone(), param.clone())) {
                 changing.entry(key.clone()).or_default().insert(index);
@@ -504,6 +515,12 @@ pub(crate) fn walk_expr_scoped<'a>(
                 walk_expr_scoped(&arm.body, lowered, bound_lambdas, visit);
             }
         }
+        ExprKind::DoBlock { stmts, result } => {
+            walk_statements_scoped(stmts, lowered, bound_lambdas, visit);
+            if let Some(res) = result {
+                walk_expr_scoped(res, lowered, bound_lambdas, visit);
+            }
+        }
         ExprKind::Int(_)
         | ExprKind::Float(_)
         | ExprKind::Str(_)
@@ -804,6 +821,46 @@ fn check_inline_callback_mutations(
                             if same_var(recv) {
                                 mutated = true;
                             }
+                        }
+                        ExprKind::DoBlock { stmts, .. } => {
+                            let mut check_stmts = |ss: &[Stmt]| {
+                                fn walk_targets(ss: &[Stmt], f: &mut impl FnMut(&Expr)) {
+                                    for s in ss {
+                                        match &s.kind {
+                                            StmtKind::Assign { targets, .. } => {
+                                                for t in targets {
+                                                    f(t);
+                                                }
+                                            }
+                                            StmtKind::AugAssign { target, .. } => f(target),
+                                            StmtKind::If { arms, otherwise } => {
+                                                for (_, b) in arms {
+                                                    walk_targets(b, f);
+                                                }
+                                                if let Some(b) = otherwise {
+                                                    walk_targets(b, f);
+                                                }
+                                            }
+                                            StmtKind::Match { arms, .. } => {
+                                                for a in arms {
+                                                    walk_targets(&a.body, f);
+                                                }
+                                            }
+                                            StmtKind::While { body, .. }
+                                            | StmtKind::For { body, .. } => {
+                                                walk_targets(body, f);
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                walk_targets(ss, &mut |t| {
+                                    if same_var(t) {
+                                        mutated = true;
+                                    }
+                                });
+                            };
+                            check_stmts(stmts);
                         }
                         ExprKind::Call {
                             func,
@@ -1531,6 +1588,12 @@ fn collect_loop_mods_expr(
                     collect_loop_mods_expr(analysis, fn_owner, g, out, may_touch_common);
                 }
                 collect_loop_mods_expr(analysis, fn_owner, &arm.body, out, may_touch_common);
+            }
+        }
+        ExprKind::DoBlock { stmts, result } => {
+            collect_loop_mods_stmts(analysis, fn_owner, stmts, out, may_touch_common);
+            if let Some(res) = result {
+                collect_loop_mods_expr(analysis, fn_owner, res, out, may_touch_common);
             }
         }
         ExprKind::Int(_)

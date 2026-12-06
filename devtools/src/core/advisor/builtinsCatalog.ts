@@ -308,7 +308,7 @@ export const AOCLANG_BUILTINS: BuiltinDoc[] = [
   // Core I/O, Conversions & Collections
   { name: 'input', kind: 'fn', signature: 'input([year], [file]) -> Str', summaryRu: 'Читает вход дня (в WASM автоматически подставляется активный тест или ваш input.txt).' },
   { name: 'print', kind: 'fn', signature: 'print(args...)', summaryRu: 'Печатает результат текущей части (последняя строка используется как ответ).' },
-  { name: 'dbg', kind: 'fn', signature: 'dbg(x[, label]) -> T', summaryRu: 'Печатает значение x (или «label: x») в формате print и возвращает x без изменений; удобно внутри конвейера.' },
+  { name: 'dbg', kind: 'fn', signature: 'dbg(x) -> T | dbg(a, b, ...) -> Str', summaryRu: 'Сквозная печать без автоматического «\\n»: 1 аргумент печатает x и возвращает x (тип T); 2+ аргументов склеивает без пробелов, печатает и возвращает Str. Для переноса передайте «\\n» явно.' },
   { name: 'tap', kind: 'fn', signature: 'tap(x, f) -> T', summaryRu: 'Вызывает f(x) ради побочного эффекта (например, tap(print) или tap(v => print(len(v)))) и возвращает x.' },
   { name: 'fail', kind: 'fn', signature: 'fail(msg)', summaryRu: 'Немедленно останавливает выполнение с пользовательским сообщением.' },
   { name: 'len', kind: 'fn', signature: 'len(xs) -> Int', summaryRu: 'Длина списка, строки, словаря, множества или число целых клеток Grid / Rectangle / Box3.' },

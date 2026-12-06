@@ -678,6 +678,17 @@ mod tests {
         assert_eq!(span.start().line, 3);
         assert_eq!(span.source_text().as_deref(), Some("best"));
 
+        // CRLF (`\r\n`) в raw-строке не должен смещать ни line_offset, ни байтовые границы subspan
+        let crlf_input: TokenStream = "day01 r#\"\r\n    part1:\r\n        print(best)\r\n\"#"
+            .parse()
+            .unwrap();
+        let (_, _, crlf_map) = extract_source_with_spans(crlf_input).unwrap();
+        assert!(crlf_map.has_inner_spans());
+        assert_eq!(crlf_map.line_offset(), 1);
+        let crlf_span = crlf_map.span_for(2, Some(15));
+        assert_eq!(crlf_span.start().line, 3);
+        assert_eq!(crlf_span.source_text().as_deref(), Some("best"));
+
         // Обычный литерал с экранированием откатывается к body_span
         let escaped: TokenStream = "day02 \"part1:\\n    print(best)\\n\"".parse().unwrap();
         let (_, _, esc_map) = extract_source_with_spans(escaped).unwrap();

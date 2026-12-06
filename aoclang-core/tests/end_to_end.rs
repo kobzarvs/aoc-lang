@@ -185,9 +185,37 @@ fn single_line_brace_and_raw_string_errors_report_correctly() {
             false
         }
     });
+    // На используемом стабильном тулчейне Rust (`proc_macro::Literal::subspan` возвращает `None`)
+    // диагностика привязана к началу raw-литерала (`3:14`) и рисует выровненную каретку под `best`.
+    // На тулчейнах со стабилизированным `Literal::subspan` ожидаемый спан сместится на `5:15`.
     assert!(
-        text.contains("--> src/main.rs:5:15") || aligned_caret,
-        "для сырой строки r#\"...\"# ожидался точный subspan 5:15 или каретка точно под `best`:\n{text}"
+        text.contains("--> src/main.rs:3:14"),
+        "на стабильном rustc без Literal::subspan ожидался спан raw-литерала `--> src/main.rs:3:14` \
+         (для тулчейнов с Literal::subspan обновите ожидание на `5:15`):\n{text}"
+    );
+    assert!(
+        aligned_caret,
+        "для сырой строки ожидалась каретка точно под `best`:\n{text}"
+    );
+
+    // Раздел 4: обёртка с CRLF (`\r\n`) не должна смещать строки и колонки.
+    let crlf_raw = "use aoclang::aoc;\r\n\r\naoc! { day01 r#\"\r\n    part1:\r\n        print(best)\r\n\"# }\r\n";
+    let (ok, crlf_text) = check("raw-error-crlf", crlf_raw);
+    assert!(!ok, "вывод:\n{crlf_text}");
+    assert!(
+        crlf_text.contains("aoc! day01, строка 2: неизвестное имя «best»"),
+        "CRLF не должен смещать номер строки:\n{crlf_text}"
+    );
+    let crlf_aligned_caret = crlf_text.lines().collect::<Vec<_>>().windows(2).any(|w| {
+        if let (Some(src_pos), Some(caret_pos)) = (w[0].find("best"), w[1].find('^')) {
+            src_pos == caret_pos
+        } else {
+            false
+        }
+    });
+    assert!(
+        crlf_text.contains("--> src/main.rs:3:14") && crlf_aligned_caret,
+        "CRLF не должен смещать спан 3:14 и каретку под `best`:\n{crlf_text}"
     );
 }
 
@@ -259,4 +287,38 @@ fn empty_container_literals_compile_and_run() {
         stdout,
         "true\n[]\n0 0 0\n[] {} {}\n[] [] [] []\nok [] {} []\n42\n"
     );
+}
+
+#[test]
+fn wide_elif_and_or_chains_compile_and_run_through_macro() {
+    // Н-17: 256 ветвей if/elif и 512 операндов or/and через настоящий макрос `aoc!` и `rustc`.
+    let mut body =
+        String::from("part1:\n    x = 255\n    res = -1\n    if x == 0:\n        res = 0\n");
+    for i in 1..256 {
+        body.push_str(&format!("    elif x == {i}:\n        res = {i}\n"));
+    }
+    body.push_str("    else:\n        res = -2\n");
+    let mut or_chain = String::new();
+    for i in 0..511 {
+        if i > 0 {
+            or_chain.push_str(" or ");
+        }
+        or_chain.push_str("false");
+    }
+    or_chain.push_str(" or true");
+    let mut and_chain = String::new();
+    for i in 0..512 {
+        if i > 0 {
+            and_chain.push_str(" and ");
+        }
+        and_chain.push_str("true");
+    }
+    body.push_str(&format!("    print(res, {or_chain}, {and_chain})\n"));
+    let program = format!("use aoclang::aoc;\n\naoc! {{ wide_chains {{\n{body}}}}}\n");
+    let (ok, stdout, stderr) = run_program("wide-chains", &program);
+    assert!(
+        ok,
+        "широкие цепочки if/elif (256) и or/and (512) должны собираться и выполняться:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(stdout, "255 true true\n");
 }

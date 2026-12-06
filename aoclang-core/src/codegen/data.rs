@@ -2987,7 +2987,7 @@ impl<'a> Gen<'a> {
                 value(1)
             ),
             "subsets" => format!("aoclang::comb::subsets({}, {line})", slice_ref(0)),
-            "all_pairs" => format!("aoclang::comb::all_pairs({})", slice_ref(0)),
+            "all_pairs" => format!("aoclang::comb::all_pairs_at({}, {line})", slice_ref(0)),
             "choose" => format!("aoclang::comb::choose({}, {}, {line})", value(0), value(1)),
             "factorial" => format!("aoclang::comb::factorial({}, {line})", value(0)),
             // ---- математика и направления

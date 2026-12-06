@@ -1,17 +1,111 @@
 #![allow(dead_code)]
 
 use std::collections::{HashMap, HashSet};
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
-/// Стенды делят один временный проект: одновременные сборки выполняются по очереди.
+const CARGO_CMD_TIMEOUT: Duration = Duration::from_secs(180);
+const PROGRAM_RUN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Стенды делят один временный проект: одновременные сборки внутри процесса идут по очереди.
 fn bench_lock() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Межпроцессная изоляция временного каталога стенда:
+/// при свободном основном каталоге переиспользуем тёплый кэш,
+/// а при параллельном запуске (`cargo nextest` / IDE) уходим в собственный каталог по PID.
+fn acquire_project_dir(base_name: &str) -> (PathBuf, File, Option<u32>) {
+    let target = lang_dir().join("target");
+    let primary = target.join(base_name);
+    std::fs::create_dir_all(&primary).expect("каталог стенда создан");
+    let lock_path = primary.join(".harness.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .expect("файл блокировки стенда открыт");
+    match file.try_lock() {
+        Ok(()) => (primary, file, None),
+        Err(TryLockError::WouldBlock) => {
+            let pid = std::process::id();
+            let fallback = target.join(format!("{base_name}-pid-{pid}"));
+            std::fs::create_dir_all(&fallback).expect("резервный каталог стенда создан");
+            let fb_lock = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(fallback.join(".harness.lock"))
+                .expect("резервный файл блокировки открыт");
+            fb_lock.lock().expect("резервная блокировка получена");
+            (fallback, fb_lock, Some(pid))
+        }
+        Err(TryLockError::Error(err)) => {
+            panic!(
+                "не удалось получить файловую блокировку {}: {err}",
+                lock_path.display()
+            )
+        }
+    }
+}
+
+fn run_with_timeout(command: &mut Command, timeout: Duration, desc: &str) -> Output {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .unwrap_or_else(|err| panic!("не удалось запустить {desc}: {err}"));
+    let mut stdout_pipe = child.stdout.take().expect("stdout pipe");
+    let mut stderr_pipe = child.stderr.take().expect("stderr pipe");
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let stdout = out_reader.join().unwrap_or_default();
+                    let stderr = err_reader.join().unwrap_or_default();
+                    panic!(
+                        "превышен таймаут ({} с) при выполнении {desc}\nstdout:\n{}\nstderr:\n{}",
+                        timeout.as_secs(),
+                        String::from_utf8_lossy(&stdout),
+                        String::from_utf8_lossy(&stderr),
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => panic!("ошибка ожидания {desc}: {err}"),
+        }
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    Output {
+        status,
+        stdout,
+        stderr,
+    }
 }
 
 /// Каталог workspace `aoc-lang/`.
@@ -20,16 +114,6 @@ pub fn lang_dir() -> PathBuf {
         .parent()
         .expect("aoclang-core лежит в aoc-lang/")
         .to_path_buf()
-}
-
-/// Проект с программами: живёт под `aoc-lang/target/`, чтобы пересобираться инкрементально.
-fn project_dir() -> PathBuf {
-    lang_dir().join("target/language-programs")
-}
-
-/// Общий проект для батч-проверки всех сломанных программ одним вызовом `cargo check --bins --keep-going`.
-fn broken_project_dir() -> PathBuf {
-    lang_dir().join("target/language-broken-batch")
 }
 
 /// Общий каталог сборки для сквозных проверок.
@@ -128,14 +212,14 @@ fn write_if_changed(dir: &Path, rel: &str, text: &str) {
     write_always(dir, rel, text);
 }
 
-fn prune_stale_rs(dir: &Path, subdir: &str, active: &HashSet<String>) {
+fn prune_stale_files(dir: &Path, subdir: &str, ext: &str, active: &HashSet<String>) {
     let target_dir = dir.join(subdir);
     let Ok(entries) = std::fs::read_dir(&target_dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("rs")
+        if path.extension().and_then(|e| e.to_str()) == Some(ext)
             && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
             && !active.contains(stem)
         {
@@ -160,22 +244,27 @@ fn case_mod_ident(name: &str) -> String {
 pub struct BuiltPrograms {
     dir: PathBuf,
     bin_for: HashMap<String, String>,
+    _lock: File,
 }
 
 fn build_programs_project(all: &[&[Program]]) -> Result<BuiltPrograms, String> {
     let _serialized = bench_lock();
-    let dir = project_dir();
+    let (dir, lock_file, fallback_pid) = acquire_project_dir("language-programs");
     let dump = dir.join("dump");
     let mut bin_names: Vec<String> = Vec::new();
     let mut active_bins: HashSet<String> = HashSet::new();
     let mut active_cases: HashSet<String> = HashSet::new();
+    let mut active_inputs: HashSet<String> = HashSet::new();
     let mut bin_for: HashMap<String, String> = HashMap::new();
 
     for (group_idx, slice) in all.iter().enumerate() {
         if slice.is_empty() {
             continue;
         }
-        let bin_name = format!("group_{group_idx}");
+        let bin_name = match fallback_pid {
+            Some(pid) => format!("group_{group_idx}_p{pid}"),
+            None => format!("group_{group_idx}"),
+        };
         active_bins.insert(bin_name.clone());
         bin_names.push(bin_name.clone());
 
@@ -202,6 +291,7 @@ fn build_programs_project(all: &[&[Program]]) -> Result<BuiltPrograms, String> {
                 write_always(&dir, &rel_case, &case_src);
             }
             if !program.no_input {
+                active_inputs.insert(program.name.to_string());
                 write_if_changed(&dir, &format!("inputs/{}.txt", program.name), program.input);
             }
             driver.push_str(&format!(
@@ -222,20 +312,32 @@ fn build_programs_project(all: &[&[Program]]) -> Result<BuiltPrograms, String> {
         write_if_changed(&dir, &format!("src/bin/{bin_name}.rs"), &driver);
     }
 
-    prune_stale_rs(&dir, "src/bin", &active_bins);
-    prune_stale_rs(&dir, "src/cases", &active_cases);
+    prune_stale_files(&dir, "src/bin", "rs", &active_bins);
+    prune_stale_files(&dir, "src/cases", "rs", &active_cases);
+    prune_stale_files(&dir, "inputs", "txt", &active_inputs);
     let bin_refs: Vec<&str> = bin_names.iter().map(String::as_str).collect();
-    write_if_changed(&dir, "Cargo.toml", &manifest("aoclang-programs", &bin_refs));
+    let pkg_name = match fallback_pid {
+        Some(pid) => format!("aoclang-programs-p{pid}"),
+        None => "aoclang-programs".to_string(),
+    };
+    write_if_changed(&dir, "Cargo.toml", &manifest(&pkg_name, &bin_refs));
 
     // сгенерированный код сохраняется рядом с проектом: по нему разбираются ошибки rustc
-    let build = Command::new(env!("CARGO"))
+    let mut build_cmd = Command::new(env!("CARGO"));
+    build_cmd
         .current_dir(&dir)
+        .env_remove("AOC_INPUT")
+        .env_remove("AOC_PART")
+        .env_remove("AOC_SESSION")
         .env("CARGO_TARGET_DIR", shared_target())
         .env("CARGO_TERM_COLOR", "never")
         .env("AOCLANG_DUMP", &dump)
-        .args(["build", "--offline", "--bins", "--color", "never"])
-        .output()
-        .expect("cargo запущен");
+        .args(["build", "--offline", "--bins", "--color", "never"]);
+    let build = run_with_timeout(
+        &mut build_cmd,
+        CARGO_CMD_TIMEOUT,
+        "cargo build программ стенда",
+    );
     if !build.status.success() {
         return Err(format!(
             "сборка программ не удалась:\n{}{}",
@@ -255,7 +357,11 @@ fn build_programs_project(all: &[&[Program]]) -> Result<BuiltPrograms, String> {
             }
         }
     }
-    Ok(BuiltPrograms { dir, bin_for })
+    Ok(BuiltPrograms {
+        dir,
+        bin_for,
+        _lock: lock_file,
+    })
 }
 
 /// Один раз на процесс собирает все наборы `Program` одним `cargo build --bins` без очистки `src/`.
@@ -276,6 +382,10 @@ fn run_one_program(built: &BuiltPrograms, program: &Program) -> Option<String> {
     let mut command = Command::new(&exe);
     command.arg(program.name);
     command.current_dir(&built.dir);
+    command
+        .env_remove("AOC_INPUT")
+        .env_remove("AOC_PART")
+        .env_remove("AOC_SESSION");
     if !program.no_input {
         command.env(
             "AOC_INPUT",
@@ -285,7 +395,11 @@ fn run_one_program(built: &BuiltPrograms, program: &Program) -> Option<String> {
     if !program.part.is_empty() {
         command.env("AOC_PART", program.part);
     }
-    let output = command.output().expect("программа запущена");
+    let output = run_with_timeout(
+        &mut command,
+        PROGRAM_RUN_TIMEOUT,
+        &format!("программы стенда «{}»", program.name),
+    );
     let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
     let stderr = String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n");
     if program.error.is_empty() {
@@ -369,7 +483,7 @@ pub struct BrokenBatch {
 
 fn check_broken_project(all: &[&[Broken]]) -> BrokenBatch {
     let _serialized = bench_lock();
-    let dir = broken_project_dir();
+    let (dir, _lock_file, fallback_pid) = acquire_project_dir("language-broken-batch");
     let mut names: Vec<&str> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for slice in all {
@@ -382,8 +496,12 @@ fn check_broken_project(all: &[&[Broken]]) -> BrokenBatch {
             names.push(program.name);
         }
     }
-    prune_stale_rs(&dir, "src/bin", &seen);
-    write_if_changed(&dir, "Cargo.toml", &manifest("aoclang-broken", &names));
+    prune_stale_files(&dir, "src/bin", "rs", &seen);
+    let pkg_name = match fallback_pid {
+        Some(pid) => format!("aoclang-broken-p{pid}"),
+        None => "aoclang-broken".to_string(),
+    };
+    write_if_changed(&dir, "Cargo.toml", &manifest(&pkg_name, &names));
     for slice in all {
         for program in *slice {
             write_if_changed(
@@ -396,8 +514,12 @@ fn check_broken_project(all: &[&[Broken]]) -> BrokenBatch {
             );
         }
     }
-    let output = Command::new(env!("CARGO"))
+    let mut check_cmd = Command::new(env!("CARGO"));
+    check_cmd
         .current_dir(&dir)
+        .env_remove("AOC_INPUT")
+        .env_remove("AOC_PART")
+        .env_remove("AOC_SESSION")
         .env("CARGO_TARGET_DIR", shared_target())
         .env("CARGO_TERM_COLOR", "never")
         .args([
@@ -408,9 +530,12 @@ fn check_broken_project(all: &[&[Broken]]) -> BrokenBatch {
             "--message-format=json",
             "--color",
             "never",
-        ])
-        .output()
-        .expect("cargo запущен");
+        ]);
+    let output = run_with_timeout(
+        &mut check_cmd,
+        CARGO_CMD_TIMEOUT,
+        "cargo check сломанных программ стенда",
+    );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();

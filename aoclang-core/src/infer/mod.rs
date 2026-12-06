@@ -1888,14 +1888,22 @@ impl<'a> Infer<'a> {
                         if let ExprKind::Name(ret_name) = &expr.kind {
                             self.check_stored_lambda_use(stmt.line, scope, ret_name, state);
                         }
-                        if self.resolved(&ty, Some(expr)) == Type::Never {
+                        let resolved = self.resolved(&ty, Some(expr));
+                        if resolved == Type::Never {
+                            return true;
+                        }
+                        if resolved == Type::Unit {
+                            self.error_expr(
+                                expr,
+                                "вызов не возвращает значения: используйте отдельный вызов и пустой return",
+                            );
                             return true;
                         }
                         self.value_returns.insert(key.clone());
                         let may_return_null = if matches!(expr.kind, ExprKind::Null) {
                             // null не участвует в унификации, иначе необязательным стал бы тип параметра
                             true
-                        } else if let Type::Opt(inner) = self.resolved(&ty, Some(expr)) {
+                        } else if let Type::Opt(inner) = resolved {
                             // возвращается значение «может отсутствовать»: null-ность уходит во флаг,
                             // а тип результата связывается с самим значением — иначе рекурсивный вызов
                             // дал бы «результат или null» внутри типа результата

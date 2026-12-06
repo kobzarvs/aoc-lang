@@ -843,14 +843,22 @@ fn check_inline_callback_mutations(
                 },
             );
             if mutated {
-                errors.push(CompileError::new(
-                    lam_expr.line,
+                errors.push(error_at_expr(
+                    lam_expr,
                     format!(
                         "нельзя изменять контейнер «{root_name}» внутри переданной ему стрелочной функции"
                     ),
                 ));
             }
         }
+    }
+}
+
+fn error_at_expr(expr: &Expr, message: impl Into<String>) -> CompileError {
+    if expr.col > 0 {
+        CompileError::with_col(expr.line, expr.col, message)
+    } else {
+        CompileError::new(expr.line, message)
     }
 }
 
@@ -967,12 +975,12 @@ pub fn aliasing_errors(
                 }
                 for (arg, mode) in args.iter().zip(param_modes) {
                     if *mode == ParamMode::Mutate && default_read(&arg.value, lowered) {
-                        errors.push(CompileError::new(arg.value.line, DEFAULT_READ_ONLY));
+                        errors.push(error_at_expr(&arg.value, DEFAULT_READ_ONLY));
                     }
                     if *mode == ParamMode::Mutate && tuple_indexed(&arg.value, lowered, expr_types)
                     {
-                        errors.push(CompileError::new(
-                            arg.value.line,
+                        errors.push(error_at_expr(
+                            &arg.value,
                             "кортеж неизменяем: нельзя изменять вложенный контейнер через индекс кортежа",
                         ));
                     }
@@ -981,8 +989,8 @@ pub fn aliasing_errors(
                         && !names.get(&root_expr.id).is_some_and(|n| n.contains('#'))
                         && bound.iter().any(|ps| ps.iter().any(|p| p == root_name))
                     {
-                        errors.push(CompileError::new(
-                            arg.value.line,
+                        errors.push(error_at_expr(
+                            &arg.value,
                             format!(
                                 "параметр «{root_name}» стрелочной функции нельзя передавать в «{callee}», которая меняет аргумент — используйте обычную функцию fn"
                             ),
@@ -999,8 +1007,8 @@ pub fn aliasing_errors(
                             bound,
                         )
                     {
-                        errors.push(CompileError::new(
-                            arg.value.line,
+                        errors.push(error_at_expr(
+                            &arg.value,
                             format!(
                                 "константу «{c}» нельзя передавать в «{callee}», которая меняет аргумент — скопируйте её в переменную"
                             ),
@@ -1042,7 +1050,7 @@ pub fn aliasing_errors(
                                 "параметры функции «{callee}» получают части одного контейнера «{x}», и один из них она меняет: передайте контейнер один раз, а индексы — отдельно"
                             )
                         };
-                        errors.push(CompileError::new(expr.line, message));
+                        errors.push(error_at_expr(expr, message));
                     }
                 }
                 if common.is_empty() {
@@ -1069,8 +1077,8 @@ pub fn aliasing_errors(
                     if (callee_muts || (param_modes[idx] == ParamMode::Mutate && callee_reads))
                         && reported_common.insert(x.clone())
                     {
-                        errors.push(CompileError::new(
-                            expr.line,
+                        errors.push(error_at_expr(
+                            expr,
                             format!(
                                 "общий контейнер «{x}» передан параметром функции «{callee}», которая сама обращается к «{x}»"
                             ),
@@ -1532,5 +1540,28 @@ fn collect_loop_mods_expr(
         | ExprKind::Null
         | ExprKind::It
         | ExprKind::Name(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::compile;
+
+    #[test]
+    fn tuple_mutate_param_diagnostic_has_exact_column() {
+        let src = "part1:\n    fn push1(xs):\n        xs.append(1)\n    t = ([1, 2], 3)\n    push1(t[0])\n";
+        let errs = compile("probe", src).expect_err("мутация элемента кортежа должна отвергаться");
+        assert_eq!(errs[0].line, 5);
+        assert_eq!(
+            errs[0].col,
+            Some(11),
+            "ожидалась точная колонка аргумента `t[0]`: {:?}",
+            errs[0]
+        );
+        assert!(
+            errs[0].message.contains("кортеж неизменяем"),
+            "{:?}",
+            errs[0]
+        );
     }
 }

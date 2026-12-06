@@ -208,7 +208,7 @@ fn strings_are_joined_repeated_and_owned() {
     assert_contains(
         text,
         &[
-            "v_s = aoclang::rt::str_add(String::from(\"ab\").repeat(aoclang::rt::repeat_count_at(3i64, 2)), \
+            "v_s = aoclang::rt::str_add(aoclang::rt::repeat_str_at(&(String::from(\"ab\")), 3i64, 2), \
              &(String::from(\"c\")));",
             "v_t = aoclang::rt::str_add(String::from(\"x\"), &v_s);",
         ],
@@ -924,7 +924,7 @@ fn templates_combinatorics_graphs_sequences_and_grid_builtins() {
         "aoclang::comb::product3_at(",
         "aoclang::comb::choices(",
         "aoclang::comb::subsets(",
-        "aoclang::comb::all_pairs(",
+        "aoclang::comb::all_pairs_at(",
         "aoclang::comb::choose(",
         "aoclang::comb::factorial(",
         "aoclang::algo::bfs_multi(",

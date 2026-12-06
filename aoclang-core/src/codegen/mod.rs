@@ -1135,7 +1135,8 @@ impl<'a> Gen<'a> {
         if let Some(ctx) = self.ctx_parameter(&key) {
             signature.push(ctx.to_string());
         }
-        let result = if info.ret == Type::Unit {
+        let returns_value = info.ret != Type::Unit || info.may_return_null;
+        let result = if !returns_value {
             String::new()
         } else if info.may_return_null {
             format!(" -> Option<{}>", rust_type(&info.ret))
@@ -1163,7 +1164,7 @@ impl<'a> Gen<'a> {
             self.line(&declaration);
         }
         self.stmts(body);
-        if info.ret != Type::Unit {
+        if returns_value {
             let tail = format!("aoclang::rt::no_return({name:?}, {});", stmt.line);
             self.line(&tail);
         }
@@ -2171,7 +2172,7 @@ impl<'a> Gen<'a> {
     fn return_statement(&mut self, value: Option<&Expr>, line: u32) {
         let in_function = matches!(self.scope(), Scope::Fn { .. }) && !is_lambda(&self.scope());
         let Some(expr) = value else {
-            if in_function && self.ret != Type::Unit {
+            if in_function && (self.ret != Type::Unit || self.may_return_null) {
                 let name = match self.scope() {
                     Scope::Fn { name, .. } => name,
                     _ => unreachable!(),
@@ -4451,7 +4452,7 @@ fn binary_text(
                 } else {
                     text
                 };
-                format!("{repeated}.repeat(aoclang::rt::repeat_count_at({count}, {line}))")
+                format!("aoclang::rt::repeat_str_at(&({repeated}), {count}, {line})")
             }
             _ => unreachable!("для строк вывод типов допускает только +, ++ и *"),
         };

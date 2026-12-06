@@ -352,19 +352,131 @@ part1:
 "#,
         "5 [10]\n",
     ),
-    // NEW-B2: параметры лямбды внутри цикла не поднимают LoopRectCache / char-кэш за пределы цикла.
+    // NEW-B2 + Н-08: параметры лямбды внутри цикла не поднимают LoopRectCache / char-кэш за пределы цикла.
     Program::new(
         "r26_new_b2_loop_caches_lambda_param",
         r#"part1:
     groups = [[(0, 0)], [(5, 5)]]
-    for q in [((0, 0), (1, 1)), ((0, 0), (1, 1))]:
+    for q in [((0, 0), (1, 1)), ((5, 5), (6, 6))]:
         print(groups.map(pts => count_in_rect(pts, q[0], q[1])))
     words = ["ab", "cd"]
     for i in range(2):
         print(words.map(s => s[i]))
 "#,
-        "[1, 0]\n[1, 0]\n['a', 'c']\n['b', 'd']\n",
+        "[1, 0]\n[0, 1]\n['a', 'c']\n['b', 'd']\n",
     ),
+    // Н-02: защита памяти и номер строки в all_pairs (нативно и в WASM).
+    Program::new(
+        "r26_h02_all_pairs_memory_guard",
+        "part1:\n    print(all_pairs(repeat(0, 300000)))\n",
+        "",
+    )
+    .stops_with("строка 2: all_pairs: превышен лимит памяти (1 ГиБ)"),
+    // Н-03: единый текст ошибки лимита памяти 1 ГиБ в нативной сборке и WASM.
+    Program::new(
+        "r26_h03_choices_memory_guard_text",
+        "part1:\n    print(choices([1, 2, 3], 40))\n",
+        "",
+    )
+    .stops_with("строка 2: choices: превышен лимит памяти (1 ГиБ)"),
+    // Н-04: проверка памяти до usize::try_from для длин >= 2^32 (choices, comb_rep, repeat, repeat_to, str * n).
+    Program::new(
+        "r26_h04_choices_huge_k",
+        "part1:\n    print(choices([1, 2], 100000000000))\n",
+        "",
+    )
+    .stops_with("строка 2: choices: превышен лимит памяти (1 ГиБ)"),
+    Program::new(
+        "r26_h04_comb_rep_huge_k",
+        "part1:\n    print(comb_rep([1, 2], 100000000000))\n",
+        "",
+    )
+    .stops_with("строка 2: comb_rep: превышен лимит памяти (1 ГиБ)"),
+    Program::new(
+        "r26_h04_repeat_huge_n",
+        "part1:\n    print(repeat(1, 5000000000))\n",
+        "",
+    )
+    .stops_with("строка 2: repeat: превышен лимит памяти (1 ГиБ)"),
+    Program::new(
+        "r26_h04_str_mul_huge_n",
+        "part1:\n    print(\"abcd\" * 500000000)\n",
+        "",
+    )
+    .stops_with("строка 2: repeat: превышен лимит памяти (1 ГиБ)"),
+    Program::new(
+        "r26_h04_repeat_to_huge_n",
+        "part1:\n    print(repeat_to([1], 5000000000))\n",
+        "",
+    )
+    .stops_with("строка 2: repeat_to: превышен лимит памяти (1 ГиБ)"),
+    // Н-05: единый лимит 64 МиБ материализации точек в Rectangle и lattice_points.
+    Program::new(
+        "r26_h05_rect_positions_64mib",
+        "part1:\n    for p in Rectangle((0, 0), (3000, 3000)):\n        print(p)\n",
+        "",
+    )
+    .stops_with("строка 2: слишком большой прямоугольник для материализации всех точек (> 64 МиБ)"),
+    Program::new(
+        "r26_h05_lattice_points_64mib",
+        "part1:\n    print(Segment((0, 0), (5000000, 0)).lattice_points())\n",
+        "",
+    )
+    .stops_with("строка 2: lattice_points: превышен лимит памяти (64 МиБ)"),
+    // Н-06: перпендикулярный допуск для дробных координат не растёт как EPS * длина.
+    Program::new(
+        "r26_h06_float_geom_contains_tolerance",
+        r#"part1:
+    s = Segment((0.0, 0.0), (2000000000.0, 0.0))
+    r = Ray((0.0, 0.0), (2000000000.0, 0.0))
+    l = Line((0.0, 0.0), (2000000000.0, 0.0))
+    print(s.contains((1000000000.0, 1.0)), s.contains((1000000000.0, 0.0)))
+    print(r.contains((1000000000.0, 1.0)), l.contains((1000000000.0, 1.0)))
+"#,
+        "false true\nfalse false\n",
+    ),
+    // Н-09: нативный и WASM тесты Б1 — строка пустого `return` и строка определения при fallthrough.
+    Program::new(
+        "r26_h09_b1_bare_return_line",
+        "part1:\n    fn f(x):\n        if x > 0:\n            return x\n        return\n    print(f(0))\n",
+        "",
+    )
+    .stops_with("строка 5: функция «f» закончилась, не вернув значение"),
+    Program::new(
+        "r26_h09_b1_fallthrough_line",
+        "part1:\n    fn f(x):\n        if x > 0:\n            return x\n    print(f(0))\n",
+        "",
+    )
+    .stops_with("строка 2: функция «f» закончилась, не вернув значение"),
+    // Н-17 (а): переменная-лямбда с именем встроенной `range` в цикле `for`.
+    Program::new(
+        "r26_h17_a4_lambda_var_range",
+        r#"part1:
+    range = x => [x + 20]
+    for i in range(2):
+        print(i)
+"#,
+        "22\n",
+    ),
+    // Н-17 (в): сужение `List<Int>?` через `!= null and` / `== null or`.
+    Program::new(
+        "r26_h17_b4_list_null_narrowing_and_or",
+        r#"part1:
+    fn check(xs):
+        a = xs != null and len(xs) > 0
+        b = xs == null or sum(xs) == 0
+        return (a, b)
+    print(check([1, 2]), check([]), check(null))
+"#,
+        "(true, false) (false, true) (false, true)\n",
+    ),
+    // Н-17 (г): живой вызов `dbg(fail(...))` вне мёртвой ветви.
+    Program::new(
+        "r26_h17_b3_live_dbg_fail",
+        "part1:\n    print(dbg(fail(\"живой стоп\")))\n",
+        "",
+    )
+    .stops_with("живой стоп"),
 ];
 
 pub const BROKEN: &[Broken] = &[
@@ -480,5 +592,11 @@ pub const BROKEN: &[Broken] = &[
         name: "r26_p3_resize_list_msg",
         source: "part1:\n    r = Rectangle((0, 0), (5, 5))\n    print(r.resize([1, 2]))\n",
         messages: &["resize"],
+    },
+    // Н-07: возврат выражения типа Unit (вызова процедуры) в функции, в том числе вместе с `return null`.
+    Broken {
+        name: "r26_h07_return_unit_and_null",
+        source: "part1:\n    fn p():\n        print(\"x\")\n    fn f(c):\n        if c:\n            return null\n        return p()\n    print(f(true))\n",
+        messages: &["вызов не возвращает значения: используйте отдельный вызов и пустой return"],
     },
 ];

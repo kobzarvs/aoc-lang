@@ -43,28 +43,200 @@ fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
     (hi, lo)
 }
 
+#[inline]
+fn norm_f64(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+#[inline]
+fn norm_f64_arr<const D: usize>(mut a: [f64; D]) -> [f64; D] {
+    for x in &mut a {
+        if *x == 0.0 {
+            *x = 0.0;
+        }
+    }
+    a
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct U256 {
+    hi: u128,
+    lo: u128,
+}
+
+impl U256 {
+    const ZERO: Self = Self { hi: 0, lo: 0 };
+
+    #[inline]
+    fn is_zero(self) -> bool {
+        self.hi == 0 && self.lo == 0
+    }
+
+    #[inline]
+    fn mul_u128(a: u128, b: u128) -> Self {
+        let (hi, lo) = mul_u128_wide(a, b);
+        Self { hi, lo }
+    }
+
+    #[inline]
+    fn square_u128(a: u128) -> Self {
+        Self::mul_u128(a, a)
+    }
+
+    #[inline]
+    fn add(self, rhs: Self) -> Self {
+        let (lo, carry) = self.lo.overflowing_add(rhs.lo);
+        Self {
+            hi: self.hi + rhs.hi + u128::from(carry),
+            lo,
+        }
+    }
+
+    #[inline]
+    fn sub(self, rhs: Self) -> Self {
+        let (lo, borrow) = self.lo.overflowing_sub(rhs.lo);
+        Self {
+            hi: self.hi - rhs.hi - u128::from(borrow),
+            lo,
+        }
+    }
+
+    #[inline]
+    fn mul_wide(self, rhs: Self) -> [u128; 4] {
+        let p0 = mul_u128_wide(self.lo, rhs.lo);
+        let p1 = mul_u128_wide(self.lo, rhs.hi);
+        let p2 = mul_u128_wide(self.hi, rhs.lo);
+        let p3 = mul_u128_wide(self.hi, rhs.hi);
+
+        let w0 = p0.1;
+        let (s1, c1a) = p0.0.overflowing_add(p1.1);
+        let (w1, c1b) = s1.overflowing_add(p2.1);
+        let carry1 = u128::from(c1a) + u128::from(c1b);
+
+        let (s2a, c2a) = p1.0.overflowing_add(p2.0);
+        let (s2b, c2b) = s2a.overflowing_add(p3.1);
+        let (w2, c2c) = s2b.overflowing_add(carry1);
+        let carry2 = u128::from(c2a) + u128::from(c2b) + u128::from(c2c);
+
+        let w3 = p3.0 + carry2;
+        [w3, w2, w1, w0]
+    }
+
+    #[inline]
+    fn to_f64(self) -> f64 {
+        const TWO_128: f64 = 340282366920938463463374607431768211456.0;
+        (self.hi as f64) * TWO_128 + (self.lo as f64)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct I256 {
+    neg: bool,
+    mag: U256,
+}
+
+impl I256 {
+    const ZERO: Self = Self {
+        neg: false,
+        mag: U256::ZERO,
+    };
+
+    #[inline]
+    fn from_u256(mag: U256, neg: bool) -> Self {
+        Self {
+            neg: neg && !mag.is_zero(),
+            mag,
+        }
+    }
+
+    #[inline]
+    fn is_zero(self) -> bool {
+        self.mag.is_zero()
+    }
+
+    #[inline]
+    fn neg(self) -> Self {
+        Self::from_u256(self.mag, !self.neg)
+    }
+
+    #[inline]
+    fn mul_i128(a: i128, b: i128) -> Self {
+        Self::from_u256(
+            U256::mul_u128(a.unsigned_abs(), b.unsigned_abs()),
+            (a < 0) ^ (b < 0),
+        )
+    }
+
+    #[inline]
+    fn add(self, rhs: Self) -> Self {
+        if self.neg == rhs.neg {
+            Self::from_u256(self.mag.add(rhs.mag), self.neg)
+        } else {
+            match self.mag.cmp(&rhs.mag) {
+                Ordering::Greater => Self::from_u256(self.mag.sub(rhs.mag), self.neg),
+                Ordering::Less => Self::from_u256(rhs.mag.sub(self.mag), rhs.neg),
+                Ordering::Equal => Self::ZERO,
+            }
+        }
+    }
+
+    #[inline]
+    fn sub(self, rhs: Self) -> Self {
+        self.add(rhs.neg())
+    }
+
+    #[inline]
+    fn det2(a: i128, b: i128, c: i128, d: i128) -> Self {
+        Self::mul_i128(a, b).sub(Self::mul_i128(c, d))
+    }
+
+    #[inline]
+    fn dot2(a1: i128, b1: i128, a2: i128, b2: i128) -> Self {
+        Self::mul_i128(a1, b1).add(Self::mul_i128(a2, b2))
+    }
+
+    #[inline]
+    fn scale_i128(self, rhs: i128) -> Self {
+        let b = rhs.unsigned_abs();
+        let (p0_hi, lo) = mul_u128_wide(self.mag.lo, b);
+        let (_, p1_lo) = mul_u128_wide(self.mag.hi, b);
+        Self::from_u256(
+            U256 {
+                hi: p0_hi + p1_lo,
+                lo,
+            },
+            self.neg ^ (rhs < 0),
+        )
+    }
+
+    #[inline]
+    fn to_f64(self) -> f64 {
+        let v = self.mag.to_f64();
+        if self.neg { -v } else { v }
+    }
+}
+
+impl Ord for I256 {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self.neg, other.neg) {
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => self.mag.cmp(&other.mag),
+            (true, true) => other.mag.cmp(&self.mag),
+        }
+    }
+}
+
+impl PartialOrd for I256 {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// Точное сравнение `a * b` и `c * d` для любых `i128` без переполнения.
 #[inline]
 fn cmp_prod_i128(a: i128, b: i128, c: i128, d: i128) -> Ordering {
-    let prod = |x: i128, y: i128| -> (i8, (u128, u128)) {
-        if x == 0 || y == 0 {
-            return (0, (0, 0));
-        }
-        let sign = if (x < 0) ^ (y < 0) { -1 } else { 1 };
-        (sign, mul_u128_wide(x.unsigned_abs(), y.unsigned_abs()))
-    };
-    let (s1, m1) = prod(a, b);
-    let (s2, m2) = prod(c, d);
-    match s1.cmp(&s2) {
-        Ordering::Equal => {
-            if s1 >= 0 {
-                m1.cmp(&m2)
-            } else {
-                m2.cmp(&m1)
-            }
-        }
-        ord => ord,
-    }
+    I256::mul_i128(a, b).cmp(&I256::mul_i128(c, d))
 }
 
 /// Знак `a * b - c * d` (`-1`, `0`, `1`).
@@ -200,10 +372,9 @@ pub fn ccw_float(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> i64 {
 }
 
 pub fn perp_int(v: (i64, i64), line: u32) -> (i64, i64) {
-    let nx = v
-        .1
-        .checked_neg()
-        .unwrap_or_else(|| fail(line, "perp: результат не помещается в i64"));
+    let nx =
+        v.1.checked_neg()
+            .unwrap_or_else(|| fail(line, "perp: результат не помещается в i64"));
     (nx, v.0)
 }
 
@@ -242,12 +413,10 @@ pub fn unit_step3(v: (i64, i64, i64), line: u32) -> (i64, i64, i64) {
 pub fn dist2_2d_int(a: (i64, i64), b: (i64, i64), line: u32) -> i64 {
     let dx = i128::from(a.0) - i128::from(b.0);
     let dy = i128::from(a.1) - i128::from(b.1);
-    let d2 = dx
-        .checked_mul(dx)
+    dx.checked_mul(dx)
         .and_then(|x2| dy.checked_mul(dy).and_then(|y2| x2.checked_add(y2)))
         .and_then(|v| i64::try_from(v).ok())
-        .unwrap_or_else(|| fail(line, "dist2: квадрат расстояния не помещается в i64"));
-    d2
+        .unwrap_or_else(|| fail(line, "dist2: квадрат расстояния не помещается в i64"))
 }
 
 pub fn dist2_3d_int(a: (i64, i64, i64), b: (i64, i64, i64), line: u32) -> i64 {
@@ -297,14 +466,12 @@ pub fn dist_3d(a: (f64, f64, f64), b: (f64, f64, f64)) -> f64 {
 
 #[inline]
 pub fn is_parallel2_int(a: (i64, i64), b: (i64, i64)) -> bool {
-    sign_det2_i128(i128::from(a.0), i128::from(b.1), i128::from(a.1), i128::from(b.0)) == 0
-}
-
-#[inline]
-pub fn is_parallel3_int(a: (i64, i64, i64), b: (i64, i64, i64)) -> bool {
-    sign_det2_i128(i128::from(a.1), i128::from(b.2), i128::from(a.2), i128::from(b.1)) == 0
-        && sign_det2_i128(i128::from(a.2), i128::from(b.0), i128::from(a.0), i128::from(b.2)) == 0
-        && sign_det2_i128(i128::from(a.0), i128::from(b.1), i128::from(a.1), i128::from(b.0)) == 0
+    sign_det2_i128(
+        i128::from(a.0),
+        i128::from(b.1),
+        i128::from(a.1),
+        i128::from(b.0),
+    ) == 0
 }
 
 #[inline]
@@ -324,7 +491,12 @@ pub fn is_parallel3_float(a: (f64, f64, f64), b: (f64, f64, f64)) -> bool {
 
 #[inline]
 pub fn is_perp2_int(a: (i64, i64), b: (i64, i64)) -> bool {
-    sign_dot2_i128(i128::from(a.0), i128::from(b.0), i128::from(a.1), i128::from(b.1)) == 0
+    sign_dot2_i128(
+        i128::from(a.0),
+        i128::from(b.0),
+        i128::from(a.1),
+        i128::from(b.1),
+    ) == 0
 }
 
 #[inline]
@@ -335,7 +507,10 @@ pub fn is_perp3_int(a: (i64, i64, i64), b: (i64, i64, i64)) -> bool {
             return (0, (0, 0));
         }
         let s = if (x < 0) ^ (y < 0) { -1 } else { 1 };
-        (s, mul_u128_wide(u128::from(x.unsigned_abs()), u128::from(y.unsigned_abs())))
+        (
+            s,
+            mul_u128_wide(u128::from(x.unsigned_abs()), u128::from(y.unsigned_abs())),
+        )
     };
     let add_u256 = |a: (u128, u128), b: (u128, u128)| -> (u128, u128) {
         let (lo, c) = a.1.overflowing_add(b.1);
@@ -794,9 +969,12 @@ impl AABox<2> {
         }
         let total = usize::try_from(self.cells(line))
             .unwrap_or_else(|_| fail(line, "слишком много точек в прямоугольнике для перебора"));
-        let bytes = total.checked_mul(std::mem::size_of::<(i64, i64)>()).unwrap_or(usize::MAX);
+        let bytes = total.saturating_mul(std::mem::size_of::<(i64, i64)>());
         if bytes > 64 * 1024 * 1024 {
-            fail(line, "слишком большой прямоугольник для материализации всех точек (> 64 МиБ)");
+            fail(
+                line,
+                "слишком большой прямоугольник для материализации всех точек (> 64 МиБ)",
+            );
         }
         let mut out = Vec::with_capacity(total);
         for y in self.lo[1]..=self.hi[1] {
@@ -1001,7 +1179,7 @@ impl<const D: usize> Default for Segment<D> {
 pub struct Ray<const D: usize> {
     pub origin: [f64; D],
     pub dir: [f64; D],
-    pub exact: Option<([i64; D], [i64; D])>, // (origin, dir)
+    pub exact: Option<([i64; D], [i128; D])>, // (origin, dir)
 }
 
 impl<const D: usize> Default for Ray<D> {
@@ -1018,7 +1196,7 @@ impl<const D: usize> Default for Ray<D> {
 pub struct Line<const D: usize> {
     pub a: [f64; D],
     pub dir: [f64; D],
-    pub exact: Option<([i64; D], [i64; D])>, // (a, dir)
+    pub exact: Option<([i64; D], [i128; D])>, // (a, dir)
 }
 
 impl<const D: usize> Default for Line<D> {
@@ -1051,7 +1229,7 @@ fn param_ok_f64(kind: ParamKind, t: f64, border: bool) -> bool {
         }
         ParamKind::Segment => {
             if border {
-                t >= -EPS && t <= 1.0 + EPS
+                (-EPS..=1.0 + EPS).contains(&t)
             } else {
                 t > EPS && t < 1.0 - EPS
             }
@@ -1082,6 +1260,61 @@ fn param_ok_rat(kind: ParamKind, num: i128, den: i128, border: bool) -> bool {
     }
 }
 
+/// Проверка `num / den` (`den != 0`) попадания в диапазон параметра линейного примитива точно в `I256`.
+#[inline]
+fn param_ok_i256(kind: ParamKind, num: I256, den: I256, border: bool) -> bool {
+    let (n, d) = if den.neg {
+        (num.neg(), den.neg())
+    } else {
+        (num, den)
+    };
+    match kind {
+        ParamKind::Line => true,
+        ParamKind::Ray => {
+            if border {
+                n >= I256::ZERO
+            } else {
+                n > I256::ZERO
+            }
+        }
+        ParamKind::Segment => {
+            if border {
+                n >= I256::ZERO && n <= d
+            } else {
+                n > I256::ZERO && n < d
+            }
+        }
+    }
+}
+
+fn exact_linear_contains_int<const D: usize>(
+    o: [i64; D],
+    d: [i128; D],
+    kind: ParamKind,
+    p: [i64; D],
+    border: bool,
+) -> bool {
+    let mut v = [0i128; D];
+    let mut nonzero_axis = None;
+    for i in 0..D {
+        v[i] = i128::from(p[i]) - i128::from(o[i]);
+        if nonzero_axis.is_none() && d[i] != 0 {
+            nonzero_axis = Some(i);
+        }
+    }
+    let Some(axis) = nonzero_axis else {
+        return border && p == o;
+    };
+    for i in 0..D {
+        for j in (i + 1)..D {
+            if sign_det2_i128(v[i], d[j], v[j], d[i]) != 0 {
+                return false;
+            }
+        }
+    }
+    param_ok_rat(kind, v[axis], d[axis], border)
+}
+
 #[inline]
 fn clamp_param(kind: ParamKind, t: f64) -> f64 {
     match kind {
@@ -1091,7 +1324,12 @@ fn clamp_param(kind: ParamKind, t: f64) -> f64 {
     }
 }
 
-fn project_linear<const D: usize>(origin: [f64; D], dir: [f64; D], kind: ParamKind, p: [f64; D]) -> [f64; D] {
+fn project_linear<const D: usize>(
+    origin: [f64; D],
+    dir: [f64; D],
+    kind: ParamKind,
+    p: [f64; D],
+) -> [f64; D] {
     let mut dd = 0.0;
     let mut dp = 0.0;
     for i in 0..D {
@@ -1146,7 +1384,11 @@ impl<const D: usize> Segment<D> {
     }
 
     pub fn from_float(a: [f64; D], b: [f64; D]) -> Self {
-        Self { a, b, exact: None }
+        Self {
+            a: norm_f64_arr(a),
+            b: norm_f64_arr(b),
+            exact: None,
+        }
     }
 
     #[inline]
@@ -1195,6 +1437,21 @@ impl<const D: usize> Segment<D> {
         dist_arr(self.project_arr(p), p)
     }
 
+    pub fn contains_int(&self, p: [i64; D], border: bool) -> bool {
+        if let Some((a, b)) = self.exact {
+            let mut d = [0i128; D];
+            for i in 0..D {
+                d[i] = i128::from(b[i]) - i128::from(a[i]);
+            }
+            return exact_linear_contains_int(a, d, ParamKind::Segment, p, border);
+        }
+        let mut pf = [0.0; D];
+        for i in 0..D {
+            pf[i] = p[i] as f64;
+        }
+        self.contains_arr(pf, border)
+    }
+
     pub fn contains_arr(&self, p: [f64; D], border: bool) -> bool {
         if self.dist_arr(p) > EPS * self.length().max(1.0) {
             return false;
@@ -1211,41 +1468,40 @@ impl<const D: usize> Ray<D> {
     pub fn from_int(origin: [i64; D], dir: [i64; D]) -> Self {
         let mut of = [0.0; D];
         let mut df = [0.0; D];
+        let mut exact_dir = [0i128; D];
         for i in 0..D {
             of[i] = origin[i] as f64;
             df[i] = dir[i] as f64;
+            exact_dir[i] = i128::from(dir[i]);
         }
         Self {
             origin: of,
             dir: df,
-            exact: Some((origin, dir)),
+            exact: Some((origin, exact_dir)),
         }
     }
 
     pub fn through_int(a: [i64; D], b: [i64; D]) -> Self {
         let mut of = [0.0; D];
         let mut df = [0.0; D];
-        let mut exact_dir = [0i64; D];
-        let mut fits = true;
+        let mut exact_dir = [0i128; D];
         for i in 0..D {
             of[i] = a[i] as f64;
-            df[i] = (i128::from(b[i]) - i128::from(a[i])) as f64;
-            match b[i].checked_sub(a[i]) {
-                Some(d) => exact_dir[i] = d,
-                None => fits = false,
-            }
+            let d = i128::from(b[i]) - i128::from(a[i]);
+            df[i] = d as f64;
+            exact_dir[i] = d;
         }
         Self {
             origin: of,
             dir: df,
-            exact: fits.then_some((a, exact_dir)),
+            exact: Some((a, exact_dir)),
         }
     }
 
     pub fn from_float(origin: [f64; D], dir: [f64; D]) -> Self {
         Self {
-            origin,
-            dir,
+            origin: norm_f64_arr(origin),
+            dir: norm_f64_arr(dir),
             exact: None,
         }
     }
@@ -1253,10 +1509,10 @@ impl<const D: usize> Ray<D> {
     pub fn through_float(a: [f64; D], b: [f64; D]) -> Self {
         let mut dir = [0.0; D];
         for i in 0..D {
-            dir[i] = b[i] - a[i];
+            dir[i] = norm_f64(b[i] - a[i]);
         }
         Self {
-            origin: a,
+            origin: norm_f64_arr(a),
             dir,
             exact: None,
         }
@@ -1278,6 +1534,17 @@ impl<const D: usize> Ray<D> {
         dist_arr(self.project_arr(p), p)
     }
 
+    pub fn contains_int(&self, p: [i64; D], border: bool) -> bool {
+        if let Some((o, d)) = self.exact {
+            return exact_linear_contains_int(o, d, ParamKind::Ray, p, border);
+        }
+        let mut pf = [0.0; D];
+        for i in 0..D {
+            pf[i] = p[i] as f64;
+        }
+        self.contains_arr(pf, border)
+    }
+
     pub fn contains_arr(&self, p: [f64; D], border: bool) -> bool {
         let norm = dist_arr(self.dir, [0.0; D]);
         if self.dist_arr(p) > EPS * norm.max(1.0) {
@@ -1295,30 +1562,27 @@ impl<const D: usize> Line<D> {
     pub fn from_points_int(a: [i64; D], b: [i64; D]) -> Self {
         let mut af = [0.0; D];
         let mut df = [0.0; D];
-        let mut exact_dir = [0i64; D];
-        let mut fits = true;
+        let mut exact_dir = [0i128; D];
         for i in 0..D {
             af[i] = a[i] as f64;
-            df[i] = (i128::from(b[i]) - i128::from(a[i])) as f64;
-            match b[i].checked_sub(a[i]) {
-                Some(d) => exact_dir[i] = d,
-                None => fits = false,
-            }
+            let d = i128::from(b[i]) - i128::from(a[i]);
+            df[i] = d as f64;
+            exact_dir[i] = d;
         }
         Self {
             a: af,
             dir: df,
-            exact: fits.then_some((a, exact_dir)),
+            exact: Some((a, exact_dir)),
         }
     }
 
     pub fn from_points_float(a: [f64; D], b: [f64; D]) -> Self {
         let mut dir = [0.0; D];
         for i in 0..D {
-            dir[i] = b[i] - a[i];
+            dir[i] = norm_f64(b[i] - a[i]);
         }
         Self {
-            a,
+            a: norm_f64_arr(a),
             dir,
             exact: None,
         }
@@ -1327,21 +1591,23 @@ impl<const D: usize> Line<D> {
     pub fn from_point_dir_int(a: [i64; D], dir: [i64; D]) -> Self {
         let mut af = [0.0; D];
         let mut df = [0.0; D];
+        let mut exact_dir = [0i128; D];
         for i in 0..D {
             af[i] = a[i] as f64;
             df[i] = dir[i] as f64;
+            exact_dir[i] = i128::from(dir[i]);
         }
         Self {
             a: af,
             dir: df,
-            exact: Some((a, dir)),
+            exact: Some((a, exact_dir)),
         }
     }
 
     pub fn from_point_dir_float(a: [f64; D], dir: [f64; D]) -> Self {
         Self {
-            a,
-            dir,
+            a: norm_f64_arr(a),
+            dir: norm_f64_arr(dir),
             exact: None,
         }
     }
@@ -1360,6 +1626,17 @@ impl<const D: usize> Line<D> {
 
     pub fn dist_arr(&self, p: [f64; D]) -> f64 {
         dist_arr(self.project_arr(p), p)
+    }
+
+    pub fn contains_int(&self, p: [i64; D], border: bool) -> bool {
+        if let Some((a, d)) = self.exact {
+            return exact_linear_contains_int(a, d, ParamKind::Line, p, border);
+        }
+        let mut pf = [0.0; D];
+        for i in 0..D {
+            pf[i] = p[i] as f64;
+        }
+        self.contains_arr(pf)
     }
 
     pub fn contains_arr(&self, p: [f64; D]) -> bool {
@@ -1388,11 +1665,7 @@ impl<const D: usize> HasDir<D> for Ray<D> {
     }
     fn dir_i128(&self) -> Option<[i128; D]> {
         let (_, dir) = self.exact?;
-        let mut out = [0i128; D];
-        for i in 0..D {
-            out[i] = i128::from(dir[i]);
-        }
-        Some(out)
+        Some(dir)
     }
 }
 
@@ -1402,11 +1675,7 @@ impl<const D: usize> HasDir<D> for Line<D> {
     }
     fn dir_i128(&self) -> Option<[i128; D]> {
         let (_, dir) = self.exact?;
-        let mut out = [0i128; D];
-        for i in 0..D {
-            out[i] = i128::from(dir[i]);
-        }
-        Some(out)
+        Some(dir)
     }
 }
 
@@ -1472,7 +1741,10 @@ impl Segment<2> {
                 }
                 r as i64
             };
-            ([check_int(self.a[0]), check_int(self.a[1])], [check_int(self.b[0]), check_int(self.b[1])])
+            (
+                [check_int(self.a[0]), check_int(self.a[1])],
+                [check_int(self.b[0]), check_int(self.b[1])],
+            )
         };
         let dx = i128::from(b[0]) - i128::from(a[0]);
         let dy = i128::from(b[1]) - i128::from(a[1]);
@@ -1488,11 +1760,12 @@ impl Segment<2> {
         let steps = usize::try_from(g)
             .unwrap_or_else(|_| fail(line, "lattice_points: слишком много точек"));
         let count = steps.saturating_add(1);
-        let bytes = count
-            .checked_mul(std::mem::size_of::<(i64, i64)>())
-            .unwrap_or(usize::MAX);
+        let bytes = count.saturating_mul(std::mem::size_of::<(i64, i64)>());
         if bytes > 64 * 1024 * 1024 {
-            fail(line, "lattice_points: превышен лимит памяти одной операции (64 МиБ)");
+            fail(
+                line,
+                "lattice_points: превышен лимит памяти одной операции (64 МиБ)",
+            );
         }
         let step_x = dx / i128::from(g);
         let step_y = dy / i128::from(g);
@@ -1693,7 +1966,10 @@ impl<const D: usize> Default for Ball<D> {
 impl<const D: usize> Ball<D> {
     pub fn from_int(center: [i64; D], r: i64, name: &str, line: u32) -> Self {
         if r < 0 {
-            fail(line, format!("{name}: радиус не может быть отрицательным ({r})"));
+            fail(
+                line,
+                format!("{name}: радиус не может быть отрицательным ({r})"),
+            );
         }
         let mut cf = [0.0; D];
         for i in 0..D {
@@ -1708,40 +1984,27 @@ impl<const D: usize> Ball<D> {
 
     pub fn from_float(center: [f64; D], r: f64, name: &str, line: u32) -> Self {
         if !r.is_finite() || r < 0.0 {
-            fail(line, format!("{name}: радиус должен быть конечным неотрицательным числом"));
+            fail(
+                line,
+                format!("{name}: радиус должен быть конечным неотрицательным числом"),
+            );
         }
         Self {
-            center,
-            r,
+            center: norm_f64_arr(center),
+            r: norm_f64(r),
             exact: None,
         }
     }
 
     pub fn contains_int(&self, p: [i64; D], border: bool) -> bool {
         if let Some((c, r)) = self.exact {
-            let mut d2 = 0u128;
-            let mut overflow = false;
+            let mut d2 = U256::ZERO;
             for i in 0..D {
                 let diff = (i128::from(p[i]) - i128::from(c[i])).unsigned_abs();
-                let (hi, lo) = mul_u128_wide(diff, diff);
-                if hi != 0 {
-                    overflow = true;
-                    break;
-                }
-                match d2.checked_add(lo) {
-                    Some(v) => d2 = v,
-                    None => {
-                        overflow = true;
-                        break;
-                    }
-                }
+                d2 = d2.add(U256::square_u128(diff));
             }
-            if !overflow {
-                let r_u = u128::from(r.unsigned_abs());
-                if let Some(r2) = r_u.checked_mul(r_u) {
-                    return if border { d2 <= r2 } else { d2 < r2 };
-                }
-            }
+            let r2 = U256::square_u128(u128::from(r.unsigned_abs()));
+            return if border { d2 <= r2 } else { d2 < r2 };
         }
         let mut pf = [0.0; D];
         for i in 0..D {
@@ -1877,12 +2140,9 @@ impl IntoLinear2 for Ray<2> {
             origin: self.origin,
             dir: self.dir,
             kind: ParamKind::Ray,
-            exact: self.exact.map(|(o, d)| {
-                (
-                    [i128::from(o[0]), i128::from(o[1])],
-                    [i128::from(d[0]), i128::from(d[1])],
-                )
-            }),
+            exact: self
+                .exact
+                .map(|(o, d)| ([i128::from(o[0]), i128::from(o[1])], d)),
         }
     }
 }
@@ -1893,13 +2153,76 @@ impl IntoLinear2 for Line<2> {
             origin: self.a,
             dir: self.dir,
             kind: ParamKind::Line,
-            exact: self.exact.map(|(a, d)| {
-                (
-                    [i128::from(a[0]), i128::from(a[1])],
-                    [i128::from(d[0]), i128::from(d[1])],
-                )
-            }),
+            exact: self
+                .exact
+                .map(|(a, d)| ([i128::from(a[0]), i128::from(a[1])], d)),
         }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Bound1D {
+    NegInf,
+    Finite(i128),
+    PosInf,
+}
+
+fn exact_1d_interval(o: i128, d: i128, kind: ParamKind) -> (Bound1D, Bound1D) {
+    match kind {
+        ParamKind::Line => (Bound1D::NegInf, Bound1D::PosInf),
+        ParamKind::Ray => {
+            if d > 0 {
+                (Bound1D::Finite(o), Bound1D::PosInf)
+            } else {
+                (Bound1D::NegInf, Bound1D::Finite(o))
+            }
+        }
+        ParamKind::Segment => {
+            let end = o + d;
+            (Bound1D::Finite(o.min(end)), Bound1D::Finite(o.max(end)))
+        }
+    }
+}
+
+fn exact_point_on_linear2(
+    pt: [i128; 2],
+    o: [i128; 2],
+    d: [i128; 2],
+    kind: ParamKind,
+    border: bool,
+) -> bool {
+    let v = [pt[0] - o[0], pt[1] - o[1]];
+    if d[0] == 0 && d[1] == 0 {
+        return border && v[0] == 0 && v[1] == 0;
+    }
+    if sign_det2_i128(v[0], d[1], v[1], d[0]) != 0 {
+        return false;
+    }
+    let axis = usize::from(d[0] == 0);
+    param_ok_rat(kind, v[axis], d[axis], border)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RatBound {
+    NegInf,
+    Val(i128, i128), // invariant: den > 0
+    PosInf,
+}
+
+impl Ord for RatBound {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (*self, *other) {
+            (Self::NegInf, Self::NegInf) | (Self::PosInf, Self::PosInf) => Ordering::Equal,
+            (Self::NegInf, _) | (_, Self::PosInf) => Ordering::Less,
+            (Self::PosInf, _) | (_, Self::NegInf) => Ordering::Greater,
+            (Self::Val(n1, d1), Self::Val(n2, d2)) => cmp_prod_i128(n1, d2, n2, d1),
+        }
+    }
+}
+
+impl PartialOrd for RatBound {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -1940,22 +2263,32 @@ pub fn linear_intersects(a: &impl IntoLinear2, b: &impl IntoLinear2, border: boo
     let l2 = b.to_linear2();
 
     if let (Some((p, r)), Some((q, s))) = (l1.exact, l2.exact) {
-        let den_opt = r[0]
-            .checked_mul(s[1])
-            .and_then(|x| r[1].checked_mul(s[0]).and_then(|y| x.checked_sub(y)));
+        let den = I256::det2(r[0], s[1], r[1], s[0]);
         let qp = [q[0] - p[0], q[1] - p[1]];
-        let t_num_opt = qp[0]
-            .checked_mul(s[1])
-            .and_then(|x| qp[1].checked_mul(s[0]).and_then(|y| x.checked_sub(y)));
-        let u_num_opt = qp[0]
-            .checked_mul(r[1])
-            .and_then(|x| qp[1].checked_mul(r[0]).and_then(|y| x.checked_sub(y)));
-        if let (Some(den), Some(t_num), Some(u_num)) = (den_opt, t_num_opt, u_num_opt)
-            && den != 0
-        {
-            return param_ok_rat(l1.kind, t_num, den, border)
-                && param_ok_rat(l2.kind, u_num, den, border);
+        if !den.is_zero() {
+            let t_num = I256::det2(qp[0], s[1], qp[1], s[0]);
+            let u_num = I256::det2(qp[0], r[1], qp[1], r[0]);
+            return param_ok_i256(l1.kind, t_num, den, border)
+                && param_ok_i256(l2.kind, u_num, den, border);
         }
+        if r == [0, 0] && s == [0, 0] {
+            return border && p == q;
+        }
+        if r == [0, 0] {
+            return exact_point_on_linear2(p, q, s, l2.kind, border);
+        }
+        if s == [0, 0] {
+            return exact_point_on_linear2(q, p, r, l1.kind, border);
+        }
+        if sign_det2_i128(qp[0], r[1], qp[1], r[0]) != 0 {
+            return false;
+        }
+        let axis = usize::from(r[0] == 0);
+        let (a_lo, a_hi) = exact_1d_interval(p[axis], r[axis], l1.kind);
+        let (b_lo, b_hi) = exact_1d_interval(q[axis], s[axis], l2.kind);
+        let lo = a_lo.max(b_lo);
+        let hi = a_hi.min(b_hi);
+        return if border { lo <= hi } else { lo < hi };
     }
 
     let (p, r) = (l1.origin, l1.dir);
@@ -1974,7 +2307,7 @@ pub fn linear_intersects(a: &impl IntoLinear2, b: &impl IntoLinear2, border: boo
 
     // Параллельны или один из векторов вырожден
     if r_norm <= EPS && s_norm <= EPS {
-        return border && p[0].hypot(p[1] - q[1]) >= 0.0 && (p[0] - q[0]).hypot(p[1] - q[1]) <= EPS;
+        return border && (p[0] - q[0]).hypot(p[1] - q[1]) <= EPS;
     }
     if r_norm <= EPS {
         return point_on_linear2(p, &l2, border);
@@ -2031,27 +2364,69 @@ pub fn linear_intersect_point(
     let l2 = b.to_linear2();
 
     if let (Some((p, r)), Some((q, s))) = (l1.exact, l2.exact) {
-        let den_opt = r[0]
-            .checked_mul(s[1])
-            .and_then(|x| r[1].checked_mul(s[0]).and_then(|y| x.checked_sub(y)));
+        let den = I256::det2(r[0], s[1], r[1], s[0]);
         let qp = [q[0] - p[0], q[1] - p[1]];
-        let t_num_opt = qp[0]
-            .checked_mul(s[1])
-            .and_then(|x| qp[1].checked_mul(s[0]).and_then(|y| x.checked_sub(y)));
-        let u_num_opt = qp[0]
-            .checked_mul(r[1])
-            .and_then(|x| qp[1].checked_mul(r[0]).and_then(|y| x.checked_sub(y)));
-        if let (Some(den), Some(t_num), Some(u_num)) = (den_opt, t_num_opt, u_num_opt)
-            && den != 0
-        {
-            if !param_ok_rat(l1.kind, t_num, den, border)
-                || !param_ok_rat(l2.kind, u_num, den, border)
+        if !den.is_zero() {
+            let t_num = I256::det2(qp[0], s[1], qp[1], s[0]);
+            let u_num = I256::det2(qp[0], r[1], qp[1], r[0]);
+            if !param_ok_i256(l1.kind, t_num, den, border)
+                || !param_ok_i256(l2.kind, u_num, den, border)
             {
                 return None;
             }
-            let t = (t_num as f64) / (den as f64);
-            return Some((p[0] as f64 + t * (r[0] as f64), p[1] as f64 + t * (r[1] as f64)));
+            let x_num = den.scale_i128(p[0]).add(t_num.scale_i128(r[0]));
+            let y_num = den.scale_i128(p[1]).add(t_num.scale_i128(r[1]));
+            let den_f = den.to_f64();
+            return Some((
+                norm_f64(x_num.to_f64() / den_f),
+                norm_f64(y_num.to_f64() / den_f),
+            ));
         }
+        if !border {
+            return None;
+        }
+        if r == [0, 0] && s == [0, 0] {
+            return (p == q).then_some((norm_f64(p[0] as f64), norm_f64(p[1] as f64)));
+        }
+        if r == [0, 0] {
+            return exact_point_on_linear2(p, q, s, l2.kind, true)
+                .then_some((norm_f64(p[0] as f64), norm_f64(p[1] as f64)));
+        }
+        if s == [0, 0] {
+            return exact_point_on_linear2(q, p, r, l1.kind, true)
+                .then_some((norm_f64(q[0] as f64), norm_f64(q[1] as f64)));
+        }
+        if sign_det2_i128(qp[0], r[1], qp[1], r[0]) != 0 {
+            return None;
+        }
+        let axis = usize::from(r[0] == 0);
+        let (a_lo, a_hi) = exact_1d_interval(p[axis], r[axis], l1.kind);
+        let (b_lo, b_hi) = exact_1d_interval(q[axis], s[axis], l2.kind);
+        let lo = a_lo.max(b_lo);
+        let hi = a_hi.min(b_hi);
+        if lo == hi
+            && let Bound1D::Finite(coord) = lo
+        {
+            if l1.kind != ParamKind::Line && p[axis] == coord {
+                return Some((norm_f64(p[0] as f64), norm_f64(p[1] as f64)));
+            }
+            if l1.kind == ParamKind::Segment && p[axis] + r[axis] == coord {
+                return Some((
+                    norm_f64((p[0] + r[0]) as f64),
+                    norm_f64((p[1] + r[1]) as f64),
+                ));
+            }
+            if l2.kind != ParamKind::Line && q[axis] == coord {
+                return Some((norm_f64(q[0] as f64), norm_f64(q[1] as f64)));
+            }
+            if l2.kind == ParamKind::Segment && q[axis] + s[axis] == coord {
+                return Some((
+                    norm_f64((q[0] + s[0]) as f64),
+                    norm_f64((q[1] + s[1]) as f64),
+                ));
+            }
+        }
+        return None;
     }
 
     let (p, r) = (l1.origin, l1.dir);
@@ -2066,7 +2441,7 @@ pub fn linear_intersect_point(
         let t = (qpx * s[1] - qpy * s[0]) / den;
         let u = (qpx * r[1] - qpy * r[0]) / den;
         if param_ok_f64(l1.kind, t, border) && param_ok_f64(l2.kind, u, border) {
-            return Some((p[0] + t * r[0], p[1] + t * r[1]));
+            return Some((norm_f64(p[0] + t * r[0]), norm_f64(p[1] + t * r[1])));
         }
         return None;
     }
@@ -2096,7 +2471,7 @@ pub fn linear_intersect_point(
     let hi = a_hi.min(b_hi);
     if lo.is_finite() && hi.is_finite() && (lo - hi).abs() <= EPS {
         let t = (lo - p[axis]) / r[axis];
-        return Some((p[0] + t * r[0], p[1] + t * r[1]));
+        return Some((norm_f64(p[0] + t * r[0]), norm_f64(p[1] + t * r[1])));
     }
     None
 }
@@ -2111,6 +2486,9 @@ pub fn linear_box_intersect_points(
         return Vec::new();
     }
     let lin = l.to_linear2();
+    if lin.exact.is_some() && !linear_box_intersects(l, rect, border) {
+        return Vec::new();
+    }
     let (mut t_min, mut t_max) = match lin.kind {
         ParamKind::Line => (f64::NEG_INFINITY, f64::INFINITY),
         ParamKind::Ray => (0.0, f64::INFINITY),
@@ -2153,7 +2531,10 @@ pub fn linear_box_intersect_points(
             || (pt.0 - rx).abs() <= 1e-7
             || (pt.1 - ty).abs() <= 1e-7
             || (pt.1 - by).abs() <= 1e-7;
-        if on_border && !out.iter().any(|&(ox, oy): &(f64, f64)| (ox - pt.0).hypot(oy - pt.1) <= 1e-7)
+        if on_border
+            && !out
+                .iter()
+                .any(|&(ox, oy): &(f64, f64)| (ox - pt.0).hypot(oy - pt.1) <= 1e-7)
         {
             out.push(pt);
         }
@@ -2167,6 +2548,45 @@ pub fn linear_box_intersects(l: &impl IntoLinear2, rect: &AABox<2>, border: bool
         return false;
     }
     let lin = l.to_linear2();
+    if let Some((p, r)) = lin.exact {
+        if !border && (rect.lo[0] >= rect.hi[0] || rect.lo[1] >= rect.hi[1]) {
+            return false;
+        }
+        let (mut t_min, mut t_max) = match lin.kind {
+            ParamKind::Line => (RatBound::NegInf, RatBound::PosInf),
+            ParamKind::Ray => (RatBound::Val(0, 1), RatBound::PosInf),
+            ParamKind::Segment => (RatBound::Val(0, 1), RatBound::Val(1, 1)),
+        };
+        for i in 0..2 {
+            let lo = i128::from(rect.lo[i]);
+            let hi = i128::from(rect.hi[i]);
+            let o = p[i];
+            let d = r[i];
+            if d == 0 {
+                if border {
+                    if o < lo || o > hi {
+                        return false;
+                    }
+                } else if o <= lo || o >= hi {
+                    return false;
+                }
+            } else if d > 0 {
+                t_min = t_min.max(RatBound::Val(lo - o, d));
+                t_max = t_max.min(RatBound::Val(hi - o, d));
+            } else {
+                t_min = t_min.max(RatBound::Val(o - hi, -d));
+                t_max = t_max.min(RatBound::Val(o - lo, -d));
+            }
+            if border {
+                if t_min > t_max {
+                    return false;
+                }
+            } else if t_min >= t_max {
+                return false;
+            }
+        }
+        return true;
+    }
     let (mut t_min, mut t_max) = match lin.kind {
         ParamKind::Line => (f64::NEG_INFINITY, f64::INFINITY),
         ParamKind::Ray => (0.0, f64::INFINITY),
@@ -2205,12 +2625,11 @@ pub fn linear_box_intersects(l: &impl IntoLinear2, rect: &AABox<2>, border: bool
 }
 
 /// Точки пересечения линейного примитива с окружностью `Ball<2>` (`0`, `1` или `2` точки).
-pub fn linear_circle_intersect(
-    l: &impl IntoLinear2,
-    c: &Ball<2>,
-    border: bool,
-) -> Vec<(f64, f64)> {
+pub fn linear_circle_intersect(l: &impl IntoLinear2, c: &Ball<2>, border: bool) -> Vec<(f64, f64)> {
     let lin = l.to_linear2();
+    if lin.exact.is_some() && c.exact.is_some() && !linear_circle_intersects(l, c, true) {
+        return Vec::new();
+    }
     let (ox, oy) = (lin.origin[0] - c.center[0], lin.origin[1] - c.center[1]);
     let (dx, dy) = (lin.dir[0], lin.dir[1]);
     let a = dx * dx + dy * dy;
@@ -2244,7 +2663,10 @@ pub fn linear_circle_intersect(
     for t in [t1, t2] {
         if param_ok_f64(lin.kind, t, border) {
             let pt = (lin.origin[0] + t * dx, lin.origin[1] + t * dy);
-            if !out.iter().any(|&(px, py): &(f64, f64)| (px - pt.0).hypot(py - pt.1) <= 1e-7) {
+            if !out
+                .iter()
+                .any(|&(px, py): &(f64, f64)| (px - pt.0).hypot(py - pt.1) <= 1e-7)
+            {
                 out.push(pt);
             }
         }
@@ -2255,6 +2677,38 @@ pub fn linear_circle_intersect(
 /// Пересекает ли линейный примитив круг `Ball<2>` (границу или внутренность).
 pub fn linear_circle_intersects(l: &impl IntoLinear2, c: &Ball<2>, border: bool) -> bool {
     let lin = l.to_linear2();
+    if let (Some((p, r)), Some((center, rad))) = (lin.exact, c.exact) {
+        if !border && rad == 0 {
+            return false;
+        }
+        let rad2 = U256::square_u128(u128::from(rad.unsigned_abs()));
+        let w = [i128::from(center[0]) - p[0], i128::from(center[1]) - p[1]];
+        let r2 = U256::square_u128(r[0].unsigned_abs()).add(U256::square_u128(r[1].unsigned_abs()));
+        if r2.is_zero() {
+            let d2 =
+                U256::square_u128(w[0].unsigned_abs()).add(U256::square_u128(w[1].unsigned_abs()));
+            return if border { d2 <= rad2 } else { d2 < rad2 };
+        }
+        let dot = I256::dot2(w[0], r[0], w[1], r[1]);
+        if lin.kind != ParamKind::Line && dot <= I256::ZERO {
+            let d2 =
+                U256::square_u128(w[0].unsigned_abs()).add(U256::square_u128(w[1].unsigned_abs()));
+            return if border { d2 <= rad2 } else { d2 < rad2 };
+        }
+        if lin.kind == ParamKind::Segment && dot >= I256::from_u256(r2, false) {
+            let wb = [w[0] - r[0], w[1] - r[1]];
+            let d2 = U256::square_u128(wb[0].unsigned_abs())
+                .add(U256::square_u128(wb[1].unsigned_abs()));
+            return if border { d2 <= rad2 } else { d2 < rad2 };
+        }
+        let cross = I256::det2(w[0], r[1], w[1], r[0]).mag;
+        let lhs = cross.mul_wide(cross);
+        let rhs = rad2.mul_wide(r2);
+        return if border { lhs <= rhs } else { lhs < rhs };
+    }
+    if !border && c.r <= EPS {
+        return false;
+    }
     let closest = project_linear(lin.origin, lin.dir, lin.kind, c.center);
     let d = dist_arr(closest, c.center);
     let tol = EPS * c.r.max(1.0);
@@ -2267,6 +2721,23 @@ pub fn linear_circle_intersects(l: &impl IntoLinear2, c: &Ball<2>, border: bool)
 
 /// Пересечение границ двух окружностей (`0`, `1` или `2` точки; концентрические совпадающие — `[]`).
 pub fn circle_circle_intersect(c1: &Ball<2>, c2: &Ball<2>) -> Vec<(f64, f64)> {
+    if let (Some((p1, r1)), Some((p2, r2))) = (c1.exact, c2.exact) {
+        let d2 = U256::square_u128((i128::from(p2[0]) - i128::from(p1[0])).unsigned_abs()).add(
+            U256::square_u128((i128::from(p2[1]) - i128::from(p1[1])).unsigned_abs()),
+        );
+        if d2.is_zero() {
+            return if r1 == 0 && r2 == 0 {
+                vec![(c1.center[0], c1.center[1])]
+            } else {
+                Vec::new()
+            };
+        }
+        let sum_r = u128::from(r1.unsigned_abs()) + u128::from(r2.unsigned_abs());
+        let diff_r = u128::from(r1.unsigned_abs()).abs_diff(u128::from(r2.unsigned_abs()));
+        if d2 > U256::square_u128(sum_r) || d2 < U256::square_u128(diff_r) {
+            return Vec::new();
+        }
+    }
     let dx = c2.center[0] - c1.center[0];
     let dy = c2.center[1] - c1.center[1];
     let d = dx.hypot(dy);
@@ -2294,6 +2765,19 @@ pub fn circle_circle_intersect(c1: &Ball<2>, c2: &Ball<2>) -> Vec<(f64, f64)> {
 }
 
 pub fn ball_intersects<const D: usize>(c1: &Ball<D>, c2: &Ball<D>, border: bool) -> bool {
+    if let (Some((p1, r1)), Some((p2, r2))) = (c1.exact, c2.exact) {
+        if !border && (r1 == 0 || r2 == 0) {
+            return false;
+        }
+        let mut d2 = U256::ZERO;
+        for i in 0..D {
+            let diff = (i128::from(p1[i]) - i128::from(p2[i])).unsigned_abs();
+            d2 = d2.add(U256::square_u128(diff));
+        }
+        let sum_r = u128::from(r1.unsigned_abs()) + u128::from(r2.unsigned_abs());
+        let sum_r2 = U256::square_u128(sum_r);
+        return if border { d2 <= sum_r2 } else { d2 < sum_r2 };
+    }
     if !border && (c1.r <= EPS || c2.r <= EPS) {
         return false;
     }
@@ -2311,6 +2795,19 @@ pub fn ball_box_intersects<const D: usize>(c: &Ball<D>, rect: &AABox<D>, border:
     if rect.empty {
         return false;
     }
+    if let Some((center, r)) = c.exact {
+        if !border && (r == 0 || (0..D).any(|i| rect.lo[i] >= rect.hi[i])) {
+            return false;
+        }
+        let mut d2 = U256::ZERO;
+        for i in 0..D {
+            let clamped = center[i].clamp(rect.lo[i], rect.hi[i]);
+            let diff = (i128::from(center[i]) - i128::from(clamped)).unsigned_abs();
+            d2 = d2.add(U256::square_u128(diff));
+        }
+        let r2 = U256::square_u128(u128::from(r.unsigned_abs()));
+        return if border { d2 <= r2 } else { d2 < r2 };
+    }
     if !border && (c.r <= EPS || (0..D).any(|i| rect.lo[i] >= rect.hi[i])) {
         return false;
     }
@@ -2325,14 +2822,6 @@ pub fn ball_box_intersects<const D: usize>(c: &Ball<D>, rect: &AABox<D>, border:
     } else {
         d < c.r - tol
     }
-}
-
-pub fn circle_circle_intersects(c1: &Ball<2>, c2: &Ball<2>, border: bool) -> bool {
-    ball_intersects(c1, c2, border)
-}
-
-pub fn circle_box_intersects(c: &Ball<2>, rect: &AABox<2>, border: bool) -> bool {
-    ball_box_intersects(c, rect, border)
 }
 
 /// Точки пересечения окружности `Ball<2>` с границей прямоугольника `AABox<2>`.
@@ -2351,7 +2840,10 @@ pub fn circle_box_intersect(c: &Ball<2>, rect: &AABox<2>) -> Vec<(f64, f64)> {
     let mut out: Vec<(f64, f64)> = Vec::new();
     for edge in &edges {
         for pt in linear_circle_intersect(edge, c, true) {
-            if !out.iter().any(|&(ox, oy)| (ox - pt.0).hypot(oy - pt.1) <= 1e-7) {
+            if !out
+                .iter()
+                .any(|&(ox, oy)| (ox - pt.0).hypot(oy - pt.1) <= 1e-7)
+            {
                 out.push(pt);
             }
         }
@@ -2365,7 +2857,7 @@ pub fn circle_box_intersect(c: &Ball<2>, rect: &AABox<2>) -> Vec<(f64, f64)> {
 
 fn cmp_f64_arr<const D: usize>(a: &[f64; D], b: &[f64; D]) -> Ordering {
     for i in 0..D {
-        match a[i].total_cmp(&b[i]) {
+        match norm_f64(a[i]).total_cmp(&norm_f64(b[i])) {
             Ordering::Equal => continue,
             ord => return ord,
         }
@@ -2375,7 +2867,7 @@ fn cmp_f64_arr<const D: usize>(a: &[f64; D], b: &[f64; D]) -> Ordering {
 
 impl<const D: usize> PartialEq for Segment<D> {
     fn eq(&self, other: &Self) -> bool {
-        self.a == other.a && self.b == other.b
+        self.cmp(other).is_eq()
     }
 }
 impl<const D: usize> Eq for Segment<D> {}
@@ -2392,7 +2884,7 @@ impl<const D: usize> Ord for Segment<D> {
 
 impl<const D: usize> PartialEq for Ray<D> {
     fn eq(&self, other: &Self) -> bool {
-        self.origin == other.origin && self.dir == other.dir
+        self.cmp(other).is_eq()
     }
 }
 impl<const D: usize> Eq for Ray<D> {}
@@ -2409,7 +2901,7 @@ impl<const D: usize> Ord for Ray<D> {
 
 impl<const D: usize> PartialEq for Line<D> {
     fn eq(&self, other: &Self) -> bool {
-        self.a == other.a && self.dir == other.dir
+        self.cmp(other).is_eq()
     }
 }
 impl<const D: usize> Eq for Line<D> {}
@@ -2426,7 +2918,7 @@ impl<const D: usize> Ord for Line<D> {
 
 impl<const D: usize> PartialEq for Ball<D> {
     fn eq(&self, other: &Self) -> bool {
-        self.center == other.center && self.r == other.r
+        self.cmp(other).is_eq()
     }
 }
 impl<const D: usize> Eq for Ball<D> {}
@@ -2437,7 +2929,8 @@ impl<const D: usize> PartialOrd for Ball<D> {
 }
 impl<const D: usize> Ord for Ball<D> {
     fn cmp(&self, other: &Self) -> Ordering {
-        cmp_f64_arr(&self.center, &other.center).then_with(|| self.r.total_cmp(&other.r))
+        cmp_f64_arr(&self.center, &other.center)
+            .then_with(|| norm_f64(self.r).total_cmp(&norm_f64(other.r)))
     }
 }
 
@@ -2601,5 +3094,78 @@ mod tests {
         let hits = linear_circle_intersect(&ray, &c, true);
         assert_eq!(hits.len(), 2);
         assert!((hits[0].0 + 3.0).abs() < 1e-9 && (hits[1].0 - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn exact_large_integer_geometry_predicates_and_neg_zero() {
+        let big = 10_000_000_000_000_000i64; // 10^16
+
+        // А3: Segment/Ray/Line exact contains_int at 10^16 (off by 1 must be false!)
+        let seg = Segment::from_int([0, 0], [big, big]);
+        assert!(seg.contains_int([big / 2, big / 2], true));
+        assert!(!seg.contains_int([big / 2, big / 2 + 1], true));
+        assert!(seg.contains_int([0, 0], true));
+        assert!(!seg.contains_int([0, 0], false));
+
+        let seg3 = Segment::from_int([0, 0, 0], [big, big, big]);
+        assert!(seg3.contains_int([big / 2, big / 2, big / 2], true));
+        assert!(!seg3.contains_int([big / 2, big / 2, big / 2 + 1], true));
+
+        let ray = Ray::from_int([0, 0], [big, big]);
+        assert!(ray.contains_int([big, big], true));
+        assert!(!ray.contains_int([big, big + 1], true));
+        assert!(!ray.contains_int([-1, -1], true));
+        assert!(!ray.contains_int([0, 0], false));
+
+        // Large endpoints causing i64 subtraction overflow ([-5e18, 5e18])
+        let huge = 5_000_000_000_000_000_000i64;
+        let l_tilted = Line::from_points_int([-huge, 0], [huge, 1]);
+        let l_horiz = Line::from_points_int([0, 0], [1, 0]);
+        assert!(!parallel_2d(&l_tilted, &l_horiz));
+        assert!(l_tilted.contains_int([-huge, 0], true));
+        assert!(l_tilted.contains_int([huge, 1], true));
+        assert!(!l_tilted.contains_int([0, 0], true));
+
+        // Б9: parallel lines shifted by 1 at 10^16 must NOT intersect
+        let p1 = Line::from_points_int([0, 0], [big, big]);
+        let p2 = Line::from_points_int([0, 1], [big, big + 1]);
+        assert!(!linear_intersects(&p1, &p2, true));
+        assert!(linear_intersect_point(&p1, &p2, true).is_none());
+
+        // Collinear overlapping vs single-endpoint touch
+        let s1 = Segment::from_int([0, 0], [10, 0]);
+        let s2 = Segment::from_int([5, 0], [15, 0]);
+        assert!(linear_intersects(&s1, &s2, true));
+        assert!(linear_intersects(&s1, &s2, false));
+        assert!(linear_intersect_point(&s1, &s2, true).is_none());
+
+        let s3 = Segment::from_int([10, 0], [20, 0]);
+        assert!(linear_intersects(&s1, &s3, true));
+        assert!(!linear_intersects(&s1, &s3, false));
+        assert_eq!(linear_intersect_point(&s1, &s3, true), Some((10.0, 0.0)));
+        assert_eq!(linear_intersect_point(&s1, &s3, false), None);
+
+        // NEW-B4: Circle/Sphere/Box exact predicates at 10^9
+        let g = 1_000_000_000i64;
+        let c = Ball::from_int([0, 0], g, "Circle", 1);
+        assert!(c.contains_int([g, 0], true));
+        assert!(!c.contains_int([g, 0], false));
+        assert!(!c.contains_int([g + 1, 0], true));
+
+        let c_far = Ball::from_int([2 * g + 1, 0], g, "Circle", 1);
+        assert!(!ball_intersects(&c, &c_far, true));
+        assert!(linear_circle_intersect(&Ray::from_int([0, g + 1], [1, 0]), &c, true).is_empty());
+
+        let bx = AABox::new2((g + 1, 0), (g + 10, 0));
+        assert!(!ball_box_intersects(&c, &bx, true));
+        let bx_touch = AABox::new2((g, 0), (g + 10, 0));
+        assert!(ball_box_intersects(&c, &bx_touch, true));
+        assert!(!ball_box_intersects(&c, &bx_touch, false));
+
+        // NEW-B8: -0.0 normalization keeps PartialEq consistent with Ord
+        let a = Ball::from_float([-0.0, 0.0], 1.0, "Circle", 1);
+        let b = Ball::from_float([0.0, -0.0], 1.0, "Circle", 1);
+        assert_eq!(a, b);
+        assert_eq!(a.cmp(&b), std::cmp::Ordering::Equal);
     }
 }

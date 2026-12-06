@@ -162,7 +162,7 @@ impl_aoc_cmp_for_tuple!(A => 0, B => 1, C => 2, D => 3, E => 4, F => 5, G => 6, 
 
 /// Сумма целых, логических (число истинных) и дробных.
 pub fn sum_int(xs: &[i64]) -> i64 {
-    xs.iter().sum()
+    xs.iter().copied().fold(0i64, i64::wrapping_add)
 }
 
 pub fn sum_bool(xs: &[bool]) -> i64 {
@@ -174,7 +174,7 @@ pub fn sum_float(xs: &[f64]) -> f64 {
 }
 
 pub fn prod_int(xs: &[i64]) -> i64 {
-    xs.iter().product()
+    xs.iter().copied().fold(1i64, i64::wrapping_mul)
 }
 
 pub fn prod_float(xs: &[f64]) -> f64 {
@@ -182,10 +182,10 @@ pub fn prod_float(xs: &[f64]) -> f64 {
 }
 
 pub fn cumsum_int(xs: &[i64]) -> Vec<i64> {
-    let mut total = 0;
+    let mut total = 0i64;
     xs.iter()
-        .map(|x| {
-            total += x;
+        .map(|&x| {
+            total = total.wrapping_add(x);
             total
         })
         .collect()
@@ -202,7 +202,7 @@ pub fn cumsum_float(xs: &[f64]) -> Vec<f64> {
 }
 
 pub fn diff_int(xs: &[i64]) -> Vec<i64> {
-    xs.windows(2).map(|w| w[1] - w[0]).collect()
+    xs.windows(2).map(|w| w[1].wrapping_sub(w[0])).collect()
 }
 
 pub fn diff_float(xs: &[f64]) -> Vec<f64> {
@@ -289,19 +289,52 @@ pub fn sorted<T: AocCmp + Clone>(xs: &[T], reverse: bool) -> Vec<T> {
 }
 
 /// Копия списка, упорядоченного по ключу.
-pub fn sorted_by<T: Clone, K: AocCmp>(xs: &[T], key: impl FnMut(&T) -> K, reverse: bool) -> Vec<T> {
-    let mut out = xs.to_vec();
-    sort_by(&mut out, key, reverse);
-    out
+/// Вычисляет `key` ровно по одному разу на элемент слева направо (включая список длины 1).
+pub fn sorted_by<T: Clone, K: AocCmp>(
+    xs: &[T],
+    mut key: impl FnMut(&T) -> K,
+    reverse: bool,
+) -> Vec<T> {
+    let mut keyed: Vec<(K, usize)> = xs.iter().enumerate().map(|(i, x)| (key(x), i)).collect();
+    keyed.sort_by(|a, b| {
+        let ord = if reverse {
+            b.0.aoc_cmp(&a.0)
+        } else {
+            a.0.aoc_cmp(&b.0)
+        };
+        ord.then_with(|| a.1.cmp(&b.1))
+    });
+    keyed.into_iter().map(|(_, i)| xs[i].clone()).collect()
 }
 
 /// Сортировка на месте по ключу.
+/// Вычисляет `key` ровно по одному разу на элемент слева направо (включая список длины 1),
+/// не требуя `T: Clone`.
 pub fn sort_by<T, K: AocCmp>(xs: &mut [T], mut key: impl FnMut(&T) -> K, reverse: bool) {
-    // устойчиво и при обратном порядке: равные ключи сохраняют порядок
-    if reverse {
-        xs.sort_by_key(|x| std::cmp::Reverse(OrdKey(key(x))));
-    } else {
-        xs.sort_by_key(|x| OrdKey(key(x)));
+    let mut keyed: Vec<(K, usize)> = xs.iter().enumerate().map(|(i, x)| (key(x), i)).collect();
+    if xs.len() <= 1 {
+        return;
+    }
+    keyed.sort_by(|a, b| {
+        let ord = if reverse {
+            b.0.aoc_cmp(&a.0)
+        } else {
+            a.0.aoc_cmp(&b.0)
+        };
+        ord.then_with(|| a.1.cmp(&b.1))
+    });
+    let mut perm: Vec<usize> = keyed.into_iter().map(|(_, i)| i).collect();
+    for start in 0..perm.len() {
+        let mut cur = start;
+        loop {
+            let next = perm[cur];
+            perm[cur] = cur;
+            if next == start {
+                break;
+            }
+            xs.swap(cur, next);
+            cur = next;
+        }
     }
 }
 
@@ -432,8 +465,19 @@ pub fn to_set<T: Ord + Clone>(xs: &[T]) -> BTreeSet<T> {
     xs.iter().cloned().collect()
 }
 
+pub fn repeat_at<T: Clone>(item: &T, count: i64, line: u32) -> Vec<T> {
+    try_repeat(item, count).unwrap_or_else(|message| fail(line, message))
+}
+
+fn try_repeat<T: Clone>(item: &T, count: i64) -> Result<Vec<T>, String> {
+    let cap = crate::rt::try_repeat_count_for::<T>(count)?;
+    let mut out = crate::rt::try_vec_with_capacity::<T>(cap, "repeat")?;
+    out.resize_with(cap, || item.clone());
+    Ok(out)
+}
+
 pub fn repeat<T: Clone>(item: &T, count: i64) -> Vec<T> {
-    vec![item.clone(); crate::rt::repeat_count(count)]
+    repeat_at(item, count, 0)
 }
 
 // ---- операции над наборами данных
@@ -512,7 +556,7 @@ pub fn set_to_vec<T: Clone>(s: &BTreeSet<T>) -> Vec<T> {
 }
 
 pub fn sum_set_int(s: &BTreeSet<i64>) -> i64 {
-    s.iter().copied().sum()
+    s.iter().copied().fold(0i64, i64::wrapping_add)
 }
 
 pub fn sum_set_bool(s: &BTreeSet<bool>) -> i64 {
@@ -520,7 +564,7 @@ pub fn sum_set_bool(s: &BTreeSet<bool>) -> i64 {
 }
 
 pub fn prod_set_int(s: &BTreeSet<i64>) -> i64 {
-    s.iter().copied().product()
+    s.iter().copied().fold(1i64, i64::wrapping_mul)
 }
 
 pub fn min_of_set<T: Clone>(s: &BTreeSet<T>, line: u32) -> T {
@@ -551,7 +595,10 @@ pub fn set_map<T, R>(s: &BTreeSet<T>, f: impl FnMut(&T) -> R) -> Vec<R> {
     s.iter().map(f).collect()
 }
 
-pub fn set_filter<T: Ord + Clone>(s: &BTreeSet<T>, mut keep: impl FnMut(&T) -> bool) -> BTreeSet<T> {
+pub fn set_filter<T: Ord + Clone>(
+    s: &BTreeSet<T>,
+    mut keep: impl FnMut(&T) -> bool,
+) -> BTreeSet<T> {
     s.iter().filter(|x| keep(x)).cloned().collect()
 }
 
@@ -793,7 +840,9 @@ pub fn take<T: Clone>(xs: &[T], n: i64, line: u32) -> Vec<T> {
 
 fn try_take<T: Clone>(xs: &[T], n: i64) -> Result<Vec<T>, String> {
     if n < 0 {
-        return Err(format!("take: число элементов не может быть отрицательным: {n}"));
+        return Err(format!(
+            "take: число элементов не может быть отрицательным: {n}"
+        ));
     }
     let count = usize::try_from(n).unwrap_or(usize::MAX).min(xs.len());
     Ok(xs[..count].to_vec())
@@ -806,7 +855,9 @@ pub fn drop<T: Clone>(xs: &[T], n: i64, line: u32) -> Vec<T> {
 
 fn try_drop<T: Clone>(xs: &[T], n: i64) -> Result<Vec<T>, String> {
     if n < 0 {
-        return Err(format!("drop: число элементов не может быть отрицательным: {n}"));
+        return Err(format!(
+            "drop: число элементов не может быть отрицательным: {n}"
+        ));
     }
     let count = usize::try_from(n).unwrap_or(usize::MAX).min(xs.len());
     Ok(xs[count..].to_vec())
@@ -937,20 +988,12 @@ fn common_list<T: Ord + Clone>(
 }
 
 /// Элементы списка по убыванию частоты; при равенстве сохраняется порядок первого появления.
-pub fn most_common_list<T: Ord + Clone>(
-    xs: &[T],
-    limit: Option<i64>,
-    line: u32,
-) -> Vec<(T, i64)> {
+pub fn most_common_list<T: Ord + Clone>(xs: &[T], limit: Option<i64>, line: u32) -> Vec<(T, i64)> {
     common_list(xs, limit, true, "most_common").unwrap_or_else(|message| fail(line, message))
 }
 
 /// Элементы списка по возрастанию частоты; при равенстве сохраняется порядок первого появления.
-pub fn least_common_list<T: Ord + Clone>(
-    xs: &[T],
-    limit: Option<i64>,
-    line: u32,
-) -> Vec<(T, i64)> {
+pub fn least_common_list<T: Ord + Clone>(xs: &[T], limit: Option<i64>, line: u32) -> Vec<(T, i64)> {
     common_list(xs, limit, false, "least_common").unwrap_or_else(|message| fail(line, message))
 }
 
@@ -1022,11 +1065,7 @@ pub fn sort_by_first<T: Clone, K: AocCmp>(
     *xs = sorted_by_first(xs, key, n, reverse, line);
 }
 
-fn try_sorted_first<T: AocCmp + Clone>(
-    xs: &[T],
-    n: i64,
-    reverse: bool,
-) -> Result<Vec<T>, String> {
+fn try_sorted_first<T: AocCmp + Clone>(xs: &[T], n: i64, reverse: bool) -> Result<Vec<T>, String> {
     if n < 0 {
         return Err(format!(
             "sorted: число элементов не может быть отрицательным: {n}"
@@ -1153,9 +1192,7 @@ fn try_mod_pow(a: i64, e: i64, m: i64) -> Result<i64, String> {
         ));
     }
     if e < 0 {
-        return Err(format!(
-            "mod_pow: степень не может быть отрицательной: {e}"
-        ));
+        return Err(format!("mod_pow: степень не может быть отрицательной: {e}"));
     }
     let m128 = m as i128;
     let mut result: i128 = 1 % m128;
@@ -1307,7 +1344,9 @@ pub fn shoelace2(points: &[(i64, i64)]) -> i64 {
 /// Вариант для сгенерированного кода с номером строки вызова.
 pub fn shoelace2_at(points: &[(i64, i64)], line: u32) -> i64 {
     let (high, low) = shoelace_sum(points);
-    if high == 0 && let Ok(area) = i64::try_from(low.unsigned_abs()) {
+    if high == 0
+        && let Ok(area) = i64::try_from(low.unsigned_abs())
+    {
         return area;
     }
     fail(line, "shoelace2: удвоенная площадь не помещается в i64")
@@ -1378,7 +1417,11 @@ fn try_find_rotate_to<T: PartialEq>(
     }
     let n = xs.len();
     for steps in 1..=n {
-        let idx = if dir == DIR_LEFT { steps % n } else { n - steps };
+        let idx = if dir == DIR_LEFT {
+            steps % n
+        } else {
+            n - steps
+        };
         if &xs[idx] == target {
             return Ok(Some((idx, steps as i64)));
         }
@@ -1569,8 +1612,7 @@ fn try_repeat_to_list<T: Clone>(xs: &[T], n: i64) -> Result<Vec<T>, String> {
             "repeat_to: нельзя повторить пустую последовательность до длины {n}"
         ));
     }
-    let target =
-        usize::try_from(n).map_err(|_| format!("repeat_to: длина слишком велика: {n}"))?;
+    let target = usize::try_from(n).map_err(|_| format!("repeat_to: длина слишком велика: {n}"))?;
     let mut out = Vec::with_capacity(target);
     let full = target / xs.len();
     let rem = target % xs.len();
@@ -1601,8 +1643,7 @@ fn try_repeat_to_str(s: &str, n: i64) -> Result<String, String> {
             "repeat_to: нельзя повторить пустую последовательность до длины {n}"
         ));
     }
-    let target =
-        usize::try_from(n).map_err(|_| format!("repeat_to: длина слишком велика: {n}"))?;
+    let target = usize::try_from(n).map_err(|_| format!("repeat_to: длина слишком велика: {n}"))?;
     let full = target / char_len;
     let rem = target % char_len;
     let rem_bytes = if rem == 0 {
@@ -1701,11 +1742,7 @@ pub fn period_len_list<T: PartialEq + Clone>(xs: &[T], wild: Option<&T>) -> i64 
 }
 
 /// Минимальный шаблон периода списка `xs` (с необязательными `wild` и `fill`).
-pub fn period_list<T: PartialEq + Clone>(
-    xs: &[T],
-    wild: Option<&T>,
-    fill: Option<&T>,
-) -> Vec<T> {
+pub fn period_list<T: PartialEq + Clone>(xs: &[T], wild: Option<&T>, fill: Option<&T>) -> Vec<T> {
     match wild {
         None => {
             let k = kmp_period_len(xs);
@@ -2013,10 +2050,7 @@ mod tests {
             most_common_list(&xs, None, 1),
             vec![("z", 2), ("a", 2), ("m", 1), ("k", 1)]
         );
-        assert_eq!(
-            most_common_list(&xs, Some(2), 1),
-            vec![("z", 2), ("a", 2)]
-        );
+        assert_eq!(most_common_list(&xs, Some(2), 1), vec![("z", 2), ("a", 2)]);
         assert_eq!(most_common_list(&xs, Some(0), 1), vec![]);
         assert_eq!(
             least_common_list(&xs, None, 1),
@@ -2042,7 +2076,10 @@ mod tests {
             least_common_dict(&map, None, 1),
             vec![("d", -1), ("a", 2), ("c", 2), ("b", 5)]
         );
-        assert_eq!(least_common_dict(&map, Some(2), 1), vec![("d", -1), ("a", 2)]);
+        assert_eq!(
+            least_common_dict(&map, Some(2), 1),
+            vec![("d", -1), ("a", 2)]
+        );
         assert!(common_dict(&map, Some(-1), true, "most_common").is_err());
 
         // sorted_first: устойчивость при прямом и обратном порядке и границах
@@ -2179,11 +2216,23 @@ mod tests {
     #[test]
     fn rotate_and_rotate_to_lists_and_strings() {
         assert_eq!(rotate_list(&[1, 2, 3, 4], 1, DIR_LEFT, 1), vec![2, 3, 4, 1]);
-        assert_eq!(rotate_list(&[1, 2, 3, 4], -1, DIR_LEFT, 1), vec![4, 1, 2, 3]);
-        assert_eq!(rotate_list(&[1, 2, 3, 4], 1, DIR_RIGHT, 1), vec![4, 1, 2, 3]);
-        assert_eq!(rotate_list(&[1, 2, 3, 4], -1, DIR_RIGHT, 1), vec![2, 3, 4, 1]);
+        assert_eq!(
+            rotate_list(&[1, 2, 3, 4], -1, DIR_LEFT, 1),
+            vec![4, 1, 2, 3]
+        );
+        assert_eq!(
+            rotate_list(&[1, 2, 3, 4], 1, DIR_RIGHT, 1),
+            vec![4, 1, 2, 3]
+        );
+        assert_eq!(
+            rotate_list(&[1, 2, 3, 4], -1, DIR_RIGHT, 1),
+            vec![2, 3, 4, 1]
+        );
         assert_eq!(rotate_list(&[1, 2, 3, 4], 6, DIR_LEFT, 1), vec![3, 4, 1, 2]);
-        assert_eq!(rotate_list(&[1, 2, 3, 4], i64::MIN, DIR_LEFT, 1), vec![1, 2, 3, 4]);
+        assert_eq!(
+            rotate_list(&[1, 2, 3, 4], i64::MIN, DIR_LEFT, 1),
+            vec![1, 2, 3, 4]
+        );
         assert_eq!(rotate_list::<i64>(&[], 5, DIR_LEFT, 1), Vec::<i64>::new());
         assert!(try_rotate_left_amount(4, 1, 0, "rotate").is_err());
 
@@ -2227,10 +2276,7 @@ mod tests {
             rotate_to_list(&[1, 2, 1, 3], &1, DIR_RIGHT, 1),
             (vec![1, 3, 1, 2], 2)
         );
-        assert_eq!(
-            rotate_to_list(&[1, 2, 3], &9, DIR_LEFT, 1),
-            (Vec::new(), 0)
-        );
+        assert_eq!(rotate_to_list(&[1, 2, 3], &9, DIR_LEFT, 1), (Vec::new(), 0));
 
         let mut ring = "roygbv".to_string();
         let total: i64 = "obbvb"
@@ -2282,5 +2328,88 @@ mod tests {
         assert_eq!(period_str("??b?????", Some('?'), None), "b");
         assert_eq!(period_len_str("???", Some('?')), 1);
         assert_eq!(period_str("???", Some('?'), Some('b')), "b");
+    }
+
+    #[test]
+    fn sort_by_evaluates_keys_once_left_to_right_without_clone_and_wrapping_int_ops() {
+        // А6/Б6: key evaluated once per element left-to-right, including len == 1
+        let mut seen = Vec::new();
+        let single = sorted_by(
+            &[42],
+            |&x| {
+                seen.push(x);
+                x
+            },
+            false,
+        );
+        assert_eq!(single, vec![42]);
+        assert_eq!(seen, vec![42]);
+
+        let mut order = Vec::new();
+        let xs = vec![(3, "a"), (1, "b"), (3, "c"), (2, "d")];
+        let res = sorted_by(
+            &xs,
+            |&(k, tag)| {
+                order.push(tag);
+                k
+            },
+            false,
+        );
+        assert_eq!(order, vec!["a", "b", "c", "d"]);
+        assert_eq!(res, vec![(1, "b"), (2, "d"), (3, "a"), (3, "c")]);
+
+        // sort_by works in-place on a non-Clone type and evaluates key once per item
+        #[derive(Debug, PartialEq, Eq)]
+        struct NonClone(i64, &'static str);
+        let mut nc = vec![
+            NonClone(2, "x"),
+            NonClone(1, "y"),
+            NonClone(2, "z"),
+            NonClone(0, "w"),
+        ];
+        let mut nc_order = Vec::new();
+        sort_by(
+            &mut nc,
+            |item| {
+                nc_order.push(item.1);
+                item.0
+            },
+            false,
+        );
+        assert_eq!(nc_order, vec!["x", "y", "z", "w"]);
+        assert_eq!(
+            nc,
+            vec![
+                NonClone(0, "w"),
+                NonClone(1, "y"),
+                NonClone(2, "x"),
+                NonClone(2, "z")
+            ]
+        );
+
+        let mut nc_single = vec![NonClone(7, "only")];
+        let mut single_calls = 0usize;
+        sort_by(
+            &mut nc_single,
+            |item| {
+                single_calls += 1;
+                item.0
+            },
+            true,
+        );
+        assert_eq!(single_calls, 1);
+
+        // NEW-B8: wrapping arithmetic in debug matches release & WASM
+        assert_eq!(sum_int(&[i64::MAX, 1]), i64::MIN);
+        assert_eq!(prod_int(&[i64::MAX, 2]), -2);
+        assert_eq!(cumsum_int(&[i64::MAX, 1]), vec![i64::MAX, i64::MIN]);
+        assert_eq!(diff_int(&[i64::MIN, i64::MAX]), vec![-1]);
+        let s: BTreeSet<i64> = [i64::MAX, 1].into_iter().collect();
+        assert_eq!(sum_set_int(&s), i64::MIN);
+        let sp: BTreeSet<i64> = [i64::MAX, 2].into_iter().collect();
+        assert_eq!(prod_set_int(&sp), -2);
+
+        // Б10: repeat allocation guard
+        assert!(try_repeat(&1i64, 1_000_000_000_000).is_err());
     }
 }

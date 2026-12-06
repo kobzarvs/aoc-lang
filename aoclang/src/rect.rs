@@ -86,12 +86,7 @@ pub fn count_in_rect_slice(pts: &[(i64, i64)], a: (i64, i64), b: (i64, i64), bor
 }
 
 /// Есть ли хотя бы одна точка из множества внутри прямоугольника `(a, b)`.
-pub fn in_rect_set(
-    pts: &BTreeSet<(i64, i64)>,
-    a: (i64, i64),
-    b: (i64, i64),
-    border: bool,
-) -> bool {
+pub fn in_rect_set(pts: &BTreeSet<(i64, i64)>, a: (i64, i64), b: (i64, i64), border: bool) -> bool {
     let Some((x_lo, x_hi, y_lo, y_hi)) = inclusive_bounds(a, b, border) else {
         return false;
     };
@@ -267,7 +262,10 @@ impl RectIndex {
             };
         }
 
-        if fits_u32 && let Some(cells) = compressed_cells && cells <= max_cells {
+        if fits_u32
+            && let Some(cells) = compressed_cells
+            && cells <= max_cells
+        {
             let w = xs.len();
             let h = ys.len();
             let stride = w + 1;
@@ -677,14 +675,7 @@ fn finish_prefix_2d(pref: &mut [u32], w: usize, h: usize, stride: usize) {
 }
 
 #[inline]
-fn rect_sum_2d(
-    pref: &[u32],
-    stride: usize,
-    ix0: usize,
-    ix1: usize,
-    iy0: usize,
-    iy1: usize,
-) -> i64 {
+fn rect_sum_2d(pref: &[u32], stride: usize, ix0: usize, ix1: usize, iy0: usize, iy1: usize) -> i64 {
     i64::from(pref[iy1 * stride + ix1])
         - i64::from(pref[iy0 * stride + ix1])
         - i64::from(pref[iy1 * stride + ix0])
@@ -812,7 +803,10 @@ mod tests {
         assert!(matches!(dense.storage, Storage::Dense { .. }));
 
         // Смещаем координаты далеко друг от друга для проверки Compressed
-        let sparse_pts: Vec<(i64, i64)> = pts.iter().map(|&(x, y)| (x * 100_000, y * 100_000)).collect();
+        let sparse_pts: Vec<(i64, i64)> = pts
+            .iter()
+            .map(|&(x, y)| (x * 100_000, y * 100_000))
+            .collect();
         let compressed = RectIndex::build(&sparse_pts, PREFIX_MAX_CELLS);
         assert!(matches!(compressed.storage, Storage::Compressed { .. }));
 

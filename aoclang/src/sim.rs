@@ -104,7 +104,8 @@ pub fn solve(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
         .collect();
     // Относительный размер ведущего элемента сохраняется при смене единиц
     // измерения отдельного уравнения. Масштаб берём по коэффициентам, без b.
-    let mut scales: Vec<f64> = a.iter()
+    let mut scales: Vec<f64> = a
+        .iter()
         .map(|row| row.iter().fold(0.0_f64, |scale, x| scale.max(x.abs())))
         .collect();
     if scales.contains(&0.0) {
@@ -209,8 +210,14 @@ mod tests {
         assert_eq!(crt(1, 4_000_000_000, 1, 4_000_000_001), None);
 
         assert_eq!(solve(&[vec![1e-13]], &[1e-13]), Some(vec![1.0]));
-        assert_eq!(solve(&[vec![1e-100, 0.0], vec![0.0, 1e100]], &[1e-100, 1e100]), Some(vec![1.0, 1.0]));
-        assert_eq!(solve(&[vec![1e-13, 2e-13], vec![1.0, 2.0]], &[1.0, 2.0]), None);
+        assert_eq!(
+            solve(&[vec![1e-100, 0.0], vec![0.0, 1e100]], &[1e-100, 1e100]),
+            Some(vec![1.0, 1.0])
+        );
+        assert_eq!(
+            solve(&[vec![1e-13, 2e-13], vec![1.0, 2.0]], &[1.0, 2.0]),
+            None
+        );
         let x = solve(&[vec![2.0, 1.0], vec![1.0, -3.0]], &[3.0, -2.0]).expect("решение есть");
         assert!(
             (x[0] - 1.0).abs() < 1e-9 && (x[1] - 1.0).abs() < 1e-9,

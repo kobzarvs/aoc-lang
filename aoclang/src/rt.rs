@@ -28,7 +28,10 @@ pub fn fail(line: u32, message: impl std::fmt::Display) -> ! {
 
 pub fn check_unpack_len(actual: usize, expected: usize, line: u32) {
     if actual != expected {
-        fail(line, format!("список нельзя разобрать на {expected} части: в нём {actual}"));
+        fail(
+            line,
+            format!("список нельзя разобрать на {expected} части: в нём {actual}"),
+        );
     }
 }
 
@@ -273,13 +276,64 @@ fn try_ishr(a: i64, b: i64) -> Result<i64, String> {
     Ok(a.wrapping_shr(b as u32))
 }
 
+/// Потолок памяти одной массовой аллокации нативного рантайма (1 ГиБ).
+pub const MAX_NATIVE_ALLOC_BYTES: u128 = 1u128 << 30;
+
+pub(crate) fn try_check_alloc<T>(
+    count: u128,
+    extra_bytes: u128,
+    op: &str,
+) -> Result<usize, String> {
+    let elem_size = (std::mem::size_of::<T>().max(1)) as u128;
+    let total = count
+        .checked_mul(elem_size)
+        .and_then(|bytes| bytes.checked_add(extra_bytes));
+    if total.is_none_or(|bytes| bytes > MAX_NATIVE_ALLOC_BYTES) {
+        return Err(format!("{op}: превышен лимит памяти (1 ГиБ)"));
+    }
+    usize::try_from(count).map_err(|_| format!("{op}: превышен лимит памяти (1 ГиБ)"))
+}
+
+/// Проверяет, что выделение `count` элементов типа `T` (+ `extra_bytes`) укладывается в лимит
+/// памяти нативного рантайма и `usize`, иначе останавливает программу с номером строки.
+pub fn check_alloc_at<T>(count: u128, extra_bytes: u128, op: &str, line: u32) -> usize {
+    try_check_alloc::<T>(count, extra_bytes, op).unwrap_or_else(|message| fail(line, message))
+}
+
+pub(crate) fn try_vec_with_capacity<T>(cap: usize, op: &str) -> Result<Vec<T>, String> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(cap)
+        .map_err(|_| format!("{op}: не удалось выделить память"))?;
+    Ok(out)
+}
+
+fn try_range_vec(start: i64, stop: i64, inclusive: bool) -> Result<Vec<i64>, String> {
+    let diff = i128::from(stop) - i128::from(start);
+    let count: u128 = if inclusive {
+        if diff < 0 { 0 } else { (diff + 1) as u128 }
+    } else if diff <= 0 {
+        0
+    } else {
+        diff as u128
+    };
+    let cap = try_check_alloc::<i64>(count, 0, "range")?;
+    let mut out = try_vec_with_capacity::<i64>(cap, "range")?;
+    if inclusive {
+        out.extend(start..=stop);
+    } else {
+        out.extend(start..stop);
+    }
+    Ok(out)
+}
+
+/// Список целых диапазона `start..stop` или `start..=stop` с контролем памяти и строкой.
+pub fn range_vec_at(start: i64, stop: i64, inclusive: bool, line: u32) -> Vec<i64> {
+    try_range_vec(start, stop, inclusive).unwrap_or_else(|message| fail(line, message))
+}
+
 /// Список целых диапазона `start..stop` или `start..=stop`.
 pub fn range_vec(start: i64, stop: i64, inclusive: bool) -> Vec<i64> {
-    if inclusive {
-        (start..=stop).collect()
-    } else {
-        (start..stop).collect()
-    }
+    range_vec_at(start, stop, inclusive, 0)
 }
 
 /// Принадлежность `x` диапазону `start..stop` или `start..=stop`.
@@ -330,6 +384,38 @@ pub fn step_range(start: i64, stop: i64, step: i64, line: u32) -> StepRange {
         stop: i128::from(stop),
         step: i128::from(step),
     }
+}
+
+fn try_step_range_vec(start: i64, stop: i64, step: i64) -> Result<Vec<i64>, String> {
+    if step == 0 {
+        return Err("range: шаг не может быть равен нулю".to_string());
+    }
+    let count: u128 = if step > 0 {
+        if start >= stop {
+            0
+        } else {
+            let span = (i128::from(stop) - i128::from(start)) as u128;
+            (span - 1) / (step as u128) + 1
+        }
+    } else if start <= stop {
+        0
+    } else {
+        let span = (i128::from(start) - i128::from(stop)) as u128;
+        (span - 1) / u128::from(step.unsigned_abs()) + 1
+    };
+    let cap = try_check_alloc::<i64>(count, 0, "range")?;
+    let mut out = try_vec_with_capacity::<i64>(cap, "range")?;
+    out.extend(StepRange {
+        cur: i128::from(start),
+        stop: i128::from(stop),
+        step: i128::from(step),
+    });
+    Ok(out)
+}
+
+/// Список целых `range(start, stop, step)` с проверкой шага и лимита памяти.
+pub fn step_range_vec(start: i64, stop: i64, step: i64, line: u32) -> Vec<i64> {
+    try_step_range_vec(start, stop, step).unwrap_or_else(|message| fail(line, message))
 }
 
 pub fn slice_list<T: Clone>(xs: &[T], start: Option<i64>, stop: Option<i64>) -> Vec<T> {
@@ -560,13 +646,21 @@ pub fn max_val<T: PartialOrd>(a: T, b: T) -> T {
     if b > a { b } else { a }
 }
 
+pub(crate) fn try_repeat_count_for<T>(n: i64) -> Result<usize, String> {
+    if n <= 0 {
+        return Ok(0);
+    }
+    try_check_alloc::<T>(n as u128, 0, "repeat")
+}
+
+/// Число повторов строки или списка с проверкой лимита памяти и номером строки.
+pub fn repeat_count_at(n: i64, line: u32) -> usize {
+    try_repeat_count_for::<u8>(n).unwrap_or_else(|message| fail(line, message))
+}
+
 /// Число повторов строки или списка: отрицательное считается нулём.
 pub fn repeat_count(n: i64) -> usize {
-    if n <= 0 {
-        0
-    } else {
-        usize::try_from(n).expect("количество повторений слишком велико")
-    }
+    repeat_count_at(n, 0)
 }
 
 /// Код первого символа строки; пустая строка останавливает программу.
@@ -689,6 +783,7 @@ macro_rules! define_func_types {
     ($(($Trait:ident, $Struct:ident $(, ($arg:ident, $T:ident))*)),* $(,)?) => {
         $(
             pub trait $Trait<$($T,)* R> {
+                #[allow(clippy::too_many_arguments)]
                 fn call(&mut self $(, $arg: &$T)*) -> R;
                 fn clone_box(&self) -> Box<dyn $Trait<$($T,)* R>>;
             }
@@ -697,6 +792,7 @@ macro_rules! define_func_types {
             where
                 F: FnMut($(&$T),*) -> R + Clone + 'static,
             {
+                #[allow(clippy::too_many_arguments)]
                 fn call(&mut self $(, $arg: &$T)*) -> R {
                     (self)($($arg),*)
                 }
@@ -724,6 +820,7 @@ macro_rules! define_func_types {
                     })
                 }
 
+                #[allow(clippy::too_many_arguments)]
                 pub fn call(&self $(, $arg: &$T)*) -> R {
                     self.0.borrow_mut().call($($arg),*)
                 }
@@ -976,19 +1073,31 @@ mod tests {
         let xs = vec![10, 20, 30, 40, 50];
         assert_eq!(slice_list_step(&xs, None, None, 2, 1), vec![10, 30, 50]);
         assert_eq!(slice_list_step(&xs, Some(1), None, 2, 1), vec![20, 40]);
-        assert_eq!(slice_list_step(&xs, None, None, -1, 1), vec![50, 40, 30, 20, 10]);
+        assert_eq!(
+            slice_list_step(&xs, None, None, -1, 1),
+            vec![50, 40, 30, 20, 10]
+        );
         assert_eq!(slice_list_step(&xs, Some(3), Some(0), -2, 1), vec![40, 20]);
         assert_eq!(slice_str_step("rgbrgbrgbr", Some(0), None, 3, 1), "rrrr");
         assert_eq!(slice_str_step("привет", None, None, -1, 1), "тевирп");
         assert_eq!(step_range(1, 10, 3, 1).collect::<Vec<_>>(), vec![1, 4, 7]);
         assert_eq!(step_range(5, 0, -2, 1).collect::<Vec<_>>(), vec![5, 3, 1]);
-        assert_eq!(step_range(5, 5, -1, 1).collect::<Vec<_>>(), Vec::<i64>::new());
+        assert_eq!(
+            step_range(5, 5, -1, 1).collect::<Vec<_>>(),
+            Vec::<i64>::new()
+        );
     }
 
-    #[cfg(target_pointer_width = "32")]
     #[test]
-    #[should_panic(expected = "количество повторений слишком велико")]
-    fn repeat_count_rejects_overflow_on_32_bit() {
-        let _ = repeat_count(1i64 << 32);
+    fn alloc_guards_reject_huge_ranges_and_repeats() {
+        assert!(try_repeat_count_for::<u8>(1i64 << 32).is_err());
+        assert!(try_repeat_count_for::<i64>(1i64 << 30).is_err());
+        assert!(try_range_vec(i64::MIN, i64::MAX, true).is_err());
+        assert!(try_step_range_vec(0, 10, 0).is_err());
+        assert!(try_step_range_vec(i64::MIN, i64::MAX, 1).is_err());
+        assert_eq!(
+            try_step_range_vec(i64::MIN, i64::MAX, i64::MAX).unwrap(),
+            vec![i64::MIN, -1, i64::MAX - 1]
+        );
     }
 }

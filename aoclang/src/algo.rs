@@ -81,7 +81,10 @@ pub(crate) fn result_distances<T: Ord>(
     distances: BTreeMap<T, i128>,
     algorithm: &str,
 ) -> Result<BTreeMap<T, i64>, String> {
-    distances.into_iter().map(|(v, d)| Ok((v, result_cost(d, algorithm)?))).collect()
+    distances
+        .into_iter()
+        .map(|(v, d)| Ok((v, result_cost(d, algorithm)?)))
+        .collect()
 }
 
 /// Расстояния с весами: `neighbors(v)` возвращает пары «вершина, вес».
@@ -527,7 +530,9 @@ fn try_count_paths<T: Ord + Clone>(
             }
         };
         let parent = stack.last_mut().expect("есть родительская вершина");
-        parent.paths = parent.paths.checked_add(paths)
+        parent.paths = parent
+            .paths
+            .checked_add(paths)
             .ok_or_else(|| "count_paths: переполнение i64".to_string())?;
     }
 }
@@ -734,7 +739,20 @@ pub fn subtract_intervals(from: &[(i64, i64)], what: &[(i64, i64)]) -> Vec<(i64,
 
 /// Суммарная длина покрытия полуоткрытыми интервалами `[lo, hi)`.
 pub fn covered_len(ivs: &[(i64, i64)]) -> i64 {
-    merge_intervals(ivs).iter().map(|&(lo, hi)| hi - lo).sum()
+    covered_len_at(ivs, 0)
+}
+
+/// Суммарная длина покрытия полуоткрытыми интервалами `[lo, hi)` с контролем переполнения `i64`.
+pub fn covered_len_at(ivs: &[(i64, i64)], line: u32) -> i64 {
+    try_covered_len(ivs).unwrap_or_else(|message| fail(line, message))
+}
+
+fn try_covered_len(ivs: &[(i64, i64)]) -> Result<i64, &'static str> {
+    let total: i128 = merge_intervals(ivs)
+        .into_iter()
+        .map(|(lo, hi)| i128::from(hi) - i128::from(lo))
+        .sum();
+    i64::try_from(total).map_err(|_| "covered_len: суммарная длина не помещается в i64")
 }
 
 #[cfg(test)]
@@ -938,7 +956,10 @@ mod tests {
         assert_eq!(dijkstra(0, edges)[&3], i64::MAX);
         assert_eq!(dijkstra_path(0, goal, edges, 1), route);
         assert_eq!(astar(0, goal, edges, |_| 0, 1), route);
-        assert_eq!(dijkstra_best(0, goal, edges, 1), Some((i64::MAX, BTreeSet::from([0, 2, 3]))));
+        assert_eq!(
+            dijkstra_best(0, goal, edges, 1),
+            Some((i64::MAX, BTreeSet::from([0, 2, 3])))
+        );
 
         let too_far = |v: &i64| match v {
             0 => vec![(1, i64::MAX)],
@@ -1002,7 +1023,10 @@ mod tests {
             _ => vec![],
         };
         let last = 20_000;
-        assert_eq!(count_paths(0, last, |&v| if v < last { vec![v + 1] } else { vec![] }, 1), 1);
+        assert_eq!(
+            count_paths(0, last, |&v| if v < last { vec![v + 1] } else { vec![] }, 1),
+            1
+        );
         assert!(try_count_paths('a', 'b', cyclic).is_err());
         assert!(try_count_paths('a', 'a', cyclic).is_err());
         assert!(try_count_paths('a', 'z', cyclic).is_err());
@@ -1135,5 +1159,11 @@ mod tests {
 
         assert_eq!(covered_len(&[(0, 10), (2, 4), (10, 12), (5, 5)]), 12);
         assert_eq!(covered_len(&[]), 0);
+        assert_eq!(
+            covered_len_at(&[(i64::MIN, i64::MIN + 5), (i64::MAX - 5, i64::MAX)], 1),
+            10
+        );
+        assert!(try_covered_len(&[(i64::MIN, i64::MAX)]).is_err());
+        assert!(try_covered_len(&[(0, i64::MAX), (-10, 0)]).is_err());
     }
 }

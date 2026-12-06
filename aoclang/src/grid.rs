@@ -28,27 +28,49 @@ pub fn west() -> (i64, i64) {
 
 /// Поворот на 90° против часовой стрелки (ось `y` направлена вниз).
 pub fn turn_left(d: (i64, i64)) -> (i64, i64) {
-    (d.1, -d.0)
+    (d.1, d.0.wrapping_neg())
 }
 
 /// Поворот на 90° по часовой стрелке (ось `y` направлена вниз).
 pub fn turn_right(d: (i64, i64)) -> (i64, i64) {
-    (-d.1, d.0)
+    (d.1.wrapping_neg(), d.0)
 }
 
 /// Разворот на 180°.
 pub fn turn_back(d: (i64, i64)) -> (i64, i64) {
-    (-d.0, -d.1)
+    (d.0.wrapping_neg(), d.1.wrapping_neg())
+}
+
+fn try_manhattan2(a: (i64, i64), b: (i64, i64)) -> Result<i64, &'static str> {
+    let total = u128::from(a.0.abs_diff(b.0)) + u128::from(a.1.abs_diff(b.1));
+    i64::try_from(total).map_err(|_| "manhattan: расстояние не помещается в i64")
+}
+
+/// Манхэттенское расстояние на плоскости с контролем переполнения `i64`.
+pub fn manhattan2_at(a: (i64, i64), b: (i64, i64), line: u32) -> i64 {
+    try_manhattan2(a, b).unwrap_or_else(|message| fail(line, message))
 }
 
 /// Манхэттенское расстояние на плоскости.
 pub fn manhattan2(a: (i64, i64), b: (i64, i64)) -> i64 {
-    (a.0 - b.0).abs() + (a.1 - b.1).abs()
+    manhattan2_at(a, b, 0)
+}
+
+fn try_manhattan3(a: (i64, i64, i64), b: (i64, i64, i64)) -> Result<i64, &'static str> {
+    let total = u128::from(a.0.abs_diff(b.0))
+        + u128::from(a.1.abs_diff(b.1))
+        + u128::from(a.2.abs_diff(b.2));
+    i64::try_from(total).map_err(|_| "manhattan: расстояние не помещается в i64")
+}
+
+/// Манхэттенское расстояние в трёхмерном пространстве с контролем переполнения `i64`.
+pub fn manhattan3_at(a: (i64, i64, i64), b: (i64, i64, i64), line: u32) -> i64 {
+    try_manhattan3(a, b).unwrap_or_else(|message| fail(line, message))
 }
 
 /// Манхэттенское расстояние в трёхмерном пространстве.
 pub fn manhattan3(a: (i64, i64, i64), b: (i64, i64, i64)) -> i64 {
-    (a.0 - b.0).abs() + (a.1 - b.1).abs() + (a.2 - b.2).abs()
+    manhattan3_at(a, b, 0)
 }
 
 /// Смещения: четыре направления (`DIRS4`).
@@ -233,7 +255,7 @@ impl Grid {
         let (x, y) = p;
         let dirs = if diag { dirs8() } else { dirs4() };
         dirs.into_iter()
-            .map(|(dx, dy)| (x + dx, y + dy))
+            .filter_map(|(dx, dy)| Some((x.checked_add(dx)?, y.checked_add(dy)?)))
             .filter(|&(nx, ny)| self.has(nx, ny))
             .collect()
     }
@@ -653,7 +675,11 @@ mod tests {
         );
 
         let corridor = Grid::from_text("abc", 1);
-        assert!(corridor.try_dijkstra((0, 0), |_, _| Some(i64::MAX), false).is_err());
+        assert!(
+            corridor
+                .try_dijkstra((0, 0), |_, _| Some(i64::MAX), false)
+                .is_err()
+        );
 
         // Диагональная Дейкстра
         let wd8 = weighted.dijkstra(
@@ -692,5 +718,34 @@ mod tests {
             assert!(g.try_index(x, y).is_err());
         }
         assert_eq!(g.try_index(1, 1), Ok(3));
+        // NEW-B8: neighbors and turns must not overflow/panic on i64::MIN / i64::MAX in debug mode
+        assert!(g.neighbors((i64::MAX, 0), false).is_empty());
+        assert!(g.neighbors((i64::MIN, i64::MIN), true).is_empty());
+        assert_eq!(turn_left((i64::MIN, i64::MIN)), (i64::MIN, i64::MIN));
+        assert_eq!(turn_right((i64::MIN, i64::MIN)), (i64::MIN, i64::MIN));
+        assert_eq!(turn_back((i64::MIN, i64::MIN)), (i64::MIN, i64::MIN));
+
+        // NEW-B3: manhattan overflow detection
+        assert_eq!(manhattan2_at((0, 0), (3, -4), 1), 7);
+        assert_eq!(manhattan3_at((1, 2, 3), (-1, -2, -3), 1), 12);
+        assert!(
+            try_manhattan2(
+                (-6_000_000_000_000_000_000, 0),
+                (6_000_000_000_000_000_000, 0)
+            )
+            .is_err()
+        );
+        assert!(try_manhattan2((0, 0), (i64::MIN, 0)).is_err());
+        assert!(
+            try_manhattan3(
+                (
+                    4_000_000_000_000_000_000,
+                    4_000_000_000_000_000_000,
+                    4_000_000_000_000_000_000
+                ),
+                (0, 0, 0),
+            )
+            .is_err()
+        );
     }
 }

@@ -1,10 +1,61 @@
 //! Комбинаторика: перестановки, сочетания, декартовы произведения, подмножества, факториал.
 
-use crate::rt::fail;
+use crate::rt::{MAX_NATIVE_ALLOC_BYTES, fail, try_check_alloc, try_vec_with_capacity};
+
+fn try_check_comb_alloc<T>(
+    card: Option<u128>,
+    k: u128,
+    extra_bytes: u128,
+    op: &str,
+) -> Result<usize, String> {
+    let elem_size = (size_of::<T>().max(1)) as u128;
+    let vec_hdr = size_of::<Vec<T>>() as u128;
+    let total = card.and_then(|c| {
+        let headers = c.checked_mul(vec_hdr)?;
+        let elems = c.checked_mul(k)?.checked_mul(elem_size)?;
+        headers.checked_add(elems)?.checked_add(extra_bytes)
+    });
+    if total.is_none_or(|bytes| bytes > MAX_NATIVE_ALLOC_BYTES) {
+        return Err(format!("{op}: превышен лимит памяти (1 ГиБ)"));
+    }
+    usize::try_from(card.unwrap_or(u128::MAX))
+        .map_err(|_| format!("{op}: превышен лимит памяти (1 ГиБ)"))
+}
+
+fn binom_u128(n: u128, k: u128) -> Option<u128> {
+    if k > n {
+        return Some(0);
+    }
+    let k_eff = k.min(n - k);
+    let mut res = 1u128;
+    for i in 1..=k_eff {
+        let num = n - i + 1;
+        let g = gcd_u128(res, i);
+        let d = i / g;
+        res = (res / g).checked_mul(num / d)?;
+    }
+    Some(res)
+}
+
+fn perm_count_u128(n: u128, k: u128) -> Option<u128> {
+    if k > n {
+        return Some(0);
+    }
+    let mut res = 1u128;
+    for i in 0..k {
+        res = res.checked_mul(n - i)?;
+    }
+    Some(res)
+}
 
 /// Все перестановки элементов `xs` в лексикографическом порядке индексов; пустой список даёт `[[]]`.
 pub fn permutations<T: Clone>(xs: &[T]) -> Vec<Vec<T>> {
-    permutations_k_inner(xs, xs.len())
+    permutations_at(xs, 0)
+}
+
+/// Все перестановки элементов `xs` с проверкой памяти и номером строки.
+pub fn permutations_at<T: Clone>(xs: &[T], line: u32) -> Vec<Vec<T>> {
+    try_permutations_k_usize(xs, xs.len()).unwrap_or_else(|message| fail(line, message))
 }
 
 /// Все `k`-перестановки из `xs` в лексикографическом порядке индексов.
@@ -22,14 +73,16 @@ fn try_permutations_k<T: Clone>(xs: &[T], k: i64) -> Result<Vec<Vec<T>>, String>
     if k > xs.len() {
         return Ok(Vec::new());
     }
-    Ok(permutations_k_inner(xs, k))
+    try_permutations_k_usize(xs, k)
 }
 
-fn permutations_k_inner<T: Clone>(xs: &[T], k: usize) -> Vec<Vec<T>> {
+fn try_permutations_k_usize<T: Clone>(xs: &[T], k: usize) -> Result<Vec<Vec<T>>, String> {
     if k == 0 {
-        return vec![Vec::new()];
+        return Ok(vec![Vec::new()]);
     }
-    let mut out = Vec::new();
+    let card = perm_count_u128(xs.len() as u128, k as u128);
+    let cap = try_check_comb_alloc::<T>(card, k as u128, xs.len() as u128, "permutations")?;
+    let mut out = try_vec_with_capacity::<Vec<T>>(cap, "permutations")?;
     let mut used = vec![false; xs.len()];
     let mut current = Vec::with_capacity(k);
     fn go<T: Clone>(
@@ -54,7 +107,7 @@ fn permutations_k_inner<T: Clone>(xs: &[T], k: usize) -> Vec<Vec<T>> {
         }
     }
     go(xs, k, &mut used, &mut current, &mut out);
-    out
+    Ok(out)
 }
 
 /// Все `k`-элементные сочетания из `xs` (порядок элементов сохраняется).
@@ -69,7 +122,16 @@ fn try_combinations<T: Clone>(xs: &[T], k: i64) -> Result<Vec<Vec<T>>, String> {
     let Ok(k) = usize::try_from(k) else {
         return Ok(Vec::new());
     };
-    let mut out = Vec::new();
+    if k > xs.len() {
+        return Ok(Vec::new());
+    }
+    if k == 0 {
+        return Ok(vec![Vec::new()]);
+    }
+    let card = binom_u128(xs.len() as u128, k as u128);
+    let idx_bytes = (k as u128).saturating_mul(size_of::<usize>() as u128);
+    let cap = try_check_comb_alloc::<T>(card, k as u128, idx_bytes, "combinations")?;
+    let mut out = try_vec_with_capacity::<Vec<T>>(cap, "combinations")?;
     push_combinations(xs, k, &mut out);
     Ok(out)
 }
@@ -115,13 +177,27 @@ fn try_comb_rep<T: Clone>(xs: &[T], k: i64) -> Result<Vec<Vec<T>>, String> {
     if xs.is_empty() {
         return Ok(Vec::new());
     }
-    let k = usize::try_from(k).map_err(|_| format!("comb_rep: слишком большая длина {k}"))?;
+    let k_u = k as u128;
     let n = xs.len();
-    let mut out = Vec::new();
-    let mut idx = vec![0usize; k];
+    if n == 1 {
+        let ku = try_check_alloc::<T>(k_u, size_of::<Vec<T>>() as u128, "comb_rep")?;
+        let mut row = try_vec_with_capacity::<T>(ku, "comb_rep")?;
+        row.resize_with(ku, || xs[0].clone());
+        return Ok(vec![row]);
+    }
+    let card = (n as u128)
+        .checked_add(k_u)
+        .and_then(|s| s.checked_sub(1))
+        .and_then(|top| binom_u128(top, k_u));
+    let idx_bytes = k_u.saturating_mul(size_of::<usize>() as u128);
+    let cap = try_check_comb_alloc::<T>(card, k_u, idx_bytes, "comb_rep")?;
+    let ku = usize::try_from(k_u).map_err(|_| format!("comb_rep: слишком большая длина {k}"))?;
+    let mut out = try_vec_with_capacity::<Vec<T>>(cap, "comb_rep")?;
+    let mut idx = try_vec_with_capacity::<usize>(ku, "comb_rep")?;
+    idx.resize(ku, 0);
     loop {
         out.push(idx.iter().map(|&i| xs[i].clone()).collect());
-        let mut pos = k;
+        let mut pos = ku;
         while pos > 0 && idx[pos - 1] == n - 1 {
             pos -= 1;
         }
@@ -129,7 +205,7 @@ fn try_comb_rep<T: Clone>(xs: &[T], k: i64) -> Result<Vec<Vec<T>>, String> {
             break;
         }
         let next = idx[pos - 1] + 1;
-        for slot in &mut idx[(pos - 1)..k] {
+        for slot in &mut idx[(pos - 1)..ku] {
             *slot = next;
         }
     }
@@ -138,19 +214,52 @@ fn try_comb_rep<T: Clone>(xs: &[T], k: i64) -> Result<Vec<Vec<T>>, String> {
 
 /// Декартово произведение двух списков.
 pub fn product2<A: Clone, B: Clone>(a: &[A], b: &[B]) -> Vec<(A, B)> {
-    let mut out = Vec::with_capacity(a.len().saturating_mul(b.len()));
+    product2_at(a, b, 0)
+}
+
+/// Декартово произведение двух списков с проверкой памяти и номером строки.
+pub fn product2_at<A: Clone, B: Clone>(a: &[A], b: &[B], line: u32) -> Vec<(A, B)> {
+    try_product2(a, b).unwrap_or_else(|message| fail(line, message))
+}
+
+fn try_product2<A: Clone, B: Clone>(a: &[A], b: &[B]) -> Result<Vec<(A, B)>, String> {
+    let count = (a.len() as u128).saturating_mul(b.len() as u128);
+    let cap = try_check_alloc::<(A, B)>(count, 0, "product")?;
+    let mut out = try_vec_with_capacity::<(A, B)>(cap, "product")?;
     for x in a {
         for y in b {
             out.push((x.clone(), y.clone()));
         }
     }
-    out
+    Ok(out)
 }
 
 /// Декартово произведение трёх списков.
 pub fn product3<A: Clone, B: Clone, C: Clone>(a: &[A], b: &[B], c: &[C]) -> Vec<(A, B, C)> {
-    let cap = a.len().saturating_mul(b.len()).saturating_mul(c.len());
-    let mut out = Vec::with_capacity(cap);
+    product3_at(a, b, c, 0)
+}
+
+/// Декартово произведение трёх списков с проверкой памяти и номером строки.
+pub fn product3_at<A: Clone, B: Clone, C: Clone>(
+    a: &[A],
+    b: &[B],
+    c: &[C],
+    line: u32,
+) -> Vec<(A, B, C)> {
+    try_product3(a, b, c).unwrap_or_else(|message| fail(line, message))
+}
+
+fn try_product3<A: Clone, B: Clone, C: Clone>(
+    a: &[A],
+    b: &[B],
+    c: &[C],
+) -> Result<Vec<(A, B, C)>, String> {
+    let count = (a.len() as u128)
+        .checked_mul(b.len() as u128)
+        .and_then(|ab| ab.checked_mul(c.len() as u128))
+        .unwrap_or(u128::MAX);
+    let cap = try_check_alloc::<(A, B, C)>(count, 0, "product")?;
+    let mut out = try_vec_with_capacity::<(A, B, C)>(cap, "product")?;
     for x in a {
         for y in b {
             for z in c {
@@ -158,7 +267,7 @@ pub fn product3<A: Clone, B: Clone, C: Clone>(a: &[A], b: &[B], c: &[C]) -> Vec<
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Декартова степень `xs^k`: все последовательности длины `k` из элементов `xs`.
@@ -176,13 +285,26 @@ fn try_choices<T: Clone>(xs: &[T], k: i64) -> Result<Vec<Vec<T>>, String> {
     if xs.is_empty() {
         return Ok(Vec::new());
     }
-    let k = usize::try_from(k).map_err(|_| format!("choices: слишком большая длина {k}"))?;
+    let k_u = k as u128;
     let n = xs.len();
-    let mut out = Vec::new();
-    let mut idx = vec![0usize; k];
+    if n == 1 {
+        let ku = try_check_alloc::<T>(k_u, size_of::<Vec<T>>() as u128, "choices")?;
+        let mut row = try_vec_with_capacity::<T>(ku, "choices")?;
+        row.resize_with(ku, || xs[0].clone());
+        return Ok(vec![row]);
+    }
+    let card = u32::try_from(k_u)
+        .ok()
+        .and_then(|exp| (n as u128).checked_pow(exp));
+    let idx_bytes = k_u.saturating_mul(size_of::<usize>() as u128);
+    let cap = try_check_comb_alloc::<T>(card, k_u, idx_bytes, "choices")?;
+    let ku = usize::try_from(k_u).map_err(|_| format!("choices: слишком большая длина {k}"))?;
+    let mut out = try_vec_with_capacity::<Vec<T>>(cap, "choices")?;
+    let mut idx = try_vec_with_capacity::<usize>(ku, "choices")?;
+    idx.resize(ku, 0);
     loop {
         out.push(idx.iter().map(|&i| xs[i].clone()).collect());
-        let mut pos = k;
+        let mut pos = ku;
         while pos > 0 {
             idx[pos - 1] += 1;
             if idx[pos - 1] < n {
@@ -208,14 +330,18 @@ fn try_subsets<T: Clone>(xs: &[T]) -> Result<Vec<Vec<T>>, String> {
     // На каждом уровне по 2^(n-1) копий каждого элемента, всего 2^n векторов.
     const MAX_BYTES: usize = 64 * 1024 * 1024;
     let n = xs.len();
-    let count = u32::try_from(n).ok().and_then(|bits| 1usize.checked_shl(bits));
+    let count = u32::try_from(n)
+        .ok()
+        .and_then(|bits| 1usize.checked_shl(bits));
     let bytes = count.and_then(|count| {
         let headers = count.checked_mul(size_of::<Vec<T>>())?;
         let elements = (count / 2).checked_mul(n)?.checked_mul(size_of::<T>())?;
         headers.checked_add(elements)
     });
     if bytes.is_none_or(|size| size > MAX_BYTES) {
-        return Err(format!("subsets: слишком длинный список ({n}), результат превышает 64 МиБ"));
+        return Err(format!(
+            "subsets: слишком длинный список ({n}), результат превышает 64 МиБ"
+        ));
     }
     let mut out = Vec::new();
     out.try_reserve_exact(count.expect("размер результата проверен"))
@@ -448,5 +574,24 @@ mod tests {
         assert!(try_factorial(-1).is_err());
         assert!(try_factorial(21).is_err());
         assert!(try_factorial(i64::MAX).is_err());
+    }
+
+    #[test]
+    fn bulk_allocation_guards_reject_before_allocating() {
+        assert_eq!(choices(&[42], 4, 1), vec![vec![42, 42, 42, 42]]);
+        assert_eq!(comb_rep(&[42], 4, 1), vec![vec![42, 42, 42, 42]]);
+        assert!(try_choices(&[1, 2], 100_000_000_000).is_err());
+        assert!(try_choices(&[42], 100_000_000_000).is_err());
+        assert!(try_comb_rep(&[1, 2], 100_000_000_000).is_err());
+        assert!(try_comb_rep(&[42], 100_000_000_000).is_err());
+        let forty: Vec<i64> = (0..40).collect();
+        assert!(try_combinations(&forty, 20).is_err());
+        let twenty: Vec<i64> = (0..20).collect();
+        assert!(try_permutations_k(&twenty, twenty.len() as i64).is_err());
+        assert!(try_permutations_k(&twenty, 15).is_err());
+        let big: Vec<i64> = vec![0; 200_000];
+        assert!(try_product2(&big, &big).is_err());
+        let med: Vec<i64> = vec![0; 10_000];
+        assert!(try_product3(&med, &med, &med).is_err());
     }
 }

@@ -74,13 +74,13 @@ pub fn read_year_file(crate_dir: &'static str, _year: i64, file: &str, line: u32
     read_file(crate_dir, file, line)
 }
 
-/// Кандидаты в порядке проверки (раздел 3): `AOC_INPUT`, затем `<имя>.txt` и `input.txt`
-/// в текущем каталоге и в каталоге проекта, затем те же варианты внутри `src/` и `data/`.
+/// Кандидаты в порядке проверки (раздел 3): при непустом `AOC_INPUT` — только он; иначе
+/// `<имя>.txt` и `input.txt` в текущем каталоге и в каталоге проекта, затем внутри `src/` и `data/`.
 fn candidates(cwd: &Path, crate_dir: &Path, env_input: Option<&str>, name: &str) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    if let Some(path) = env_input {
-        files.push(PathBuf::from(path));
+    if let Some(path) = env_input.filter(|p| !p.trim().is_empty()) {
+        return vec![PathBuf::from(path)];
     }
+    let mut files = Vec::new();
     for base in ["", "src", "data"] {
         for file in [format!("{name}.txt"), "input.txt".to_string()] {
             for root in [cwd, crate_dir] {
@@ -112,24 +112,45 @@ fn file_candidates(cwd: &Path, crate_dir: &Path, file: &str) -> Vec<PathBuf> {
     files
 }
 
+fn strip_bom(text: String) -> String {
+    if let Some(rest) = text.strip_prefix('\u{feff}') {
+        rest.to_string()
+    } else {
+        text
+    }
+}
+
+fn load_with(
+    cwd: &Path,
+    crate_dir: &Path,
+    env_input: Option<&str>,
+    name: &str,
+) -> Result<String, String> {
+    if let Some(path) = env_input.filter(|p| !p.trim().is_empty()) {
+        return read_first(&[PathBuf::from(path)])?
+            .ok_or_else(|| format!("не найден файл ввода из AOC_INPUT:\n    {path}"));
+    }
+    let files = candidates(cwd, crate_dir, None, name);
+    if let Some(text) = read_first(&files)? {
+        return Ok(text);
+    }
+    let listed = format_paths(&files);
+    Err(format!(
+        "не найден файл ввода; проверены пути:\n    {listed}"
+    ))
+}
+
 fn load(name: &str, crate_dir: &str, line: u32) -> String {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let env_input = std::env::var("AOC_INPUT").ok();
-    let files = candidates(&cwd, Path::new(crate_dir), env_input.as_deref(), name);
-    if let Some(text) = read_first(&files).unwrap_or_else(|message| fail(line, message)) {
-        return text;
-    }
-    let listed = format_paths(&files);
-    fail(
-        line,
-        format!("не найден файл ввода; проверены пути:\n    {listed}"),
-    )
+    load_with(&cwd, Path::new(crate_dir), env_input.as_deref(), name)
+        .unwrap_or_else(|message| fail(line, message))
 }
 
 fn read_first(paths: &[PathBuf]) -> Result<Option<String>, String> {
     for path in paths {
         match std::fs::read_to_string(path) {
-            Ok(text) => return Ok(Some(text)),
+            Ok(text) => return Ok(Some(strip_bom(text))),
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
             Err(err) => return Err(format!("не удалось прочитать {}: {err}", path.display())),
         }
@@ -203,17 +224,19 @@ fn load_year_with(
     match publish_input(&dest, text.as_bytes()) {
         Ok(()) => {}
         Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-            return std::fs::read_to_string(&dest).map_err(|err| {
-                format!("не удалось прочитать {}: {err}", dest.display())
-            });
+            return std::fs::read_to_string(&dest)
+                .map(strip_bom)
+                .map_err(|err| format!("не удалось прочитать {}: {err}", dest.display()));
         }
-        Err(err) => return Err(format!(
-            "датасет скачан с {url}, но не удалось сохранить в {}: {err}",
-            dest.display()
-        )),
+        Err(err) => {
+            return Err(format!(
+                "датасет скачан с {url}, но не удалось сохранить в {}: {err}",
+                dest.display()
+            ));
+        }
     }
     eprintln!("aoc! {name}: скачан {url} -> {}", dest.display());
-    Ok(text)
+    Ok(strip_bom(text))
 }
 
 /// Публикует только полностью записанный файл. Если за время загрузки появился
@@ -407,10 +430,8 @@ mod tests {
     fn temp_dir(label: &str) -> PathBuf {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "aoclang-input-{label}-{}-{id}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("aoclang-input-{label}-{}-{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("временный каталог");
         dir
@@ -511,19 +532,33 @@ mod tests {
         let dest = dir.join("day01.txt");
         std::fs::write(&dest, [0xff]).unwrap();
         let error = load_year_with(
-            &dir, &dir, None, None, "day01", 2026, AOC_BASE_URL,
+            &dir,
+            &dir,
+            None,
+            None,
+            "day01",
+            2026,
+            AOC_BASE_URL,
             |_, _| panic!("существующий файл нельзя скачивать повторно"),
-        ).unwrap_err();
+        )
+        .unwrap_err();
         assert!(error.contains("не удалось прочитать") && error.contains("day01.txt"));
         assert_eq!(std::fs::read(&dest).unwrap(), [0xff]);
         std::fs::remove_file(&dest).unwrap();
         let local = load_year_with(
-            &dir, &dir, None, Some("test"), "day01", 2026, AOC_BASE_URL,
+            &dir,
+            &dir,
+            None,
+            Some("test"),
+            "day01",
+            2026,
+            AOC_BASE_URL,
             |_, _| {
                 std::fs::write(&dest, "local").unwrap();
                 Ok("download".to_owned())
             },
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(local, "local");
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), "local");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
@@ -679,5 +714,42 @@ mod tests {
         assert!(err.contains("Puzzle inputs differ by user."), "{err}");
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn strips_utf8_bom_and_unifies_aoc_input_error() {
+        let dir = temp_dir("bom_and_env");
+        std::fs::write(dir.join("input.txt"), "\u{feff}123\n456\n").unwrap();
+
+        // BOM stripped in load_with and empty AOC_INPUT ignored
+        let text = load_with(&dir, &dir, Some("   "), "day01").unwrap();
+        assert_eq!(text, "123\n456\n");
+
+        // Non-empty missing AOC_INPUT fails immediately instead of falling back to input.txt
+        let missing = load_with(
+            &dir,
+            &dir,
+            Some(dir.join("missing_override.txt").to_str().unwrap()),
+            "day01",
+        )
+        .unwrap_err();
+        assert!(missing.contains("AOC_INPUT"), "{missing}");
+
+        // BOM stripped in load_year_with as well
+        std::fs::write(dir.join("day01.txt"), "\u{feff}789\n").unwrap();
+        let year_text = load_year_with(
+            &dir,
+            &dir,
+            None,
+            None,
+            "day01",
+            2026,
+            "https://adventofcode.com",
+            |_, _| Err("не должно скачивать".to_string()),
+        )
+        .unwrap();
+        assert_eq!(year_text, "789\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

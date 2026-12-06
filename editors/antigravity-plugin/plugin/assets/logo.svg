@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="aoclang Studio">
+  <defs>
+    <linearGradient id="bg" x1="14" y1="14" x2="114" y2="114" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="36" y1="26" x2="92" y2="82" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fde047"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+    <linearGradient id="pipe" x1="36" y1="74" x2="96" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+  </defs>
+  <!-- 10% empty margin baked in around rounded emblem -->
+  <rect x="13" y="13" width="102" height="102" rx="22" fill="url(#bg)" stroke="#f59e0b" stroke-width="3"/>
+  <!-- Advent of Code 5-point star -->
+  <path
+    d="M64 25 L70.2 41.2 L87.5 42.1 L73.9 52.8 L78.5 69.5 L64 59.8 L49.5 69.5 L54.1 52.8 L40.5 42.1 L57.8 41.2 Z"
+    fill="url(#gold)"
+    stroke="#fef3c7"
+    stroke-width="1.5"
+    stroke-linejoin="round"
+  />
+  <!-- aoclang pipeline operator |> -->
+  <line x1="42" y1="76" x2="42" y2="98" stroke="url(#pipe)" stroke-width="6.5" stroke-linecap="round"/>
+  <polyline
+    points="58,77 80,87 58,97"
+    fill="none"
+    stroke="url(#pipe)"
+    stroke-width="6.5"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+</svg>

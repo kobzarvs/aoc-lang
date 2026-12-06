@@ -1,8 +1,8 @@
 {
   "name": "aoclang-syntax",
   "displayName": "aoclang",
-  "description": "Syntax highlighting, live diagnostics, and runner commands for standalone .aoc files and aoc! { ... } macro blocks in Rust.",
-  "version": "0.3.0",
+  "description": "Syntax highlighting, live diagnostics, and runner commands for standalone .aoc files, aoc! { ... } macro blocks in Rust, and Markdown fenced code blocks.",
+  "version": "0.3.1",
   "publisher": "aoclang",
   "engines": {
     "vscode": "^1.80.0"
@@ -40,6 +40,16 @@
         "injectTo": [
           "source.rust"
         ]
+      },
+      {
+        "scopeName": "markdown.aoclang.codeblock",
+        "path": "./syntaxes/aoclang.markdown.injection.json",
+        "injectTo": [
+          "text.html.markdown"
+        ],
+        "embeddedLanguages": {
+          "meta.embedded.block.aoclang": "aoclang"
+        }
       }
     ],
     "commands": [

@@ -1,0 +1,16 @@
+{
+  "grammars": [
+    {
+      "name": "aoclang",
+      "camelcase": "Aoclang",
+      "scope": "source.aoclang",
+      "file-types": ["aoc"],
+      "highlights": "queries/highlights.scm"
+    }
+  ],
+  "metadata": {
+    "version": "0.1.0",
+    "license": "MIT",
+    "description": "Tree-sitter grammar for aoclang (.aoc)"
+  }
+}

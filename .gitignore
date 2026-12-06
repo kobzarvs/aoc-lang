@@ -19,6 +19,11 @@ devtools/dist-harness/
 devtools/test-results/
 devtools/playwright-report/
 
+# Плагин Antigravity App (MCP App Studio)
+editors/antigravity-plugin/server/node_modules/
+editors/antigravity-plugin/ui/node_modules/
+editors/antigravity-plugin/ui/dist/
+
 # Локальные настройки и cookie Advent of Code
 .env
 .env.*

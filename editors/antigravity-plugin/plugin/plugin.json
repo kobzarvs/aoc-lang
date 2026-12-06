@@ -1,0 +1,12 @@
+{
+  "name": "aoclang",
+  "displayName": "aoclang Studio",
+  "description": "Interactive aoclang Studio for Antigravity: native syntax highlighting, live type-checking, generated Rust inspection, and one-click WebAssembly execution for Advent of Code solutions.",
+  "version": "0.1.0",
+  "logo": "assets/logo.png",
+  "suggestedPrompts": [
+    "Open aoclang Studio with a grid pathfinding example and inspect the generated Rust",
+    "Render and run an Advent of Code solution in aoclang Studio with sample input",
+    "Inspect an .aoc solution file in aoclang Studio and check for diagnostics"
+  ]
+}

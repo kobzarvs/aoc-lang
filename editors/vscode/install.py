@@ -26,6 +26,7 @@ EXTENSION_FILES = (
     "extension.js",
     "language-configuration.json",
     "syntaxes/aoclang.injection.json",
+    "syntaxes/aoclang.markdown.injection.json",
     "syntaxes/aoclang.tmLanguage.json",
 )
 
@@ -71,7 +72,11 @@ def load_and_validate() -> tuple[dict, dict]:
         if not isinstance(pkg.get(key), str) or not pkg[key].strip():
             raise SystemExit(f"package.json: обязательное поле {key!r} отсутствует или пусто.")
 
-    for grammar_name in ("aoclang.injection.json", "aoclang.tmLanguage.json"):
+    for grammar_name in (
+        "aoclang.injection.json",
+        "aoclang.markdown.injection.json",
+        "aoclang.tmLanguage.json",
+    ):
         grammar_path = ROOT / "syntaxes" / grammar_name
         grammar = json.loads(grammar_path.read_text(encoding="utf-8"))
         if not isinstance(grammar.get("scopeName"), str) or not grammar.get("repository"):

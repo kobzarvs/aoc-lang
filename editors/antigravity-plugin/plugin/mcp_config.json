@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "aoclang": {
+      "command": "/bin/bash",
+      "args": ["${PLUGIN_ROOT}/bin/run-server.sh"]
+    }
+  }
+}

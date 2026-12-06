@@ -1,6 +1,9 @@
 //! Быстрая проверка принадлежности точек прямоугольнику и 2D-индекс префиксных сумм для WASM.
 //!
 //! Точное семантическое соответствие `aoclang::rect` с проверкой лимитов памяти для `wasm32`.
+// `OrdValue::cmp` deliberately orders `Closure` by immutable `expr_id` and ignores its `RefCell`
+// capture environment (closures are also never valid map/set keys after typechecking).
+#![allow(clippy::mutable_key_type)]
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
@@ -255,7 +258,10 @@ impl RectIndex {
             });
         }
 
-        if fits_u32 && let Some(cells) = compressed_cells && cells <= max_cells {
+        if fits_u32
+            && let Some(cells) = compressed_cells
+            && cells <= max_cells
+        {
             let bytes = cells
                 .saturating_mul(size_of::<u32>())
                 .saturating_add((xs.len() + ys.len()).saturating_mul(size_of::<i64>()));
@@ -288,10 +294,7 @@ impl RectIndex {
         let bytes = size
             .saturating_mul(2)
             .saturating_mul(size_of::<Vec<i64>>())
-            .saturating_add(
-                len.saturating_mul(levels)
-                    .saturating_mul(size_of::<i64>()),
-            );
+            .saturating_add(len.saturating_mul(levels).saturating_mul(size_of::<i64>()));
         check_single_alloc(bytes, "RectIndex", line)?;
         let mut tree: Vec<Vec<i64>> = vec![Vec::new(); size * 2];
         for &(x, y) in pts {
@@ -527,14 +530,7 @@ fn finish_prefix_2d(pref: &mut [u32], w: usize, h: usize, stride: usize) {
 }
 
 #[inline]
-fn rect_sum_2d(
-    pref: &[u32],
-    stride: usize,
-    ix0: usize,
-    ix1: usize,
-    iy0: usize,
-    iy1: usize,
-) -> i64 {
+fn rect_sum_2d(pref: &[u32], stride: usize, ix0: usize, ix1: usize, iy0: usize, iy1: usize) -> i64 {
     i64::from(pref[iy1 * stride + ix1])
         - i64::from(pref[iy0 * stride + ix1])
         - i64::from(pref[iy1 * stride + ix0])

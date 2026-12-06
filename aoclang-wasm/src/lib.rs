@@ -8,6 +8,7 @@ mod template;
 mod value;
 
 use aoclang_core::{codegen, infer, lexer, parser};
+use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 
@@ -35,6 +36,8 @@ pub struct LintResult {
     pub ok: bool,
     pub block_name: String,
     pub diagnostics: Vec<Diagnostic>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<Diagnostic>,
     pub symbols: Vec<SymbolInfo>,
 }
 
@@ -50,6 +53,8 @@ pub struct PartResult {
 pub struct CheckResult {
     pub ok: bool,
     pub diagnostics: Vec<Diagnostic>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<Diagnostic>,
     pub generated_rust: String,
 }
 
@@ -57,6 +62,8 @@ pub struct CheckResult {
 pub struct RunResult {
     pub ok: bool,
     pub diagnostics: Vec<Diagnostic>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<Diagnostic>,
     pub generated_rust: String,
     #[serde(default)]
     pub setup_ms: f64,
@@ -107,251 +114,321 @@ fn is_valid_block_name(s: &str) -> bool {
 /// - raw block body (`common:\n...\npart1:\n...`), or
 /// - full Rust snippet (`use aoclang::aoc;\n\naoc! { day01 { ... } }` or `aoc! { day01 r#"..."# }`).
 pub fn extract_playground_source(default_name: &str, raw: &str) -> (String, String, u32) {
-    let trimmed = default_name.trim();
-    let fallback_name = if is_valid_block_name(trimmed) {
-        trimmed
-    } else {
-        "playground"
-    };
-    if let Some(extracted) = try_extract_aoc_macro(raw) {
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let fallback_name = sanitize_block_name(default_name);
+    if let Ok(Some(extracted)) = try_extract_aoc_macro_checked(raw) {
         return extracted;
     }
     (fallback_name.to_string(), raw.to_string(), 0)
 }
 
-fn count_newlines(s: &str) -> u32 {
-    s.bytes().filter(|&b| b == b'\n').count() as u32
+fn sanitize_block_name(default_name: &str) -> &str {
+    let trimmed = default_name.trim();
+    if is_valid_block_name(trimmed) {
+        trimmed
+    } else {
+        "playground"
+    }
 }
 
-fn try_extract_aoc_macro(raw: &str) -> Option<(String, String, u32)> {
+fn extract_playground_source_checked(
+    default_name: &str,
+    raw: &str,
+) -> Result<(String, String, u32), (String, Diagnostic)> {
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let fallback_name = sanitize_block_name(default_name);
+    match try_extract_aoc_macro_checked(raw) {
+        Ok(Some(extracted)) => Ok(extracted),
+        Ok(None) => Ok((fallback_name.to_string(), raw.to_string(), 0)),
+        Err(diag) => Err((fallback_name.to_string(), diag)),
+    }
+}
+
+/// Checks whether `raw` clearly begins with a Rust `aoc!` wrapper (after optional comments,
+/// attributes `#![...]`/`#[...]`, and `use ...;` items). Used only when `TokenStream::from_str`
+/// fails, so malformed `aoc!` wrappers report a clean wrapper error while raw `aoclang` (including
+/// `'abc'` strings or incomplete expressions) still falls back cleanly.
+fn looks_like_aoc_wrapper(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     let len = bytes.len();
-    let mut i = 0;
+    let mut i = 0usize;
 
-    // Skip leading whitespace, comments, and `use ...;` items.
+    let skip_ws_and_comments = |mut pos: usize| -> usize {
+        loop {
+            while pos < len && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos + 1 < len && bytes[pos] == b'/' && bytes[pos + 1] == b'/' {
+                pos += 2;
+                while pos < len && bytes[pos] != b'\n' {
+                    pos += 1;
+                }
+                continue;
+            }
+            if pos + 1 < len && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
+                pos += 2;
+                let mut depth = 1usize;
+                while pos + 1 < len && depth > 0 {
+                    if bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
+                        depth += 1;
+                        pos += 2;
+                    } else if bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
+                        depth -= 1;
+                        pos += 2;
+                    } else {
+                        pos += 1;
+                    }
+                }
+                if depth > 0 {
+                    return len;
+                }
+                continue;
+            }
+            break;
+        }
+        pos
+    };
+
     loop {
-        while i < len && bytes[i].is_ascii_whitespace() {
-            i += 1;
+        i = skip_ws_and_comments(i);
+        if i >= len {
+            return false;
         }
-        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
+        // Skip outer/inner Rust attributes `#![...]` / `#[...]`
+        if bytes[i] == b'#' {
+            let mut j = i + 1;
+            if j < len && bytes[j] == b'!' {
+                j += 1;
             }
-            continue;
-        }
-        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
+            j = skip_ws_and_comments(j);
+            if j < len && bytes[j] == b'[' {
+                let mut depth = 1usize;
+                j += 1;
+                while j < len && depth > 0 {
+                    match bytes[j] {
+                        b'[' => {
+                            depth += 1;
+                            j += 1;
+                        }
+                        b']' => {
+                            depth -= 1;
+                            j += 1;
+                        }
+                        b'"' => {
+                            j += 1;
+                            while j < len {
+                                if bytes[j] == b'\\' {
+                                    j = (j + 2).min(len);
+                                } else if bytes[j] == b'"' {
+                                    j += 1;
+                                    break;
+                                } else {
+                                    j += 1;
+                                }
+                            }
+                        }
+                        _ => j += 1,
+                    }
+                }
+                if depth == 0 {
+                    i = j;
+                    continue;
+                }
             }
-            i = (i + 2).min(len);
-            continue;
+            return false;
         }
-        if raw[i..].starts_with("use ") || raw[i..].starts_with("use\t") {
-            let semi = raw[i..].find(';')?;
-            i += semi + 1;
-            continue;
+        // Skip `use ...;` items
+        if raw[i..].starts_with("use") && bytes.get(i + 3).is_some_and(|b| b.is_ascii_whitespace())
+        {
+            if let Some(semi) = raw[i..].find(';') {
+                i += semi + 1;
+                continue;
+            }
+            return false;
         }
         break;
     }
 
-    // Match optional `aoclang::` prefix + `aoc` + optional whitespace + `!`
-    if raw[i..].starts_with("aoclang::") {
-        i += "aoclang::".len();
+    if raw[i..].starts_with("::") {
+        i = skip_ws_and_comments(i + 2);
+    }
+    if raw[i..].starts_with("aoclang")
+        && !bytes
+            .get(i + 7)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        let after_crate = skip_ws_and_comments(i + 7);
+        if raw[after_crate..].starts_with("::") {
+            i = skip_ws_and_comments(after_crate + 2);
+        }
     }
     if !raw[i..].starts_with("aoc") {
-        return None;
+        return false;
     }
-    let after_aoc = i + 3;
-    if after_aoc < len && (bytes[after_aoc].is_ascii_alphanumeric() || bytes[after_aoc] == b'_') {
-        return None;
+    if bytes
+        .get(i + 3)
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return false;
     }
-    i = after_aoc;
-    while i < len && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if i >= len || bytes[i] != b'!' {
-        return None;
-    }
-    i += 1;
-    while i < len && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if i >= len {
-        return None;
-    }
-    let outer_close = match bytes[i] {
-        b'{' => b'}',
-        b'(' => b')',
-        b'[' => b']',
-        _ => return None,
-    };
-    i += 1;
-
-    // Read block identifier name
-    while i < len && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    let name_start = i;
-    while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-        i += 1;
-    }
-    if i == name_start {
-        return None;
-    }
-    let block_name = raw[name_start..i].to_string();
-    if !is_valid_block_name(&block_name) {
-        return None;
-    }
-
-    while i < len && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if i >= len {
-        return None;
-    }
-
-    // Form 1: brace block `{ ... }`
-    if bytes[i] == b'{' {
-        let open_brace = i;
-        let close_brace = find_matching_brace(raw, open_brace)?;
-        // Verify trailing outer closing delimiter (ignoring whitespace)
-        let mut tail = close_brace + 1;
-        while tail < len && bytes[tail].is_ascii_whitespace() {
-            tail += 1;
-        }
-        if tail >= len || bytes[tail] != outer_close {
-            return None;
-        }
-        let mut inner = &raw[open_brace + 1..close_brace];
-        let mut offset = count_newlines(&raw[..open_brace + 1]);
-        let trimmed_start = inner.trim_start_matches([' ', '\t']);
-        if let Some(rest) = trimmed_start.strip_prefix("\r\n") {
-            inner = rest;
-            offset += 1;
-        } else if let Some(rest) = trimmed_start.strip_prefix('\n') {
-            inner = rest;
-            offset += 1;
-        } else {
-            inner = trimmed_start.trim_end();
-        }
-        return Some((block_name, inner.to_string(), offset));
-    }
-
-    // Form 2: raw string `r#"..."#`
-    if bytes[i] == b'r' {
-        let mut j = i + 1;
-        while j < len && bytes[j] == b'#' {
-            j += 1;
-        }
-        let hashes = j - (i + 1);
-        if j < len && bytes[j] == b'"' {
-            let content_start = j + 1;
-            let closing = format!("\"{}", "#".repeat(hashes));
-            let rel_end = raw[content_start..].find(&closing)?;
-            let mut inner = &raw[content_start..content_start + rel_end];
-            let mut offset = count_newlines(&raw[..content_start]);
-            let trimmed_start = inner.trim_start_matches([' ', '\t']);
-            if let Some(rest) = trimmed_start.strip_prefix("\r\n") {
-                inner = rest;
-                offset += 1;
-            } else if let Some(rest) = trimmed_start.strip_prefix('\n') {
-                inner = rest;
-                offset += 1;
-            }
-            return Some((block_name, inner.to_string(), offset));
-        }
-    }
-
-    // Form 3: regular string literal `"..."`
-    if bytes[i] == b'"' {
-        let content_start = i + 1;
-        let mut j = content_start;
-        let mut out = String::new();
-        while j < len {
-            let ch = raw[j..].chars().next()?;
-            if ch == '"' {
-                let mut body = out.as_str();
-                let mut offset = count_newlines(&raw[..content_start]);
-                let trimmed = body.trim_start_matches([' ', '\t']);
-                if let Some(rest) = trimmed.strip_prefix("\r\n") {
-                    body = rest;
-                    offset += 1;
-                } else if let Some(rest) = trimmed.strip_prefix('\n') {
-                    body = rest;
-                    offset += 1;
-                }
-                return Some((block_name, body.to_string(), offset));
-            }
-            if ch == '\\' {
-                j += 1;
-                let esc = raw[j..].chars().next()?;
-                j += esc.len_utf8();
-                match esc {
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    '\\' => out.push('\\'),
-                    '"' => out.push('"'),
-                    '\'' => out.push('\''),
-                    '0' => out.push('\0'),
-                    _ => {
-                        out.push('\\');
-                        out.push(esc);
-                    }
-                }
-            } else {
-                out.push(ch);
-                j += ch.len_utf8();
-            }
-        }
-    }
-
-    None
+    i = skip_ws_and_comments(i + 3);
+    i < len && bytes[i] == b'!'
 }
 
-/// Finds matching `}` starting from an opening `{`, skipping `//` comments and `"..."` strings.
-fn find_matching_brace(s: &str, open_pos: usize) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-    let mut depth = 0usize;
-    let mut i = open_pos;
-    while i < len {
-        match bytes[i] {
-            b'/' if i + 1 < len && bytes[i + 1] == b'/' => {
-                i += 2;
-                while i < len && bytes[i] != b'\n' {
-                    i += 1;
+fn try_extract_aoc_macro_checked(raw: &str) -> Result<Option<(String, String, u32)>, Diagnostic> {
+    let stream = match raw.parse::<TokenStream>() {
+        Ok(s) => s,
+        Err(lex_err) => {
+            if looks_like_aoc_wrapper(raw) {
+                let start = lex_err.span().start();
+                return Err(Diagnostic {
+                    line: start.line as u32,
+                    col: (start.line > 0).then_some((start.column + 1) as u32),
+                    stage: Some("lex".to_string()),
+                    message: format!("не удалось разобрать обёртку aoc!: {lex_err}"),
+                });
+            }
+            return Ok(None);
+        }
+    };
+
+    let mut iter = stream.into_iter().peekable();
+
+    // Skip optional leading Rust `#![...]` / `#[...]` attributes and `use ...;` items.
+    loop {
+        match iter.peek() {
+            Some(TokenTree::Punct(p)) if p.as_char() == '#' => {
+                iter.next();
+                if matches!(iter.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '!') {
+                    iter.next();
+                }
+                match iter.next() {
+                    Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Bracket => {}
+                    _ => return Ok(None),
                 }
             }
-            b'"' => {
-                i += 1;
-                while i < len {
-                    if bytes[i] == b'\\' {
-                        i = (i + 2).min(len);
-                    } else if bytes[i] == b'"' {
-                        i += 1;
+            Some(TokenTree::Ident(id)) if id == "pub" => {
+                iter.next();
+                if matches!(iter.peek(), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis)
+                {
+                    iter.next();
+                }
+                if !matches!(iter.peek(), Some(TokenTree::Ident(u)) if u == "use") {
+                    return Ok(None);
+                }
+                iter.next();
+                let mut found_semi = false;
+                for tt in iter.by_ref() {
+                    if matches!(tt, TokenTree::Punct(p) if p.as_char() == ';') {
+                        found_semi = true;
                         break;
-                    } else {
-                        i += 1;
                     }
                 }
-            }
-            b'{' => {
-                depth += 1;
-                i += 1;
-            }
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
+                if !found_semi {
+                    return Ok(None);
                 }
-                i += 1;
             }
-            _ => i += 1,
+            Some(TokenTree::Ident(id)) if id == "use" => {
+                iter.next();
+                let mut found_semi = false;
+                for tt in iter.by_ref() {
+                    if matches!(tt, TokenTree::Punct(p) if p.as_char() == ';') {
+                        found_semi = true;
+                        break;
+                    }
+                }
+                if !found_semi {
+                    return Ok(None);
+                }
+            }
+            _ => break,
         }
     }
-    None
+
+    // Optional leading `::`
+    if matches!(iter.peek(), Some(TokenTree::Punct(p)) if p.as_char() == ':') {
+        iter.next();
+        if !matches!(iter.next(), Some(TokenTree::Punct(p)) if p.as_char() == ':') {
+            return Ok(None);
+        }
+    }
+
+    // Match optional `aoclang::` prefix + `aoc`
+    match iter.next() {
+        Some(TokenTree::Ident(id)) if id == "aoclang" => {
+            if !matches!(iter.next(), Some(TokenTree::Punct(p)) if p.as_char() == ':') {
+                return Ok(None);
+            }
+            if !matches!(iter.next(), Some(TokenTree::Punct(p)) if p.as_char() == ':') {
+                return Ok(None);
+            }
+            if !matches!(iter.next(), Some(TokenTree::Ident(id2)) if id2 == "aoc") {
+                return Ok(None);
+            }
+        }
+        Some(TokenTree::Ident(id)) if id == "aoc" => {}
+        _ => return Ok(None),
+    }
+
+    let bang = match iter.next() {
+        Some(TokenTree::Punct(p)) if p.as_char() == '!' => p,
+        _ => return Ok(None),
+    };
+
+    let outer = match iter.next() {
+        Some(TokenTree::Group(g))
+            if matches!(
+                g.delimiter(),
+                Delimiter::Brace | Delimiter::Parenthesis | Delimiter::Bracket
+            ) =>
+        {
+            g
+        }
+        _ => {
+            let start = bang.span().start();
+            return Err(Diagnostic {
+                line: start.line as u32,
+                col: (start.line > 0).then_some((start.column + 1) as u32),
+                stage: Some("parse".to_string()),
+                message: "после aoc! ожидается блок в скобках: aoc! { day01 { … } }".to_string(),
+            });
+        }
+    };
+
+    if matches!(iter.peek(), Some(TokenTree::Punct(p)) if p.as_char() == ';') {
+        iter.next();
+    }
+    if let Some(extra) = iter.next() {
+        let start = extra.span().start();
+        return Err(Diagnostic {
+            line: start.line as u32,
+            col: (start.line > 0).then_some((start.column + 1) as u32),
+            stage: Some("parse".to_string()),
+            message: "после блока aoc! не ожидаются лишние токены".to_string(),
+        });
+    }
+
+    let (block_name, body, map) =
+        aoclang_core::extract_source_with_spans(outer.stream()).map_err(|msg| {
+            let start = outer.span_open().start();
+            Diagnostic {
+                line: start.line as u32,
+                col: (start.line > 0).then_some((start.column + 1) as u32),
+                stage: Some("parse".to_string()),
+                message: msg,
+            }
+        })?;
+    if !is_valid_block_name(&block_name) {
+        let start = outer.span_open().start();
+        return Err(Diagnostic {
+            line: start.line as u32,
+            col: (start.line > 0).then_some((start.column + 1) as u32),
+            stage: Some("parse".to_string()),
+            message: format!("недопустимое имя блока «{block_name}»"),
+        });
+    }
+    let line_offset = map.line_offset();
+    Ok(Some((block_name, body, line_offset)))
 }
 
 fn short_type(t: &aoclang_core::types::Type) -> String {
@@ -376,6 +453,7 @@ fn short_type(t: &aoclang_core::types::Type) -> String {
         Type::Ball(3) => "Sphere".to_string(),
         Type::Ball(d) => format!("Ball{d}"),
         Type::Unit => "Unit".to_string(),
+        Type::Never => "Never".to_string(),
         Type::Null => "Null".to_string(),
         Type::Error => "Error".to_string(),
         Type::List(x) => format!("List<{}>", short_type(x)),
@@ -410,11 +488,13 @@ fn scope_label(scope: &infer::Scope) -> String {
 fn type_specificity(t: &aoclang_core::types::Type) -> usize {
     use aoclang_core::types::Type;
     match t {
-        Type::Var(_) | Type::Error | Type::Null => 0,
+        Type::Var(_) | Type::Error | Type::Null | Type::Never => 0,
         Type::List(x) | Type::Set(x) | Type::Opt(x) => 1 + type_specificity(x),
         Type::Dict(k, v) => 1 + type_specificity(k) + type_specificity(v),
         Type::Tuple(xs) => 1 + xs.iter().map(type_specificity).sum::<usize>(),
-        Type::Func(ps, r) => 1 + ps.iter().map(type_specificity).sum::<usize>() + type_specificity(r),
+        Type::Func(ps, r) => {
+            1 + ps.iter().map(type_specificity).sum::<usize>() + type_specificity(r)
+        }
         _ => 2,
     }
 }
@@ -428,7 +508,9 @@ fn collect_symbols(analysis: &infer::Analysis) -> Vec<SymbolInfo> {
     let mut best_vars: HashMap<(String, String), (bool, usize, SymbolInfo)> = HashMap::new();
 
     for ((scope, name), ty) in &analysis.vars {
-        if matches!(scope, infer::Scope::Fn { name: fn_name, .. } if fn_name.starts_with('λ')) {
+        if name.contains('λ')
+            || matches!(scope, infer::Scope::Fn { name: fn_name, .. } if fn_name.contains('λ'))
+        {
             continue;
         }
         let (base_name, is_shadowed) = match name.split_once('#') {
@@ -438,13 +520,14 @@ fn collect_symbols(analysis: &infer::Analysis) -> Vec<SymbolInfo> {
         if base_name.is_empty()
             || base_name == "_"
             || base_name.starts_with("__")
-            || base_name.starts_with('λ')
+            || base_name.contains('λ')
         {
             continue;
         }
         let resolved = analysis.table.resolve(ty);
-        let is_const =
-            !is_shadowed && matches!(scope, infer::Scope::Common) && analysis.constants.contains(name);
+        let is_const = !is_shadowed
+            && matches!(scope, infer::Scope::Common)
+            && analysis.constants.contains(name);
         let scope_str = if is_const {
             "const".to_string()
         } else {
@@ -478,8 +561,8 @@ fn collect_symbols(analysis: &infer::Analysis) -> Vec<SymbolInfo> {
     symbols.extend(best_vars.into_values().map(|(_, _, info)| info));
 
     for ((scope, name), info) in &analysis.functions {
-        if name.starts_with('λ')
-            || matches!(scope, infer::Scope::Fn { name: fn_name, .. } if fn_name.starts_with('λ'))
+        if name.contains('λ')
+            || matches!(scope, infer::Scope::Fn { name: fn_name, .. } if fn_name.contains('λ'))
         {
             continue;
         }
@@ -490,11 +573,12 @@ fn collect_symbols(analysis: &infer::Analysis) -> Vec<SymbolInfo> {
             .collect::<Vec<_>>()
             .join(", ");
         let ret_resolved = analysis.table.resolve(&info.ret);
-        let ret_short = if info.may_return_null && !matches!(ret_resolved, aoclang_core::types::Type::Opt(_)) {
-            format!("{}?", short_type(&ret_resolved))
-        } else {
-            short_type(&ret_resolved)
-        };
+        let ret_short =
+            if info.may_return_null && !matches!(ret_resolved, aoclang_core::types::Type::Opt(_)) {
+                format!("{}?", short_type(&ret_resolved))
+            } else {
+                short_type(&ret_resolved)
+            };
         let params_ru = info
             .params
             .iter()
@@ -513,9 +597,7 @@ fn collect_symbols(analysis: &infer::Analysis) -> Vec<SymbolInfo> {
         });
     }
 
-    symbols.sort_by(|a, b| {
-        (&a.scope, &a.kind, &a.name).cmp(&(&b.scope, &b.kind, &b.name))
-    });
+    symbols.sort_by(|a, b| (&a.scope, &a.kind, &a.name).cmp(&(&b.scope, &b.kind, &b.name)));
     symbols
 }
 
@@ -549,7 +631,9 @@ fn strip_line_comment(line: &str) -> &str {
 }
 
 fn indent_width(line: &str) -> usize {
-    line.bytes().take_while(|&b| b == b' ' || b == b'\t').count()
+    line.bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count()
 }
 
 fn starts_with_pipe_cont(trimmed: &str) -> bool {
@@ -562,6 +646,74 @@ fn ends_with_pipe_cont(trimmed: &str) -> bool {
     ["|?>>", "|?>", "|>>", "|>", "??"]
         .iter()
         .any(|op| trimmed.ends_with(op))
+}
+
+/// Finds a top-level `=>` introducing a `match` arm (`pat => <stmt>`) on `code`, ignoring
+/// arrows inside strings/brackets or after a standalone assignment `=` (e.g. `f = x => ...`).
+fn find_match_arm_arrow(code: &str) -> Option<usize> {
+    let bytes = code.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < len {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i = (i + 2).min(len);
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => {
+                quote = Some(b);
+                i += 1;
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'=' if depth == 0 => {
+                if i + 1 < len && bytes[i + 1] == b'>' {
+                    return Some(i);
+                }
+                let prev = i.checked_sub(1).map(|p| bytes[p]);
+                let next = bytes.get(i + 1).copied();
+                let is_cmp_or_aug = matches!(
+                    prev,
+                    Some(
+                        b'=' | b'!'
+                            | b'<'
+                            | b'>'
+                            | b'+'
+                            | b'-'
+                            | b'*'
+                            | b'/'
+                            | b'%'
+                            | b'&'
+                            | b'|'
+                            | b'^'
+                    )
+                ) || matches!(next, Some(b'='));
+                if !is_cmp_or_aug {
+                    // Assignment like `f = x => ...`: not a match arm.
+                    return None;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 fn try_replace_statement_with_pass(lines: &[&str], idx: usize) -> Option<String> {
@@ -633,15 +785,27 @@ fn try_replace_statement_with_pass(lines: &[&str], idx: usize) -> Option<String>
     }
     let indent_prefix = &root_line[..cur_indent];
     let mut patched: Vec<String> = lines.iter().map(|l| (*l).to_string()).collect();
-    patched[root_idx] = format!("{indent_prefix}pass");
+    if let Some(arrow_pos) = find_match_arm_arrow(code_part) {
+        let pat_prefix = code_part[..arrow_pos].trim_end();
+        patched[root_idx] = format!("{pat_prefix} => pass");
+    } else {
+        patched[root_idx] = format!("{indent_prefix}pass");
+    }
     for line in patched.iter_mut().take(end_idx + 1).skip(root_idx + 1) {
         line.clear();
     }
     Some(patched.join("\n"))
 }
 
-fn recover_symbols_for_lint(name: &str, source: &str, diagnostics: &[Diagnostic]) -> Vec<SymbolInfo> {
-    let (block_name, body, line_offset) = extract_playground_source(name, source);
+fn recover_symbols_for_lint(
+    name: &str,
+    source: &str,
+    diagnostics: &[Diagnostic],
+) -> Vec<SymbolInfo> {
+    let Ok((block_name, body, line_offset)) = extract_playground_source_checked(name, source)
+    else {
+        return Vec::new();
+    };
     let lines: Vec<&str> = body.lines().collect();
     if lines.is_empty() {
         return Vec::new();
@@ -675,11 +839,21 @@ fn recover_symbols_for_lint(name: &str, source: &str, diagnostics: &[Diagnostic]
     Vec::new()
 }
 
+type AnalyzedProgram = (String, u32, aoclang_core::ast::Program, infer::Analysis);
+type CompiledOutput = (
+    String,
+    u32,
+    aoclang_core::ast::Program,
+    infer::Analysis,
+    String,
+);
+
 fn analyze_pipeline(
     name: &str,
     source: &str,
-) -> Result<(String, u32, aoclang_core::ast::Program, infer::Analysis), (String, Vec<Diagnostic>)> {
-    let (block_name, body, line_offset) = extract_playground_source(name, source);
+) -> Result<AnalyzedProgram, (String, Vec<Diagnostic>)> {
+    let (block_name, body, line_offset) =
+        extract_playground_source_checked(name, source).map_err(|(bn, d)| (bn, vec![d]))?;
     let map_err = |stage: &str, e: aoclang_core::diag::CompileError| Diagnostic {
         line: if e.line > 0 { e.line + line_offset } else { 0 },
         col: e.col,
@@ -693,28 +867,41 @@ fn analyze_pipeline(
     let analysis = infer::analyze(&program).map_err(|errs| {
         (
             block_name.clone(),
-            errs.into_iter().map(|e| map_err("type", e)).collect::<Vec<_>>(),
+            errs.into_iter()
+                .map(|e| map_err("type", e))
+                .collect::<Vec<_>>(),
         )
     })?;
     Ok((block_name, line_offset, program, analysis))
 }
 
-fn compile_pipeline(
-    name: &str,
-    source: &str,
-) -> Result<(String, u32, aoclang_core::ast::Program, infer::Analysis, String), Vec<Diagnostic>> {
+fn compile_pipeline(name: &str, source: &str) -> Result<CompiledOutput, Vec<Diagnostic>> {
     let (block_name, line_offset, program, analysis) =
         analyze_pipeline(name, source).map_err(|(_, diags)| diags)?;
     let generated_rust = codegen::generate(&block_name, &program, &analysis);
     Ok((block_name, line_offset, program, analysis, generated_rust))
 }
 
+fn map_warnings(analysis: &infer::Analysis, line_offset: u32) -> Vec<Diagnostic> {
+    analysis
+        .warnings
+        .iter()
+        .map(|w| Diagnostic {
+            line: if w.line > 0 { w.line + line_offset } else { 0 },
+            col: w.col,
+            stage: Some("warning".to_string()),
+            message: w.message.clone(),
+        })
+        .collect()
+}
+
 pub fn lint_program_result(name: &str, source: &str) -> LintResult {
     match analyze_pipeline(name, source) {
-        Ok((block_name, _, _, analysis)) => LintResult {
+        Ok((block_name, line_offset, _, analysis)) => LintResult {
             ok: true,
             block_name,
             diagnostics: Vec::new(),
+            warnings: map_warnings(&analysis, line_offset),
             symbols: collect_symbols(&analysis),
         },
         Err((block_name, diagnostics)) => {
@@ -723,6 +910,7 @@ pub fn lint_program_result(name: &str, source: &str) -> LintResult {
                 ok: false,
                 block_name,
                 diagnostics,
+                warnings: Vec::new(),
                 symbols,
             }
         }
@@ -731,23 +919,30 @@ pub fn lint_program_result(name: &str, source: &str) -> LintResult {
 
 pub fn check_program_result(name: &str, source: &str) -> CheckResult {
     match compile_pipeline(name, source) {
-        Ok((_, _, _, _, generated_rust)) => CheckResult {
+        Ok((_, line_offset, _, analysis, generated_rust)) => CheckResult {
             ok: true,
             diagnostics: Vec::new(),
+            warnings: map_warnings(&analysis, line_offset),
             generated_rust,
         },
         Err(diagnostics) => CheckResult {
             ok: false,
             diagnostics,
+            warnings: Vec::new(),
             generated_rust: String::new(),
         },
     }
 }
 
-fn outcome_to_run_result(outcome: eval::RunOutcome, generated_rust: String) -> RunResult {
+fn outcome_to_run_result(
+    outcome: eval::RunOutcome,
+    generated_rust: String,
+    warnings: Vec<Diagnostic>,
+) -> RunResult {
     RunResult {
         ok: outcome.runtime_error.is_none(),
         diagnostics: Vec::new(),
+        warnings,
         generated_rust,
         setup_ms: outcome.setup_ms,
         setup_output: outcome.setup_output,
@@ -785,11 +980,13 @@ pub fn run_program_part_result(
                 max_steps,
                 now_ms,
             );
-            outcome_to_run_result(outcome, generated_rust)
+            let warnings = map_warnings(&analysis, line_offset);
+            outcome_to_run_result(outcome, generated_rust, warnings)
         }
         Err(diagnostics) => RunResult {
             ok: false,
             diagnostics,
+            warnings: Vec::new(),
             generated_rust: String::new(),
             setup_ms: 0.0,
             setup_output: None,
@@ -801,21 +998,33 @@ pub fn run_program_part_result(
     }
 }
 
-pub fn run_program_result(
-    name: &str,
-    source: &str,
-    input_text: &str,
-    max_steps: u32,
-) -> RunResult {
+pub fn run_program_result(name: &str, source: &str, input_text: &str, max_steps: u32) -> RunResult {
     run_program_part_result(name, source, input_text, None, max_steps)
+}
+
+/// Runs `f` with `catch_unwind` on native host targets (where unwinding is enabled); on `wasm32`
+/// (`panic = "abort"`), invokes `f` directly.
+fn run_guarded<T>(
+    f: impl FnOnce() -> T + std::panic::UnwindSafe,
+    on_panic: impl FnOnce() -> T,
+) -> T {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::panic::catch_unwind(f).unwrap_or_else(|_| on_panic())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = on_panic;
+        f()
+    }
 }
 
 /// Fast live lint + type inference (without Rust codegen) returning diagnostics and inferred symbols.
 #[wasm_bindgen]
 pub fn lint_program(name: &str, source: &str) -> String {
-    #[cfg(not(target_arch = "wasm32"))]
-    let res = std::panic::catch_unwind(|| lint_program_result(name, source)).unwrap_or_else(|_| {
-        LintResult {
+    let res = run_guarded(
+        || lint_program_result(name, source),
+        || LintResult {
             ok: false,
             block_name: name.to_string(),
             diagnostics: vec![Diagnostic {
@@ -824,11 +1033,10 @@ pub fn lint_program(name: &str, source: &str) -> String {
                 stage: Some("internal".to_string()),
                 message: "внутренняя ошибка компилятора".to_string(),
             }],
+            warnings: Vec::new(),
             symbols: Vec::new(),
-        }
-    });
-    #[cfg(target_arch = "wasm32")]
-    let res = lint_program_result(name, source);
+        },
+    );
 
     serde_json::to_string(&res).unwrap_or_else(|_| {
         r#"{"ok":false,"block_name":"playground","diagnostics":[{"line":0,"message":"ошибка сериализации результата"}],"symbols":[]}"#.to_string()
@@ -841,22 +1049,20 @@ pub fn lint_program(name: &str, source: &str) -> String {
 /// Worker re-instantiation in the Playground UI.
 #[wasm_bindgen]
 pub fn check_program(name: &str, source: &str) -> String {
-    #[cfg(not(target_arch = "wasm32"))]
-    let res =
-        std::panic::catch_unwind(|| check_program_result(name, source)).unwrap_or_else(|_| {
-            CheckResult {
-                ok: false,
-                diagnostics: vec![Diagnostic {
-                    line: 0,
-                    col: None,
-                    stage: Some("internal".to_string()),
-                    message: "внутренняя ошибка компилятора".to_string(),
-                }],
-                generated_rust: String::new(),
-            }
-        });
-    #[cfg(target_arch = "wasm32")]
-    let res = check_program_result(name, source);
+    let res = run_guarded(
+        || check_program_result(name, source),
+        || CheckResult {
+            ok: false,
+            diagnostics: vec![Diagnostic {
+                line: 0,
+                col: None,
+                stage: Some("internal".to_string()),
+                message: "внутренняя ошибка компилятора".to_string(),
+            }],
+            warnings: Vec::new(),
+            generated_rust: String::new(),
+        },
+    );
 
     serde_json::to_string(&res).unwrap_or_else(|_| {
         r#"{"ok":false,"diagnostics":[{"line":0,"message":"ошибка сериализации результата"}],"generated_rust":""}"#.to_string()
@@ -884,23 +1090,21 @@ pub fn run_program_part(
         2 => Some(2),
         _ => None,
     };
-    #[cfg(not(target_arch = "wasm32"))]
-    let res = std::panic::catch_unwind(|| {
-        run_program_part_result(name, source, input_text, filter, max_steps)
-    })
-    .unwrap_or_else(|_| RunResult {
-        ok: false,
-        diagnostics: Vec::new(),
-        generated_rust: String::new(),
-        setup_ms: 0.0,
-        setup_output: None,
-        part1: None,
-        part2: None,
-        runtime_error: Some("внутренняя ошибка выполнения".to_string()),
-        runtime_error_line: None,
-    });
-    #[cfg(target_arch = "wasm32")]
-    let res = run_program_part_result(name, source, input_text, filter, max_steps);
+    let res = run_guarded(
+        || run_program_part_result(name, source, input_text, filter, max_steps),
+        || RunResult {
+            ok: false,
+            diagnostics: Vec::new(),
+            warnings: Vec::new(),
+            generated_rust: String::new(),
+            setup_ms: 0.0,
+            setup_output: None,
+            part1: None,
+            part2: None,
+            runtime_error: Some("внутренняя ошибка выполнения".to_string()),
+            runtime_error_line: None,
+        },
+    );
 
     serde_json::to_string(&res).unwrap_or_else(|_| {
         r#"{"ok":false,"diagnostics":[],"generated_rust":"","setup_ms":0,"setup_output":null,"part1":null,"part2":null,"runtime_error":"ошибка сериализации результата","runtime_error_line":null}"#.to_string()
@@ -922,6 +1126,7 @@ pub fn compile_program(name: &str, source: &str) -> CompiledProgram {
     match compile_pipeline(name, source) {
         Ok((block_name, line_offset, program, analysis, generated_rust)) => {
             let symbols = collect_symbols(&analysis);
+            let warnings = map_warnings(&analysis, line_offset);
             CompiledProgram {
                 block_name,
                 line_offset,
@@ -929,6 +1134,7 @@ pub fn compile_program(name: &str, source: &str) -> CompiledProgram {
                 check: CheckResult {
                     ok: true,
                     diagnostics: Vec::new(),
+                    warnings,
                     generated_rust,
                 },
                 symbols,
@@ -941,6 +1147,7 @@ pub fn compile_program(name: &str, source: &str) -> CompiledProgram {
             check: CheckResult {
                 ok: false,
                 diagnostics,
+                warnings: Vec::new(),
                 generated_rust: String::new(),
             },
             symbols: Vec::new(),
@@ -965,6 +1172,7 @@ impl CompiledProgram {
             let failed = RunResult {
                 ok: false,
                 diagnostics: self.check.diagnostics.clone(),
+                warnings: self.check.warnings.clone(),
                 generated_rust: String::new(),
                 setup_ms: 0.0,
                 setup_output: None,
@@ -993,7 +1201,7 @@ impl CompiledProgram {
             max_steps,
             now_ms,
         );
-        let res = outcome_to_run_result(outcome, String::new());
+        let res = outcome_to_run_result(outcome, String::new(), self.check.warnings.clone());
         serde_json::to_string(&res).unwrap_or_else(|_| {
             r#"{"ok":false,"diagnostics":[],"generated_rust":"","setup_ms":0,"setup_output":null,"part1":null,"part2":null,"runtime_error":"ошибка сериализации результата","runtime_error_line":null}"#.to_string()
         })
@@ -1147,10 +1355,7 @@ part1:
 "#;
         let res = run_program_result("f4", code, "", 0);
         assert!(res.ok, "{:?} {:?}", res.diagnostics, res.runtime_error);
-        assert_eq!(
-            res.part1.unwrap().output,
-            "6\n[1, 2, 2]\n1\n{}\n15\n"
-        );
+        assert_eq!(res.part1.unwrap().output, "6\n[1, 2, 2]\n1\n{}\n15\n");
     }
 
     #[test]
@@ -1256,7 +1461,8 @@ part1:
         assert!(r3.runtime_error.unwrap().contains("лимит памяти"));
 
         // Rc-DAG print output amplification guard (8 MiB)
-        let dag_oom = "part1:\n    x = \"abcdefgh\"\n    for _ in 0..24:\n        x = x + x\n    print(x)\n";
+        let dag_oom =
+            "part1:\n    x = \"abcdefgh\"\n    for _ in 0..24:\n        x = x + x\n    print(x)\n";
         let r4 = run_program_result("oom4", dag_oom, "", 0);
         assert!(!r4.ok);
         assert!(r4.runtime_error.as_deref().unwrap().contains("лимит"));
@@ -1538,5 +1744,367 @@ part1:
             "leaked synthetic pipe symbols: {:?}",
             pipe_lint.symbols
         );
+    }
+
+    #[test]
+    fn b1_bare_return_postfix_return_and_fallthrough_line_numbers() {
+        // 1. Bare `return` in value-returning fn reports `return`'s exact line
+        let bare = "\
+part1:
+    fn f(x):
+        if x > 0:
+            return x
+        return
+    print(f(0))
+";
+        let r = run_program_result("b1_bare", bare, "", 0);
+        assert!(!r.ok);
+        assert_eq!(r.runtime_error_line, Some(5), "{:?}", r.runtime_error);
+        assert!(
+            r.runtime_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("закончилась, не вернув значение")
+        );
+
+        // 2. Postfix `return if cond` in value-returning fn reports that line
+        let postfix = "\
+part1:
+    fn g(x):
+        return if x == 0
+        return x * 2
+    print(g(0))
+";
+        let r = run_program_result("b1_post", postfix, "", 0);
+        assert!(!r.ok);
+        assert_eq!(r.runtime_error_line, Some(3), "{:?}", r.runtime_error);
+
+        // 3. Fallthrough in value-returning fn reports `fn` header line (line 2), NOT call line (line 6)
+        let fall = "\
+part1:
+    fn h(x):
+        if x > 0:
+            return x
+    print(h(0))
+";
+        let r = run_program_result("b1_fall", fall, "", 0);
+        assert!(!r.ok);
+        assert_eq!(r.runtime_error_line, Some(2), "{:?}", r.runtime_error);
+
+        // 4. Optional-returning fn (`may_return_null`) still rejects bare `return`
+        let opt_fn = "\
+part1:
+    fn find_it(x):
+        if x == 1:
+            return null
+        return
+    print(find_it(0) ?? 9)
+";
+        let r = run_program_result("b1_opt", opt_fn, "", 0);
+        assert!(!r.ok);
+        assert_eq!(r.runtime_error_line, Some(5), "{:?}", r.runtime_error);
+
+        // 5. Unit procedure bare `return` and `part1` bare `return` succeed cleanly
+        let ok_unit = "\
+part1:
+    acc = [0]
+    fn bump(xs, stop):
+        return if stop
+        xs[0] += 1
+    bump(acc, true)
+    bump(acc, false)
+    print(acc[0])
+    return
+    print(999)
+
+part2:
+    print(42)
+";
+        let r = run_program_result("b1_ok", ok_unit, "", 0);
+        assert!(r.ok, "{:?} {:?}", r.diagnostics, r.runtime_error);
+        assert_eq!(r.part1.unwrap().output, "1\n");
+        assert_eq!(r.part2.unwrap().output, "42\n");
+    }
+
+    #[test]
+    fn new_b1_new_b2_new_b3_new_b5_new_b6_and_divisors_step_budget() {
+        // NEW-B1: two-pass mutate arg evaluation `push_back(a, a.pop())`
+        let b1 = "\
+part1:
+    fn push_back(xs, v):
+        xs.append(v)
+    a = [1, 2, 3]
+    push_back(a, a.pop())
+    print(a)
+";
+        let r = run_program_result("new_b1", b1, "", 0);
+        assert!(r.ok, "{:?} {:?}", r.diagnostics, r.runtime_error);
+        assert_eq!(r.part1.unwrap().output, "[1, 2, 3]\n");
+
+        // NEW-B2: WasmRectCache does not hoist lambda param `pts` across outer loop
+        let b2 = "\
+part1:
+    groups = [[(0, 0)], [(5, 5)]]
+    for q in [((0, 0), (1, 1)), ((0, 0), (1, 1))]:
+        print(groups.map(pts => count_in_rect(pts, q[0], q[1])))
+";
+        let r = run_program_result("new_b2", b2, "", 0);
+        assert!(r.ok, "{:?} {:?}", r.diagnostics, r.runtime_error);
+        assert_eq!(r.part1.unwrap().output, "[1, 0]\n[1, 0]\n");
+
+        // NEW-B3: manhattan overflow returns runtime error
+        let b3 = "\
+part1:
+    print(manhattan((-6000000000000000000, 0), (6000000000000000000, 0)))
+";
+        let r = run_program_result("new_b3", b3, "", 0);
+        assert!(!r.ok);
+        assert!(
+            r.runtime_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("manhattan: расстояние не помещается в i64"),
+            "{:?}",
+            r.runtime_error
+        );
+
+        // NEW-B5: stateful closure isolation across list/dict comps, slice, ++, update, repeat, map
+        let b5 = "\
+common:
+    seen = set()
+    fn mark(x):
+        seen.add(x)
+        return len(seen)
+
+part1:
+    f = x => mark(x)
+    fs = [f for _ in 0..2]
+    print(fs[0](10), fs[1](10))
+    ds = {i: f for i in 0..2}
+    print(ds[0](10), ds[1](10))
+    sl = fs[0:2]
+    print(sl[0](20), sl[1](20))
+    cc = [f] ++ [f]
+    print(cc[0](10), cc[1](10))
+    d1 = {0: f}
+    d2 = {}
+    d2.update(d1)
+    print(d1[0](10), d2[0](10))
+    rp = repeat(f, 2)
+    print(rp[0](10), rp[1](10))
+    mp = [0, 1].map(_ => f)
+    print(mp[0](10), mp[1](10))
+";
+        let r = run_program_result("new_b5", b5, "", 0);
+        assert!(r.ok, "{:?} {:?}", r.diagnostics, r.runtime_error);
+        assert_eq!(
+            r.part1.unwrap().output,
+            "1 1\n1 1\n2 2\n1 1\n1 1\n1 1\n1 1\n"
+        );
+
+        // NEW-B6: period_len with wild= accounts inner loop steps
+        let b6 = "\
+part1:
+    s = \"a\" * 1999 + \"b\" + \"?\"
+    print(s.period_len(wild=\"?\"))
+";
+        let r = run_program_result("new_b6", b6, "", 100_000);
+        assert!(!r.ok);
+        assert!(
+            r.runtime_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("превышен лимит шагов"),
+            "{:?}",
+            r.runtime_error
+        );
+
+        // divisors(10^18) hits step limit quickly instead of charging 1/4096
+        let div_slow = "\
+part1:
+    print(len(divisors(1000000000000000000)))
+";
+        let r = run_program_result("div_budget", div_slow, "", 100_000);
+        assert!(!r.ok);
+        assert!(
+            r.runtime_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("превышен лимит шагов"),
+            "{:?}",
+            r.runtime_error
+        );
+    }
+
+    #[test]
+    fn exact_geom_shadowed_range_bom_b14_and_b10_range_guard() {
+        // А3, Б9, NEW-B4 in WASM geometry evaluator
+        let geom = "\
+part1:
+    big = 10000000000000000
+    s = Segment((0, 0), (big, big))
+    print((big / 2, big / 2) in s, (big / 2, big / 2 + 1) in s)
+    l1 = Line((0, 0), (big, big))
+    l2 = Line((0, 1), (big, big + 1))
+    print(l1.intersects(l2), l1.intersect(l2) == null)
+    g = 1000000000
+    c = Circle((0, 0), g)
+    print((g, 0) in c, (g + 1, 0) in c)
+    print(c.intersects(Rectangle((g + 1, 0), (g + 10, 0))))
+    print(c.intersects(Rectangle((g, 0), (g + 10, 0))))
+    print(c.intersects(Rectangle((g, 0), (g + 10, 0)), border=false))
+    huge = 5000000000000000000
+    lt = Line((-huge, 0), (huge, 1))
+    lh = Line((0, 0), (1, 0))
+    print(is_parallel(lt, lh))
+";
+        let r = run_program_result("wasm_geom", geom, "", 0);
+        assert!(r.ok, "{:?} {:?}", r.diagnostics, r.runtime_error);
+        assert_eq!(
+            r.part1.unwrap().output,
+            "true false\nfalse true\ntrue false\nfalse\ntrue\nfalse\nfalse\n"
+        );
+
+        // Б4: null comparison with optional list skips Octave mask branch
+        let opt_list_null = "\
+part1:
+    a = [1, 2] if false else null
+    b = [1, 2] if true else null
+    print(a == null, a != null, b == null, b != null)
+";
+        let r = run_program_result("b4_null", opt_list_null, "", 0);
+        assert!(r.ok, "{:?} {:?}", r.diagnostics, r.runtime_error);
+        assert_eq!(r.part1.unwrap().output, "true false false true\n");
+
+        // А4: shadowed `range` variable in `for` loop
+        let shadowed = "\
+part1:
+    range = s => [10, 20]
+    out = []
+    for x in range(\"hi\"):
+        out.append(x)
+    print(out)
+";
+        let r = run_program_result("shadow_range", shadowed, "", 0);
+        assert!(r.ok, "{:?} {:?}", r.diagnostics, r.runtime_error);
+        assert_eq!(r.part1.unwrap().output, "[10, 20]\n");
+
+        // BOM stripped from input_text so Grid and .int() work seamlessly
+        let bom_prog = "\
+part1:
+    g = Grid(input())
+    print(g.w, g.h, input().lines()[0].int())
+";
+        let r = run_program_result("bom_in", bom_prog, "\u{feff}12\n34\n", 0);
+        assert!(r.ok, "{:?} {:?}", r.diagnostics, r.runtime_error);
+        assert_eq!(r.part1.unwrap().output, "2 2 12\n");
+
+        // Б10: materialize_range checks single allocation cap
+        let huge_range = "\
+part1:
+    xs = 0..100000000
+    print(len(xs))
+";
+        let r = run_program_result("huge_range", huge_range, "", 0);
+        assert!(!r.ok);
+        assert!(
+            r.runtime_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("лимит памяти"),
+            "{:?}",
+            r.runtime_error
+        );
+
+        // Б14: down(500) hits MAX_CALL_DEPTH cleanly
+        let deep = "\
+part1:
+    fn down(n):
+        if n <= 0:
+            return 0
+        return 1 + down(n - 1)
+    print(down(500))
+";
+        let r = run_program_result("deep_500", deep, "", 0);
+        assert!(!r.ok);
+        assert!(
+            r.runtime_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("превышена максимальная глубина вызовов (500)"),
+            "{:?}",
+            r.runtime_error
+        );
+    }
+
+    #[test]
+    fn a8_tokenstream_aoc_extraction_and_match_arm_lint_recovery() {
+        // 1. Char literals '{', '}', nested block comments, raw strings, attrs, parens/brackets
+        let tricky = r##"#![allow(unused)]
+/* outer /* } */ comment with 'a lifetime */
+use aoclang::aoc;
+
+#[allow(dead_code)]
+aoc!(day_tricky {
+part1:
+    a = "{"
+    b = "}"
+    // /* nested } 'a */
+    print(a + b)
+});
+"##;
+        let (name, _body, offset) = extract_playground_source("fallback", tricky);
+        assert_eq!(name, "day_tricky");
+        assert_eq!(offset, 6);
+        let r = run_program_result("fallback", tricky, "", 0);
+        assert!(r.ok, "{:?} {:?}", r.diagnostics, r.runtime_error);
+        assert_eq!(r.part1.unwrap().output, "{}\n");
+
+        // 2. Bracket outer delimiter + escaped regular string body
+        let escaped = "aoc![day_str \"\\npart1:\\n    print(7)\\n\"];";
+        let r = run_program_result("fallback", escaped, "", 0);
+        assert!(r.ok, "{:?} {:?}", r.diagnostics, r.runtime_error);
+        assert_eq!(r.part1.unwrap().output, "7\n");
+
+        // 3. Raw aoclang with single-quoted string falls back cleanly without false wrapper error
+        let raw_sq = "part1:\n    s = 'abc'\n    print(s)\n";
+        let r = run_program_result("raw_sq", raw_sq, "", 0);
+        assert!(r.ok, "{:?} {:?}", r.diagnostics, r.runtime_error);
+        assert_eq!(r.part1.unwrap().output, "abc\n");
+
+        // 4. Malformed aoc! wrapper produces a clean diagnostic instead of lexing `aoc!` as aoclang
+        let malformed = "use aoclang::aoc;\naoc! { day01 {\npart1:\n    print(1)\n";
+        let chk = check_program_result("fallback", malformed);
+        assert!(!chk.ok);
+        assert!(!chk.diagnostics.is_empty());
+        assert!(
+            chk.diagnostics[0].message.contains("aoc!"),
+            "{:?}",
+            chk.diagnostics
+        );
+
+        // 5. Incomplete `pat => <incomplete>` match arm preserves pattern binding `d`
+        let match_incomplete = "\
+part1:
+    for line in input().lines():
+        match line:
+            parse(\"up {int}\", d) => d.
+            _ => pass
+";
+        let lint = lint_program_result("match_rec", match_incomplete);
+        assert!(!lint.ok);
+        assert!(
+            lint.symbols
+                .iter()
+                .any(|s| s.name == "d" && s.scope == "part1" && s.detail == "Int"),
+            "missing pattern binding d: {:?}",
+            lint.symbols
+        );
+
+        // 6. `warnings` field is omitted from JSON when empty and round-trips cleanly
+        let json = lint_program("ok", "part1:\n    print(1)\n");
+        assert!(!json.contains("\"warnings\""), "{json}");
+        let parsed: LintResult = serde_json::from_str(&json).unwrap();
+        assert!(parsed.ok && parsed.warnings.is_empty());
     }
 }

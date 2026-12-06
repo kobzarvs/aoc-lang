@@ -1,3 +1,7 @@
+// `OrdValue::cmp` deliberately orders `Closure` by immutable `expr_id` and ignores its `RefCell`
+// capture environment (closures are also never valid map/set keys after typechecking).
+#![allow(clippy::mutable_key_type)]
+
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -136,7 +140,10 @@ pub struct Grid {
 
 impl Grid {
     pub fn from_str_lines(lines: &[impl AsRef<str>], line: u32) -> EvalResult<Self> {
-        let w = lines.first().map(|l| l.as_ref().chars().count()).unwrap_or(0);
+        let w = lines
+            .first()
+            .map(|l| l.as_ref().chars().count())
+            .unwrap_or(0);
         let h = lines.len();
         for item in lines {
             let row_len = item.as_ref().chars().count();
@@ -152,9 +159,7 @@ impl Grid {
         let total = w
             .checked_mul(h)
             .ok_or_else(|| EvalError::runtime(line, "размер сетки слишком велик"))?;
-        let bytes = total
-            .checked_mul(size_of::<char>())
-            .unwrap_or(usize::MAX);
+        let bytes = total.saturating_mul(size_of::<char>());
         check_single_alloc(bytes, "Grid", line)?;
         let mut cells = Vec::with_capacity(total);
         for item in lines {
@@ -526,7 +531,10 @@ impl Value {
                     return 0;
                 }
                 let mut total = size_of::<Closure>();
-                for env in [&rc.captured_locals, &rc.captured_common].into_iter().flatten() {
+                for env in [&rc.captured_locals, &rc.captured_common]
+                    .into_iter()
+                    .flatten()
+                {
                     if seen.insert(Rc::as_ptr(env) as usize) {
                         for v in env.borrow().values() {
                             total = total.saturating_add(v.live_bytes(seen));
@@ -638,7 +646,7 @@ impl Value {
             }
             (Value::Char(a), Value::Str(b)) => {
                 let mut buf = [0u8; 4];
-                (&*a.encode_utf8(&mut buf)).cmp(b.as_str())
+                (*a.encode_utf8(&mut buf)).cmp(b.as_str())
             }
             (Value::Str(a), Value::Char(b)) => {
                 let mut buf = [0u8; 4];
@@ -752,7 +760,7 @@ impl Value {
             (Value::Str(a), Value::Str(b)) => a.partial_cmp(b),
             (Value::Char(a), Value::Str(b)) => {
                 let mut buf = [0u8; 4];
-                (&*a.encode_utf8(&mut buf)).partial_cmp(b.as_str())
+                (*a.encode_utf8(&mut buf)).partial_cmp(b.as_str())
             }
             (Value::Str(a), Value::Char(b)) => {
                 let mut buf = [0u8; 4];

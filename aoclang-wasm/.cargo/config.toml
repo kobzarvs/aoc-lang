@@ -1,2 +1,3 @@
-[target.wasm32-unknown-unknown]
-rustflags = ["-C", "link-arg=-zstack-size=16777216"]
+# `-zstack-size=16777216` for wasm32 is emitted solely by `build.rs`
+# to avoid passing duplicate linker flags.
+

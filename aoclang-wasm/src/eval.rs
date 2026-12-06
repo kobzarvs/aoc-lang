@@ -1,4 +1,7 @@
 //! In-browser AST evaluator for `aoclang`, guided by `aoclang_core::infer::Analysis`.
+// `OrdValue::cmp` deliberately orders `Closure` by immutable `expr_id` and ignores its `RefCell`
+// capture environment (closures are also never valid map/set keys after typechecking).
+#![allow(clippy::mutable_key_type)]
 
 use std::cell::RefCell;
 use std::cmp::Reverse;
@@ -30,6 +33,7 @@ const BTREE_MAP_ENTRY_BYTES: usize = 64;
 struct FnDefEntry {
     owner_section: SectionKind,
     name: String,
+    def_line: u32,
     params: Vec<String>,
     body: Vec<Stmt>,
 }
@@ -39,7 +43,7 @@ enum Control {
     None,
     Break,
     Continue,
-    Return(Value),
+    Return { value: Option<Value>, line: u32 },
 }
 
 #[derive(Clone, Debug)]
@@ -114,6 +118,7 @@ enum WasmRectCache {
 
 struct RectLoopFrame {
     frame_depth: usize,
+    scope_depth: usize,
     iteration_names: Vec<String>,
     modified: Rc<HashSet<String>>,
     caches: HashMap<String, WasmRectCache>,
@@ -166,6 +171,7 @@ impl<'a> Evaluator<'a> {
         max_steps: u32,
         now_ms: impl Fn() -> f64,
     ) -> RunOutcome {
+        let input_text = input_text.strip_prefix('\u{feff}').unwrap_or(input_text);
         let mut ev = Evaluator {
             analysis,
             has_lowered: !analysis.lowered.is_empty(),
@@ -199,6 +205,7 @@ impl<'a> Evaluator<'a> {
                         Rc::new(FnDefEntry {
                             owner_section: section.kind,
                             name: name.clone(),
+                            def_line: stmt.line,
                             params: params.clone(),
                             body: body.clone(),
                         }),
@@ -364,7 +371,12 @@ impl<'a> Evaluator<'a> {
 
     #[inline]
     fn tick(&mut self) -> EvalResult<()> {
-        self.steps = self.steps.saturating_add(1);
+        self.tick_n(1)
+    }
+
+    #[inline]
+    fn tick_n(&mut self, n: u32) -> EvalResult<()> {
+        self.steps = self.steps.saturating_add(n);
         if self.steps > self.max_steps {
             return Err(EvalError::StepLimit {
                 max_steps: self.max_steps,
@@ -483,7 +495,10 @@ impl<'a> Evaluator<'a> {
         if let Some(val) = builtin_const(name) {
             return Ok(val);
         }
-        Err(EvalError::runtime(line, format!("неизвестное имя «{name}»")))
+        Err(EvalError::runtime(
+            line,
+            format!("неизвестное имя «{name}»"),
+        ))
     }
 
     fn try_lookup_non_const_var(&self, name: &str) -> Option<Value> {
@@ -961,11 +976,11 @@ impl<'a> Evaluator<'a> {
                 .as_ref()
                 .and_then(|rc| rc.borrow().get(name).cloned())
                 .ok_or_else(|| EvalError::runtime(0, format!("переменная «{name}» не найдена")))?,
-            PlaceRoot::Common { name } => self
-                .common_vars
-                .get(name)
-                .cloned()
-                .ok_or_else(|| EvalError::runtime(0, format!("переменная «{name}» не найдена")))?,
+            PlaceRoot::Common { name } => {
+                self.common_vars.get(name).cloned().ok_or_else(|| {
+                    EvalError::runtime(0, format!("переменная «{name}» не найдена"))
+                })?
+            }
         };
 
         for step in &place.steps {
@@ -1062,8 +1077,8 @@ impl<'a> Evaluator<'a> {
                     let key = OrdValue(idx);
                     let is_new = !rc.contains_key(&key);
                     if is_new {
-                        let new_bytes = (rc.len().saturating_add(1))
-                            .saturating_mul(BTREE_MAP_ENTRY_BYTES);
+                        let new_bytes =
+                            (rc.len().saturating_add(1)).saturating_mul(BTREE_MAP_ENTRY_BYTES);
                         check_single_alloc(new_bytes, "dict", line)?;
                         new_dict_entry = true;
                     }
@@ -1114,14 +1129,19 @@ impl<'a> Evaluator<'a> {
             StmtKind::Pass | StmtKind::FnDef { .. } => Ok(Control::None),
             StmtKind::Break => Ok(Control::Break),
             StmtKind::Continue => Ok(Control::Continue),
-            StmtKind::Return(Some(e)) => self.eval_expr(e).map(Control::Return),
-            StmtKind::Return(None) => Ok(Control::Return(Value::Unit)),
+            StmtKind::Return(Some(e)) => self.eval_expr(e).map(|v| Control::Return {
+                value: Some(v),
+                line: stmt.line,
+            }),
+            StmtKind::Return(None) => Ok(Control::Return {
+                value: None,
+                line: stmt.line,
+            }),
             StmtKind::Expr(expr) => self.eval_expr(expr).map(|_| Control::None),
             StmtKind::Assign { targets, value } => self.exec_assign(targets, value, stmt.line),
-            StmtKind::AugAssign { target, op, value } => {
-                self.exec_aug_assign(target, *op, value, stmt.line)
-                    .map(|_| Control::None)
-            }
+            StmtKind::AugAssign { target, op, value } => self
+                .exec_aug_assign(target, *op, value, stmt.line)
+                .map(|_| Control::None),
             StmtKind::If { arms, otherwise } => self.exec_if(arms, otherwise.as_deref()),
             StmtKind::While { cond, body } => self.exec_while(stmt.id, cond, body),
             StmtKind::For {
@@ -1134,6 +1154,7 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    #[inline(never)]
     fn exec_assign(&mut self, targets: &[Expr], value: &Expr, line: u32) -> EvalResult<Control> {
         let val = self.eval_expr(value)?;
         if targets.len() == 1 {
@@ -1144,7 +1165,12 @@ impl<'a> Evaluator<'a> {
         Ok(Control::None)
     }
 
-    fn exec_if(&mut self, arms: &[(Cond, Vec<Stmt>)], otherwise: Option<&[Stmt]>) -> EvalResult<Control> {
+    #[inline(never)]
+    fn exec_if(
+        &mut self,
+        arms: &[(Cond, Vec<Stmt>)],
+        otherwise: Option<&[Stmt]>,
+    ) -> EvalResult<Control> {
         for (cond, body) in arms {
             match cond {
                 Cond::Expr(expr) => {
@@ -1210,8 +1236,10 @@ impl<'a> Evaluator<'a> {
             computed
         };
         let frame_depth = self.frames.len();
+        let scope_depth = self.frames.last().map(|f| f.scopes.len()).unwrap_or(0);
         self.rect_loop_frames.push(RectLoopFrame {
             frame_depth,
+            scope_depth,
             iteration_names,
             modified,
             caches: HashMap::new(),
@@ -1222,7 +1250,11 @@ impl<'a> Evaluator<'a> {
     }
 
     fn find_rect_loop_slot(&self, call_expr: &Expr) -> Option<(usize, String)> {
-        let call_expr = self.analysis.lowered.get(&call_expr.id).unwrap_or(call_expr);
+        let call_expr = self
+            .analysis
+            .lowered
+            .get(&call_expr.id)
+            .unwrap_or(call_expr);
         let ExprKind::Call { args, .. } = &call_expr.kind else {
             return None;
         };
@@ -1236,10 +1268,20 @@ impl<'a> Evaluator<'a> {
             .get(&first_pos.value.id)
             .cloned()
             .unwrap_or_else(|| source.clone());
+        let resolved_scope_idx = self.frames.last().and_then(|f| {
+            f.scopes
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(si, s)| s.contains_key(source).then_some(si))
+        });
         let depth_now = self.frames.len();
         let mut target_depth = None;
         for (depth, frame) in self.rect_loop_frames.iter().enumerate().rev() {
             if frame.frame_depth != depth_now {
+                break;
+            }
+            if resolved_scope_idx.is_some_and(|si| si >= frame.scope_depth) {
                 break;
             }
             if frame.iteration_names.contains(&key) || frame.modified.contains(&key) {
@@ -1265,7 +1307,7 @@ impl<'a> Evaluator<'a> {
                     match ev.exec_stmts(body)? {
                         Control::None | Control::Continue => {}
                         Control::Break => break,
-                        Control::Return(v) => return Ok(Control::Return(v)),
+                        ctrl @ Control::Return { .. } => return Ok(ctrl),
                     }
                 }
                 Ok(Control::None)
@@ -1290,7 +1332,7 @@ impl<'a> Evaluator<'a> {
                     match step? {
                         Control::None | Control::Continue => {}
                         Control::Break => break,
-                        Control::Return(v) => return Ok(Control::Return(v)),
+                        ctrl @ Control::Return { .. } => return Ok(ctrl),
                     }
                 }
                 Ok(Control::None)
@@ -1339,12 +1381,10 @@ impl<'a> Evaluator<'a> {
                 }
             }
         }
-        Err(EvalError::runtime(
-            line,
-            "ни один вариант match не подошёл",
-        ))
+        Err(EvalError::runtime(line, "ни один вариант match не подошёл"))
     }
 
+    #[inline(never)]
     fn exec_assert(&mut self, expr: &Expr, line: u32) -> EvalResult<()> {
         if let ExprKind::Compare { first, rest } = &expr.kind
             && let [(op, rhs)] = rest.as_slice()
@@ -1469,6 +1509,7 @@ impl<'a> Evaluator<'a> {
         Ok(())
     }
 
+    #[inline(never)]
     fn exec_aug_assign(
         &mut self,
         target: &Expr,
@@ -1515,8 +1556,8 @@ impl<'a> Evaluator<'a> {
                 self.with_place_mut(&place, |c| match c {
                     Value::Dict(rc) => {
                         if !rc.contains_key(&key) {
-                            let new_bytes = (rc.len().saturating_add(1))
-                                .saturating_mul(BTREE_MAP_ENTRY_BYTES);
+                            let new_bytes =
+                                (rc.len().saturating_add(1)).saturating_mul(BTREE_MAP_ENTRY_BYTES);
                             check_single_alloc(new_bytes, "dict", line)?;
                             new_dict_entry = true;
                         }
@@ -1631,7 +1672,7 @@ impl<'a> Evaluator<'a> {
                 match ctrl? {
                     Control::None | Control::Continue => {}
                     Control::Break => break,
-                    Control::Return(v) => return Ok(Control::Return(v)),
+                    ctrl @ Control::Return { .. } => return Ok(ctrl),
                 }
                 cur += step128;
                 idx += 1;
@@ -1755,14 +1796,7 @@ impl<'a> Evaluator<'a> {
                     };
 
                     let mut scope = HashMap::new();
-                    bind_loop_pattern(
-                        pattern,
-                        &elem_ty,
-                        idx as i64,
-                        item,
-                        &mut scope,
-                        stmt.line,
-                    )?;
+                    bind_loop_pattern(pattern, &elem_ty, idx as i64, item, &mut scope, stmt.line)?;
                     idx += 1;
                     self.frames.last_mut().unwrap().scopes.push(scope);
                     let ctrl = self.exec_stmts(body);
@@ -1770,7 +1804,7 @@ impl<'a> Evaluator<'a> {
                     match ctrl? {
                         Control::None | Control::Continue => {}
                         Control::Break => break,
-                        Control::Return(v) => return Ok(Control::Return(v)),
+                        ctrl @ Control::Return { .. } => return Ok(ctrl),
                     }
                 }
                 Ok(Control::None)
@@ -1792,7 +1826,7 @@ impl<'a> Evaluator<'a> {
             match ctrl? {
                 Control::None | Control::Continue => {}
                 Control::Break => break,
-                Control::Return(v) => return Ok(Control::Return(v)),
+                ctrl @ Control::Return { .. } => return Ok(ctrl),
             }
         }
         Ok(Control::None)
@@ -1810,7 +1844,9 @@ impl<'a> Evaluator<'a> {
                 Ok(Some((a, b, 1, *inclusive)))
             }
             ExprKind::Call { func, args }
-                if matches!(&func.kind, ExprKind::Name(n) if n == "range") =>
+                if matches!(&func.kind, ExprKind::Name(n) if n == "range")
+                    && !self.analysis.names.contains_key(&func.id)
+                    && self.resolve_user_fn("range").is_none() =>
             {
                 let (a, b, step) = match args.as_slice() {
                     [stop] => (0, self.eval_expr(&stop.value)?.as_int(iter.line)?, 1),
@@ -1900,7 +1936,8 @@ impl<'a> Evaluator<'a> {
     fn eval_int_lit(&self, expr_id: usize, n: i64) -> Value {
         if let Some(raw_ty) = self.analysis.expr_types.get(&expr_id) {
             let ty = self.analysis.table.resolve_default(raw_ty);
-            if matches!(ty, Type::Float) || matches!(&ty, Type::Opt(inner) if **inner == Type::Float)
+            if matches!(ty, Type::Float)
+                || matches!(&ty, Type::Opt(inner) if **inner == Type::Float)
             {
                 return Value::Float(n as f64);
             }
@@ -1908,6 +1945,7 @@ impl<'a> Evaluator<'a> {
         Value::Int(n)
     }
 
+    #[inline(never)]
     fn eval_boolean(&mut self, op: BoolOp, operands: &[Expr]) -> EvalResult<Value> {
         for operand in operands {
             let t = self.eval_truth(operand)?;
@@ -1923,6 +1961,17 @@ impl<'a> Evaluator<'a> {
     fn eval_binary(&mut self, expr: &Expr, op: BinOp, lhs: &Expr, rhs: &Expr) -> EvalResult<Value> {
         let left = self.eval_expr(lhs)?;
         let right = self.eval_expr(rhs)?;
+        self.eval_binary_op(expr, op, left, right)
+    }
+
+    #[inline(never)]
+    fn eval_binary_op(
+        &mut self,
+        expr: &Expr,
+        op: BinOp,
+        left: Value,
+        right: Value,
+    ) -> EvalResult<Value> {
         let res_ty = self.expr_type(expr);
         self.apply_binop(op, left, right, &res_ty, expr.line)
     }
@@ -1988,7 +2037,10 @@ impl<'a> Evaluator<'a> {
                         Ok(Value::list(g.cols().into_iter().map(Value::str).collect()))
                     }
                     (Value::Geom(g), field) => crate::geom::eval_geom_attr(g, field, line),
-                    _ => Err(EvalError::runtime(line, format!("неизвестное поле «{name}»"))),
+                    _ => Err(EvalError::runtime(
+                        line,
+                        format!("неизвестное поле «{name}»"),
+                    )),
                 }
             }
             ExprKind::Tuple(items) => {
@@ -1999,11 +2051,7 @@ impl<'a> Evaluator<'a> {
                 Ok(Value::tuple(out))
             }
             ExprKind::List(items) => {
-                self.reserve_bytes(
-                    items.len().saturating_mul(size_of::<Value>()),
-                    "list",
-                    line,
-                )?;
+                self.reserve_bytes(items.len().saturating_mul(size_of::<Value>()), "list", line)?;
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
                     out.push(self.eval_expr(item)?.fork_if_shared());
@@ -2139,7 +2187,13 @@ impl<'a> Evaluator<'a> {
                                 "slice",
                                 line,
                             )?;
-                            Ok(Value::list(xs[range].to_vec()))
+                            Ok(Value::list(
+                                xs[range]
+                                    .iter()
+                                    .cloned()
+                                    .map(Value::fork_if_shared)
+                                    .collect(),
+                            ))
                         }
                         Some(step_val) => {
                             let (mut cur, stride, count) =
@@ -2149,7 +2203,7 @@ impl<'a> Evaluator<'a> {
                             self.reserve_bytes(bytes, "slice", line)?;
                             let mut out = Vec::with_capacity(count);
                             for _ in 0..count {
-                                out.push(xs[cur as usize].clone());
+                                out.push(xs[cur as usize].clone().fork_if_shared());
                                 cur += stride;
                             }
                             Ok(Value::list(out))
@@ -2351,11 +2405,10 @@ impl<'a> Evaluator<'a> {
         self.with_rect_loop(expr_id, &[], &extra_exprs, iter_names, |ev| {
             ev.eval_comp_clauses(clauses, meta, 0, &mut |ev| {
                 let v = ev.eval_expr(item)?;
-                let next_bytes =
-                    (out.len().saturating_add(1)).saturating_mul(size_of::<Value>());
+                let next_bytes = (out.len().saturating_add(1)).saturating_mul(size_of::<Value>());
                 check_single_alloc(next_bytes, "comprehension", line)?;
                 ev.reserve_bytes(size_of::<Value>(), "comprehension", line)?;
-                out.push(v);
+                out.push(v.fork_if_shared());
                 Ok(())
             })
         })?;
@@ -2441,7 +2494,7 @@ impl<'a> Evaluator<'a> {
                     check_single_alloc(next_bytes, "dict", line)?;
                     ev.reserve_bytes(BTREE_MAP_ENTRY_BYTES, "dict", line)?;
                 }
-                out.insert(k, v);
+                out.insert(k, v.fork_if_shared());
                 Ok(())
             })
         })?;
@@ -2467,7 +2520,8 @@ impl<'a> Evaluator<'a> {
             0
         };
         let count = usize::try_from(len_128).unwrap_or(usize::MAX);
-        let bytes = count.checked_mul(size_of::<Value>()).unwrap_or(usize::MAX);
+        let bytes = count.saturating_mul(size_of::<Value>());
+        check_single_alloc(bytes, "range", line)?;
         self.reserve_bytes(bytes, "range", line)?;
         let mut out = Vec::with_capacity(count);
         if inclusive {
@@ -2487,6 +2541,47 @@ impl<'a> Evaluator<'a> {
                 out.push(Value::Int(x));
                 x += 1;
             }
+        }
+        Ok(Value::list(out))
+    }
+
+    fn materialize_step_range(
+        &mut self,
+        a: i64,
+        b: i64,
+        step: i64,
+        line: u32,
+    ) -> EvalResult<Value> {
+        if step == 0 {
+            return Err(EvalError::runtime(
+                line,
+                "range: шаг не может быть равен нулю",
+            ));
+        }
+        let a128 = i128::from(a);
+        let b128 = i128::from(b);
+        let s128 = i128::from(step);
+        let len_128 = if s128 > 0 {
+            if a128 < b128 {
+                (b128 - a128 - 1) / s128 + 1
+            } else {
+                0
+            }
+        } else if a128 > b128 {
+            (a128 - b128 - 1) / (-s128) + 1
+        } else {
+            0
+        };
+        let count = usize::try_from(len_128).unwrap_or(usize::MAX);
+        let bytes = count.saturating_mul(size_of::<Value>());
+        check_single_alloc(bytes, "range", line)?;
+        self.reserve_bytes(bytes, "range", line)?;
+        let mut out = Vec::with_capacity(count);
+        let mut cur = a128;
+        for _ in 0..count {
+            self.tick()?;
+            out.push(Value::Int(cur as i64));
+            cur += s128;
         }
         Ok(Value::list(out))
     }
@@ -2630,6 +2725,7 @@ impl<'a> Evaluator<'a> {
     // Binary ops, comparisons, indexing, pattern matching
     // -----------------------------------------------------------------------
 
+    #[inline(never)]
     fn apply_binop(
         &mut self,
         op: BinOp,
@@ -2662,11 +2758,7 @@ impl<'a> Evaluator<'a> {
                     }
                     BinOp::Union => {
                         let est = a.len().saturating_add(b.len());
-                        check_single_alloc(
-                            est.saturating_mul(BTREE_SET_ENTRY_BYTES),
-                            "|",
-                            line,
-                        )?;
+                        check_single_alloc(est.saturating_mul(BTREE_SET_ENTRY_BYTES), "|", line)?;
                         let out: BTreeSet<OrdValue> = a.union(b).cloned().collect();
                         self.reserve_bytes(
                             out.len().saturating_mul(BTREE_SET_ENTRY_BYTES),
@@ -2677,11 +2769,7 @@ impl<'a> Evaluator<'a> {
                     }
                     BinOp::SymDiff => {
                         let est = a.len().saturating_add(b.len());
-                        check_single_alloc(
-                            est.saturating_mul(BTREE_SET_ENTRY_BYTES),
-                            "^",
-                            line,
-                        )?;
+                        check_single_alloc(est.saturating_mul(BTREE_SET_ENTRY_BYTES), "^", line)?;
                         let out: BTreeSet<OrdValue> = a.symmetric_difference(b).cloned().collect();
                         self.reserve_bytes(
                             out.len().saturating_mul(BTREE_SET_ENTRY_BYTES),
@@ -2690,20 +2778,18 @@ impl<'a> Evaluator<'a> {
                         )?;
                         Ok(Value::set(out))
                     }
-                    _ => Err(EvalError::runtime(line, "недопустимая операция для множеств")),
+                    _ => Err(EvalError::runtime(
+                        line,
+                        "недопустимая операция для множеств",
+                    )),
                 };
             }
             (Value::List(_) | Value::Set(_), Value::List(_) | Value::Set(_)) => {
                 if op == BinOp::Concat
                     && let (Value::List(a_rc), Value::List(b_rc)) = (&left, &right)
                 {
-                    let total_len = a_rc
-                        .len()
-                        .checked_add(b_rc.len())
-                        .unwrap_or(usize::MAX);
-                    let total_bytes = total_len
-                        .checked_mul(size_of::<Value>())
-                        .unwrap_or(usize::MAX);
+                    let total_len = a_rc.len().saturating_add(b_rc.len());
+                    let total_bytes = total_len.saturating_mul(size_of::<Value>());
                     check_single_alloc(total_bytes, "++", line)?;
                     let b_clone = Rc::clone(b_rc);
                     let Value::List(a_owned_rc) = left else {
@@ -2718,7 +2804,12 @@ impl<'a> Evaluator<'a> {
                     };
                     self.reserve_bytes(charge, "++", line)?;
                     let mut v = Rc::unwrap_or_clone(a_owned_rc);
-                    v.extend(b_clone.iter().cloned());
+                    if !reused {
+                        for elem in &mut v {
+                            *elem = std::mem::replace(elem, Value::Unit).fork_if_shared();
+                        }
+                    }
+                    v.extend(b_clone.iter().cloned().map(Value::fork_if_shared));
                     return Ok(Value::list(v));
                 }
 
@@ -2743,18 +2834,15 @@ impl<'a> Evaluator<'a> {
 
                 let out = match op {
                     BinOp::Concat => {
-                        let total_len = a_slice
-                            .len()
-                            .checked_add(b_slice.len())
-                            .unwrap_or(usize::MAX);
+                        let total_len = a_slice.len().saturating_add(b_slice.len());
                         self.reserve_bytes(
                             total_len.saturating_mul(size_of::<Value>()),
                             "++",
                             line,
                         )?;
                         let mut v = Vec::with_capacity(total_len);
-                        v.extend_from_slice(a_slice);
-                        v.extend_from_slice(b_slice);
+                        v.extend(a_slice.iter().cloned().map(Value::fork_if_shared));
+                        v.extend(b_slice.iter().cloned().map(Value::fork_if_shared));
                         v
                     }
                     BinOp::Exclude => {
@@ -2815,11 +2903,7 @@ impl<'a> Evaluator<'a> {
                 };
             }
             (Value::List(xs), _) => {
-                self.reserve_bytes(
-                    xs.len().saturating_mul(size_of::<Value>()),
-                    "vec_op",
-                    line,
-                )?;
+                self.reserve_bytes(xs.len().saturating_mul(size_of::<Value>()), "vec_op", line)?;
                 let mut out = Vec::with_capacity(xs.len());
                 for x in xs.iter() {
                     out.push(self.apply_scalar_binop(op, x.clone(), right.clone(), line)?);
@@ -2827,11 +2911,7 @@ impl<'a> Evaluator<'a> {
                 return Ok(Value::list(out));
             }
             (_, Value::List(ys)) => {
-                self.reserve_bytes(
-                    ys.len().saturating_mul(size_of::<Value>()),
-                    "vec_op",
-                    line,
-                )?;
+                self.reserve_bytes(ys.len().saturating_mul(size_of::<Value>()), "vec_op", line)?;
                 let mut out = Vec::with_capacity(ys.len());
                 for y in ys.iter() {
                     out.push(self.apply_scalar_binop(op, left.clone(), y.clone(), line)?);
@@ -2867,7 +2947,7 @@ impl<'a> Evaluator<'a> {
                         Value::Char(c) => c.len_utf8(),
                         _ => return Err(EvalError::runtime(line, "ожидалась строка")),
                     };
-                    let total_len = a_len.checked_add(b_len).unwrap_or(usize::MAX);
+                    let total_len = a_len.saturating_add(b_len);
                     check_single_alloc(total_len, "+", line)?;
                     // Reuse `left`'s String buffer in-place if uniquely owned!
                     if matches!(&left, Value::Str(rc) if Rc::strong_count(rc) == 1) {
@@ -2912,7 +2992,9 @@ impl<'a> Evaluator<'a> {
                         (Value::Char(c), Value::Int(n)) | (Value::Int(n), Value::Char(c)) => {
                             (c.encode_utf8(&mut c_buf), *n)
                         }
-                        _ => return Err(EvalError::runtime(line, "умножение строки требует целое")),
+                        _ => {
+                            return Err(EvalError::runtime(line, "умножение строки требует целое"));
+                        }
                     };
                     if count <= 0 || text.is_empty() {
                         return Ok(Value::str(String::new()));
@@ -2923,7 +3005,7 @@ impl<'a> Evaluator<'a> {
                             "умножение строки: слишком большое число повторений",
                         )
                     })?;
-                    let bytes = text.len().checked_mul(n).unwrap_or(usize::MAX);
+                    let bytes = text.len().saturating_mul(n);
                     self.reserve_bytes(bytes, "*", line)?;
                     Ok(Value::str(text.repeat(n)))
                 }
@@ -2974,11 +3056,17 @@ impl<'a> Evaluator<'a> {
             BinOp::Div => stdlib::fdiv(a, b, line)?,
             BinOp::Mod => stdlib::fmod(a, b, line)?,
             BinOp::Pow => a.powf(b),
-            _ => return Err(EvalError::runtime(line, "недопустимая операция для дробных")),
+            _ => {
+                return Err(EvalError::runtime(
+                    line,
+                    "недопустимая операция для дробных",
+                ));
+            }
         };
         Ok(Value::Float(v))
     }
 
+    #[inline(never)]
     fn eval_compare(
         &mut self,
         expr: &Expr,
@@ -2989,26 +3077,26 @@ impl<'a> Evaluator<'a> {
         if let [(op, rhs)] = rest {
             if matches!(op, CmpOp::In | CmpOp::NotIn) {
                 let item = self.eval_expr(first)?;
-                let inside = if let ExprKind::Range {
-                    start,
-                    stop,
-                    inclusive,
-                } = &rhs.kind
-                {
-                    let a = self.eval_expr(start)?.as_int(line)?;
-                    let b = self.eval_expr(stop)?.as_int(line)?;
-                    stdlib::in_range(item.as_int(line)?, a, b, *inclusive)
+                let inside = if let Some((a, b, step, inclusive)) = self.try_eval_range_iter(rhs)? {
+                    in_step_range(item.as_int(line)?, a, b, step, inclusive)
                 } else {
                     let container = self.eval_expr(rhs)?;
                     self.eval_contains(&item, &container, line)?
                 };
-                return Ok(Value::Bool(if *op == CmpOp::NotIn { !inside } else { inside }));
+                return Ok(Value::Bool(if *op == CmpOp::NotIn {
+                    !inside
+                } else {
+                    inside
+                }));
             }
             let left = self.eval_expr(first)?;
             let right = self.eval_expr(rhs)?;
             let res_ty = self.expr_type(expr);
             // Octave mask comparison if result type is List<Bool>
-            if matches!(res_ty, Type::List(_)) {
+            if matches!(res_ty, Type::List(_))
+                && !matches!(left, Value::Null)
+                && !matches!(right, Value::Null)
+            {
                 return match (&left, &right) {
                     (Value::List(a), Value::List(b)) => {
                         if a.len() != b.len() {
@@ -3064,17 +3152,12 @@ impl<'a> Evaluator<'a> {
 
         // Chained comparisons: `a < b < c`
         let mut prev = self.eval_expr(first)?;
-        for (op, rhs) in rest {
+        for (i, (op, rhs)) in rest.iter().enumerate() {
             if matches!(op, CmpOp::In | CmpOp::NotIn) {
-                let inside = if let ExprKind::Range {
-                    start,
-                    stop,
-                    inclusive,
-                } = &rhs.kind
+                let inside = if i + 1 == rest.len()
+                    && let Some((a, b, step, inclusive)) = self.try_eval_range_iter(rhs)?
                 {
-                    let a = self.eval_expr(start)?.as_int(line)?;
-                    let b = self.eval_expr(stop)?.as_int(line)?;
-                    stdlib::in_range(prev.as_int(line)?, a, b, *inclusive)
+                    in_step_range(prev.as_int(line)?, a, b, step, inclusive)
                 } else {
                     let container = self.eval_expr(rhs)?;
                     let ok = self.eval_contains(&prev, &container, line)?;
@@ -3137,6 +3220,7 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    #[inline(never)]
     fn eval_index(&self, recv: Value, index: Value, line: u32) -> EvalResult<Value> {
         match recv {
             Value::List(xs) => match index {
@@ -3158,7 +3242,7 @@ impl<'a> Evaluator<'a> {
                     let mut out = Vec::new();
                     for (x, m) in xs.iter().zip(mask.iter()) {
                         if m.as_bool(line)? {
-                            out.push(x.clone());
+                            out.push(x.clone().fork_if_shared());
                         }
                     }
                     Ok(Value::list(out))
@@ -3363,12 +3447,8 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn call_closure(
-        &mut self,
-        closure: &Closure,
-        args: &[Value],
-        line: u32,
-    ) -> EvalResult<Value> {
+    #[inline(never)]
+    fn call_closure(&mut self, closure: &Closure, args: &[Value], line: u32) -> EvalResult<Value> {
         self.tick()?;
         if self.call_depth >= MAX_CALL_DEPTH {
             return Err(EvalError::runtime(
@@ -3420,7 +3500,15 @@ impl<'a> Evaluator<'a> {
         };
         let fn_lookup_key = (scope_key, def.name.clone());
 
-        let mut arg_vals = Vec::with_capacity(args.len());
+        enum PreparedArg {
+            Value(Value),
+            MutatePlace(ResolvedPlace),
+        }
+
+        // Pass 1: evaluate non-mutate args and resolve mutate targets left-to-right
+        // without reading mutate slots yet so later args (e.g. `push_back(a, a.pop())`)
+        // can mutate `a` before the callee receives its value.
+        let mut prepared = Vec::with_capacity(args.len());
         let mut writebacks: Vec<(String, ResolvedPlace)> = Vec::new();
 
         for (i, arg) in args.iter().enumerate() {
@@ -3433,14 +3521,22 @@ impl<'a> Evaluator<'a> {
             if mode == ParamMode::Mutate
                 && let Some(place) = self.resolve_place(&arg.value)?
             {
-                let v = self.read_place(&place)?;
-                arg_vals.push(v);
                 if let Some(pname) = def.params.get(i) {
-                    writebacks.push((pname.clone(), place));
+                    writebacks.push((pname.clone(), place.clone()));
                 }
+                prepared.push(PreparedArg::MutatePlace(place));
                 continue;
             }
-            arg_vals.push(self.eval_expr(&arg.value)?);
+            prepared.push(PreparedArg::Value(self.eval_expr(&arg.value)?));
+        }
+
+        // Pass 2: read resolved mutate places after all argument expressions finish.
+        let mut arg_vals = Vec::with_capacity(args.len());
+        for item in prepared {
+            match item {
+                PreparedArg::Value(v) => arg_vals.push(v),
+                PreparedArg::MutatePlace(place) => arg_vals.push(self.read_place(&place)?),
+            }
         }
 
         let mut base_scope = HashMap::with_capacity(def.params.len());
@@ -3485,6 +3581,19 @@ impl<'a> Evaluator<'a> {
         Ok((frame, writebacks))
     }
 
+    fn fn_returns_value(&self, def: &FnDefEntry) -> bool {
+        let scope_key = match def.owner_section {
+            SectionKind::Const | SectionKind::Common => Scope::Common,
+            other => Scope::Part(other),
+        };
+        self.analysis
+            .functions
+            .get(&(scope_key, def.name.clone()))
+            .is_some_and(|f| {
+                f.may_return_null || self.analysis.table.resolve_default(&f.ret) != Type::Unit
+            })
+    }
+
     #[inline(never)]
     fn finish_user_fn_call(
         &mut self,
@@ -3492,7 +3601,6 @@ impl<'a> Evaluator<'a> {
         popped: CallFrame,
         writebacks: Vec<(String, ResolvedPlace)>,
         exec_res: EvalResult<Control>,
-        line: u32,
     ) -> EvalResult<Value> {
         if exec_res.is_err() {
             for (pname, place) in &writebacks {
@@ -3517,23 +3625,26 @@ impl<'a> Evaluator<'a> {
         }
 
         match ctrl {
-            Control::Return(v) => Ok(v),
-            Control::None => {
-                let scope_key = match def.owner_section {
-                    SectionKind::Const | SectionKind::Common => Scope::Common,
-                    other => Scope::Part(other),
-                };
-                let ret_ty = self
-                    .analysis
-                    .functions
-                    .get(&(scope_key, def.name.clone()))
-                    .map(|f| self.analysis.table.resolve_default(&f.ret))
-                    .unwrap_or(Type::Unit);
-                if ret_ty == Type::Unit {
+            Control::Return { value: Some(v), .. } => Ok(v),
+            Control::Return {
+                value: None,
+                line: ret_line,
+            } => {
+                if !self.fn_returns_value(def) {
                     Ok(Value::Unit)
                 } else {
                     Err(EvalError::runtime(
-                        line,
+                        ret_line,
+                        format!("функция «{}» закончилась, не вернув значение", def.name),
+                    ))
+                }
+            }
+            Control::None => {
+                if !self.fn_returns_value(def) {
+                    Ok(Value::Unit)
+                } else {
+                    Err(EvalError::runtime(
+                        def.def_line,
                         format!("функция «{}» закончилась, не вернув значение", def.name),
                     ))
                 }
@@ -3556,7 +3667,7 @@ impl<'a> Evaluator<'a> {
         let exec_res = self.exec_stmts(&def.body);
         let popped = self.frames.pop().expect("pushed frame");
         self.call_depth -= 1;
-        self.finish_user_fn_call(&def, popped, writebacks, exec_res, line)
+        self.finish_user_fn_call(&def, popped, writebacks, exec_res)
     }
 
     // -----------------------------------------------------------------------
@@ -3723,12 +3834,7 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn sort_list(
-        &mut self,
-        xs: &[Value],
-        opts: &SortOpts,
-        line: u32,
-    ) -> EvalResult<Vec<Value>> {
+    fn sort_list(&mut self, xs: &[Value], opts: &SortOpts, line: u32) -> EvalResult<Vec<Value>> {
         if let Some(n) = opts.first_n {
             if n < 0 {
                 return Err(EvalError::runtime(
@@ -3756,7 +3862,11 @@ impl<'a> Evaluator<'a> {
         }
         let reverse = opts.reverse;
         let cmp = |a: &(OrdValue, usize), b: &(OrdValue, usize)| {
-            let ord = if reverse { b.0.cmp(&a.0) } else { a.0.cmp(&b.0) };
+            let ord = if reverse {
+                b.0.cmp(&a.0)
+            } else {
+                a.0.cmp(&b.0)
+            };
             ord.then_with(|| a.1.cmp(&b.1))
         };
         if let Some(n) = opts.first_n {
@@ -3767,7 +3877,10 @@ impl<'a> Evaluator<'a> {
             }
         }
         keyed.sort_unstable_by(cmp);
-        Ok(keyed.into_iter().map(|(_, i)| xs[i].clone()).collect())
+        Ok(keyed
+            .into_iter()
+            .map(|(_, i)| xs[i].clone().fork_if_shared())
+            .collect())
     }
 
     #[inline(never)]
@@ -3816,7 +3929,10 @@ impl<'a> Evaluator<'a> {
                 Value::Int(n) => Ok(Value::Int(*n)),
                 Value::Float(x) => Ok(Value::Int(*x as i64)),
                 Value::Str(s) => Ok(Value::Int(stdlib::parse_int(s, line)?)),
-                other => Ok(Value::Int(stdlib::parse_int(&other.try_to_str(line)?, line)?)),
+                other => Ok(Value::Int(stdlib::parse_int(
+                    &other.try_to_str(line)?,
+                    line,
+                )?)),
             },
             "float" => match &pos[0] {
                 Value::Float(x) => Ok(Value::Float(*x)),
@@ -3827,19 +3943,22 @@ impl<'a> Evaluator<'a> {
                     line,
                 )?)),
             },
-            "range" => {
-                let (a, b) = match pos.as_slice() {
-                    [stop] => (0, stop.as_int(line)?),
-                    [start, stop] => (start.as_int(line)?, stop.as_int(line)?),
-                    _ => {
-                        return Err(EvalError::runtime(
-                            line,
-                            "range принимает 1 или 2 аргумента",
-                        ));
-                    }
-                };
-                self.materialize_range(a, b, false, line)
-            }
+            "range" => match pos.as_slice() {
+                [stop] => self.materialize_range(0, stop.as_int(line)?, false, line),
+                [start, stop] => {
+                    self.materialize_range(start.as_int(line)?, stop.as_int(line)?, false, line)
+                }
+                [start, stop, step] => self.materialize_step_range(
+                    start.as_int(line)?,
+                    stop.as_int(line)?,
+                    step.as_int(line)?,
+                    line,
+                ),
+                _ => Err(EvalError::runtime(
+                    line,
+                    "range принимает от 1 до 3 аргументов",
+                )),
+            },
             "len" => match &pos[0] {
                 Value::List(xs) => Ok(Value::Int(xs.len() as i64)),
                 Value::Str(s) => Ok(Value::Int(s.chars().count() as i64)),
@@ -3974,11 +4093,7 @@ impl<'a> Evaluator<'a> {
             "cumsum" => {
                 let xs_cow = expect_seq_cow(&pos[0], line)?;
                 let xs = xs_cow.as_ref();
-                self.reserve_bytes(
-                    xs.len().saturating_mul(size_of::<Value>()),
-                    "cumsum",
-                    line,
-                )?;
+                self.reserve_bytes(xs.len().saturating_mul(size_of::<Value>()), "cumsum", line)?;
                 if matches!(xs.first(), Some(Value::Float(_))) {
                     let mut total = 0.0;
                     Ok(Value::list(
@@ -4021,7 +4136,9 @@ impl<'a> Evaluator<'a> {
                 } else {
                     let mut out = Vec::with_capacity(xs.len() - 1);
                     for w in xs.windows(2) {
-                        out.push(Value::Int(w[1].as_int(line)?.wrapping_sub(w[0].as_int(line)?)));
+                        out.push(Value::Int(
+                            w[1].as_int(line)?.wrapping_sub(w[0].as_int(line)?),
+                        ));
                     }
                     Ok(Value::list(out))
                 }
@@ -4148,11 +4265,7 @@ impl<'a> Evaluator<'a> {
                         (s, Value::List(xs)) => (xs, s),
                         _ => unreachable!(),
                     };
-                    self.reserve_bytes(
-                        xs.len().saturating_mul(size_of::<Value>()),
-                        name,
-                        line,
-                    )?;
+                    self.reserve_bytes(xs.len().saturating_mul(size_of::<Value>()), name, line)?;
                     let out = xs
                         .iter()
                         .map(|x| {
@@ -4191,11 +4304,7 @@ impl<'a> Evaluator<'a> {
                         out.push(Value::Int(i as i64));
                     }
                 }
-                self.reserve_bytes(
-                    out.len().saturating_mul(size_of::<Value>()),
-                    "find",
-                    line,
-                )?;
+                self.reserve_bytes(out.len().saturating_mul(size_of::<Value>()), "find", line)?;
                 Ok(Value::list(out))
             }
             "all" => {
@@ -4231,7 +4340,10 @@ impl<'a> Evaluator<'a> {
                     let pred = expect_closure(pos[1].clone(), line)?;
                     let mut n = 0i64;
                     for x in xs.iter() {
-                        if self.call_closure(&pred, std::slice::from_ref(x), line)?.as_bool(line)? {
+                        if self
+                            .call_closure(&pred, std::slice::from_ref(x), line)?
+                            .as_bool(line)?
+                        {
                             n += 1;
                         }
                     }
@@ -4242,11 +4354,7 @@ impl<'a> Evaluator<'a> {
                 let xs = expect_seq_rc(pos.into_iter().next().unwrap(), line)?;
                 let opts = parse_sort_opts(&named, true, line)?;
                 let out = self.sort_list(&xs, &opts, line)?;
-                self.reserve_bytes(
-                    out.len().saturating_mul(size_of::<Value>()),
-                    "sorted",
-                    line,
-                )?;
+                self.reserve_bytes(out.len().saturating_mul(size_of::<Value>()), "sorted", line)?;
                 Ok(Value::list(out))
             }
             "reversed" => match pos.into_iter().next().unwrap() {
@@ -4445,11 +4553,7 @@ impl<'a> Evaluator<'a> {
             "unique" => {
                 let xs = expect_seq_cow(&pos[0], line)?;
                 let out = stdlib::list_unique(&xs);
-                self.reserve_bytes(
-                    out.len().saturating_mul(size_of::<Value>()),
-                    "unique",
-                    line,
-                )?;
+                self.reserve_bytes(out.len().saturating_mul(size_of::<Value>()), "unique", line)?;
                 Ok(Value::list(out))
             }
             "transpose" => {
@@ -4473,14 +4577,13 @@ impl<'a> Evaluator<'a> {
                     .and_then(|c| c.checked_mul(size_of::<Value>()))
                     .unwrap_or(usize::MAX);
                 self.reserve_bytes(total_cells, "transpose", line)?;
-                let mut out: Vec<Vec<Value>> = (0..width)
-                    .map(|_| Vec::with_capacity(rows.len()))
-                    .collect();
+                let mut out: Vec<Vec<Value>> =
+                    (0..width).map(|_| Vec::with_capacity(rows.len())).collect();
                 for r in rows.iter() {
                     self.tick()?;
                     let row_slice = expect_list_ref(r, line)?;
                     for (col, item) in row_slice.iter().enumerate() {
-                        out[col].push(item.clone());
+                        out[col].push(item.clone().fork_if_shared());
                     }
                 }
                 Ok(Value::list(out.into_iter().map(Value::list).collect()))
@@ -4499,17 +4602,18 @@ impl<'a> Evaluator<'a> {
                             ));
                         }
                     };
-                    total_len = total_len.checked_add(sub_len).unwrap_or(usize::MAX);
+                    total_len = total_len.saturating_add(sub_len);
                 }
-                let bytes = total_len
-                    .checked_mul(size_of::<Value>())
-                    .unwrap_or(usize::MAX);
+                let bytes = total_len.saturating_mul(size_of::<Value>());
+                check_single_alloc(bytes, "flatten", line)?;
                 self.reserve_bytes(bytes, "flatten", line)?;
                 let mut out = Vec::with_capacity(total_len);
                 for xs in xss.iter() {
                     self.tick()?;
                     match xs {
-                        Value::List(sub) => out.extend_from_slice(sub),
+                        Value::List(sub) => {
+                            out.extend(sub.iter().cloned().map(Value::fork_if_shared));
+                        }
                         Value::Set(sub) => out.extend(sub.iter().map(|o| o.0.clone())),
                         _ => unreachable!(),
                     }
@@ -4534,9 +4638,14 @@ impl<'a> Evaluator<'a> {
                     let count = usize::try_from(raw_n).map_err(|_| {
                         EvalError::runtime(line, "repeat: слишком большое число повторений")
                     })?;
-                    let bytes = count.checked_mul(size_of::<Value>()).unwrap_or(usize::MAX);
+                    let bytes = count.saturating_mul(size_of::<Value>());
+                    check_single_alloc(bytes, "repeat", line)?;
                     self.reserve_bytes(bytes, "repeat", line)?;
-                    Ok(Value::list(vec![pos[0].clone(); count]))
+                    let mut out = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        out.push(pos[0].clone().fork_if_shared());
+                    }
+                    Ok(Value::list(out))
                 }
             }
             "set" => {
@@ -4710,7 +4819,10 @@ impl<'a> Evaluator<'a> {
                     for x in a.iter() {
                         for y in b.iter() {
                             self.tick()?;
-                            out.push(Value::tuple(vec![x.clone(), y.clone()]));
+                            out.push(Value::tuple(vec![
+                                x.clone().fork_if_shared(),
+                                y.clone().fork_if_shared(),
+                            ]));
                         }
                     }
                     Ok(Value::list(out))
@@ -4731,7 +4843,11 @@ impl<'a> Evaluator<'a> {
                         for y in b.iter() {
                             for z in c.iter() {
                                 self.tick()?;
-                                out.push(Value::tuple(vec![x.clone(), y.clone(), z.clone()]));
+                                out.push(Value::tuple(vec![
+                                    x.clone().fork_if_shared(),
+                                    y.clone().fork_if_shared(),
+                                    z.clone().fork_if_shared(),
+                                ]));
                             }
                         }
                     }
@@ -4822,7 +4938,10 @@ impl<'a> Evaluator<'a> {
                 for i in 0..n {
                     for j in (i + 1)..n {
                         self.tick()?;
-                        out.push(Value::tuple(vec![xs[i].clone(), xs[j].clone()]));
+                        out.push(Value::tuple(vec![
+                            xs[i].clone().fork_if_shared(),
+                            xs[j].clone().fork_if_shared(),
+                        ]));
                     }
                 }
                 Ok(Value::list(out))
@@ -4868,7 +4987,11 @@ impl<'a> Evaluator<'a> {
             },
             "digits" => {
                 let n = pos[0].as_int(line)?;
-                let base = pos.get(1).map(|v| v.as_int(line)).transpose()?.unwrap_or(10);
+                let base = pos
+                    .get(1)
+                    .map(|v| v.as_int(line))
+                    .transpose()?
+                    .unwrap_or(10);
                 Ok(Value::list(
                     stdlib::digits(n, base, line)?
                         .into_iter()
@@ -4881,7 +5004,11 @@ impl<'a> Evaluator<'a> {
                     .iter()
                     .map(|v| v.as_int(line))
                     .collect::<EvalResult<_>>()?;
-                let base = pos.get(1).map(|v| v.as_int(line)).transpose()?.unwrap_or(10);
+                let base = pos
+                    .get(1)
+                    .map(|v| v.as_int(line))
+                    .transpose()?
+                    .unwrap_or(10);
                 Ok(Value::Int(stdlib::from_digits(&ds, base, line)?))
             }
             "isqrt" => Ok(Value::Int(stdlib::isqrt(pos[0].as_int(line)?, line)?)),
@@ -4889,8 +5016,8 @@ impl<'a> Evaluator<'a> {
                 let n = pos[0].as_int(line)?;
                 let mut steps = self.steps;
                 let max_steps = self.max_steps;
-                let res = stdlib::divisors(n, line, &mut || {
-                    steps = steps.saturating_add(1);
+                let res = stdlib::divisors(n, line, &mut |delta| {
+                    steps = steps.saturating_add(delta);
                     if steps > max_steps {
                         Err(EvalError::StepLimit { max_steps })
                     } else {
@@ -4907,7 +5034,10 @@ impl<'a> Evaluator<'a> {
             "divmod" => {
                 let a = pos[0].as_int(line)?;
                 let b = pos[1].as_int(line)?;
-                Ok(pair_val(stdlib::idiv(a, b, line)?, stdlib::imod(a, b, line)?))
+                Ok(pair_val(
+                    stdlib::idiv(a, b, line)?,
+                    stdlib::imod(a, b, line)?,
+                ))
             }
             "clamp" => {
                 let ty = self.expr_type(expr);
@@ -4979,19 +5109,23 @@ impl<'a> Evaluator<'a> {
                 (Value::Tuple(a), Value::Tuple(b)) if a.len() == 3 && b.len() == 3 => {
                     let p = pos[0].as_triple_i64(line)?;
                     let q = pos[1].as_triple_i64(line)?;
-                    Ok(Value::Int(stdlib::manhattan3(p, q)))
+                    Ok(Value::Int(stdlib::manhattan3(p, q, line)?))
                 }
                 _ => {
                     let p = pos[0].as_pair_i64(line)?;
                     let q = pos[1].as_pair_i64(line)?;
-                    Ok(Value::Int(stdlib::manhattan2(p, q)))
+                    Ok(Value::Int(stdlib::manhattan2(p, q, line)?))
                 }
             },
             // ---- Grid constructor
             "Grid" => match &pos[0] {
                 Value::Str(text) => {
                     let g = Grid::from_text(text, line)?;
-                    self.reserve_bytes(g.cells.len().saturating_mul(size_of::<char>()), "Grid", line)?;
+                    self.reserve_bytes(
+                        g.cells.len().saturating_mul(size_of::<char>()),
+                        "Grid",
+                        line,
+                    )?;
                     Ok(Value::grid(g))
                 }
                 Value::List(xs) => {
@@ -5000,15 +5134,22 @@ impl<'a> Evaluator<'a> {
                         .map(|v| v.as_str(line))
                         .collect::<EvalResult<_>>()?;
                     let g = Grid::from_str_lines(&refs, line)?;
-                    self.reserve_bytes(g.cells.len().saturating_mul(size_of::<char>()), "Grid", line)?;
+                    self.reserve_bytes(
+                        g.cells.len().saturating_mul(size_of::<char>()),
+                        "Grid",
+                        line,
+                    )?;
                     Ok(Value::grid(g))
                 }
-                _ => Err(EvalError::runtime(line, "Grid принимает текст или список строк")),
+                _ => Err(EvalError::runtime(
+                    line,
+                    "Grid принимает текст или список строк",
+                )),
             },
             "RectIndex" => self.eval_rect_index_ctor(&pos[0], line),
             "in_rect" | "count_in_rect" => self.eval_rect_query(name, &pos, &named, expr),
-            "dot" | "cross" | "ccw" | "perp" | "is_parallel" | "is_perp" | "unit_step"
-            | "dist" | "dist2" | "Rectangle" | "Rect" | "Box" | "bbox" | "Segment" | "Ray"
+            "dot" | "cross" | "ccw" | "perp" | "is_parallel" | "is_perp" | "unit_step" | "dist"
+            | "dist2" | "Rectangle" | "Rect" | "Box" | "bbox" | "Segment" | "Ray"
             | "ray_through" | "Line" | "Circle" | "Sphere" | "intersects" | "intersect" => {
                 let res_ty = self.expr_type(expr);
                 crate::geom::eval_geom_builtin(name, &pos, &named, &res_ty, line)
@@ -5043,10 +5184,7 @@ impl<'a> Evaluator<'a> {
                             edges.push((OrdValue(t[0].clone()), OrdValue(t[1].clone()), w));
                         }
                         _ => {
-                            return Err(EvalError::runtime(
-                                line,
-                                "ожидалась тройка (u, v, w)",
-                            ));
+                            return Err(EvalError::runtime(line, "ожидалась тройка (u, v, w)"));
                         }
                     }
                 }
@@ -5144,9 +5282,9 @@ impl<'a> Evaluator<'a> {
                 let nb_cl = expect_closure(pos[2].clone(), line)?;
                 let check_goal = |ev: &mut Self, v: &Value| -> EvalResult<bool> {
                     match &goal {
-                        Value::Closure(cl) => {
-                            ev.call_closure(cl, std::slice::from_ref(v), line)?.as_bool(line)
-                        }
+                        Value::Closure(cl) => ev
+                            .call_closure(cl, std::slice::from_ref(v), line)?
+                            .as_bool(line),
                         val => Ok(v.aoc_eq(val)),
                     }
                 };
@@ -5228,10 +5366,9 @@ impl<'a> Evaluator<'a> {
                         continue;
                     }
                     let reached = match &goal {
-                        Value::Closure(cl) => {
-                            self.call_closure(cl, std::slice::from_ref(&v.0), line)?
-                                .as_bool(line)?
-                        }
+                        Value::Closure(cl) => self
+                            .call_closure(cl, std::slice::from_ref(&v.0), line)?
+                            .as_bool(line)?,
                         val => v.0.aoc_eq(val),
                     };
                     if reached {
@@ -5287,10 +5424,9 @@ impl<'a> Evaluator<'a> {
                         continue;
                     }
                     let reached = match &goal {
-                        Value::Closure(cl) => {
-                            self.call_closure(cl, std::slice::from_ref(&v.0), line)?
-                                .as_bool(line)?
-                        }
+                        Value::Closure(cl) => self
+                            .call_closure(cl, std::slice::from_ref(&v.0), line)?
+                            .as_bool(line)?,
                         val => v.0.aoc_eq(val),
                     };
                     if reached {
@@ -5372,10 +5508,9 @@ impl<'a> Evaluator<'a> {
                         continue;
                     }
                     let reached = match &goal {
-                        Value::Closure(cl) => {
-                            self.call_closure(cl, std::slice::from_ref(&v.0), line)?
-                                .as_bool(line)?
-                        }
+                        Value::Closure(cl) => self
+                            .call_closure(cl, std::slice::from_ref(&v.0), line)?
+                            .as_bool(line)?,
                         val => v.0.aoc_eq(val),
                     };
                     if reached {
@@ -5525,7 +5660,11 @@ impl<'a> Evaluator<'a> {
                                     ));
                                 }
                                 let ch = expect_list_rc(
-                                    self.call_closure(&nb_cl, std::slice::from_ref(&child.0), line)?,
+                                    self.call_closure(
+                                        &nb_cl,
+                                        std::slice::from_ref(&child.0),
+                                        line,
+                                    )?,
                                     line,
                                 )?;
                                 stack.push(make_frame(child, ch));
@@ -5543,9 +5682,10 @@ impl<'a> Evaluator<'a> {
                         }
                     };
                     let parent = stack.last_mut().expect("parent");
-                    parent.paths = parent.paths.checked_add(paths).ok_or_else(|| {
-                        EvalError::runtime(line, "count_paths: переполнение i64")
-                    })?;
+                    parent.paths = parent
+                        .paths
+                        .checked_add(paths)
+                        .ok_or_else(|| EvalError::runtime(line, "count_paths: переполнение i64"))?;
                 }
             }
             "max_clique" => {
@@ -5661,15 +5801,11 @@ impl<'a> Evaluator<'a> {
                 ("sqrt", Value::Int(n)) => Ok(Value::Float((*n as f64).sqrt())),
                 ("sqrt", Value::Float(x)) => Ok(Value::Float(x.sqrt())),
                 ("floor", Value::Int(n)) => Ok(Value::Int(*n)),
-                ("floor", Value::Float(x)) => {
-                    Ok(Value::Int(stdlib::rounded_int(x.floor(), line)?))
-                }
+                ("floor", Value::Float(x)) => Ok(Value::Int(stdlib::rounded_int(x.floor(), line)?)),
                 ("ceil", Value::Int(n)) => Ok(Value::Int(*n)),
                 ("ceil", Value::Float(x)) => Ok(Value::Int(stdlib::rounded_int(x.ceil(), line)?)),
                 ("round", Value::Int(n)) => Ok(Value::Int(*n)),
-                ("round", Value::Float(x)) => {
-                    Ok(Value::Int(stdlib::rounded_int(x.round(), line)?))
-                }
+                ("round", Value::Float(x)) => Ok(Value::Int(stdlib::rounded_int(x.round(), line)?)),
                 _ => Err(EvalError::runtime(
                     line,
                     format!("{name} требует число или список чисел"),
@@ -5678,11 +5814,7 @@ impl<'a> Evaluator<'a> {
         };
         match val {
             Value::List(xs) => {
-                self.reserve_bytes(
-                    xs.len().saturating_mul(size_of::<Value>()),
-                    name,
-                    line,
-                )?;
+                self.reserve_bytes(xs.len().saturating_mul(size_of::<Value>()), name, line)?;
                 Ok(Value::list(
                     xs.iter()
                         .map(apply_scalar)
@@ -5691,11 +5823,7 @@ impl<'a> Evaluator<'a> {
             }
             Value::Set(s) => {
                 if name == "sqrt" {
-                    self.reserve_bytes(
-                        s.len().saturating_mul(size_of::<Value>()),
-                        name,
-                        line,
-                    )?;
+                    self.reserve_bytes(s.len().saturating_mul(size_of::<Value>()), name, line)?;
                     Ok(Value::list(
                         s.iter()
                             .map(|o| apply_scalar(&o.0))
@@ -5829,7 +5957,9 @@ impl<'a> Evaluator<'a> {
                     }
                 }
                 if is_count {
-                    Ok(Value::Int(count_in_rect_values_list(xs, a, b, border, line)?))
+                    Ok(Value::Int(count_in_rect_values_list(
+                        xs, a, b, border, line,
+                    )?))
                 } else {
                     Ok(Value::Bool(in_rect_values_list(xs, a, b, border, line)?))
                 }
@@ -5876,7 +6006,9 @@ impl<'a> Evaluator<'a> {
                     }
                 }
                 if is_count {
-                    Ok(Value::Int(count_in_rect_values_set(set, a, b, border, line)?))
+                    Ok(Value::Int(count_in_rect_values_set(
+                        set, a, b, border, line,
+                    )?))
                 } else {
                     Ok(Value::Bool(in_rect_values_set(set, a, b, border, line)?))
                 }
@@ -5892,6 +6024,7 @@ impl<'a> Evaluator<'a> {
     // Methods
     // -----------------------------------------------------------------------
 
+    #[inline(never)]
     fn eval_method(
         &mut self,
         expr: &Expr,
@@ -6034,11 +6167,7 @@ impl<'a> Evaluator<'a> {
             }
             (Value::Str(s), "chars") => {
                 let out: Vec<Value> = s.chars().map(Value::Char).collect();
-                self.reserve_bytes(
-                    out.len().saturating_mul(size_of::<Value>()),
-                    "chars",
-                    line,
-                )?;
+                self.reserve_bytes(out.len().saturating_mul(size_of::<Value>()), "chars", line)?;
                 Ok(Value::list(out))
             }
             (Value::Str(s), "nums") => {
@@ -6171,7 +6300,9 @@ impl<'a> Evaluator<'a> {
                     )?;
                     Ok(Value::list(scanned))
                 } else if name == "matches" {
-                    Ok(Value::Bool(parse_template_value(&s, parts, line)?.is_some()))
+                    Ok(Value::Bool(
+                        parse_template_value(&s, parts, line)?.is_some(),
+                    ))
                 } else {
                     let has_captures = !aoclang_core::template::captures(parts).is_empty();
                     match parse_template_value(&s, parts, line)? {
@@ -6217,21 +6348,13 @@ impl<'a> Evaluator<'a> {
                 Ok(Value::Int(n))
             }
             (Value::List(xs), "indices") => {
-                self.reserve_bytes(
-                    xs.len().saturating_mul(size_of::<Value>()),
-                    "indices",
-                    line,
-                )?;
+                self.reserve_bytes(xs.len().saturating_mul(size_of::<Value>()), "indices", line)?;
                 Ok(Value::list((0..xs.len() as i64).map(Value::Int).collect()))
             }
             (Value::List(xs), "sorted") => {
                 let opts = parse_sort_opts(&named, true, line)?;
                 let out = self.sort_list(&xs, &opts, line)?;
-                self.reserve_bytes(
-                    out.len().saturating_mul(size_of::<Value>()),
-                    "sorted",
-                    line,
-                )?;
+                self.reserve_bytes(out.len().saturating_mul(size_of::<Value>()), "sorted", line)?;
                 Ok(Value::list(out))
             }
             (xs @ Value::List(_), "repeat_to") => {
@@ -6307,28 +6430,13 @@ impl<'a> Evaluator<'a> {
             }
             (
                 Value::List(xs),
-                "map"
-                | "filter"
-                | "flat_map"
-                | "filter_map"
-                | "find"
-                | "reduce"
-                | "fold"
-                | "scan"
-                | "partition"
-                | "any"
-                | "all"
-                | "count_if"
-                | "count_distinct_by",
+                "map" | "filter" | "flat_map" | "filter_map" | "find" | "reduce" | "fold" | "scan"
+                | "partition" | "any" | "all" | "count_if" | "count_distinct_by",
             ) => self.eval_list_hof_method(xs, name, pos, line),
             // ---- Set methods (non-mutating)
             (Value::Set(s), "to_set") => Ok(Value::Set(s)),
             (Value::Set(s), "to_list") => {
-                self.reserve_bytes(
-                    s.len().saturating_mul(size_of::<Value>()),
-                    "to_list",
-                    line,
-                )?;
+                self.reserve_bytes(s.len().saturating_mul(size_of::<Value>()), "to_list", line)?;
                 Ok(Value::list(s.iter().map(|o| o.0.clone()).collect()))
             }
             (Value::Set(s), "count") => {
@@ -6356,11 +6464,7 @@ impl<'a> Evaluator<'a> {
                 let xs: Vec<Value> = s.iter().map(|o| o.0.clone()).collect();
                 let opts = parse_sort_opts(&named, true, line)?;
                 let out = self.sort_list(&xs, &opts, line)?;
-                self.reserve_bytes(
-                    out.len().saturating_mul(size_of::<Value>()),
-                    "sorted",
-                    line,
-                )?;
+                self.reserve_bytes(out.len().saturating_mul(size_of::<Value>()), "sorted", line)?;
                 Ok(Value::list(out))
             }
             (Value::Set(s), "windows") => {
@@ -6452,17 +6556,8 @@ impl<'a> Evaluator<'a> {
             }
             (
                 Value::Set(s),
-                "map"
-                | "flat_map"
-                | "filter_map"
-                | "find"
-                | "reduce"
-                | "fold"
-                | "scan"
-                | "any"
-                | "all"
-                | "count_if"
-                | "count_distinct_by",
+                "map" | "flat_map" | "filter_map" | "find" | "reduce" | "fold" | "scan" | "any"
+                | "all" | "count_if" | "count_distinct_by",
             ) => {
                 let xs = Rc::new(s.iter().map(|o| o.0.clone()).collect());
                 self.eval_list_hof_method(xs, name, pos, line)
@@ -6473,20 +6568,14 @@ impl<'a> Evaluator<'a> {
                 .cloned()
                 .unwrap_or_else(|| pos[1].clone())),
             (Value::Dict(map), "keys") => {
-                self.reserve_bytes(
-                    map.len().saturating_mul(size_of::<Value>()),
-                    "keys",
-                    line,
-                )?;
+                self.reserve_bytes(map.len().saturating_mul(size_of::<Value>()), "keys", line)?;
                 Ok(Value::list(map.keys().map(|k| k.0.clone()).collect()))
             }
             (Value::Dict(map), "values") => {
-                self.reserve_bytes(
-                    map.len().saturating_mul(size_of::<Value>()),
-                    "values",
-                    line,
-                )?;
-                Ok(Value::list(map.values().cloned().collect()))
+                self.reserve_bytes(map.len().saturating_mul(size_of::<Value>()), "values", line)?;
+                Ok(Value::list(
+                    map.values().cloned().map(Value::fork_if_shared).collect(),
+                ))
             }
             (Value::Dict(map), "items") => {
                 self.reserve_bytes(
@@ -6496,7 +6585,7 @@ impl<'a> Evaluator<'a> {
                 )?;
                 Ok(Value::list(
                     map.iter()
-                        .map(|(k, v)| Value::tuple(vec![k.0.clone(), v.clone()]))
+                        .map(|(k, v)| Value::tuple(vec![k.0.clone(), v.clone().fork_if_shared()]))
                         .collect(),
                 ))
             }
@@ -6518,7 +6607,7 @@ impl<'a> Evaluator<'a> {
             (Value::Grid(g), "only") => {
                 let (x, y) = g.only(pos[0].as_char(line)?, line)?;
                 Ok(pair_val(x, y))
-            },
+            }
             (Value::Grid(g), "find_all") => Ok(Value::list(
                 g.find_all(pos[0].as_char(line)?)
                     .into_iter()
@@ -6684,7 +6773,7 @@ impl<'a> Evaluator<'a> {
                 Value::Char(c) => c.to_string(),
                 other => other.try_to_str(line)?,
             };
-            total_bytes = total_bytes.checked_add(part.len()).unwrap_or(usize::MAX);
+            total_bytes = total_bytes.saturating_add(part.len());
             check_single_alloc(total_bytes, "join", line)?;
             parts.push(part);
         }
@@ -6707,13 +6796,15 @@ impl<'a> Evaluator<'a> {
                 if xs.is_empty() {
                     return Err(EvalError::runtime(
                         line,
-                        format!("repeat_to: нельзя повторить пустую последовательность до длины {n}"),
+                        format!(
+                            "repeat_to: нельзя повторить пустую последовательность до длины {n}"
+                        ),
                     ));
                 }
                 let target = usize::try_from(n).map_err(|_| {
                     EvalError::runtime(line, format!("repeat_to: длина слишком велика: {n}"))
                 })?;
-                let bytes = target.checked_mul(size_of::<Value>()).unwrap_or(usize::MAX);
+                let bytes = target.saturating_mul(size_of::<Value>());
                 check_single_alloc(bytes, "repeat_to", line)?;
                 self.reserve_bytes(bytes, "repeat_to", line)?;
                 let mut out = Vec::with_capacity(target);
@@ -6721,10 +6812,10 @@ impl<'a> Evaluator<'a> {
                 let rem = target % xs.len();
                 for _ in 0..full {
                     self.tick()?;
-                    out.extend(xs.iter().cloned());
+                    out.extend(xs.iter().cloned().map(Value::fork_if_shared));
                 }
                 if rem > 0 {
-                    out.extend(xs[..rem].iter().cloned());
+                    out.extend(xs[..rem].iter().cloned().map(Value::fork_if_shared));
                 }
                 Ok(Value::list(out))
             }
@@ -6736,7 +6827,9 @@ impl<'a> Evaluator<'a> {
                 if char_len == 0 {
                     return Err(EvalError::runtime(
                         line,
-                        format!("repeat_to: нельзя повторить пустую последовательность до длины {n}"),
+                        format!(
+                            "repeat_to: нельзя повторить пустую последовательность до длины {n}"
+                        ),
                     ));
                 }
                 let target = usize::try_from(n).map_err(|_| {
@@ -6780,8 +6873,8 @@ impl<'a> Evaluator<'a> {
     ) -> EvalResult<Value> {
         let mut steps = self.steps;
         let max_steps = self.max_steps;
-        let res = stdlib::period_len_val(seq, wild, line, &mut || {
-            steps = steps.saturating_add(1);
+        let res = stdlib::period_len_val(seq, wild, line, &mut |delta| {
+            steps = steps.saturating_add(delta);
             if steps > max_steps {
                 Err(EvalError::StepLimit { max_steps })
             } else {
@@ -6801,8 +6894,8 @@ impl<'a> Evaluator<'a> {
     ) -> EvalResult<Value> {
         let mut steps = self.steps;
         let max_steps = self.max_steps;
-        let res = stdlib::period_val(seq, wild, fill, line, &mut || {
-            steps = steps.saturating_add(1);
+        let res = stdlib::period_val(seq, wild, fill, line, &mut |delta| {
+            steps = steps.saturating_add(delta);
             if steps > max_steps {
                 Err(EvalError::StepLimit { max_steps })
             } else {
@@ -6853,7 +6946,10 @@ impl<'a> Evaluator<'a> {
         self.reserve_bytes(xs.len().saturating_mul(size_of::<Value>()), "map", line)?;
         let mut out = Vec::with_capacity(xs.len());
         for x in xs.iter() {
-            out.push(self.call_closure(&f, std::slice::from_ref(x), line)?);
+            out.push(
+                self.call_closure(&f, std::slice::from_ref(x), line)?
+                    .fork_if_shared(),
+            );
         }
         Ok(Value::list(out))
     }
@@ -6862,8 +6958,11 @@ impl<'a> Evaluator<'a> {
         let f = expect_closure(pos.into_iter().next().unwrap(), line)?;
         let mut out = Vec::new();
         for x in xs.iter() {
-            if self.call_closure(&f, std::slice::from_ref(x), line)?.as_bool(line)? {
-                out.push(x.clone());
+            if self
+                .call_closure(&f, std::slice::from_ref(x), line)?
+                .as_bool(line)?
+            {
+                out.push(x.clone().fork_if_shared());
             }
         }
         self.reserve_bytes(out.len().saturating_mul(size_of::<Value>()), "filter", line)?;
@@ -6896,13 +6995,9 @@ impl<'a> Evaluator<'a> {
                 .and_then(|n| n.checked_mul(size_of::<Value>()))
                 .unwrap_or(usize::MAX);
             check_single_alloc(next_bytes, "flat_map", line)?;
-            self.reserve_bytes(
-                sub_len.saturating_mul(size_of::<Value>()),
-                "flat_map",
-                line,
-            )?;
+            self.reserve_bytes(sub_len.saturating_mul(size_of::<Value>()), "flat_map", line)?;
             match sub_val {
-                Value::List(sub) => out.extend(sub.iter().cloned()),
+                Value::List(sub) => out.extend(sub.iter().cloned().map(Value::fork_if_shared)),
                 Value::Set(sub) => out.extend(sub.iter().map(|o| o.0.clone())),
                 _ => unreachable!(),
             }
@@ -6921,7 +7016,7 @@ impl<'a> Evaluator<'a> {
         for x in xs.iter() {
             let v = self.call_closure(&f, std::slice::from_ref(x), line)?;
             if !matches!(v, Value::Null) {
-                out.push(v);
+                out.push(v.fork_if_shared());
             }
         }
         self.reserve_bytes(
@@ -6935,7 +7030,10 @@ impl<'a> Evaluator<'a> {
     fn list_find(&mut self, xs: Rc<Vec<Value>>, pos: Vec<Value>, line: u32) -> EvalResult<Value> {
         let f = expect_closure(pos.into_iter().next().unwrap(), line)?;
         for x in xs.iter() {
-            if self.call_closure(&f, std::slice::from_ref(x), line)?.as_bool(line)? {
+            if self
+                .call_closure(&f, std::slice::from_ref(x), line)?
+                .as_bool(line)?
+            {
                 return Ok(x.clone());
             }
         }
@@ -6967,7 +7065,7 @@ impl<'a> Evaluator<'a> {
         let mut out = Vec::with_capacity(xs.len());
         for x in xs.iter() {
             acc = self.call_closure(&f, &[acc, x.clone()], line)?;
-            out.push(acc.clone());
+            out.push(acc.clone().fork_if_shared());
         }
         Ok(Value::list(out))
     }
@@ -6987,10 +7085,13 @@ impl<'a> Evaluator<'a> {
         let mut yes = Vec::new();
         let mut no = Vec::new();
         for x in xs.iter() {
-            if self.call_closure(&f, std::slice::from_ref(x), line)?.as_bool(line)? {
-                yes.push(x.clone());
+            if self
+                .call_closure(&f, std::slice::from_ref(x), line)?
+                .as_bool(line)?
+            {
+                yes.push(x.clone().fork_if_shared());
             } else {
-                no.push(x.clone());
+                no.push(x.clone().fork_if_shared());
             }
         }
         Ok(Value::tuple(vec![Value::list(yes), Value::list(no)]))
@@ -6999,7 +7100,10 @@ impl<'a> Evaluator<'a> {
     fn list_any(&mut self, xs: Rc<Vec<Value>>, pos: Vec<Value>, line: u32) -> EvalResult<Value> {
         let f = expect_closure(pos.into_iter().next().unwrap(), line)?;
         for x in xs.iter() {
-            if self.call_closure(&f, std::slice::from_ref(x), line)?.as_bool(line)? {
+            if self
+                .call_closure(&f, std::slice::from_ref(x), line)?
+                .as_bool(line)?
+            {
                 return Ok(Value::Bool(true));
             }
         }
@@ -7009,7 +7113,10 @@ impl<'a> Evaluator<'a> {
     fn list_all(&mut self, xs: Rc<Vec<Value>>, pos: Vec<Value>, line: u32) -> EvalResult<Value> {
         let f = expect_closure(pos.into_iter().next().unwrap(), line)?;
         for x in xs.iter() {
-            if !self.call_closure(&f, std::slice::from_ref(x), line)?.as_bool(line)? {
+            if !self
+                .call_closure(&f, std::slice::from_ref(x), line)?
+                .as_bool(line)?
+            {
                 return Ok(Value::Bool(false));
             }
         }
@@ -7025,7 +7132,10 @@ impl<'a> Evaluator<'a> {
         let f = expect_closure(pos.into_iter().next().unwrap(), line)?;
         let mut n = 0i64;
         for x in xs.iter() {
-            if self.call_closure(&f, std::slice::from_ref(x), line)?.as_bool(line)? {
+            if self
+                .call_closure(&f, std::slice::from_ref(x), line)?
+                .as_bool(line)?
+            {
                 n += 1;
             }
         }
@@ -7265,7 +7375,9 @@ impl<'a> Evaluator<'a> {
         let mut out = Vec::with_capacity(num_win);
         for w in xs.windows(size) {
             self.tick()?;
-            out.push(Value::list(w.to_vec()));
+            out.push(Value::list(
+                w.iter().cloned().map(Value::fork_if_shared).collect(),
+            ));
         }
         Ok(Value::list(out))
     }
@@ -7282,19 +7394,22 @@ impl<'a> Evaluator<'a> {
         }
         let Ok(size) = usize::try_from(k) else {
             self.reserve_bytes(xs.len().saturating_mul(size_of::<Value>()), "chunks", line)?;
-            return Ok(Value::list(vec![Value::list(xs.to_vec())]));
+            return Ok(Value::list(vec![Value::list(
+                xs.iter().cloned().map(Value::fork_if_shared).collect(),
+            )]));
         };
         let num_chunks = xs.len().div_ceil(size);
         let bytes = xs
             .len()
             .saturating_add(num_chunks)
-            .checked_mul(size_of::<Value>())
-            .unwrap_or(usize::MAX);
+            .saturating_mul(size_of::<Value>());
         self.reserve_bytes(bytes, "chunks", line)?;
         let mut out = Vec::with_capacity(num_chunks);
         for c in xs.chunks(size) {
             self.tick()?;
-            out.push(Value::list(c.to_vec()));
+            out.push(Value::list(
+                c.iter().cloned().map(Value::fork_if_shared).collect(),
+            ));
         }
         Ok(Value::list(out))
     }
@@ -7308,7 +7423,13 @@ impl<'a> Evaluator<'a> {
         }
         let count = usize::try_from(n).unwrap_or(usize::MAX).min(xs.len());
         self.reserve_bytes(count.saturating_mul(size_of::<Value>()), "take", line)?;
-        Ok(Value::list(xs[..count].to_vec()))
+        Ok(Value::list(
+            xs[..count]
+                .iter()
+                .cloned()
+                .map(Value::fork_if_shared)
+                .collect(),
+        ))
     }
 
     fn list_drop(&mut self, xs: &[Value], n: i64, line: u32) -> EvalResult<Value> {
@@ -7321,7 +7442,13 @@ impl<'a> Evaluator<'a> {
         let count = usize::try_from(n).unwrap_or(usize::MAX).min(xs.len());
         let rem = xs.len() - count;
         self.reserve_bytes(rem.saturating_mul(size_of::<Value>()), "drop", line)?;
-        Ok(Value::list(xs[count..].to_vec()))
+        Ok(Value::list(
+            xs[count..]
+                .iter()
+                .cloned()
+                .map(Value::fork_if_shared)
+                .collect(),
+        ))
     }
 }
 
@@ -7353,7 +7480,9 @@ fn traverse_steps_mut<'v>(
                             format!("в словаре нет ключа {}", idx_val.to_debug_key()),
                         ));
                     }
-                    cur = Rc::make_mut(rc).get_mut(&key).expect("checked contains_key");
+                    cur = Rc::make_mut(rc)
+                        .get_mut(&key)
+                        .expect("checked contains_key");
                 }
                 _ => {
                     return Err(EvalError::runtime(
@@ -7439,8 +7568,8 @@ fn apply_mut_method_direct(
         (Value::List(rc), "extend") => {
             let arg_val = pos.into_iter().next().unwrap();
             let other = expect_seq_cow(&arg_val, line)?;
-            let new_len = rc.len().checked_add(other.len()).unwrap_or(usize::MAX);
-            let new_bytes = new_len.checked_mul(size_of::<Value>()).unwrap_or(usize::MAX);
+            let new_len = rc.len().saturating_add(other.len());
+            let new_bytes = new_len.saturating_mul(size_of::<Value>());
             check_single_alloc(new_bytes, "extend", line)?;
             *added_bytes = if Rc::strong_count(rc) == 1 {
                 other.len().saturating_mul(size_of::<Value>())
@@ -7510,7 +7639,11 @@ fn apply_mut_method_direct(
             } else {
                 new_bytes
             };
-            Rc::make_mut(rc).extend(other.iter().map(|(k, v)| (k.clone(), v.clone())));
+            Rc::make_mut(rc).extend(
+                other
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone().fork_if_shared())),
+            );
             Ok(Value::Unit)
         }
         (Value::Set(rc), "add") => {
@@ -7548,10 +7681,8 @@ fn apply_mut_method_direct(
         (Value::Set(rc), "extend") => {
             let arg_val = pos.into_iter().next().unwrap();
             let other = expect_seq_cow(&arg_val, line)?;
-            let new_len = rc.len().checked_add(other.len()).unwrap_or(usize::MAX);
-            let new_bytes = new_len
-                .checked_mul(BTREE_SET_ENTRY_BYTES)
-                .unwrap_or(usize::MAX);
+            let new_len = rc.len().saturating_add(other.len());
+            let new_bytes = new_len.saturating_mul(BTREE_SET_ENTRY_BYTES);
             check_single_alloc(new_bytes, "extend", line)?;
             *added_bytes = if Rc::strong_count(rc) == 1 {
                 other.len().saturating_mul(BTREE_SET_ENTRY_BYTES)
@@ -7663,9 +7794,15 @@ fn collect_iter_items(iter_val: Value, line: u32) -> EvalResult<Vec<IterItem>> {
                 .into_iter()
                 .map(|(x, y)| IterItem::Elem(pair_val(x, y)))
                 .collect()),
-            _ => Err(EvalError::runtime(line, "значение нельзя перебирать в цикле")),
+            _ => Err(EvalError::runtime(
+                line,
+                "значение нельзя перебирать в цикле",
+            )),
         },
-        _ => Err(EvalError::runtime(line, "значение нельзя перебирать в цикле")),
+        _ => Err(EvalError::runtime(
+            line,
+            "значение нельзя перебирать в цикле",
+        )),
     }
 }
 
@@ -7823,10 +7960,35 @@ fn builtin_const(name: &str) -> Option<Value> {
     }
 }
 
-fn expect_list_ref<'v>(v: &'v Value, line: u32) -> EvalResult<&'v [Value]> {
+fn expect_list_ref(v: &Value, line: u32) -> EvalResult<&[Value]> {
     match v {
         Value::List(xs) => Ok(xs.as_slice()),
         _ => Err(EvalError::runtime(line, "ожидался список")),
+    }
+}
+
+fn in_step_range(x: i64, start: i64, stop: i64, step: i64, inclusive: bool) -> bool {
+    if step == 1 {
+        return stdlib::in_range(x, start, stop, inclusive);
+    }
+    let x = i128::from(x);
+    let a = i128::from(start);
+    let b = i128::from(stop);
+    let s = i128::from(step);
+    if s > 0 {
+        let in_bounds = if inclusive {
+            x >= a && x <= b
+        } else {
+            x >= a && x < b
+        };
+        in_bounds && (x - a) % s == 0
+    } else {
+        let in_bounds = if inclusive {
+            x <= a && x >= b
+        } else {
+            x <= a && x > b
+        };
+        in_bounds && (a - x) % (-s) == 0
     }
 }
 
@@ -7869,9 +8031,7 @@ fn expect_pairs_i64(v: &Value, line: u32) -> EvalResult<Vec<(i64, i64)>> {
 
 fn expect_weighted_edge(v: &Value, line: u32) -> EvalResult<(Value, i64)> {
     match v {
-        Value::Tuple(items) if items.len() == 2 => {
-            Ok((items[0].clone(), items[1].as_int(line)?))
-        }
+        Value::Tuple(items) if items.len() == 2 => Ok((items[0].clone(), items[1].as_int(line)?)),
         _ => Err(EvalError::runtime(line, "ожидалась пара (вершина, вес)")),
     }
 }

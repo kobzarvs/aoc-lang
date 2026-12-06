@@ -90,6 +90,7 @@ fn golden_programs_match_wasm() {
         ("revision_patterns", cases::revision_patterns::PROGRAMS),
         ("dec03", cases::dec03::PROGRAMS),
         ("pipelines", cases::pipelines::PROGRAMS),
+        ("review_2026", cases::review_2026::PROGRAMS),
     ];
 
     let mut total = 0usize;
@@ -217,6 +218,7 @@ fn golden_broken_rejected_by_check_program() {
         ("revision_patterns", cases::revision_patterns::BROKEN),
         ("dec03", cases::dec03::BROKEN),
         ("pipelines", cases::pipelines::BROKEN),
+        ("review_2026", cases::review_2026::BROKEN),
     ];
 
     let mut total = 0usize;
@@ -296,7 +298,11 @@ fn examples_match_wasm() {
             "{name} failed: diags={:?}, err={:?}",
             res.diagnostics, res.runtime_error
         );
-        assert!(res.runtime_error.is_none(), "{name}: {:?}", res.runtime_error);
+        assert!(
+            res.runtime_error.is_none(),
+            "{name}: {:?}",
+            res.runtime_error
+        );
 
         let mut actual_stdout = String::new();
         if let Some(s) = &res.setup_output {
@@ -309,5 +315,104 @@ fn examples_match_wasm() {
             actual_stdout.push_str(&p2.output);
         }
         assert_eq!(actual_stdout, expected_stdout, "{name}: stdout mismatch");
+    }
+}
+
+#[test]
+fn runtime_and_wasm_regression_parity_suite() {
+    // End-to-end parity tests for Б1, Б8, NEW-B1, NEW-B2, NEW-B3, NEW-B5, А3/Б9/NEW-B4, А6/Б6, BOM
+    type ParityCase = (
+        &'static str,
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+        Option<&'static str>,
+    );
+    let cases: &[ParityCase] = &[
+        (
+            "new_b1_push_back_pop",
+            "part1:\n    fn push_back(xs, v):\n        xs.append(v)\n    a = [1, 2, 3]\n    push_back(a, a.pop())\n    print(a)\n",
+            "",
+            Some("[1, 2, 3]\n"),
+            None,
+        ),
+        (
+            "new_b2_rect_cache_lambda_param",
+            "part1:\n    groups = [[(0, 0)], [(5, 5)]]\n    for q in [((0, 0), (1, 1)), ((0, 0), (1, 1))]:\n        print(groups.map(pts => count_in_rect(pts, q[0], q[1])))\n",
+            "",
+            Some("[1, 0]\n[1, 0]\n"),
+            None,
+        ),
+        (
+            "new_b5_stateful_closure_comp",
+            "common:\n    seen = set()\n    fn mark(x):\n        seen.add(x)\n        return len(seen)\npart1:\n    f = x => mark(x)\n    fs = [f for _ in 0..2]\n    print(fs[0](10), fs[1](10))\n",
+            "",
+            Some("1 1\n"),
+            None,
+        ),
+        (
+            "b1_bare_return_error",
+            "part1:\n    fn f(x):\n        if x > 0:\n            return x\n        return\n    print(f(0))\n",
+            "",
+            None,
+            Some("закончилась, не вернув значение"),
+        ),
+        (
+            "b8_covered_len_overflow",
+            "part1:\n    print(covered_len([(-9223372036854775807, 9223372036854775807)]))\n",
+            "",
+            None,
+            Some("covered_len: суммарная длина не помещается в i64"),
+        ),
+        (
+            "new_b3_manhattan_overflow",
+            "part1:\n    print(manhattan((-6000000000000000000, 0), (6000000000000000000, 0)))\n",
+            "",
+            None,
+            Some("manhattan: расстояние не помещается в i64"),
+        ),
+        (
+            "bom_input_parity",
+            "part1:\n    g = Grid(input())\n    print(g.w, g.h)\n",
+            "\u{feff}ab\ncd\n",
+            Some("2 2\n"),
+            None,
+        ),
+        (
+            "a6_sort_key_single_element",
+            "common:\n    hits = []\n    fn k(x):\n        hits.append(x)\n        return x\npart1:\n    xs = [42]\n    ys = sorted(xs, key=x => k(x))\n    xs.sort(key=x => k(x))\n    print(ys, xs, hits)\n",
+            "",
+            Some("[42] [42] [42, 42]\n"),
+            None,
+        ),
+    ];
+
+    for &(name, src, input, expected_out, expected_err) in cases {
+        let res = aoclang_wasm::run_program_result(name, src, input, 5_000_000);
+        assert!(
+            res.diagnostics.is_empty(),
+            "{name}: unexpected diagnostics: {:?}",
+            res.diagnostics
+        );
+        if let Some(out) = expected_out {
+            assert!(
+                res.ok,
+                "{name}: unexpected runtime error: {:?}",
+                res.runtime_error
+            );
+            assert_eq!(
+                res.part1.as_ref().map(|p| p.output.as_str()),
+                Some(out),
+                "{name}"
+            );
+        }
+        if let Some(err_sub) = expected_err {
+            assert!(!res.ok, "{name}: expected runtime error {err_sub:?}");
+            let msg = res.runtime_error.as_deref().unwrap_or("");
+            assert!(
+                msg.contains(err_sub),
+                "{name}: got {msg:?}, want {err_sub:?}"
+            );
+        }
     }
 }

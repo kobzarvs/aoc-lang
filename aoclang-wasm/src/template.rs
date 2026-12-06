@@ -278,11 +278,7 @@ pub fn parse_template_value(
 }
 
 /// Find all non-overlapping matches in `s`.
-pub fn scan_template_values(
-    s: &str,
-    parts: &[TemplatePart],
-    line: u32,
-) -> EvalResult<Vec<Value>> {
+pub fn scan_template_values(s: &str, parts: &[TemplatePart], line: u32) -> EvalResult<Vec<Value>> {
     let Some(bounds) = Boundaries::new(s, parts, false, line)? else {
         return Ok(Vec::new());
     };

@@ -1,5 +1,8 @@
 //! Standard library helpers & algorithms for the `aoclang-wasm` evaluator,
 //! mirroring `aoclang/src/{rt,seq,comb,grid,algo,sim}.rs`.
+// `OrdValue::cmp` deliberately orders `Closure` by immutable `expr_id` and ignores its `RefCell`
+// capture environment (closures are also never valid map/set keys after typechecking).
+#![allow(clippy::mutable_key_type)]
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
@@ -74,10 +77,12 @@ pub fn ipow(a: i64, b: i64, line: u32) -> EvalResult<i64> {
             0 => Ok(if b == 0 { 1 } else { 0 }),
             -1 => Ok(if b % 2 == 0 { 1 } else { -1 }),
             _ => {
-                let exp = u32::try_from(b)
-                    .map_err(|_| EvalError::runtime(line, "переполнение при возведении в степень"))?;
-                a.checked_pow(exp)
-                    .ok_or_else(|| EvalError::runtime(line, "переполнение при возведении в степень"))
+                let exp = u32::try_from(b).map_err(|_| {
+                    EvalError::runtime(line, "переполнение при возведении в степень")
+                })?;
+                a.checked_pow(exp).ok_or_else(|| {
+                    EvalError::runtime(line, "переполнение при возведении в степень")
+                })
             }
         };
     }
@@ -375,7 +380,13 @@ fn check_rotate_dir(dir: i64, name: &str, line: u32) -> EvalResult<()> {
     }
 }
 
-pub fn rotate_left_amount(len: usize, k: i64, dir: i64, name: &str, line: u32) -> EvalResult<usize> {
+pub fn rotate_left_amount(
+    len: usize,
+    k: i64,
+    dir: i64,
+    name: &str,
+    line: u32,
+) -> EvalResult<usize> {
     check_rotate_dir(dir, name, line)?;
     if len == 0 {
         return Ok(0);
@@ -401,7 +412,11 @@ pub fn find_rotate_to_val(
     }
     let n = xs.len();
     for steps in 1..=n {
-        let idx = if dir == DIR_LEFT { steps % n } else { n - steps };
+        let idx = if dir == DIR_LEFT {
+            steps % n
+        } else {
+            n - steps
+        };
         if xs[idx].aoc_eq(target) {
             return Ok(Some((idx, steps as i64)));
         }
@@ -422,7 +437,11 @@ pub fn find_rotate_to_char(
     }
     let n = chars.len();
     for steps in 1..=n {
-        let idx = if dir == DIR_LEFT { steps % n } else { n - steps };
+        let idx = if dir == DIR_LEFT {
+            steps % n
+        } else {
+            n - steps
+        };
         if chars[idx] == target {
             return Ok(Some((idx, steps as i64)));
         }
@@ -472,7 +491,10 @@ pub fn rotate_to_val(val: Value, target: &Value, dir: i64, line: u32) -> EvalRes
                 None => Ok(Value::tuple(vec![Value::str(String::new()), Value::Int(0)])),
             }
         }
-        _ => Err(EvalError::runtime(line, "rotate_to требует список или строку")),
+        _ => Err(EvalError::runtime(
+            line,
+            "rotate_to требует список или строку",
+        )),
     }
 }
 
@@ -492,7 +514,10 @@ pub fn rotate_val_in_place(val: &mut Value, k: i64, dir: i64, line: u32) -> Eval
             *Rc::make_mut(rc) = chars.into_iter().collect();
             Ok(Value::Unit)
         }
-        _ => Err(EvalError::runtime(line, "rotate! требует список или строку")),
+        _ => Err(EvalError::runtime(
+            line,
+            "rotate! требует список или строку",
+        )),
     }
 }
 
@@ -759,11 +784,7 @@ pub fn permutations(
             break;
         }
     }
-    reserve(
-        comb_output_bytes(perm_count, k_usize),
-        "permutations",
-        line,
-    )?;
+    reserve(comb_output_bytes(perm_count, k_usize), "permutations", line)?;
 
     let mut out = Vec::with_capacity(perm_count.unwrap_or(0));
     let mut used = vec![false; xs.len()];
@@ -882,7 +903,7 @@ pub fn comb_rep(
         .checked_add(ku)
         .and_then(|s| s.checked_sub(1))
         .and_then(|top| binom_bounded(top, ku));
-    let idx_bytes = ku.checked_mul(size_of::<usize>()).unwrap_or(usize::MAX);
+    let idx_bytes = ku.saturating_mul(size_of::<usize>());
     let total_bytes = comb_output_bytes(count, ku).saturating_add(idx_bytes);
     reserve(total_bytes, "comb_rep", line)?;
 
@@ -890,7 +911,11 @@ pub fn comb_rep(
     let mut idx = vec![0usize; ku];
     loop {
         tick()?;
-        out.push(Value::list(idx.iter().map(|&i| xs[i].clone()).collect()));
+        out.push(Value::list(
+            idx.iter()
+                .map(|&i| xs[i].clone().fork_if_shared())
+                .collect(),
+        ));
         let mut pos = ku;
         while pos > 0 && idx[pos - 1] == n - 1 {
             pos -= 1;
@@ -933,7 +958,7 @@ pub fn choices(
     } else {
         u32::try_from(ku).ok().and_then(|exp| n.checked_pow(exp))
     };
-    let idx_bytes = ku.checked_mul(size_of::<usize>()).unwrap_or(usize::MAX);
+    let idx_bytes = ku.saturating_mul(size_of::<usize>());
     let total_bytes = comb_output_bytes(count, ku).saturating_add(idx_bytes);
     reserve(total_bytes, "choices", line)?;
 
@@ -941,7 +966,11 @@ pub fn choices(
     let mut idx = vec![0usize; ku];
     loop {
         tick()?;
-        out.push(Value::list(idx.iter().map(|&i| xs[i].clone()).collect()));
+        out.push(Value::list(
+            idx.iter()
+                .map(|&i| xs[i].clone().fork_if_shared())
+                .collect(),
+        ));
         let mut pos = ku;
         while pos > 0 {
             idx[pos - 1] += 1;
@@ -965,11 +994,15 @@ pub fn subsets(
     reserve: &mut impl FnMut(usize, &str, u32) -> EvalResult<()>,
 ) -> EvalResult<Vec<Value>> {
     let n = xs.len();
-    let count = u32::try_from(n).ok().and_then(|bits| 1usize.checked_shl(bits));
+    let count = u32::try_from(n)
+        .ok()
+        .and_then(|bits| 1usize.checked_shl(bits));
     let bytes = count
         .and_then(|count| {
             let headers = count.checked_mul(size_of::<Value>() + size_of::<Vec<Value>>())?;
-            let elements = (count / 2).checked_mul(n)?.checked_mul(size_of::<Value>())?;
+            let elements = (count / 2)
+                .checked_mul(n)?
+                .checked_mul(size_of::<Value>())?;
             headers.checked_add(elements)
         })
         .unwrap_or(usize::MAX);
@@ -997,7 +1030,10 @@ fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
 
 pub fn choose(n: i64, k: i64, line: u32) -> EvalResult<i64> {
     if n < 0 {
-        return Err(EvalError::runtime(line, format!("choose: отрицательное n ({n})")));
+        return Err(EvalError::runtime(
+            line,
+            format!("choose: отрицательное n ({n})"),
+        ));
     }
     if k < 0 || k > n {
         return Ok(0);
@@ -1009,9 +1045,9 @@ pub fn choose(n: i64, k: i64, line: u32) -> EvalResult<i64> {
         let num = n_u - i + 1;
         let g = gcd_u128(res, i);
         let d = i / g;
-        res = (res / g)
-            .checked_mul(num / d)
-            .ok_or_else(|| EvalError::runtime(line, format!("choose({n}, {k}): переполнение i64")))?;
+        res = (res / g).checked_mul(num / d).ok_or_else(|| {
+            EvalError::runtime(line, format!("choose({n}, {k}): переполнение i64"))
+        })?;
         if res > i64::MAX as u128 {
             return Err(EvalError::runtime(
                 line,
@@ -1054,13 +1090,13 @@ pub fn lcm(xs: &[i64], line: u32) -> EvalResult<i64> {
     }
     let mut result = 1i64;
     for &value in xs {
-        let value = value
-            .checked_abs()
-            .ok_or_else(|| EvalError::runtime(line, "lcm: результат не помещается в целое число"))?;
+        let value = value.checked_abs().ok_or_else(|| {
+            EvalError::runtime(line, "lcm: результат не помещается в целое число")
+        })?;
         let g = gcd(result, value, line)?;
-        result = (result / g)
-            .checked_mul(value)
-            .ok_or_else(|| EvalError::runtime(line, "lcm: результат не помещается в целое число"))?;
+        result = (result / g).checked_mul(value).ok_or_else(|| {
+            EvalError::runtime(line, "lcm: результат не помещается в целое число")
+        })?;
     }
     Ok(result)
 }
@@ -1303,17 +1339,18 @@ pub fn shoelace(points: &[(i64, i64)]) -> f64 {
     (high as f64 * 2f64.powi(128) + low as f64).abs() / 2.0
 }
 
-pub fn manhattan2(p: (i64, i64), q: (i64, i64)) -> i64 {
-    p.0.wrapping_sub(q.0)
-        .wrapping_abs()
-        .wrapping_add(p.1.wrapping_sub(q.1).wrapping_abs())
+pub fn manhattan2(p: (i64, i64), q: (i64, i64), line: u32) -> EvalResult<i64> {
+    let total = u128::from(p.0.abs_diff(q.0)) + u128::from(p.1.abs_diff(q.1));
+    i64::try_from(total)
+        .map_err(|_| EvalError::runtime(line, "manhattan: расстояние не помещается в i64"))
 }
 
-pub fn manhattan3(p: (i64, i64, i64), q: (i64, i64, i64)) -> i64 {
-    p.0.wrapping_sub(q.0)
-        .wrapping_abs()
-        .wrapping_add(p.1.wrapping_sub(q.1).wrapping_abs())
-        .wrapping_add(p.2.wrapping_sub(q.2).wrapping_abs())
+pub fn manhattan3(p: (i64, i64, i64), q: (i64, i64, i64), line: u32) -> EvalResult<i64> {
+    let total = u128::from(p.0.abs_diff(q.0))
+        + u128::from(p.1.abs_diff(q.1))
+        + u128::from(p.2.abs_diff(q.2));
+    i64::try_from(total)
+        .map_err(|_| EvalError::runtime(line, "manhattan: расстояние не помещается в i64"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1366,8 +1403,7 @@ pub fn toposort(
     tick: &mut impl FnMut() -> EvalResult<()>,
 ) -> EvalResult<Option<Vec<Value>>> {
     let node_set: BTreeSet<OrdValue> = nodes.iter().cloned().collect();
-    let mut degree: BTreeMap<OrdValue, usize> =
-        node_set.iter().map(|v| (v.clone(), 0)).collect();
+    let mut degree: BTreeMap<OrdValue, usize> = node_set.iter().map(|v| (v.clone(), 0)).collect();
     for (u, targets) in edges {
         if !node_set.contains(u) {
             continue;
@@ -1474,73 +1510,86 @@ pub fn max_clique(
         list.dedup();
     }
 
-    fn bk(
-        r: &mut Vec<usize>,
-        mut p: Vec<usize>,
-        mut x: Vec<usize>,
-        adj: &[Vec<usize>],
-        best: &mut Vec<usize>,
-        depth: u32,
+    struct BkCtx<'a, F> {
+        adj: &'a [Vec<usize>],
+        best: Vec<usize>,
         line: u32,
-        tick: &mut impl FnMut() -> EvalResult<()>,
-    ) -> EvalResult<()> {
-        if depth > MAX_CALL_DEPTH {
-            return Err(EvalError::runtime(
-                line,
-                format!("max_clique: превышена максимальная глубина вызовов ({MAX_CALL_DEPTH})"),
-            ));
-        }
-        tick()?;
-        if r.len() + p.len() <= best.len() {
-            return Ok(());
-        }
-        if p.is_empty() {
-            if x.is_empty() && r.len() > best.len() {
-                *best = r.clone();
+        tick: &'a mut F,
+    }
+
+    impl<F: FnMut() -> EvalResult<()>> BkCtx<'_, F> {
+        fn run(
+            &mut self,
+            r: &mut Vec<usize>,
+            mut p: Vec<usize>,
+            mut x: Vec<usize>,
+            depth: u32,
+        ) -> EvalResult<()> {
+            if depth > MAX_CALL_DEPTH {
+                return Err(EvalError::runtime(
+                    self.line,
+                    format!(
+                        "max_clique: превышена максимальная глубина вызовов ({MAX_CALL_DEPTH})"
+                    ),
+                ));
             }
-            return Ok(());
-        }
-        let mut pivot = p[0];
-        let mut max_common = count_intersect_sorted(&p, &adj[pivot]);
-        for &u in p.iter().skip(1).chain(x.iter()) {
-            let common = count_intersect_sorted(&p, &adj[u]);
-            if common > max_common {
-                max_common = common;
-                pivot = u;
-            }
-        }
-        let pivot_neighbors = &adj[pivot];
-        let candidates: Vec<usize> = p
-            .iter()
-            .copied()
-            .filter(|v| pivot_neighbors.binary_search(v).is_err())
-            .collect();
-        for v in candidates {
-            r.push(v);
-            let next_p = intersect_sorted(&p, &adj[v]);
-            let next_x = intersect_sorted(&x, &adj[v]);
-            bk(r, next_p, next_x, adj, best, depth + 1, line, tick)?;
-            r.pop();
-            if let Ok(idx) = p.binary_search(&v) {
-                p.remove(idx);
-            }
-            if let Err(idx) = x.binary_search(&v) {
-                x.insert(idx, v);
-            }
-            if r.len() + p.len() <= best.len() {
+            (self.tick)()?;
+            if r.len() + p.len() <= self.best.len() {
                 return Ok(());
             }
+            if p.is_empty() {
+                if x.is_empty() && r.len() > self.best.len() {
+                    self.best = r.clone();
+                }
+                return Ok(());
+            }
+            let mut pivot = p[0];
+            let mut max_common = count_intersect_sorted(&p, &self.adj[pivot]);
+            for &u in p.iter().skip(1).chain(x.iter()) {
+                let common = count_intersect_sorted(&p, &self.adj[u]);
+                if common > max_common {
+                    max_common = common;
+                    pivot = u;
+                }
+            }
+            let pivot_neighbors = &self.adj[pivot];
+            let candidates: Vec<usize> = p
+                .iter()
+                .copied()
+                .filter(|v| pivot_neighbors.binary_search(v).is_err())
+                .collect();
+            for v in candidates {
+                r.push(v);
+                let next_p = intersect_sorted(&p, &self.adj[v]);
+                let next_x = intersect_sorted(&x, &self.adj[v]);
+                self.run(r, next_p, next_x, depth + 1)?;
+                r.pop();
+                if let Ok(idx) = p.binary_search(&v) {
+                    p.remove(idx);
+                }
+                if let Err(idx) = x.binary_search(&v) {
+                    x.insert(idx, v);
+                }
+                if r.len() + p.len() <= self.best.len() {
+                    return Ok(());
+                }
+            }
+            Ok(())
         }
-        Ok(())
     }
 
     let mut r = Vec::new();
     let p: Vec<usize> = (0..n).collect();
     let x = Vec::new();
-    let mut best = Vec::new();
-    bk(&mut r, p, x, &adj_idx, &mut best, 1, line, tick)?;
-    best.sort_unstable();
-    Ok(best.into_iter().map(|i| nodes[i].0.clone()).collect())
+    let mut ctx = BkCtx {
+        adj: &adj_idx,
+        best: Vec::new(),
+        line,
+        tick,
+    };
+    ctx.run(&mut r, p, x, 1)?;
+    ctx.best.sort_unstable();
+    Ok(ctx.best.into_iter().map(|i| nodes[i].0.clone()).collect())
 }
 
 pub fn merge_intervals(ivs: &[(i64, i64)]) -> Vec<(i64, i64)> {
@@ -1616,7 +1665,7 @@ pub fn result_distances(
 pub fn divisors(
     n: i64,
     line: u32,
-    tick: &mut impl FnMut() -> EvalResult<()>,
+    tick_n: &mut impl FnMut(u32) -> EvalResult<()>,
 ) -> EvalResult<Vec<i64>> {
     if n <= 0 {
         return Err(EvalError::runtime(
@@ -1629,8 +1678,8 @@ pub fn divisors(
     let mut small = Vec::new();
     let mut large = Vec::new();
     for d in 1..=root {
-        if d & 0xfff == 0 {
-            tick()?;
+        if d & 0x3f == 0 {
+            tick_n(64)?;
         }
         if val.is_multiple_of(d) {
             small.push(d as i64);
@@ -1686,7 +1735,7 @@ pub fn period_len_val(
     seq: &Value,
     wild: Option<&Value>,
     line: u32,
-    tick: &mut impl FnMut() -> EvalResult<()>,
+    tick_n: &mut impl FnMut(u32) -> EvalResult<()>,
 ) -> EvalResult<i64> {
     match seq {
         Value::List(xs) => match wild {
@@ -1706,12 +1755,18 @@ pub fn period_len_val(
                     return Ok(1);
                 }
                 let mut stamp = vec![(0usize, 0usize); n];
+                let mut batch: u32 = 0;
                 for k in 1..=n {
-                    if k & 0x3ff == 0 {
-                        tick()?;
+                    batch = batch.wrapping_add(1);
+                    if batch & 0x3f == 0 {
+                        tick_n(64)?;
                     }
                     let mut ok = true;
                     for &idx in &known {
+                        batch = batch.wrapping_add(1);
+                        if batch & 0x3f == 0 {
+                            tick_n(64)?;
+                        }
                         let r = idx % k;
                         if stamp[r].0 != k {
                             stamp[r] = (k, idx);
@@ -1747,12 +1802,18 @@ pub fn period_len_val(
                         return Ok(1);
                     }
                     let mut stamp = vec![(0usize, 0usize); n];
+                    let mut batch: u32 = 0;
                     for k in 1..=n {
-                        if k & 0x3ff == 0 {
-                            tick()?;
+                        batch = batch.wrapping_add(1);
+                        if batch & 0x3f == 0 {
+                            tick_n(64)?;
                         }
                         let mut ok = true;
                         for &idx in &known {
+                            batch = batch.wrapping_add(1);
+                            if batch & 0x3f == 0 {
+                                tick_n(64)?;
+                            }
                             let r = idx % k;
                             if stamp[r].0 != k {
                                 stamp[r] = (k, idx);
@@ -1781,7 +1842,7 @@ pub fn period_val(
     wild: Option<&Value>,
     fill: Option<&Value>,
     line: u32,
-    tick: &mut impl FnMut() -> EvalResult<()>,
+    tick_n: &mut impl FnMut(u32) -> EvalResult<()>,
 ) -> EvalResult<Value> {
     match seq {
         Value::List(xs) => match wild {
@@ -1805,12 +1866,18 @@ pub fn period_val(
                     return Ok(Value::list(vec![fallback.clone()]));
                 }
                 let mut stamp = vec![(0usize, 0usize); n];
+                let mut batch: u32 = 0;
                 for k in 1..=n {
-                    if k & 0x3ff == 0 {
-                        tick()?;
+                    batch = batch.wrapping_add(1);
+                    if batch & 0x3f == 0 {
+                        tick_n(64)?;
                     }
                     let mut ok = true;
                     for &idx in &known {
+                        batch = batch.wrapping_add(1);
+                        if batch & 0x3f == 0 {
+                            tick_n(64)?;
+                        }
                         let r = idx % k;
                         if stamp[r].0 != k {
                             stamp[r] = (k, idx);
@@ -1862,12 +1929,18 @@ pub fn period_val(
                         return Ok(Value::str(fallback.to_string()));
                     }
                     let mut stamp = vec![(0usize, 0usize); n];
+                    let mut batch: u32 = 0;
                     for k in 1..=n {
-                        if k & 0x3ff == 0 {
-                            tick()?;
+                        batch = batch.wrapping_add(1);
+                        if batch & 0x3f == 0 {
+                            tick_n(64)?;
                         }
                         let mut ok = true;
                         for &idx in &known {
+                            batch = batch.wrapping_add(1);
+                            if batch & 0x3f == 0 {
+                                tick_n(64)?;
+                            }
                             let r = idx % k;
                             if stamp[r].0 != k {
                                 stamp[r] = (k, idx);

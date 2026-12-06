@@ -338,9 +338,9 @@ fn runtime_and_wasm_regression_parity_suite() {
         ),
         (
             "new_b2_rect_cache_lambda_param",
-            "part1:\n    groups = [[(0, 0)], [(5, 5)]]\n    for q in [((0, 0), (1, 1)), ((0, 0), (1, 1))]:\n        print(groups.map(pts => count_in_rect(pts, q[0], q[1])))\n",
+            "part1:\n    groups = [[(0, 0)], [(5, 5)]]\n    for q in [((0, 0), (1, 1)), ((5, 5), (6, 6))]:\n        print(groups.map(pts => count_in_rect(pts, q[0], q[1])))\n",
             "",
-            Some("[1, 0]\n[1, 0]\n"),
+            Some("[1, 0]\n[0, 1]\n"),
             None,
         ),
         (
@@ -379,10 +379,47 @@ fn runtime_and_wasm_regression_parity_suite() {
             None,
         ),
         (
-            "a6_sort_key_single_element",
-            "common:\n    hits = []\n    fn k(x):\n        hits.append(x)\n        return x\npart1:\n    xs = [42]\n    ys = sorted(xs, key=x => k(x))\n    xs.sort(key=x => k(x))\n    print(ys, xs, hits)\n",
+            "a6_sort_key_single_and_multi_element",
+            "common:\n    hits = []\n    fn k(x):\n        hits.append(x)\n        return x\npart1:\n    xs = [3, 1, 2]\n    ys = sorted(xs, key=x => k(x))\n    xs.sort(key=x => k(x))\n    one = [42]\n    one.sort(key=x => k(x))\n    print(ys, xs, one, hits)\n",
             "",
-            Some("[42] [42] [42, 42]\n"),
+            Some("[1, 2, 3] [1, 2, 3] [42] [3, 1, 2, 3, 1, 2, 42]\n"),
+            None,
+        ),
+        (
+            "h02_all_pairs_memory_guard",
+            "part1:\n    print(all_pairs(repeat(0, 300000)))\n",
+            "",
+            None,
+            Some("строка 2: all_pairs: превышен лимит памяти (1 ГиБ)"),
+        ),
+        (
+            "h03_h04_choices_memory_limit_text",
+            "part1:\n    print(choices([1, 2], 100000000000))\n",
+            "",
+            None,
+            Some("строка 2: choices: превышен лимит памяти (1 ГиБ)"),
+        ),
+        (
+            "h04_repeat_memory_limit_text",
+            "part1:\n    print(repeat(1, 5000000000))\n",
+            "",
+            None,
+            Some("строка 2: repeat: превышен лимит памяти (1 ГиБ)"),
+        ),
+        (
+            "h05_rect_positions_64mib",
+            "part1:\n    for p in Rectangle((0, 0), (3000, 3000)):\n        print(p)\n",
+            "",
+            None,
+            Some(
+                "строка 2: слишком большой прямоугольник для материализации всех точек (> 64 МиБ)",
+            ),
+        ),
+        (
+            "h06_float_geom_long_segment",
+            "part1:\n    print(Segment((0.0, 0.0), (2000000000.0, 0.0)).contains((1000000000.0, 1.0)))\n",
+            "",
+            Some("false\n"),
             None,
         ),
     ];

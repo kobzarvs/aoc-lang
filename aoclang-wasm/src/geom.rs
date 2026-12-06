@@ -794,11 +794,23 @@ impl AABox<2> {
     }
 
     pub fn positions_checked(&self, line: u32) -> EvalResult<Vec<(i64, i64)>> {
+        const MAX_MATERIALIZED_POINTS_BYTES: u128 = 64 * 1024 * 1024;
         if self.empty {
             return Ok(Vec::new());
         }
-        let total = usize::try_from(self.cells(line)?).map_err(|_| {
-            EvalError::runtime(line, "слишком много точек в прямоугольнике для перебора")
+        let cells = self.cells(line)?;
+        let geom_bytes = (cells as u128).saturating_mul(16);
+        if geom_bytes > MAX_MATERIALIZED_POINTS_BYTES {
+            return Err(EvalError::runtime(
+                line,
+                "слишком большой прямоугольник для материализации всех точек (> 64 МиБ)",
+            ));
+        }
+        let total = usize::try_from(cells).map_err(|_| {
+            EvalError::runtime(
+                line,
+                "слишком большой прямоугольник для материализации всех точек (> 64 МиБ)",
+            )
         })?;
         let bytes = total.saturating_mul(3 * size_of::<Value>());
         check_single_alloc(bytes, "Rectangle", line)?;
@@ -1146,15 +1158,24 @@ impl<const D: usize> Segment<D> {
     }
 
     pub fn contains_arr(&self, p: [f64; D], border: bool) -> bool {
-        if self.dist_arr(p) > EPS * self.length().max(1.0) {
+        let tol = linear_float_tol(self.a, self.b, p);
+        if self.dist_arr(p) > tol {
             return false;
         }
         if border {
             true
         } else {
-            dist_arr(p, self.a) > EPS && dist_arr(p, self.b) > EPS
+            dist_arr(p, self.a) > tol && dist_arr(p, self.b) > tol
         }
     }
+}
+
+fn linear_float_tol<const D: usize>(a: [f64; D], b: [f64; D], p: [f64; D]) -> f64 {
+    let mut scale = 1.0f64;
+    for i in 0..D {
+        scale = scale.max(a[i].abs()).max(b[i].abs()).max(p[i].abs());
+    }
+    EPS.max(64.0 * f64::EPSILON * scale)
 }
 
 impl Segment<2> {
@@ -1192,9 +1213,18 @@ impl Segment<2> {
             u64::try_from(dy.unsigned_abs())
                 .map_err(|_| EvalError::runtime(line, "lattice_points: слишком длинный отрезок"))?,
         );
-        let steps = usize::try_from(g)
-            .map_err(|_| EvalError::runtime(line, "lattice_points: слишком много точек"))?;
-        let count = steps.saturating_add(1);
+        const MAX_MATERIALIZED_POINTS_BYTES: u128 = 64 * 1024 * 1024;
+        let count_u128 = u128::from(g) + 1;
+        let geom_bytes = count_u128.saturating_mul(16);
+        if geom_bytes > MAX_MATERIALIZED_POINTS_BYTES {
+            return Err(EvalError::runtime(
+                line,
+                "lattice_points: превышен лимит памяти (64 МиБ)",
+            ));
+        }
+        let count = usize::try_from(count_u128).map_err(|_| {
+            EvalError::runtime(line, "lattice_points: превышен лимит памяти (64 МиБ)")
+        })?;
         let bytes = count.saturating_mul(3 * size_of::<Value>());
         check_single_alloc(bytes, "lattice_points", line)?;
         let step_x = dx / i128::from(g);
@@ -1291,14 +1321,18 @@ impl<const D: usize> Ray<D> {
     }
 
     pub fn contains_arr(&self, p: [f64; D], border: bool) -> bool {
-        let norm = dist_arr(self.dir, [0.0; D]);
-        if self.dist_arr(p) > EPS * norm.max(1.0) {
+        let mut second = [0.0; D];
+        for i in 0..D {
+            second[i] = self.origin[i] + self.dir[i];
+        }
+        let tol = linear_float_tol(self.origin, second, p);
+        if self.dist_arr(p) > tol {
             return false;
         }
         if border {
             true
         } else {
-            dist_arr(p, self.origin) > EPS
+            dist_arr(p, self.origin) > tol
         }
     }
 }
@@ -1385,8 +1419,11 @@ impl<const D: usize> Line<D> {
     }
 
     pub fn contains_arr(&self, p: [f64; D]) -> bool {
-        let norm = dist_arr(self.dir, [0.0; D]);
-        self.dist_arr(p) <= EPS * norm.max(1.0)
+        let mut second = [0.0; D];
+        for i in 0..D {
+            second[i] = self.a[i] + self.dir[i];
+        }
+        self.dist_arr(p) <= linear_float_tol(self.a, second, p)
     }
 }
 

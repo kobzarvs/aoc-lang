@@ -2999,14 +2999,13 @@ impl<'a> Evaluator<'a> {
                     if count <= 0 || text.is_empty() {
                         return Ok(Value::str(String::new()));
                     }
+                    let total_bytes_u128 = (text.len() as u128).saturating_mul(count as u128);
+                    let bytes = usize::try_from(total_bytes_u128).unwrap_or(usize::MAX);
+                    check_single_alloc(bytes, "repeat", line)?;
+                    self.reserve_bytes(bytes, "repeat", line)?;
                     let n = usize::try_from(count).map_err(|_| {
-                        EvalError::runtime(
-                            line,
-                            "умножение строки: слишком большое число повторений",
-                        )
+                        EvalError::runtime(line, "repeat: превышен лимит памяти (1 ГиБ)")
                     })?;
-                    let bytes = text.len().saturating_mul(n);
-                    self.reserve_bytes(bytes, "*", line)?;
                     Ok(Value::str(text.repeat(n)))
                 }
                 _ => Err(EvalError::runtime(line, "недопустимая операция для строки")),
@@ -4635,12 +4634,13 @@ impl<'a> Evaluator<'a> {
                     if raw_n <= 0 {
                         return Ok(Value::list(Vec::new()));
                     }
-                    let count = usize::try_from(raw_n).map_err(|_| {
-                        EvalError::runtime(line, "repeat: слишком большое число повторений")
-                    })?;
-                    let bytes = count.saturating_mul(size_of::<Value>());
+                    let bytes_u128 = (raw_n as u128).saturating_mul(size_of::<Value>() as u128);
+                    let bytes = usize::try_from(bytes_u128).unwrap_or(usize::MAX);
                     check_single_alloc(bytes, "repeat", line)?;
                     self.reserve_bytes(bytes, "repeat", line)?;
+                    let count = usize::try_from(raw_n).map_err(|_| {
+                        EvalError::runtime(line, "repeat: превышен лимит памяти (1 ГиБ)")
+                    })?;
                     let mut out = Vec::with_capacity(count);
                     for _ in 0..count {
                         out.push(pos[0].clone().fork_if_shared());
@@ -6801,12 +6801,13 @@ impl<'a> Evaluator<'a> {
                         ),
                     ));
                 }
-                let target = usize::try_from(n).map_err(|_| {
-                    EvalError::runtime(line, format!("repeat_to: длина слишком велика: {n}"))
-                })?;
-                let bytes = target.saturating_mul(size_of::<Value>());
+                let bytes_u128 = (n as u128).saturating_mul(size_of::<Value>() as u128);
+                let bytes = usize::try_from(bytes_u128).unwrap_or(usize::MAX);
                 check_single_alloc(bytes, "repeat_to", line)?;
                 self.reserve_bytes(bytes, "repeat_to", line)?;
+                let target = usize::try_from(n).map_err(|_| {
+                    EvalError::runtime(line, "repeat_to: превышен лимит памяти (1 ГиБ)")
+                })?;
                 let mut out = Vec::with_capacity(target);
                 let full = target / xs.len();
                 let rem = target % xs.len();
@@ -6832,22 +6833,25 @@ impl<'a> Evaluator<'a> {
                         ),
                     ));
                 }
-                let target = usize::try_from(n).map_err(|_| {
-                    EvalError::runtime(line, format!("repeat_to: длина слишком велика: {n}"))
-                })?;
-                let full = target / char_len;
-                let rem = target % char_len;
+                let n_u = n as u128;
+                let char_len_u = char_len as u128;
+                let full_u = n_u / char_len_u;
+                let rem = (n_u % char_len_u) as usize;
                 let rem_bytes = if rem == 0 {
                     0
                 } else {
                     s.char_indices().nth(rem).map_or(s.len(), |(idx, _)| idx)
                 };
-                let total_bytes = full
-                    .checked_mul(s.len())
-                    .and_then(|b| b.checked_add(rem_bytes))
-                    .unwrap_or(usize::MAX);
+                let total_bytes_u128 = full_u
+                    .checked_mul(s.len() as u128)
+                    .and_then(|b| b.checked_add(rem_bytes as u128))
+                    .unwrap_or(u128::MAX);
+                let total_bytes = usize::try_from(total_bytes_u128).unwrap_or(usize::MAX);
                 check_single_alloc(total_bytes, "repeat_to", line)?;
                 self.reserve_bytes(total_bytes, "repeat_to", line)?;
+                let full = usize::try_from(full_u).map_err(|_| {
+                    EvalError::runtime(line, "repeat_to: превышен лимит памяти (1 ГиБ)")
+                })?;
                 let mut out = String::with_capacity(total_bytes);
                 for _ in 0..full {
                     self.tick()?;

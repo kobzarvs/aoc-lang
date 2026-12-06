@@ -1841,16 +1841,16 @@ part1:
         assert!(r.ok, "{:?} {:?}", r.diagnostics, r.runtime_error);
         assert_eq!(r.part1.unwrap().output, "[1, 2, 3]\n");
 
-        // NEW-B2: WasmRectCache does not hoist lambda param `pts` across outer loop
+        // NEW-B2 + Н-08: WasmRectCache does not hoist lambda param `pts` across outer loop
         let b2 = "\
 part1:
     groups = [[(0, 0)], [(5, 5)]]
-    for q in [((0, 0), (1, 1)), ((0, 0), (1, 1))]:
+    for q in [((0, 0), (1, 1)), ((5, 5), (6, 6))]:
         print(groups.map(pts => count_in_rect(pts, q[0], q[1])))
 ";
         let r = run_program_result("new_b2", b2, "", 0);
         assert!(r.ok, "{:?} {:?}", r.diagnostics, r.runtime_error);
-        assert_eq!(r.part1.unwrap().output, "[1, 0]\n[1, 0]\n");
+        assert_eq!(r.part1.unwrap().output, "[1, 0]\n[0, 1]\n");
 
         // NEW-B3: manhattan overflow returns runtime error
         let b3 = "\
@@ -2106,5 +2106,34 @@ part1:
         assert!(!json.contains("\"warnings\""), "{json}");
         let parsed: LintResult = serde_json::from_str(&json).unwrap();
         assert!(parsed.ok && parsed.warnings.is_empty());
+
+        // 7. Раздел 4: CRLF (`\r\n`) wrappers preserve exact diagnostic line and column
+        let crlf_wrapped =
+            "use aoclang::aoc;\r\n\r\naoc! { day01 {\r\npart1:\r\n    print(best)\r\n}}\r\n";
+        let chk_crlf = check_program_result("fallback", crlf_wrapped);
+        assert!(!chk_crlf.ok);
+        assert_eq!(
+            chk_crlf.diagnostics[0].line, 5,
+            "{:?}",
+            chk_crlf.diagnostics
+        );
+        assert_eq!(
+            chk_crlf.diagnostics[0].col,
+            Some(11),
+            "{:?}",
+            chk_crlf.diagnostics
+        );
+
+        // 8. Н-07: returning a Unit expression alongside `return null` is a compile error in WASM too
+        let h07 = "part1:\n    fn p():\n        print(\"x\")\n    fn f(c):\n        if c:\n            return null\n        return p()\n    print(f(true))\n";
+        let chk_h07 = check_program_result("h07", h07);
+        assert!(!chk_h07.ok);
+        assert!(
+            chk_h07.diagnostics[0]
+                .message
+                .contains("вызов не возвращает значения"),
+            "{:?}",
+            chk_h07.diagnostics
+        );
     }
 }

@@ -66,7 +66,7 @@ pub fn check_single_alloc(bytes: usize, op: &str, line: u32) -> EvalResult<()> {
     if bytes > MAX_SINGLE_ALLOC_BYTES {
         return Err(EvalError::runtime(
             line,
-            format!("{op}: превышен лимит памяти одной операции (1 ГиБ)"),
+            format!("{op}: превышен лимит памяти (1 ГиБ)"),
         ));
     }
     Ok(())

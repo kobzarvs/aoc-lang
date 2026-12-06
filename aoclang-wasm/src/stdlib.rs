@@ -717,6 +717,34 @@ pub fn most_or_least_common_dict(
 // Combinatorics (with step-limit, call-depth, and allocation charging)
 // ---------------------------------------------------------------------------
 
+fn binom_u128_bounded(n: u128, k: u128) -> Option<u128> {
+    if k > n {
+        return Some(0);
+    }
+    let k_eff = k.min(n - k);
+    let mut res: u128 = 1;
+    for i in 1..=k_eff {
+        let num = n - i + 1;
+        let g = gcd_u128(res, i);
+        res = (res / g).checked_mul(num / (i / g))?;
+        if res > usize::MAX as u128 {
+            return None;
+        }
+    }
+    Some(res)
+}
+
+fn comb_output_bytes_u128(count: Option<u128>, k: u128, extra_bytes: u128) -> usize {
+    let total = count.and_then(|c| {
+        let cells = c.checked_mul(k.checked_add(1)?)?;
+        let elem_bytes = cells.checked_mul(size_of::<Value>() as u128)?;
+        elem_bytes.checked_add(extra_bytes)
+    });
+    total
+        .and_then(|b| usize::try_from(b).ok())
+        .unwrap_or(usize::MAX)
+}
+
 fn binom_bounded(n: usize, k: usize) -> Option<usize> {
     if k > n {
         return Some(0);
@@ -896,18 +924,24 @@ pub fn comb_rep(
     if xs.is_empty() {
         return Ok(Vec::new());
     }
-    let ku = usize::try_from(k)
-        .map_err(|_| EvalError::runtime(line, format!("comb_rep: слишком большая длина {k}")))?;
+    let k_u = k as u128;
     let n = xs.len();
-    let count = n
-        .checked_add(ku)
-        .and_then(|s| s.checked_sub(1))
-        .and_then(|top| binom_bounded(top, ku));
-    let idx_bytes = ku.saturating_mul(size_of::<usize>());
-    let total_bytes = comb_output_bytes(count, ku).saturating_add(idx_bytes);
+    let count = if n == 1 {
+        Some(1u128)
+    } else {
+        (n as u128)
+            .checked_add(k_u)
+            .and_then(|s| s.checked_sub(1))
+            .and_then(|top| binom_u128_bounded(top, k_u))
+    };
+    let idx_bytes = k_u.saturating_mul(size_of::<usize>() as u128);
+    let total_bytes = comb_output_bytes_u128(count, k_u, idx_bytes);
     reserve(total_bytes, "comb_rep", line)?;
+    let ku = usize::try_from(k_u)
+        .map_err(|_| EvalError::runtime(line, "comb_rep: превышен лимит памяти (1 ГиБ)"))?;
+    let cap = count.and_then(|c| usize::try_from(c).ok()).unwrap_or(0);
 
-    let mut out = Vec::with_capacity(count.unwrap_or(0));
+    let mut out = Vec::with_capacity(cap);
     let mut idx = vec![0usize; ku];
     loop {
         tick()?;
@@ -950,19 +984,23 @@ pub fn choices(
     if xs.is_empty() {
         return Ok(Vec::new());
     }
-    let ku = usize::try_from(k)
-        .map_err(|_| EvalError::runtime(line, format!("choices: слишком большая длина {k}")))?;
+    let k_u = k as u128;
     let n = xs.len();
     let count = if n == 1 {
-        Some(1usize)
+        Some(1u128)
     } else {
-        u32::try_from(ku).ok().and_then(|exp| n.checked_pow(exp))
+        u32::try_from(k_u)
+            .ok()
+            .and_then(|exp| (n as u128).checked_pow(exp))
     };
-    let idx_bytes = ku.saturating_mul(size_of::<usize>());
-    let total_bytes = comb_output_bytes(count, ku).saturating_add(idx_bytes);
+    let idx_bytes = k_u.saturating_mul(size_of::<usize>() as u128);
+    let total_bytes = comb_output_bytes_u128(count, k_u, idx_bytes);
     reserve(total_bytes, "choices", line)?;
+    let ku = usize::try_from(k_u)
+        .map_err(|_| EvalError::runtime(line, "choices: превышен лимит памяти (1 ГиБ)"))?;
+    let cap = count.and_then(|c| usize::try_from(c).ok()).unwrap_or(0);
 
-    let mut out = Vec::with_capacity(count.unwrap_or(0));
+    let mut out = Vec::with_capacity(cap);
     let mut idx = vec![0usize; ku];
     loop {
         tick()?;

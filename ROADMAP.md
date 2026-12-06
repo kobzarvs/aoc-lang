@@ -1,22 +1,22 @@
 # Архитектурный план и дорожная карта эволюции `aoc-lang` в самостоятельный язык широкого применения с опциональным AoC-контекстом
 
-> **Статус документа**: Утверждённый архитектурный план и дорожная карта (требования **R1–R4**; сохранено название языка `aoc-lang` и рабочие идентификаторы `.aoc` / `aoclangc` / `aoclang.toml` / `aoclang-rt-*`). Подготовлен на основе анализа исходного кода `/Users/diver/prj/adventofcode/aoc-lang` и `/Users/diver/prj/adventofcode/src/2026` без модификации исходного кода; реализация фаз `Phase 0`..`Phase 5` должна вестись в отдельных ветках / `git worktree`, не смешиваясь с незафиксированными правками рабочего дерева.
+> **Статус документа**: Архитектурный проект и дорожная карта эволюции языка `aoc-lang` (ревизия от 2026-12-06 по итогам независимого ревью `review/2026-12-06_ROADMAP_REVIEW.md` и сверки дефектов `review/2026-12-06_RECHECK_FINDINGS.md`). Сохраняется название языка `aoc-lang` и рабочие идентификаторы `.aoc`, `aoclangc`, `aoclang.toml`, `aoclang-rt-*`; реализация фаз `Phase 0`..`Phase 5` ведётся в отдельных ветках / `git worktree`.
 
 ---
 
 ## Краткое резюме (Executive Summary)
 
-Текущий `aoc-lang` представляет собой специализированный DSL для задач Advent of Code с высоким порогом выразительности (нулевые аннотации типов через 3-проходный вывод Хиндли–Милнера, конвейеры `|>`/`|>>`, семантика значений, встроенная геометрия `Grid`/алгоритмы графов и встраивание через процедурный макрос `aoc!`). Анализ реальной кодовой базы (`aoclang-core`, `aoclang-macros`, `aoclang`, `aoclang-wasm`, `devtools/`, `docs/`, `editors/vscode/`, а также решений `/Users/diver/prj/adventofcode/src/2026/src/bin/day01.rs`..`day05.rs`) выявляет четыре фундаментальных ограничения, мешающих применению языка за пределами AoC:
-1. **Монолитная AoC-модель**: парсер допускает только секции `const`, `common`, `part1`, `part2`, генератор безусловно порождает `fn main()` и `AocConst`/`AocCommon`, а таблица `BUILTINS` (`infer/mod.rs:230-377`, записи `231..=376`) жёстко вшивает 146 олимпиадных символов и резервирует `common`, `part1`, `part2`, `X`, `Y`, `Z`, `it`.
+Текущий `aoc-lang` представляет собой специализированный DSL для задач Advent of Code с высоким порогом выразительности (нулевые аннотации типов через 3-проходный вывод Хиндли–Милнера, конвейеры `|>`/`|>>`, семантика значений, встроенная геометрия `Grid`/алгоритмы графов и встраивание через процедурный макрос `aoc!`). Анализ реальной кодовой базы (`aoclang-core`, `aoclang-macros`, `aoclang`, `aoclang-wasm`, `devtools/`, `docs/`, `editors/vscode/`, а также внешнего корпуса решений `../src/2026/src/bin/day01.rs`..`day05.rs`) выявляет четыре фундаментальных ограничения, мешающих применению языка за пределами AoC:
+1. **Монолитная AoC-модель**: парсер допускает только секции `const`, `common`, `part1`, `part2`, генератор безусловно порождает `fn main()` и `AocConst`/`AocCommon`, таблица `BUILTINS` (`aoclang-core/src/infer/mod.rs:230-377`, записи `231..=376`) жёстко вшивает 146 встроенных функций/конструкторов/констант, а список ключевых слов лексера `KEYWORDS` (`aoclang-core/src/lexer.rs:27-31`, 28 слов) резервирует `const`, `common`, `part1`, `part2`, `X`, `Y`, `Z`, `it`.
 2. **Несовместимость рантайма с библиотеками, ядрами и серверами**: `aoclang::rt::fail` (`rt.rs:24-27`) завершает процесс через `std::process::exit(101)`, `show::print` жёстко пишет в `stdout`, `input.rs` порождает `curl`, а замыкания `rt::Func0..Func12` (`rt.rs:782-852`) обёрнуты в `RefCell<Box<dyn CloneFnN + 'static>>` (`!Send`, `!Sync`, `'static`, склонны к `BorrowMutError` при реентерабельности и несовместимы с C ABI).
 3. **Отсутствие модульности, номинальных типов и FFI**: закрытый `enum Type` без размерных целых (`i8..u128`, `isize`, `usize`, `f32`), `struct`, `enum`, `Result<T, E>`, сырых указателей и `import`; целопрограммный 3-проходный `infer::analyze` с единственной мономорфной сигнатурой на `FnDef`.
 4. **Завязка на единственный proc-macro**: `#[proc_macro] pub fn aoc` опирается на `Span::source_text()` (недоступный в `rust-analyzer-proc-macro-srv`), не позволяет управлять `build.rs` для C/C++ и не отслеживает внешние `.aoc`-файлы.
 
 **Ключевые архитектурные решения плана**:
-- **Отделение ядра от AoC (R1)**: вводятся профили `CompileProfile::{Core, NoStd, Aoc}`, разделение прелюдий (`core::prelude`, `std::prelude`, `aoc::prelude`), контекстуализация AoC-ключевых слов, 4 раздельных макроса (`aoc!`, `program!`, `module!`, `tests!`) и автономный компиляторный драйвер `aoclangc` с манифестом `aoclang.toml`. Существующие программы в `src/2026` и `examples/` сохраняют **100% побайтовую обратную совместимость** без правки кода, а `import` внутри `aoc!` работает с жёсткой изоляцией `AocCommon` и стабильным инкрементальным отслеживанием через `include_bytes!`.
-- **Экосистема Rust и FFI (R2)**: основным бэкендом выбрана транспиляция **Modular HIR → управляемый Cargo-пакет `.aocbuild/{Cargo.toml, Cargo.lock, build.rs, src/*.rs}` → `rustc`** (LLVM для release/таргетов, `rustc_codegen_cranelift` опционально для dev). Сохраняется эргономика без шума внутри модулей при обязательных явных контрактах на границе `pub` (метаданные `.aocmeta`), гибридной модели памяти (`ParamMode` + `Rc`/`Arc` CoW + явные `own`/`ref`/`mut`/`Pin`), политике сбоев `RuntimePolicy::{Exit101, Panic, TrapAbort, ReturnResult}`, 4-уровневой модели замыканий (`FnPtr`, `LocalFuncN`, `SyncFuncN`, `CTrampoline`), прямом импорте Rust (`import rust::...` через `aoclang-rustmeta`), C (`bindgen`) и C++ (`cxx` с перехватом `std::exception` и контролем CRT/STL), а также двустороннем маппинге диагностик `.aocmap`.
-- **Равнозначная проработка 5 целевых доменов (R3)**: системные приложения, драйверы (`#![no_std]`, zero-alloc, `fpu = "forbid"`, MMIO/`packed`/ISR), десктопные приложения (`windows_subsystem = "windows"`, реентерабельность GUI, `winit`/`egui`/`Qt`), мобильные приложения (iOS AOT `staticlib`/`xcframework` без JIT, Android `cdylib` с 16 КБ ELF-выравниванием, `libc++_shared.so`, `JavaVM::attach_current_thread` и JNI-исключениями) и бесшовный Full-Stack Веб (`when target(...)` code-splitting в HIR, `i64` vs JS `Number`/`BigInt`, `SyncFuncN` в `axum` vs `wasm32-unknown-unknown`).
-- **Дорожная карта (R4)**: 6 последовательно-верифицируемых фаз (**Phase 0..5**) с матрицами альтернатив, реестром из 14 рисков (`R-01`..`R-14`) и строгими воротами выхода, сохраняющими паритет `aoclang-wasm`, `devtools/`, 4 подсветчиков и `docs/`.
+- **Отделение ядра от AoC (R1)**: вводятся профили `CompileProfile::{Core, NoStd, Aoc}`, исчерпывающее разбиение 146 символов `BUILTINS` по прелюдиям (`core::prelude`, `std::prelude`, `aoc::prelude`), профильное разделение ключевых слов (внутри секций `Profile::Aoc` новые жёсткие ключевые слова не добавляются; `import` разбирается контекстно в прологе до секций, а `target`/`own`/`ref` не являются жёсткими ключевыми словами ни в одном профиле), сохранение прежнего поведения Cargo по переполнению в `Profile::Aoc` (`wrapping` в стандартном `release` по `SPEC.md:644`, тогда как `Profile::Core` по умолчанию использует `overflow = "checked"`), 4 раздельных макроса (`aoc!`, `program!`, `module!`, `tests!`) и автономный компиляторный драйвер `aoclangc` с манифестом `aoclang.toml`. Существующие AoC-программы сохраняют полную совместимость без правки исходного кода, а `import` внутри `aoc!` работает с жёсткой изоляцией `AocCommon` и переносимым инкрементальным отслеживанием через `include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/..."))`.
+- **Экосистема Rust и FFI (R2)**: основным бэкендом выбрана транспиляция **Modular HIR → управляемый Cargo-пакет `.aocbuild/{Cargo.toml, Cargo.lock, build.rs, src/*.rs}` → `rustc`** (LLVM для release/таргетов, `rustc_codegen_cranelift` опционально для dev). Сохраняется эргономика без шума внутри модулей при обязательных явных контрактах на границе `pub` (метаданные `.aocmeta`), гибридной модели памяти (`ParamMode` + `Rc`/`Arc` CoW + явные `own`/`ref`/`mut`/`Pin`), политике сбоев `RuntimePolicy::{Exit101, Panic, TrapAbort, ReturnResult}`, 4-уровневой модели замыканий (`FnPtr`, `LocalFuncN`, `SyncFuncN`, `CTrampoline`), прямом импорте Rust (`import rust::...` через `aoclang-rustmeta`), C (`bindgen`) и C++ (`cxx` с перехватом `std::exception` и контролем CRT/STL), а также детерминированном спан-маппинге диагностик `.aocmap`.
+- **Равнозначная проработка 5 целевых доменов (R3)**: системные приложения, драйверы (`#![no_std]`, zero-alloc, `fpu = "forbid"`, MMIO/`packed`/ISR, безопасное безпаническое понижение на `slice.get`/`NonZero*`), десктопные приложения (`windows_subsystem = "windows"`, реентерабельность GUI, `winit`/`egui`/`Qt`), мобильные приложения (iOS AOT `staticlib`/`xcframework` без JIT, Android `cdylib` с 16 КБ ELF-выравниванием, `libc++_shared.so`, `JavaVM::attach_current_thread` и JNI-исключениями) и бесшовный Full-Stack Веб (`when target(...)` code-splitting в HIR, `i64` vs JS `Number`/`BigInt`, `SyncFuncN` в `axum` vs `wasm32-unknown-unknown`).
+- **Дорожная карта (R4)**: 6 последовательно-верифицируемых фаз (**Phase 0..5**) с матрицами альтернатив, реестром из 14 рисков (`R-01`..`R-14`), явным барьером закрытия открытых дефектов ревью (`review/2026-12-06_RECHECK_FINDINGS.md`: `Н-01`, `Н-02`, стенд `Н-11`..`Н-14`, CI-гейт `Н-19`) в `Phase 0`, разделением герметичных CI-ворот и локальных проверок `../src/2026`, сохранением паритета `aoclang-wasm`, `devtools/`, 4 подсветчиков и содержательной переработкой портала `docs/` в `Phase 5`.
 
 ---
 
@@ -27,7 +27,7 @@
   - [1.2 Разделение языка, рантайма и прелюдий на `core` и опциональный AoC-профиль](#12-разделение-языка-рантайма-и-прелюдий-на-core-и-опциональный-aoc-профиль)
   - [1.3 Классификация ключевых слов](#13-классификация-ключевых-слов)
   - [1.4 Автономные проекты (`aoclangc`) против встроенных макросов (`aoclang-macros`)](#14-автономные-проекты-aoclangc-против-встроенных-макросов-aoclang-macros)
-  - [1.5 Гарантии 100% обратной совместимости AoC-решений](#15-гарантии-100-обратной-совместимости-aoc-решений)
+  - [1.5 Гарантии обратной совместимости AoC-решений](#15-гарантии-обратной-совместимости-aoc-решений)
   - [1.6 Система `import` внутри AoC-решений и модульные границы](#16-система-import-внутри-aoc-решений-и-модульные-границы)
   - [1.7 Каноническая спецификация синтаксиса ядра, манифеста `aoclang.toml` и базовых абстракций](#17-каноническая-спецификация-синтаксиса-ядра-манифеста-aoclangtoml-и-базовых-абстракций)
   - [1.8 Объём изменений инструментария (`devtools/`, `docs/`, `editors/vscode/`)](#18-объём-изменений-инструментария-devtools-docs-editorsvscode)
@@ -45,11 +45,11 @@
 - [Часть IV. Оценка альтернатив, реестр рисков и поэтапная дорожная карта (R4)](#часть-iv-оценка-альтернатив-реестр-рисков-и-поэтапная-дорожная-карта-r4)
   - [4.1 Матрица оценки альтернатив компилятора и бэкенда](#41-матрица-оценки-альтернатив-компилятора-и-бэкенда)
   - [4.2 Матрица оценки моделей управления памятью и владения](#42-матрица-оценки-моделей-управления-памятью-и-владения)
-  - [4.3 Матрица оценки стратегий C и C++ интерop](#43-матрица-оценки-стратегий-c-и-c-interop)
+  - [4.3 Матрица оценки стратегий интероперабельности с C и C++](#43-матрица-оценки-стратегий-интероперабельности-с-c-и-c)
   - [4.4 Комплексный реестр рисков (`R-01`..`R-14`)](#44-комплексный-реестр-рисков-r-01r-14)
   - [4.5 Структурированная поэтапная дорожная карта (`Phase 0`..`Phase 5`)](#45-структурированная-поэтапная-дорожная-карта-phase-0phase-5)
   - [4.6 Сводная матрица сквозных инвариантов совместимости (`Phase 0`..`Phase 5`)](#46-сводная-матрица-сквозных-инвариантов-совместимости-phase-0phase-5)
-- [Часть V. Приложение: верификация инвариантов и подтверждение отсутствия правок кода](#часть-v-приложение-верификация-инвариантов-и-подтверждение-отсутствия-правок-кода)
+- [Часть V. Приложение: трассируемость к требованиям](#часть-v-приложение-трассируемость-к-требованиям)
 
 ---
 
@@ -61,15 +61,15 @@
 
 Текущий проект разделён на два независимых Cargo workspace с нулевым числом внешних runtime-зависимостей в нативной части:
 
-1. **Основной workspace** (`/Users/diver/prj/adventofcode/aoc-lang/Cargo.toml:1-3`, `resolver = "3"`, `edition = "2024"` в каждом крейте):
+1. **Основной workspace** (`Cargo.toml:1-3`, `resolver = "3"`, `edition = "2024"` в каждом крейте):
    - `aoclang-core` (`aoclang-core/Cargo.toml:1-7`): единственная зависимость — `proc-macro2 = { version = "1", features = ["span-locations"] }`. В компиляторе полностью отсутствуют сторонние фронтенд/бэкенд-крейты (`syn`, `quote`, `cranelift`, `inkwell`, `swc`): транслятор напрямую порождает текст Rust-модуля (`String`).
    - `aoclang-macros` (`aoclang-macros/Cargo.toml:1-11`, `proc-macro = true`): зависит от `aoclang-core` и `proc-macro2` (`span-locations`). Экспортирует единственный процедурный макрос `aoc!`.
    - `aoclang` (`aoclang/Cargo.toml:1-7`): зависит **только** от `aoclang-macros`. Не использует `libc`, `tokio`, `reqwest`, `serde` или другие внешние крейты.
-   - `examples` (`examples/Cargo.toml:1-43`): 9 бинарных целей (`y2015d01`..`y2022d12`), зависящих от `aoclang = { path = "../aoclang" }`.
+   - `examples` (`examples/Cargo.toml:1-43`): 9 бинарных целей (`y2015d01`, `y2015d02`, `y2020d03`, `y2020d10`, `y2021d01`, `y2021d02`, `y2021d06`, `y2022d01`, `y2022d12`), зависящих от `aoclang = { path = "../aoclang" }`.
    - `kb/rust`: вспомогательный крейт базы знаний в составе workspace.
-2. **Изолированный WASM-workspace** (`/Users/diver/prj/adventofcode/aoc-lang/aoclang-wasm/Cargo.toml:1-26`, `crate-type = ["cdylib", "rlib"]`):
+2. **Изолированный WASM-workspace** (`aoclang-wasm/Cargo.toml:1-26`, `crate-type = ["cdylib", "rlib"]`):
    - Отдельный `[workspace]`, `edition = "2024"`, зависит от `aoclang-core` (path), `proc-macro2` (`span-locations`), `serde`, `serde_json`, `wasm-bindgen = "0.2"`.
-3. **Внешний проект решений Advent of Code** (`/Users/diver/prj/adventofcode/src/2026/Cargo.toml:1-11`):
+3. **Внешний локальный проект решений Advent of Code** (`../src/2026/Cargo.toml:1-11`, вне git-репозитория `aoc-lang`):
    - `edition = "2024"`, единственная зависимость `aoclang = { path = "../../aoc-lang/aoclang" }`.
    - Явная цель `[[bin]] name = "day01"` (`Cargo.toml:9-11`) и автоматически подхватываемые Cargo бинарники `src/bin/day02.rs`..`day05.rs`.
 
@@ -130,16 +130,16 @@ aoclang-wasm (playground + eval) ───────────────�
 - **`docs/`**: Astro Starlight; все сниппеты `.mdx` в `docs/src/content/docs/` и 16 пресетов в `docs/src/data/presets.json` автоматически проверяются тестами `runs_all_docs_playground_presets` (`aoclang-wasm/tests/integration.rs:442`) и `docs_mdx_code_blocks_and_try_in_playground_compile` (`integration.rs:659`).
 - **Подсветка синтаксиса**: дублируется в 4 местах — `docs/src/grammars/aoclang.tmLanguage.json`, `docs/src/data/highlight.ts`, `devtools/src/editor/aoclangLanguage.ts`, `editors/vscode/syntaxes/aoclang.injection.json`.
 
-### 1.1.5 Паттерны в `/Users/diver/prj/adventofcode/src/2026/src/bin/day01.rs`..`day05.rs`
+### 1.1.5 Паттерны во внешнем корпусе `../src/2026` (`day01`..`day05`) и эталоне `examples/src/bin/y2022d12.rs`
 
 | Файл | Используемые конструкции | Зависимость от текущей архитектуры |
 |---|---|---|
-| `day01.rs` | `common:` + `part1:` + `part2:`, `input(2026).nums()`, list comprehension, `most_common`/`least_common`, `prod`, `print` | Неявное чтение `common`-поля `nums` в обеих частях; `input(2026)` с автоскачиванием по имени блока `day01` и `CARGO_MANIFEST_DIR`. |
-| `day02.rs` | `const:` (`COLORS`, `ORDER`), `common:` (`program`, `fn dist(prog)`), локальная копия `ring = COLORS` с мутацией `ring.rotate_to!(c)`, `part2:` `sorted!(program, key=c => ORDER.index(c))` | `AocConst` в `Arc` не клонируется; `ORDER` захватывается лямбдой внутри `part2`; `program` в `part1` и `part2` изолирован через `Clone` `AocCommon`, иначе `sorted!(program, ...)` испортил бы данные. |
-| `day03.rs` | `grid = input(2026) \|> Grid`, хранимая лямбда `is_forest = (x) => x == '#'`, `rect.corners() \|>> grid[it] \|> all(is_forest)`, ось `X` (`b[X] > a[X]`), `all_pairs`, `perp`, `count_if` | Хранимая лямбда `LocalFunc1` в `AocCommon`; `it` как контекстное ключевое слово внутри `\|>>`; `X` как константа-индекс `0`; `Grid` и `Rectangle` в AoC-прелюдии. |
-| `day04.rs` | `fn solve_one(s)` с многострочным конвейером `\|>` / `\|>>`, `1..=len(s) -- it`, `lines \|>> solve_one \|>> min \|> sum \|> print` | UFCS и zero-arg функции (`min`, `sum`, `join`, `print`) в шагах конвейера; `Flex::IntLit` в диапазонах и разности `--`. |
-| `day05.rs` | `all_combo = 1..4 \|>> choices(buttons, it) \|> flatten`, `fn press` с `match button:` + `parse("[{int}->{int}]", (a, b))`, тернарный `if..else`, `fold`, `dfs(0, d => ...)` | Шаблонный `parse(...)` с генерацией парсера; `div` (`display / val` → Pythonic `idiv`); `Opt` + `match` + рекурсивный `dfs`. |
-| `y2022d12.rs` | `g = Grid(input())`, `if start != null and goal != null:`, `g[start] = "a"`, `for x, y in g:`, `if goal == null: return` | Потокочувствительное сужение `null` (`FlowState::nonnull`) в `common` и `part1`/`part2`; `return` без значения для досрочного выхода. |
+| `../src/2026/src/bin/day01.rs` | `common:` + `part1:` + `part2:`, `input(2026).nums()`, list comprehension, `most_common`/`least_common`, `prod`, `print` | Неявное чтение `common`-поля `nums` в обеих частях; `input(2026)` с автоскачиванием по имени блока `day01` и `CARGO_MANIFEST_DIR`. |
+| `../src/2026/src/bin/day02.rs` | `const:` (`COLORS`, `ORDER`), `common:` (`program`, `fn dist(prog)`), локальная копия `ring = COLORS` с мутацией `ring.rotate_to!(c)`, `part2:` `sorted!(program, key=c => ORDER.index(c))` | `AocConst` в `Arc` не клонируется; `ORDER` захватывается лямбдой внутри `part2`; `program` в `part1` и `part2` изолирован через `Clone` `AocCommon`, иначе `sorted!(program, ...)` испортил бы данные. |
+| `../src/2026/src/bin/day03.rs` | `grid = input(2026) \|> Grid`, хранимая лямбда `is_forest = (x) => x == '#'`, `rect.corners() \|>> grid[it] \|> all(is_forest)`, ось `X` (`b[X] > a[X]`), `all_pairs`, `perp`, `count_if` | Хранимая лямбда `LocalFunc1` в `AocCommon`; `it` как контекстное ключевое слово внутри `\|>>`; `X` как синтаксическая константа-индекс `0` (§1.3); `Grid` и `Rectangle` в AoC-прелюдии. |
+| `../src/2026/src/bin/day04.rs` | `fn solve_one(s)` с многострочным конвейером `\|>` / `\|>>`, `1..=len(s) -- it`, `lines \|>> solve_one \|>> min \|> sum \|> print` | UFCS и zero-arg функции (`min`, `sum`, `join`, `print`) в шагах конвейера; `Flex::IntLit` в диапазонах и разности `--`. |
+| `../src/2026/src/bin/day05.rs` | `all_combo = 1..4 \|>> choices(buttons, it) \|> flatten`, `fn press` с `match button:` + `parse("[{int}->{int}]", (a, b))`, тернарный `if..else`, `fold`, `dfs(0, d => ...)` | Шаблонный `parse(...)` с генерацией парсера; `div` (`display / val` → Pythonic `idiv`); `Opt` + `match` + рекурсивный `dfs`. |
+| `examples/src/bin/y2022d12.rs` *(внутри репозитория)* | `g = Grid(input())`, `if start != null and goal != null:`, `g[start] = "a"`, `for x, y in g:`, `if goal == null: return` | Потокочувствительное сужение `null` (`FlowState::nonnull`) в `common` и `part1`/`part2`; `return` без значения для досрочного выхода. |
 
 ---
 
@@ -159,14 +159,22 @@ aoclang-wasm (playground + eval) ───────────────�
 
 ### 1.2.2 Разделение прелюдий (`BUILTINS` → 3 уровня видимости)
 
-Текущий плоский массив `BUILTINS` (`infer/mod.rs:230-377`, 146 символов) разделяется на три уровня:
-1. **`core::prelude` (доступна во всех профилях, включая `no_std` без `alloc`)**: примитивные типы и конструкторы (`int`, `float`, `Ok`, `Err`, `Some`/`null`, `Result`), `assert`, `min`, `max`, `abs`, `clamp`, `sign`, `divmod`, `isqrt`, `gcd`, `lcm`, `len`, `range`, срезные/фиксированные примитивы (`&[u8]`, `[T; N]`). При `alloc = false` аллоцирующие конструкторы (`Str`, `List`, `Dict`, `Set`) исключаются из таблицы символов на уровне профиля.
-2. **`std::prelude` (доступна в `Profile::Core` и `Profile::Aoc`, отключается в `Profile::NoStd`)**: `print`, `dbg`, `tap` (через абстрактный `RuntimeSink`, а не жёсткий `stdout`), алгоритмы коллекций (`sorted`, `reversed`, `zip`, `pairs`, `triples`, `enumerate`, `windows`, `chunks`, `take`, `drop`, `flatten`, `transpose`, `unique`, `count`, `count_by`, `group_by`, `find`, `all`, `any`, `sum`, `prod`, `mean`, `median`, `cumsum`, `diff`, `most_common`, `least_common`, `rle`, `bsearch`).
-3. **`aoc::prelude` (подключается автоматически ТОЛЬКО в `Profile::Aoc` или по явному `import std::aoc::*`)**:
-   - `input` (`curl`-загрузчик и кэш `adventofcode.com`);
-   - геометрия: `Grid`, `RectIndex`, `Rectangle`, `Rect`, `Box`, `bbox`, `Segment`, `Ray`, `ray_through`, `Line`, `Circle`, `Sphere`, `intersects`, `intersect`, `in_rect`, `count_in_rect`, `dot`, `cross`, `ccw`, `perp`, `is_parallel`, `is_perp`, `unit_step`, `dist`, `dist2`, `shoelace`, `shoelace2`, `manhattan`;
-   - направления и оси: `DIRS4`, `DIRS8`, `NORTH`, `EAST`, `SOUTH`, `WEST`, `LEFT`, `RIGHT`, `FORWARD`, `BACK`, `X`, `Y`, `Z`, `turn_left`, `turn_right`, `turn_back`;
-   - олимпиадные солверы: `bfs`, `bfs_multi`, `dfs`, `path`, `dijkstra`, `dijkstra_path`, `dijkstra_best`, `astar`, `components`, `toposort`, `graph`, `digraph`, `wgraph`, `wdigraph`, `count_paths`, `max_clique`, `fixpoint`, `cycle`, `crt`, `solve`, `extrapolate`, `permutations`, `combinations`, `comb_rep`, `product`, `choices`, `subsets`, `all_pairs`, `choose`, `factorial`, `merge_intervals`, `subtract_intervals`, `covered_len`, `mod_pow`, `mod_inv`, `digits`, `from_digits`, `rotate`, `roll`, `rotate!`, `roll!`, `rotate_to`, `roll_to`, `rotate_to!`, `roll_to!`, `repeat_to`, `period`, `period_len`.
+Текущий плоский массив `BUILTINS` (`aoclang-core/src/infer/mod.rs:230-377`, ровно **146** символов) полностью и без остатка разбивается на три непересекающихся уровня ($22 + 33 + 91 = 146$):
+
+1. **`core::prelude` (22 символа из текущих 146 `BUILTINS`, доступна во всех профилях, включая `no_std`)**:
+   - *базовые без `alloc` (13)*: `int`, `float`, `abs`, `min`, `max`, `sign`, `isqrt`, `divmod`, `gcd`, `lcm`, `clamp`, `len`, `fail` *(при `forbid_implicit_panics = true` `fail` запрещён в HIR; при `fpu = "forbid"` `float` исключается)*;
+   - *вещественная математика (4)*: `sqrt`, `floor`, `ceil`, `round` *(в `std` нативно, в `no_std` через `libm`; при `fpu = "forbid"` исключаются)*;
+   - *аллоцирующие конструкторы и генераторы при `alloc = true` (5)*: `str`, `list`, `set`, `range`, `repeat` *(при `alloc = false` исключаются из области видимости, кроме прямой неаллоцирующей итерации `for i in a..b:`)*.
+2. **`std::prelude` (33 символа из текущих 146 `BUILTINS`, доступна в `Profile::Core` и `Profile::Aoc`, отключается в `Profile::NoStd`)**:
+   - *вывод и отладка через `RuntimeSink` (3)*: `print`, `dbg`, `tap`;
+   - *алгоритмы коллекций и агрегация (30)*: `sum`, `prod`, `sorted`, `sorted!`, `reversed`, `zip`, `pairs`, `triples`, `count_by`, `group_by`, `unique`, `transpose`, `flatten`, `find`, `all`, `any`, `mean`, `median`, `cumsum`, `diff`, `bsearch`, `windows`, `chunks`, `take`, `drop`, `enumerate`, `rle`, `count`, `most_common`, `least_common`.
+3. **`aoc::prelude` (91 символ из текущих 146 `BUILTINS`, подключается автоматически ТОЛЬКО в `Profile::Aoc` или по явному `import std::aoc::*`)**:
+   - *ввод AoC (1)*: `input` (`curl`-загрузчик и кэш `adventofcode.com`);
+   - *геометрия 2D/3D (28)*: `Grid`, `RectIndex`, `Rectangle`, `Rect`, `Box`, `bbox`, `Segment`, `Ray`, `ray_through`, `Line`, `Circle`, `Sphere`, `intersects`, `intersect`, `in_rect`, `count_in_rect`, `dot`, `cross`, `ccw`, `perp`, `is_parallel`, `is_perp`, `unit_step`, `dist`, `dist2`, `shoelace`, `shoelace2`, `manhattan`;
+   - *направления (13)*: `DIRS4`, `DIRS8`, `NORTH`, `EAST`, `SOUTH`, `WEST`, `LEFT`, `RIGHT`, `FORWARD`, `BACK`, `turn_left`, `turn_right`, `turn_back` *(синтаксические оси `X`, `Y`, `Z` не входят в `BUILTINS` — см. §1.3)*;
+   - *графы, солверы, комбинаторика, интервалы, теория чисел и циклические сдвиги (49)*: `bfs`, `bfs_multi`, `dfs`, `path`, `dijkstra`, `dijkstra_path`, `dijkstra_best`, `astar`, `components`, `toposort`, `graph`, `digraph`, `wgraph`, `wdigraph`, `count_paths`, `max_clique`, `fixpoint`, `cycle`, `crt`, `solve`, `extrapolate`, `divisors`, `permutations`, `combinations`, `comb_rep`, `product`, `choices`, `subsets`, `all_pairs`, `choose`, `factorial`, `merge_intervals`, `subtract_intervals`, `covered_len`, `mod_pow`, `mod_inv`, `digits`, `from_digits`, `rotate`, `roll`, `rotate!`, `roll!`, `rotate_to`, `roll_to`, `rotate_to!`, `roll_to!`, `repeat_to`, `period`, `period_len`.
+
+- **Отдельно от 146 записей `BUILTINS`**: `assert` и `null` остаются базовыми ключевыми словами синтаксиса (`aoclang-core/src/lexer.rs:28-29`, см. §1.3), а в Phase 2 в `core::prelude` добавляются новые имена типов и конструкторов (`Result`, `Ok`, `Err`, `Bytes`, `i8`..`i128`, `u8`..`u128`, `isize`, `usize`, `f32`, срезные примитивы `&[u8]` и `[T; N]`).
 
 В результате в `Profile::Core` программист может свободно объявлять переменные, поля и модули с именами `input`, `path`, `cycle`, `grid`, `solve`, `X`, `Y`, `Z`, `common`, `part1`, `part2` без конфликтов имён и без линковки `curl` или геометрии.
 
@@ -184,9 +192,11 @@ aoclang-wasm (playground + eval) ───────────────�
 
 | Категория токенов | Список слов | Правило лексера и парсера |
 |---|---|---|
-| **Жёсткие ключевые слова ядра (`Tok::Kw`)** | `if`, `elif`, `else`, `while`, `for`, `in`, `fn`, `return`, `break`, `continue`, `pass`, `assert`, `and`, `or`, `not`, `null`, `true`, `false`, `match`, `case`, `import`, `pub`, `struct`, `enum`, `impl`, `unsafe`, `extern`, `when`, `target`, `const`, `type`, `as`, `let`, `mut`, `own`, `ref`, `async`, `await`, `test` | Распознаются как `Tok::Kw` во всех профилях. Для `const`: в `Profile::Aoc` `const:` на верхнем уровне открывает секцию `SectionKind::Const`; во всех профилях (и на уровне модуля в `Core`/`NoStd`) `const NAME [: T] = expr` объявляет константу времени компиляции. В LL(1) однозначно по следующему токену (`:` vs `Ident`). |
-| **Контекстно-позиционные в `Profile::Aoc` (`Tok::Ident`)** | `common`, `part1`, `part2` | Переводятся из `KEYWORDS` (`lexer.rs:27-31`) в обычные `Tok::Ident`. В `Profile::Aoc` парсер в верхнем цикле `program()` распознаёт `Ident("common" \| "part1" \| "part2")` перед `:` как `SectionKind`. В `Profile::Core`/`NoStd` и внутри функций — свободные идентификаторы. |
-| **Профильно-контекстные константы/топик (`Tok::Ident`)** | `X`, `Y`, `Z`, `it` | • `X`, `Y`, `Z`: удаляются из `KEYWORDS`; при этом простое добавление их как констант в `aoc::prelude` **недостаточно**, т. к. оно допустило бы затенение в `match`/присваивании и сломало бы 5 парсерных тестов отклонения `BROKEN` в `aoclang-core/tests/cases/dec03.rs:162-189` и `match_pat_parse` (`dec03.rs:138`). Поэтому `X`/`Y`/`Z` становятся `Tok::Ident` в `lexer.rs`, а в `Profile::Aoc` парсер специально обрабатывает их в `atom`, `match_pat_atom` (`parser.rs:764`, до `MatchPat::Name`), `match_pat_number_or_range` (`parser.rs:688, 782`) и `parse_signed_int_bound` (`parser.rs:832`), **отклоняя** `X`/`Y`/`Z` в `ident()`, `pattern()` и в LHS `Assign`/`AugAssign`. В `Profile::Core`/`NoStd` — свободные идентификаторы (напр., `Point { x, y, z }` или generic `<X, Y>`).<br>• `it`: контекстно связывается **только в RHS шага конвейера** (`\|>`, `\|?>`, `\|>>`, `\|?>>`) внутри `pipe.rs`; при этом `contains_pipe_it` (`pipe.rs:83`) и `replace_pipe_it` (`pipe.rs:101`) обязаны учитывать лексическое затенение внутри `Lambda { params }`, включений (comprehensions) и паттернов `Match`, чтобы `xs \|>> (it => it + 1)` не подменяло внутренний параметр `it`. Вне конвейера (и в `s.it`) — обычный `Ident`. |
+| **Общие жёсткие ключевые слова во всех профилях (`Tok::Kw`, 21 из текущих 28 `lexer.rs:27-31`)** | `if`, `elif`, `else`, `while`, `for`, `in`, `fn`, `return`, `break`, `continue`, `pass`, `assert`, `and`, `or`, `not`, `null`, `true`, `false`, `match`, `case`, `const` | Распознаются как `Tok::Kw` во всех профилях. Для `const`: в `Profile::Aoc` `const:` на верхнем уровне открывает секцию `SectionKind::Const`; в `Profile::Core`/`NoStd` (и на уровне модуля) `const NAME [: T] = expr` объявляет константу времени компиляции. В LL(1) однозначно по следующему токену (`:` vs `Ident`). |
+| **Ключевые слова модулей и системного ядра — ТОЛЬКО в `Profile::Core` и `Profile::NoStd` (15 слов)** | `import`, `pub`, `struct`, `enum`, `impl`, `unsafe`, `extern`, `when`, `type`, `as`, `let`, `mut`, `async`, `await`, `test` | Распознаются как `Tok::Kw` в `Profile::Core` и `Profile::NoStd` (при этом после `.` в доступе к полю/методу `obj.type`, `obj.test` разрешён любой идентификатор). **В `Profile::Aoc` в жёсткие `KEYWORDS` не добавляется ни одно новое слово**: внутри секций `const:`, `common:`, `part1:`, `part2:` все 15 слов остаются свободными именами переменных и параметров. В прологе файла `Profile::Aoc` (до первой секции) `Tok::Ident("import")` распознаётся контекстно (LL(2): `import` + путь `./` или `Ident`), позволяя подключать внешние `.aoc`- и Rust/C-модули без риска сломать существующие решения. |
+| **Контекстные модификаторы сигнатур и предикатов (`Tok::Ident` во всех профилях)** | `own`, `ref`, `target`, `cfg` | **Ни в одном профиле** не входят в `KEYWORDS`: `target(...)` и `cfg(...)` разбираются контекстно только сразу после ключевого слова `when`, а `own` и `ref` — только в позициях параметров/привязок `Profile::Core`/`NoStd`. Это гарантирует, что переменная и параметр `target` продолжают компилироваться без правок в `aoclang-core/tests/cases/pipelines.rs:322`, `SPEC.md:578-581`, `docs/src/content/docs/algorithms/combinatorics.mdx:170, 192` и пресете `algo-cycles` в `docs/src/data/presets.json`. |
+| **Контекстно-позиционные в `Profile::Aoc` (`Tok::Ident`)** | `common`, `part1`, `part2` | Переводятся из `KEYWORDS` (`aoclang-core/src/lexer.rs:27-31`) в обычные `Tok::Ident`. В `Profile::Aoc` парсер в верхнем цикле `program()` распознаёт `Ident("common" \| "part1" \| "part2")` перед `:` как `SectionKind`. В `Profile::Core`/`NoStd` и внутри функций — свободные идентификаторы. |
+| **Профильно-контекстные константы-оси и топик (`Tok::Ident`)** | `X`, `Y`, `Z`, `it` | • `X`, `Y`, `Z`: удаляются из `KEYWORDS` и **не** включаются как обычные переменные в `aoc::prelude` (иначе стало бы допустимо затенение в `match`/присваивании, что сломало бы 5 парсерных тестов отклонения `BROKEN` в `aoclang-core/tests/cases/dec03.rs:162-189` и разбор `parse("axis={int}", Z)` в методе парсера `match_pat_parse` (`aoclang-core/src/parser.rs:850`), проверяемый в `aoclang-core/tests/cases/dec03.rs:137-140`). Поэтому `X`/`Y`/`Z` становятся `Tok::Ident` в `lexer.rs`, а в `Profile::Aoc` парсер специально обрабатывает их в `atom`, `match_pat_atom` (`parser.rs:764`, до `MatchPat::Name`), `match_pat_number_or_range` (`parser.rs:688, 782`), `parse_signed_int_bound` (`parser.rs:832`) и `match_pat_parse` (`parser.rs:850`), **отклоняя** `X`/`Y`/`Z` в `ident()`, `pattern()` и в LHS `Assign`/`AugAssign`. В `Profile::Core`/`NoStd` — свободные идентификаторы (напр., `Point { x, y, z }` или generic `<X, Y>`), а при явном `import std::aoc::axes::{X, Y, Z}` — обычные константы `0, 1, 2`.<br>• `it`: контекстно связывается **только в RHS шага конвейера** (`\|>`, `\|?>`, `\|>>`, `\|?>>`) внутри `aoclang-core/src/infer/pipe.rs`; при этом `contains_pipe_it` (`aoclang-core/src/infer/pipe.rs:83`) и `replace_pipe_it` (`aoclang-core/src/infer/pipe.rs:101`) обязаны учитывать лексическое затенение внутри `Lambda { params }`, включений (comprehensions) и паттернов `Match`, чтобы `xs \|>> (it => it + 1)` не подменяло внутренний параметр `it`. Вне конвейера (и в `s.it`) — обычный `Ident`. |
 | **Встроенные типы / конструкторы (`core::prelude`)** | `Result`, `Ok`, `Err`, `Bytes`, `i8`..`i128`, `u8`..`u128`, `isize`, `usize`, `f32` | Не резервируются в `KEYWORDS` (аналогично `Int`, `List`, `Opt`), а резолвятся через область видимости `core::prelude`. |
 
 ---
@@ -217,12 +227,15 @@ aoclang-wasm (playground + eval) ───────────────�
 
 ---
 
-## 1.5 Гарантии 100% обратной совместимости AoC-решений
+## 1.5 Гарантии обратной совместимости AoC-решений
 
-Все существующие бинарники `/Users/diver/prj/adventofcode/src/2026/src/bin/day01.rs`..`day05.rs` и `examples/src/bin/y2015d01.rs`..`y2022d12.rs` обязаны собираться и давать побайтово идентичный вывод **без единой правки их исходного кода**:
+Все существующие программы из набора тестов `aoclang-core/tests/cases/*`, 9 бинарников `examples/src/bin/` (`y2015d01`, `y2015d02`, `y2020d03`, `y2020d10`, `y2021d01`, `y2021d02`, `y2021d06`, `y2022d01`, `y2022d12`), 16 пресетов `docs/src/data/presets.json`, а также внешний локальный корпус `../src/2026/src/bin/day01.rs`..`day05.rs` обязаны собираться и давать идентичный вывод **без правки исходного кода**:
 
-1. **Автоактивация AoC-профиля**: `use aoclang::aoc;` + `aoc! { name { ... } }` всегда выставляет `profile = CompileProfile::Aoc`, `entry = EntryMode::AocBinary`, `runtime_policy = RuntimePolicy::Exit101`, `prelude = [Core, Std, Aoc]`. Ни `aoclang.toml`, ни `import std::aoc::*` для существующих решений не требуются.
-2. **Сохранение семантических инвариантов**:
+1. **Автоактивация AoC-профиля**: `use aoclang::aoc;` + `aoc! { name { ... } }` всегда выставляет `profile = CompileProfile::Aoc`, `entry = EntryMode::AocBinary`, `runtime_policy = RuntimePolicy::Exit101`, `overflow = OverflowPolicy::CargoDefault`, `prelude = [Core, Std, Aoc]`. Ни `aoclang.toml`, ни `import std::aoc::*` для существующих решений не требуются.
+2. **Неприкосновенность синтаксиса и арифметики `Profile::Aoc`**:
+   - внутри секций `const:`, `common:`, `part1:`, `part2:` **не добавляется ни одно новое жёсткое ключевое слово** (§1.3), поэтому переменные вроде `target`, `type`, `let`, `mut`, `test`, `ref`, `own` остаются полностью валидными;
+   - арифметические операторы `+`, `-`, `*` над `Int` в `Profile::Aoc` по умолчанию сохраняют текущую семантику `Cargo`/`SPEC.md:643-644` (остановка в debug и перенос по модулю $2^{64}$ в стандартном `release`, если пользователь сам не включил `overflow-checks = true` или `[codegen] overflow = "checked"`), без изменения поведения существующих release-сборок и без накладных расходов в горячих олимпиадных циклах; при этом встроенные проверки переполнения (`covered_len`, комбинаторика, `shoelace2` и др.) продолжают действовать в обоих режимах.
+3. **Сохранение семантических инвариантов**:
    - `const:` (`Arc<AocConst>`, запрет `fn` внутри `const:`, возможность локального копирования `ring = COLORS` в `day02.rs`);
    - `common:` (`#[derive(Clone)] struct AocCommon` с независимым клонированием перед `part1` и `part2` в `rt::run_part`, изоляция мутаций вроде `sorted!(program, ...)` в `day02.rs:22`);
    - `input(year)` (`aoclang::input` с поиском `CARGO_MANIFEST_DIR`, `AOC_INPUT`, `AOC_SESSION`/`session.txt`, `curl`-загрузкой и кэшем `OnceLock<Mutex<...>>`);
@@ -230,6 +243,7 @@ aoclang-wasm (playground + eval) ───────────────�
    - `RuntimePolicy::Exit101` (`eprintln!("aoc! ...")` + `std::process::exit(101)`);
    - `Flex::IntLit` (по умолчанию `i64`), `Flex::CharLit` (по умолчанию `Str`), Pythonic floor-деление `rt::idiv`/`rt::imod`, `FlowState::nonnull` сужение, а также сохранение `LocalFuncN` в `AocCommon` (как `is_forest` в `day03.rs:7`);
    - `aoclang-wasm` по умолчанию исполняет однофайловый код в `Profile::Aoc`, сохраняя 100% прохождение всех 16 пресетов в `docs/src/data/presets.json`.
+4. **Два контура верификации (герметичный CI vs локальный корпус AoC)**: поскольку личные входные данные Advent of Code для `../src/2026` не хранятся в git-репозитории, обязательные CI-ворота опираются на герметичный набор внутри репозитория (`aoclang-core/tests/cases/*` с обезличенными синтетическими фикстурами всех паттернов `day01..day05`, 9 бинарников `examples/`, 16 пресетов `presets.json` и `.mdx`-сниппеты), а проверка на `../src/2026` выделена в опциональный локальный приёмочный шаг разработчика.
 
 ---
 
@@ -255,11 +269,11 @@ aoclang-wasm (playground + eval) ───────────────�
 
 Внутри `aoc! { day01 { import ./shared; ... } }` макрос `aoclang-macros` читает `./shared.aoc` с диска. Если изменился только `shared.aoc`, Cargo не перезапустит `aoc!` без регистрации зависимости, а `proc_macro::tracked_path` является nightly-only API.
 
-- **Принятый механизм для `aoc!` / `program!` / `module!` / `tests!`**: компилятор собирает транзитивное замыкание локальных импортов (строго **после** отсечения неактивных веток `when target(...)`, чтобы несуществующие платформенные файлы не вызывали ошибок чтения, плюс `aoclang.toml`, если он читается) и генерирует в выходной `TokenStream` безымянный стабильный маркер на базе **`include_bytes!`**:
+- **Принятый механизм для `aoc!` / `program!` / `module!` / `tests!`**: компилятор собирает транзитивное замыкание локальных импортов (строго **после** отсечения неактивных веток `when target(...)`, чтобы несуществующие платформенные файлы не вызывали ошибок чтения, плюс `aoclang.toml`, если он читается) и генерирует в выходной `TokenStream` переносимый безымянный маркер на базе **`include_bytes!` относительно `CARGO_MANIFEST_DIR`**:
   ```rust
-  const _: &[u8] = include_bytes!("/abs/path/to/shared.aoc");
+  const _: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/shared.aoc"));
   ```
-  (Путь формируется через `proc_macro2::Literal::string(...)`, что гарантирует корректное экранирование обратных слешей `\` на Windows, а безымянный `const _:` исключает предупреждения `dead_code` вне `ALLOW`.) `rustc` на стабильном тулчейне регистрирует все пути `include_bytes!` в своём файле `.d` (dep-info), поэтому Cargo гарантированно перекомпилирует `day01.rs` при правке `shared.aoc` (не увеличивая размер бинарника и не требуя `build.rs` в `src/2026`).
+  (Относительный путь вычисляется от `CARGO_MANIFEST_DIR` с нормализацией разделителей в `/` — включая выход на уровень выше вида `"/../shared/mod.aoc"`, который `include_bytes!` стабильно поддерживает на Unix и Windows; строковый литерал формируется через `proc_macro2::Literal::string(...)`, а безымянный `const _:` исключает предупреждения `dead_code` вне `ALLOW`.) В отличие от абсолютного пути, такой маркер не содержит машинно-зависимых путей в `AOCLANG_DUMP`, не ломает кэши `sccache` и при этом регистрируется `rustc` в файле `.d` (dep-info) на стабильном тулчейне — Cargo гарантированно перекомпилирует `day01.rs` при правке `shared.aoc` без увеличения размера бинарника и без `build.rs`.
 - **Разрешение путей в `aoc!`**: если доступен стабилизированный `Span::local_file()` (Rust 1.88+, совместимый с `edition = "2024"`), относительный `./mod` ищется от директории `.rs`-файла; в качестве гарантированного fallback (и для `crate::...`) используется `CARGO_MANIFEST_DIR/src/` и `CARGO_MANIFEST_DIR/`.
 - **В автономных проектах (`aoclangc`)**: `.aocbuild/build.rs` стандартно эмитирует `cargo:rerun-if-changed=<path>` для всех `.aoc`, `aoclang.toml` и C/C++-заголовков.
 
@@ -340,7 +354,7 @@ aoclang-wasm (playground + eval) ───────────────�
 [package]
 name = "my_app"
 version = "0.1.0"
-edition = "2026"
+lang_edition = "1"          # редакция языка aoc-lang; в .aocbuild/Cargo.toml генерируется edition = "2024"
 profile = "core"            # "core" | "aoc" | "no_std"
 entry = "src/main.aoc"      # или lib = "src/lib.aoc", или [[bin]]
 alloc = true                # учитывается при profile = "no_std" (false = zero-alloc)
@@ -352,10 +366,11 @@ frontend = []
 server = []
 
 [codegen]
-overflow = "checked"        # "checked" | "wrapping" | "saturating"
-backend = "llvm"            # "llvm" | "cranelift" (dev only)
+overflow = "checked"                 # по умолчанию: "checked" в core, "cargo-default" в aoc, "wrapping" в no_std
+backend = "llvm"                     # "llvm" | "cranelift" (dev only)
 forbid_implicit_panics = false
-max_alloc_bytes = "unlimited" # в profile = "aoc" по умолчанию 1 GiB
+max_single_alloc_bytes = "unlimited" # лимит одной операции (try_check_alloc): в core "unlimited", в aoc 1 GiB
+wasm_max_total_alloc_bytes = "2GiB"  # суммарный бюджет кучи в песочнице aoclang-wasm Tier 1 (value.rs:17)
 
 [dependencies]              # Пакеты aoc-lang (path / git / registry)
 my_utils = { path = "../my_utils" }
@@ -400,7 +415,7 @@ bridge = "uniffi"
    - Вывод `print()` (`aoclang/src/show.rs:23-37`) маршрутизируется через подключаемый **`RuntimeSink`** (`stdout`, файл+`OutputDebugStringW` на десктопе, `os_log` на iOS, `logcat` на Android, `console` в браузере).
 2. **Замена `rt::Func0..Func12` (`rt.rs:782-852`) на 4-уровневую модель замыканий**:
    - **Уровень 1 (`FnPtr`)**: функции и лямбды без захватов → `fn(...) -> R` или `extern "C" fn(...) -> R` (ноль аллокаций, работает в `no_std`, `Send + Sync`, C ABI).
-   - **Уровень 2 (`LocalFuncN`)**: однопоточные замыкания в `Profile::Aoc`, WASM и главном потоке GUI → `Rc<dyn Fn(...) -> R + 'a>` (**без `RefCell`** при иммутабельных захватах — реентерабельно без `BorrowMutError`!). В `Profile::Aoc` для замыканий, хранимых в `AocCommon` (как `is_forest` в `day03.rs:7`) и замыканий, захватывающих `ctx_mut` (`codegen/data.rs:1308-1317`), сохраняется fallback на `'static` `Rc<RefCell<Box<dyn CloneFnN + 'static>>>`.
+   - **Уровень 2 (`LocalFuncN`)**: однопоточные замыкания в `Profile::Aoc`, WASM и главном потоке GUI → `Rc<dyn Fn(...) -> R + 'a>` (**без `RefCell`** при иммутабельных захватах — реентерабельно без `BorrowMutError`!). Чисто читающие `'static` замыкания, хранимые в `AocCommon` (как `is_forest` в `day03.rs:7`), также используют `Rc<dyn Fn(...) -> R + 'static>` **без `RefCell`** (клонируются за $O(1)$ через `Rc::clone`). В `Profile::Core`/`NoStd` обёртка `RefCell` удаляется полностью; узкий legacy-fallback на `Rc<RefCell<Box<dyn CloneFnN + 'static>>>` сохраняется **исключительно** в `Profile::Aoc` для хранимых замыканий, мутирующих `AocCommon` (`ctx_mut`, `codegen/data.rs:1308-1317`), причём вызов использует `try_borrow_mut()` с диагностикой строки `aoc-lang` вместо сырой паники Rust (остаточный риск зафиксирован в `R-12`).
    - **Уровень 3 (`SyncFuncN`)**: многопоточные и асинхронные задачи (`std::thread::spawn`, `tokio::spawn`, `axum`) → `Arc<dyn Fn(...) -> R + Send + Sync + 'a>` (или `Arc<Mutex<dyn FnMut(...) -> R + Send + 'a>>` при явном разделяемом мутировании).
    - **Уровень 4 (`CTrampoline`)**: замыкания, передаваемые в C/C++ коллбэки `(extern "C" fn(*mut c_void, ...), user_data: *mut c_void)` с автоматическим `catch_unwind` и парой `__drop_trampoline`.
 
@@ -419,14 +434,13 @@ bridge = "uniffi"
 
 1. **Четыре подсветчика синтаксиса (строгий паритет по `.agents/skills/aoclang-dev/SKILL.md:29-33`)**:
    - `docs/src/grammars/aoclang.tmLanguage.json` (Shiki), `docs/src/data/highlight.ts` (Playground / `IdeWorkbench.astro`), `devtools/src/editor/aoclangLanguage.ts` (CodeMirror 6), `editors/vscode/syntaxes/aoclang.injection.json` (VS Code).
-   - Все 4 файла синхронно получают новые ключевые слова ядра (`import`, `pub`, `struct`, `enum`, `impl`, `unsafe`, `extern`, `when`, `type`, `as`, `let`, `mut`, `own`, `ref`, `async`, `await`, `test`), одиночный `?` (после `??`/`|?>`), типы `i8..u128`, `isize`, `usize`, `f32`, `Result`, `Bytes`, конструкторы `Ok`/`Err`, а в макро-инъекциях добавляются `program!`, `module!`, `tests!`. Контекстные `common`/`part1`/`part2` подсвечиваются как секции только перед `:` / в `Profile::Aoc`. В VS Code (Phase 5) добавляется самостоятельная грамматика `source.aoclang` для `*.aoc`.
+   - Все 4 файла синхронно исправляют подсветку «голого» `fn` (`Н-22`), добавляют ключевые слова `Profile::Core` (`import`, `pub`, `struct`, `enum`, `impl`, `unsafe`, `extern`, `when`, `type`, `as`, `let`, `mut`, `async`, `await`, `test` — без глобального резервирования `target`/`own`/`ref`), одиночный `?` (после `??`/`|?>`), типы `i8..u128`, `isize`, `usize`, `f32`, `Result`, `Bytes`, конструкторы `Ok`/`Err`, а в макро-инъекциях добавляются `program!`, `module!`, `tests!`. Контекстные `common`/`part1`/`part2` подсвечиваются как секции только перед `:` / в `Profile::Aoc`. В VS Code (Phase 5) добавляется самостоятельная грамматика `source.aoclang` для `*.aoc` и поднимается версия расширения (`Н-20`).
 2. **`devtools/` (Chrome MV3 AoC Studio)**:
    - Сохраняет продуктовый фокус на `Profile::Aoc` и парсинге `adventofcode.com` (`RawPuzzleSnapshot` в `devtools/src/core/domain/schemas.ts:79-99`), но поддерживает локальный `import` `.aoc`-утилит, `struct`, `enum`, `Result<T, E>` и размерные типы внутри AoC-решений.
    - Обновляются: `schemas.ts` (`ReceiverKind`, `BuiltinDoc.profile`, `SymbolInfoSchema` с `module`/`kind`), `builtinsCatalog.ts` (методы `Result`), `typeResolver.ts` (синхронизация `AocType` с `short_type` из `aoclang-wasm`, расширение `NON_RECEIVER_KEYWORDS`), `aoclangCompletion.ts` и `aoclangHover.ts` (поддержка `?` и `Struct`/`Enum`).
-3. **`docs/` и `aoclang-wasm/tests/integration.rs`**:
-   - Все 16 пресетов в `docs/src/data/presets.json` сохраняют `profile: "aoc"` по умолчанию для непрерывного прохождения `runs_all_docs_playground_presets` (`integration.rs:442`).
-   - В fenced-блоках `.mdx` добавляются атрибуты `profile="core"`, `profile="no_std"`, `check-only` (для примеров с `rust::`/`c::`), считываемые через `extract_fence_attr` (`integration.rs:636`) в `docs_mdx_code_blocks_and_try_in_playground_compile` (`integration.rs:659`).
-   - В `Playground.astro` и `IdeWorkbench.astro` добавляется переключатель профиля (`AoC` / `Core`) и вкладки для демонстрации мультифайлового `import`.
+3. **`docs/` (инфраструктура и содержательная переработка портала) и `aoclang-wasm/tests/integration.rs`**:
+   - **Инструментальная совместимость**: 16 существующих пресетов в `docs/src/data/presets.json` **не имеют поля `profile`** и при его отсутствии трактуются рантаймом и `runs_all_docs_playground_presets` (`integration.rs:442`) как `Profile::Aoc` (опциональное поле `profile?: "aoc" | "core"` вводится только для новых пресетов `Core`); в fenced-блоках `.mdx` добавляются атрибуты `profile="core"`, `profile="no_std"`, `check-only` (считываемые через `extract_fence_attr` в `integration.rs:636`); в `Playground.astro` и `IdeWorkbench.astro` добавляется переключатель профиля (`AoC` / `Core`) и вкладки мультифайлового `import`.
+   - **Содержательная переработка сайта (Phase 5)**: (а) разделение документации на вводный курс универсального языка (`Core`) и отдельный олимпиадный раздел (`AoC`), написанные простым, ясным языком без перегруженного компиляторного жаргона; (б) единый **словарь терминов (глоссарий)** — профили, CoW-значения, `ParamMode`, `Opt` vs `Result`, границы FFI; (в) раздел **«Под капотом»** — устройство вывода типов, транспиляции через Rust, модели памяти, стоимости операций и различий нативного рантайма vs WASM-песочницы; (г) проверяемые ссылки на первоисточники алгоритмов и платформенных ABI с автоматическим факт-чекингом примеров тестами `integration.rs`.
 
 ---
 
@@ -487,7 +501,7 @@ bridge = "uniffi"
 
 #### В. Двустороннее отображение диагностик и спанов (`.aocmap`)
 - Сейчас `diag::CompileError` (`diag.rs:5-10`) и `SourceMap` (`lib.rs:122-233`) работают только *до* кодогенерации Rust. Ошибки `rustc` на границах Rust-крейтов (`E0308`, `E0277`, `E0599`) без маппинга указывали бы на сгенерированный `.rs`.
-- **Решение**: `codegen` генерирует бинарный/JSON sidecar `.aocmap` вида `(rs_file, rs_line, rs_col_range) -> (aoc_file, aoc_line, aoc_col, node_kind, orig_name)`. (От `#line` директив отказываемся, т. к. многострочные выражения и макросы Rust ломают нумерацию.) `aoclangc` запускает `cargo build --message-format=json`, перехватывает `Diagnostic`, проецирует координаты в `.aoc`, деманглит внутренние имена (`v_x` → `x`, `scoped_3_x` → `x`, скрывает `__ctx`) и оборачивает типовые ошибки границ (`E0308`/`E0277`/`E0599`) в шаблоны `diag.rs` (оставляя исходный вывод по `--verbose-rustc`).
+- **Решение**: `codegen` генерирует бинарный/JSON sidecar `.aocmap` с двумя таблицами: (1) спан-индекс узлов `(rs_file, byte_start..byte_end) -> (aoc_file, aoc_line, aoc_col, node_kind)` и (2) детерминированная таблица происхождения символов `(rs_file, byte_start..byte_end) -> SymbolOrigin` (`UserBinding { aoc_name, decl_line, scope_id } | CompilerTemp { role } | HiddenCtx`). (От `#line` директив отказываемся, т. к. многострочные выражения и макросы Rust ломают нумерацию.) `aoclangc` запускает `cargo build --message-format=json`, перехватывает `Diagnostic`, проецирует координаты в `.aoc`, подставляет исходные имена **исключительно по точному `DiagnosticSpan` из таблицы `SymbolOrigin`** (а не глобальной текстовой заменой `v_x -> x`, что исключает коллизии с затенёнными или временными привязками; при участии в ошибке двух затенённых одноимённых переменных выводится уточнение `«x» (объявлена в строке N)`, а узлы `CompilerTemp`/`HiddenCtx` переформулируются без утечки `__ctx`) и оборачивает типовые ошибки границ (`E0308`/`E0277`/`E0599`) в шаблоны `diag.rs` (оставляя исходный вывод по `--verbose-rustc`).
 
 #### Г. Паритет с `aoclang-wasm` (3 уровня возможностей)
 - **Tier 1 — Браузерная песочница (`aoclang-wasm` AST Evaluator)**: поддерживает весь чистый `aoc-lang` (`Profile::Aoc` + ядро `Profile::Core`: `struct`, `enum`, размерные целые, `Result<T, E>` / `?`, `Bytes`) + локальные `.aoc`-модули через VFS (`*_project_json`) с сохранением `DEFAULT_MAX_STEPS`, `MAX_SINGLE_ALLOC_BYTES` и расширением `golden_parity.rs`.
@@ -535,8 +549,11 @@ bridge = "uniffi"
    - **`Int` (`i64`) и `Profile::Aoc`**: `/` и `%` **всегда** вызывают проверенные `rt::idiv` / `rt::imod` (`rt.rs:44-73`, округление к $-\infty$).
    - **Беззнаковые (`u8..u128`, `usize`)**: математически `floor(a/b) == trunc(a/b)`, генерируется прямая аппаратная инструкция деления (с проверкой `b == 0` через `RuntimePolicy`).
    - **Размерные знаковые (`i8`, `i16`, `i32`, `i128`, `isize`)**: `/` и `%` сохраняют единую Pythonic floor-семантику языка (`idiv_generic` + проверка `b == 0` и `T::MIN / -1`), а для системных/драйверных алгоритмов без ветвлений предоставляются методы **`.div_trunc(b)` / `.rem_trunc(b)`** (прямое аппаратное `a / b`, `a % b`).
-3. **Политика переполнения (`[codegen] overflow = "checked" | "wrapping" | "saturating"`)**:
-   - Устраняет расхождение текущего `codegen/mod.rs` (где `+`, `-`, `*` в debug паникуют, а в release молча оборачиваются): при `overflow = "checked"` (по умолчанию в `aoc` и `core`) в **обоих** режимах debug и release применяются `checked_*` с передачей сбоя в `RuntimePolicy` (`Exit101` в `aoc`, `Panic` в `core`), а в драйверах (`no_std`) используется `overflow = "wrapping"` (или явные `.checked_add()?`, `.wrapping_*`, `.saturating_*`).
+3. **Политика переполнения (`[codegen] overflow = "checked" | "cargo-default" | "wrapping" | "saturating"`)**:
+   - **Профильные значения по умолчанию без нарушения обратной совместимости**:
+     - В **`Profile::Aoc`** по умолчанию действует **`overflow = "cargo-default"`**: обычные `+`, `-`, `*` над `Int` генерируют стандартные операторы Rust, сохраняя 100% текущее поведение из `SPEC.md:643-644` (остановка в debug, перенос по модулю $2^{64}$ в стандартном `release`, если не заданы `overflow-checks = true` или `[codegen] overflow = "checked"`), без регрессий в существующих release-сборках и без цены веток в горячих циклах; при этом встроенные функции (`covered_len`, комбинаторика, `shoelace2` и др.) сохраняют явные проверки переполнения.
+     - В **`Profile::Core`** по умолчанию действует **`overflow = "checked"`** в обоих режимах (debug и release), предотвращая тихое переполнение размеров буферов и индексов на границах FFI через `checked_*` и `RuntimePolicy::Panic` (в горячих участках доступно явное `.wrapping_*` / `.saturating_*` или переопределение в `aoclang.toml`).
+     - В **`Profile::NoStd`** (драйверы) по умолчанию действует **`overflow = "wrapping"`** (либо явные `.checked_add()?` при `forbid_implicit_panics = true`).
 
 ---
 
@@ -626,7 +643,7 @@ bridge = "uniffi"
 ### 1.2 Подмножество языка, стандартная библиотека и ограничения рантайма
 - Подключаются **`aoclang-rt-core`** и **`aoclang-rt-std`**; `aoclang-aoc` исключён (доступен только через явный `import std::aoc::*`).
 - **Замена `rt::fail` (`rt.rs:24-27`)**: по умолчанию `RuntimePolicy::Panic` (`panic = "unwind"`), а для всех I/O и системных операций используется `Result<T, E>` + `?`.
-- **Снятие лимита `MAX_NATIVE_ALLOC_BYTES = 1 GiB` (`rt.rs:280`)**: конфигурируется через `[codegen] max_alloc_bytes = "unlimited" | <size>` с опорой на `try_reserve_exact`.
+- **Управление лимитами выделения памяти (`MAX_NATIVE_ALLOC_BYTES = 1 GiB`, `rt.rs:280`)**: конфигурируется через `[codegen] max_single_alloc_bytes = "unlimited" | <size>` (лимит одной операции `try_check_alloc`, в `Profile::Core` по умолчанию `"unlimited"` с опорой на `try_reserve_exact`, в `Profile::Aoc` — `1 GiB`; в песочнице `aoclang-wasm` Tier 1 дополнительно действует суммарный предел `wasm_max_total_alloc_bytes = "2GiB"`, `aoclang-wasm/src/value.rs:16-17`).
 - **Типы и `std`-модули**: `i8..i128`, `u8..u128`, `isize`, `usize`, `f32`, `f64`, `Bytes`, `&[u8]`/`&mut [u8]`/`&str`, `OsStr`/`PathBuf`, `Result`, `struct`, `enum`; `std::env`, `std::fs`, `std::io` (потоковое чтение без загрузки всего файла в `String`), `std::net` (`TcpListener`, `UdpSocket`, `UnixStream` под `when target(family = "unix")`), `std::process`, `std::sync`, `std::time`, `std::sys::signal`.
 - `print()` (`show.rs:23-37`) перенаправляется через `RuntimeSink` (stdout/stderr/`tracing`), а контекстные слова `common`, `part1`, `part2`, `X`, `Y`, `Z` полностью свободны.
 
@@ -660,14 +677,14 @@ bridge = "uniffi"
 [package]
 name = "log-relay"
 version = "0.1.0"
-edition = "2026"
+lang_edition = "1"
 profile = "core"
 entry = "src/main.aoc"
 panic = "unwind"
 
 [codegen]
 overflow = "checked"
-max_alloc_bytes = "unlimited"
+max_single_alloc_bytes = "unlimited"
 
 [rust-dependencies]
 tokio = { version = "1.40", features = ["rt-multi-thread", "net", "io-util", "signal", "sync", "time", "macros"] }
@@ -807,7 +824,7 @@ async fn main() -> Result<(), AppErr>:
 |---|---|---|
 | **Phase 0** | Фиксация `CompileOptions`, инвентаризация точек `rt::fail` (`rt.rs:24-27`) и `!Send` `FuncN` (`rt.rs:782-852`). | `aoclang-core/src/lib.rs`, `aoclang/src/rt.rs`. |
 | **Phase 1** | Ввод `Profile::Core`, контекстуализация `common`/`part1`/`part2`/`X`/`Y`/`Z`/`it`, макросы `program!`/`module!`/`tests!`, CLI `aoclangc` + `aoclang.toml`. | `aoclang-core/{lexer,parser,infer}.rs`, `aoclang-macros/src/lib.rs`. Зависит от Phase 0. |
-| **Phase 2** | Размерные целые, `Bytes`, `&[u8]`, `struct`/`enum`/`Result` + `?`, модульный вывод с `ScopedBorrow`, разделение `aoclang-rt-{core,std,aoc}`, `RuntimePolicy::Panic`, `RuntimeSink`, `max_alloc_bytes`, `SyncFuncN`. | `aoclang-core/{types,infer,params,codegen}.rs`, разделение `aoclang`. Зависит от Phase 1. |
+| **Phase 2** | Размерные целые, `Bytes`, `&[u8]`, `struct`/`enum`/`Result` + `?`, модульный вывод с `ScopedBorrow`, разделение `aoclang-rt-{core,std,aoc}`, `RuntimePolicy::Panic`, `RuntimeSink`, `max_single_alloc_bytes`, `SyncFuncN`. | `aoclang-core/{types,infer,params,codegen}.rs`, разделение `aoclang`. Зависит от Phase 1. |
 | **Phase 3** | `unsafe:`, `extern "C"`, `when target(...)`, `import rust::...` (`aoclang-rustmeta`), `bindgen`/`cc`/`pkg-config`, `CTrampoline` + `catch_unwind`, `@derive(...)`, `.aocmap`. | `aoclangc` (`.aocbuild/`), `build.rs`-синтезатор. Зависит от Phase 2. |
 | **Phase 4 (4A)** | `async fn`/`await`, пресеты кросс-компиляции (`musl`, `gnu`, `windows-msvc` `/MD` vs `/MT`), LTO/strip, `std::sys::signal` и zero-copy I/O. | Профили целей `aoclangc`, `aoclang-rt-std`. Зависит от Phase 3. |
 | **Phase 5** | `aoclang-lsp` (переход в `rust::` и `.aoc`), подсветка ключевых слов и документация по CLI/async-сервисам. | `aoclang-lsp`, `editors/vscode/`, `docs/`. Зависит от Phase 4. |
@@ -834,10 +851,10 @@ async fn main() -> Result<(), AppErr>:
 2. **Статический запрет скрытых аллокаций (`|>>`, `[...]`, `xs[a:b]`, `++`/`--`, `String`, `Grid`, `range_vec_at`)**:
    - В текущем `aoclang-core` включения (`comp_common` в `codegen/data.rs:1141-1150`), `|>>`/`|?>>`, срезы списков `xs[a:b]`, конкатенация/разность `++` и `--`, `range_vec_at`/`step_range_vec` (`rt.rs:330, 417`), `Str`/`List`/`Dict`/`Set`/`Grid` и замыкания с `Box::new` неявно аллоцируют кучу.
    - При `alloc = false` (и внутри `@isr`) все типы с флагом `requires_alloc = true`, материализованные диапазоны `r = 0..N` (кроме прямого цикла `for i in 0..N:`, `codegen/data.rs:988`), `[...]`, `|>>`, `xs[a:b]` и `++`/`--` над коллекциями **отвергаются ошибкой компиляции `E_NO_ALLOC_TYPE` / `E_NO_ALLOC_COMPREHENSION`**. Допускаются: примитивы, `[T; N]`, `&[T]`, `heapless::Vec<T, N>` / `heapless::String<N>` / `heapless::spsc::Queue`, статические пулы и явный `iter |> map(...) |> collect_into(mut fixed_buf)`. Замыкания ограничены **Уровнем 1 (`FnPtr` / мономорфный `impl Fn`)**.
-3. **Запрет FPU (`fpu = "forbid"`)**: в ядрах ОС и ISR регистры FPU/SSE/AVX/NEON не сохраняются при входе (или аппаратно отсутствуют на MCU); одна инструкция `xmm` портит состояние пользовательского процесса. При `fpu = "forbid"` `Float`/`F32`, дробные литералы и `geom` отвергаются в HIR (`E_KERNEL_FPU_FORBIDDEN`), а в `.cargo/config.toml` выставляются мягкие флаги ABI (`-C target-feature=-mmx,-sse,-sse2,-x87` / soft-float) для подавления LLVM-автовекторизации. Важное ABI-ограничение: режим `fpu = "guarded"` (блок `kernel::fpu_begin(() => { ... })`, запрещённый в `@isr`) **не может** разделять один крейт с target-флагом `-sse2` на `x86_64` (т. к. ABI с отключённым SSE2 конфликтует с возвратом/передачей `f32`/`f64` в FPU-регистрах); поэтому FPU-процедуры компилируются в выделенный FPU-подкрейт/объектный файл без передачи `f32`/`f64` через `-sse2` границу.
+3. **Запрет FPU (`fpu = "forbid"`) и изоляция FPU-подкрейта**: в ядрах ОС и ISR регистры FPU/SSE/AVX/NEON не сохраняются при входе (или аппаратно отсутствуют на MCU); одна инструкция `xmm` портит состояние пользовательского процесса. В базовом драйверном профиле `Phase 4A` действует единый режим **`fpu = "forbid"` на весь пакет**: `Float`/`F32`, дробные литералы и `geom` отвергаются в HIR (`E_KERNEL_FPU_FORBIDDEN`), а в `.cargo/config.toml` выставляются мягкие флаги ABI (`-C target-feature=-mmx,-sse,-sse2,-x87` / soft-float) для подавления LLVM-автовекторизации. Если ядру действительно требуется аппаратное SIMD/FPU-ускорение (криптография/DSP вне `@isr`), оно выделяется на уровне рабочего пространства Cargo в **отдельный подкрейт с `fpu = "enabled"`** (отдельный `Cargo.toml`/unit-of-compilation, не разделяющий флаг `-sse2` с основным драйвером). На стыке этих двух крейтов `DriverVerifier` статически допускает **только `extern "C"` функции с целочисленными и указательными параметрами (`*const`/`*mut` буферы и `u32`/`u64` без передачи и возврата `f32`/`f64` по значению**, так как System V AMD64 ABI передаёт `f32`/`f64` в регистре `xmm0` и несовместим с `-sse2`), а сам вызов обёрнут на стороне драйвера в RAII-страж `kernel_fpu_begin()`/`kernel_fpu_end()` (статически запрещённый внутри `@isr`).
 4. **Политика отсутствия паник (`RuntimePolicy::TrapAbort` / `ReturnResult` + `forbid_implicit_panics = true`)**:
-   - Непроверенная индексация `slice[i]`, деление `/` на неизвестный ненулевой делитель (без проверки `if d == 0:` или `NonZeroU32`) и постфиксный `!` unwrap (`ExprKind::Unwrap`) **запрещаются в HIR (`E_PANIC_FREE_UNWRAP`)**, а `overflow` переводится на `"wrapping"` или явный `.checked_add()?`.
-   - Чтобы `no_panic`-проверка не проваливалась в `dev`/`-O0` сборках из-за остаточных паник-проверок компилятора, доказанно проверенные в HIR обращения (`if idx < len:` / `if d != 0:`) кодогенератор понижает в `NonZero*` и `unsafe { slice.get_unchecked(...) }` (и `copy_from_slice` с проверенными срезами `<=`). На этапе линковки секция/проверка `no_panic` гарантирует отсутствие символа `core::panicking::panic` в критичном объектнике (исключая раздувание `.rodata` строками `core::fmt`).
+   - Непроверенная индексация `slice[i]`, деление `/` на неизвестный ненулевой делитель (без `NonZero*` или `checked_div`) и постфиксный `!` unwrap (`ExprKind::Unwrap`) **запрещаются в HIR (`E_PANIC_FREE_UNWRAP`)**, а `overflow` переводится на `"wrapping"` или явный `.checked_add()?`.
+   - **Без генерации небезопасного индексирования**: компилятор **не** понижает «доказанные» обращения в `unsafe` с пропуском проверок границ (чтобы ошибка в анализе диапазонов HIR никогда не приводила к UB без диагностики). Вместо этого при `forbid_implicit_panics = true` кодогенератор использует **исключительно безопасные безпанические примитивы `core`**: `slice.get(idx)` (возвращающий `Opt<T>` / `.ok_or(err)?`), `slice.split_at_checked(n)`, итераторы `for x in slice:` и `NonZero*` для делителей — они не содержат ветки `core::panicking::panic` даже в `-O0`/`dev`-сборках и не требуют ручных доказательств безопасности. На этапе линковки секция/проверка `no_panic` гарантирует отсутствие символа `core::panicking::panic` в критичном объектнике (исключая раздувание `.rodata` строками `core::fmt`).
 
 ### 2.3 Управление памятью и модель конкурентности
 - **MMIO (`core::mmio`)**: типизированные регистры `MmioReg<T>` с фантомными правами (`ReadOnly`, `WriteOnly`, `ReadWrite`), транслируемые в `core::ptr::read_volatile` / `write_volatile`, плюс барьеры `core::sync::atomic::fence(Ordering)` и аппаратные барьеры DMA (`dsb`/`dmb`, `sfence`/`mfence`).
@@ -870,7 +887,7 @@ async fn main() -> Result<(), AppErr>:
 [package]
 name = "nic-ring-drv"
 version = "0.1.0"
-edition = "2026"
+lang_edition = "1"
 profile = "no_std"
 alloc = false
 panic = "abort"
@@ -1000,7 +1017,7 @@ pub extern "C" fn nic_rx_isr(mmio_base: usize, active_idx: u8):
 | **Phase 1** | Поддержка `profile = "no_std"` и `alloc = true \| false` в `CompileOptions` и `aoclang.toml`; исключение `aoclang-aoc` и `std` прелюдии. | `aoclang-core/src/{lib,infer/mod}.rs`. Зависит от Phase 0. |
 | **Phase 2** | `RuntimePolicy::{TrapAbort, ReturnResult}`, указатели (`*const/*mut T`, `NonNull<T>`), `@repr(C, packed)` / `align(N)`, генерация `addr_of!`/`read_unaligned`/`write_unaligned` (`E0793`), разделение `aoclang-rt-core` (`#![no_std]`) и `aoclang-rt-alloc`. | `aoclang-core/{types,codegen}.rs`, `aoclang-rt-core`. Зависит от Phase 1. |
 | **Phase 3** | `unsafe:`, `extern "C"` без раскрутки (`no_unwind`), `bindgen --use-core` + `ctypes_prefix("core::ffi")`, `core::mmio` + `fence`, импорт `heapless`/`critical-section`/`embedded-hal`. | `aoclangc` (`.aocbuild/`), `build.rs`-синтезатор. Зависит от Phase 2. |
-| **Phase 4 (4A)** | `DriverVerifier` в HIR (`alloc = false` запрет скрытых аллокаций, `fpu = "forbid"` + `FpuGuard`, `@isr`/`@irql`, `forbid_implicit_panics`, `forbid_recursion`), таргеты Linux `Kbuild`, Windows WDK, Cortex-M/RISC-V `memory.x`. | `aoclang-core/src/infer/driver.rs`, `aoclangc` таргеты. Зависит от Phase 3. |
+| **Phase 4 (4A-drv)** | `DriverVerifier` в HIR (`alloc = false` запрет скрытых аллокаций, `fpu = "forbid"` + опциональный изолированный FPU-подкрейт с указательным `extern "C"` ABI, `@isr`/`@irql`, `forbid_implicit_panics` на безопасных `slice.get`/`NonZero*`, `forbid_recursion`), таргеты Linux `Kbuild`, Windows WDK, Cortex-M/RISC-V `memory.x`. | `aoclang-core/src/infer/driver.rs`, `aoclangc` таргеты. Зависит от Phase 3. |
 | **Phase 5** | `probe-rs`/QEMU runner в `aoclang run`/`test`, Miri-проверки на моках, `--size-report` стека/секций, диагностики `DriverVerifier` в `aoclang-lsp` и документация. | `aoclangc` CLI, `aoclang-lsp`, `docs/`. Зависит от Phase 4. |
 
 | Инвариант | Домен 1: Системные приложения | Домен 2: Драйверы (Kernel / Embedded) |
@@ -1009,7 +1026,7 @@ pub extern "C" fn nic_rx_isr(mmio_base: usize, active_idx: u8):
 | **Рантайм** | `aoclang-rt-core` + `aoclang-rt-std` | Только `aoclang-rt-core` (+ `alloc` опционально) |
 | **Ошибки и паники** | `Result<T, E>` + `?`; `RuntimePolicy::Panic` (`unwind`) | `Result<T, E>` + `?`; `RuntimePolicy::{TrapAbort, ReturnResult}` |
 | **Замыкания** | `FnPtr`, `SyncFuncN` (`Arc + Send + Sync`), `CTrampoline` + `catch_unwind` | Только `FnPtr` / мономорфный `impl Fn` (без `Box` и `catch_unwind`) |
-| **`Float` / `F32` / FPU** | Разрешено полностью | Запрещено (`fpu = "forbid"`) или `FpuGuard`; запрещено в `@isr` |
+| **`Float` / `F32` / FPU** | Разрешено полностью | Запрещено (`fpu = "forbid"`), либо отдельный FPU-подкрейт через указательный `extern "C"` + `kernel_fpu_begin`; запрещено в `@isr` |
 | **Переполнение и куча** | `overflow = "checked"`, zero-copy `&[u8]`/`Bytes` | `overflow = "wrapping"`, запрет скрытых аллокаций (`\|>>`, `[...]`, `Str`) |
 
 ---
@@ -1060,7 +1077,7 @@ pub extern "C" fn nic_rx_isr(mmio_base: usize, active_idx: u8):
 [package]
 name = "trace_viewer"
 version = "0.1.0"
-edition = "2026"
+lang_edition = "1"
 profile = "core"
 entry = "src/main.aoc"
 panic = "unwind"
@@ -1262,7 +1279,7 @@ fn main() -> Result<(), Str>:
 [package]
 name = "notes_core"
 version = "0.2.0"
-edition = "2026"
+lang_edition = "1"
 profile = "core"
 lib = "src/lib.aoc"
 panic = "unwind"
@@ -1442,7 +1459,7 @@ when target(os = "android"):
 [package]
 name = "taskboard"
 version = "0.1.0"
-edition = "2026"
+lang_edition = "1"
 profile = "core"
 panic = "unwind"
 
@@ -1619,7 +1636,7 @@ when target(arch = "wasm32", feature = "frontend"):
 | **Пригодность для `no_std` и FFI `Pin`** | **Непригодно**: несовместимо с ISR, ядром и C++ RAII. | **Идеальная**. | **Опасно**: скрытые кучи и побитовое копирование ломают `!Unpin` C++ объекты. | **Полная**: при `alloc = false` куча и CoW отключаются статически; `Opaque`/`!Unpin` работают строго через `Pin`/`UniquePtr`/`own`. |
 | **Обратная совместимость с `src/2026`** | Ломает `ring = COLORS` (создаёт алиас вместо копии). | Ломает 100% программ. | 100% совместимо. | **100% совместимо**: сохраняет value-изоляцию через CoW и `ParamMode`. |
 
-## 4.3 Матрица оценки стратегий C и C++ интерop
+## 4.3 Матрица оценки стратегий интероперабельности с C и C++
 
 | Стратегия | Поддержка C ABI | Поддержка C++ (RAII, шаблоны, `std::exception`) | Совместимость с `no_std` / ядром | Инфраструктура `.aocbuild/build.rs` | Место в архитектуре `aoc-lang` |
 |---|---|---|---|---|---|
@@ -1634,7 +1651,7 @@ when target(arch = "wasm32", feature = "frontend"):
 |---|---|---|---|---|---|---|
 | **R-01** | **Утечка ошибок Rust Borrow Checker (`E0499`, `E0502`, `E0597`, `'a`)**: при вводе структур/срезов ошибки начнут падать в `rustc`, а не в `aoclang-core/src/infer/`. | Высокая | Критическое | Доля ошибок на этапе `rustc` >5% в тестах вместо `diag.rs`. | (1) `Rc`/`Arc` CoW по умолчанию; (2) проверка алиасинга и `ScopedBorrow` в `params.rs`/HIR до `rustc`; (3) JSON-транслятор `rustc` через `.aocmap`. | Автоматическая вставка локальных материализаций (`materialize_except`, `codegen/mod.rs:753-778`) в безопасном профиле с предупреждением. |
 | **R-02** | **Взрыв времени компиляции `rustc`**: монолитный proc-macro и тяжёлая мономорфизация (`BTreeMap`, `serde`, `tokio`). | Высокая | Высокое | Пересборка при правке одной строки >5–8 сек локально. | (1) По-модульные `.aocbuild/src/*.rs` с сохранением `mtime` + `.aocmeta`; (2) предкомпилированные `aoclang-rt-*`; (3) `backend = "cranelift"` в `dev`, `lld`/`mold`, `sccache`. | Разделение крупных пакетов на под-крейты workspace в `.aocbuild/` для параллельной работы LLVM CGUs. |
-| **R-03** | **Регрессия 100% совместимости `src/2026` и `examples/`**: поломка секций, `X`/`Y`/`Z`/`it`, `-1` в `Flex::IntLit`, `idiv`, `AocCommon` или `exit(101)`. | Средняя | Критическое | Сбой хотя бы одного бинарника в `src/2026` (`day01`..`day05`), `examples/` или `tests/cases/*`. | (1) Неприкосновенный `Profile::Aoc` в `aoc!` с `RuntimePolicy::Exit101`; (2) контекстные `common`/`part1`/`part2`/`X`/`Y`/`Z`/`it`; (3) `Flex::IntLit { neg, mag }` с дефолтом `i64`; (4) CI-прогон всех эталонов на каждом шаге. | Версионированный флаг `edition = "2024-aoc"` внутри `compile_with_options`. |
+| **R-03** | **Регрессия обратной совместимости AoC-решений (`tests/cases/*`, `examples/`, `presets.json`, внешний `../src/2026`)**: поломка секций, ключевых слов, `X`/`Y`/`Z`/`it`, `-1` в `Flex::IntLit`, переполнения в `release`, `idiv`, `AocCommon` или `exit(101)`. | Средняя | Критическое | Сбой хотя бы одного теста в `tests/cases/*`, `examples/`, `presets.json` (CI) или локального прогона `../src/2026`. | (1) Неприкосновенный `Profile::Aoc` в `aoc!` с `RuntimePolicy::Exit101` и `overflow = "cargo-default"` (`SPEC.md:643-644`); (2) отсутствие новых жёстких ключевых слов внутри секций AoC + контекстные `common`/`part1`/`part2`/`X`/`Y`/`Z`/`it` и неключевой `target`; (3) `Flex::IntLit { neg, mag }` с дефолтом `i64`; (4) герметичный CI-прогон всех синтетических эталонов + локальный прогон `../src/2026`. | Фиксация `lang_edition = "1"` + `Profile::Aoc` внутри `compile_with_options`. |
 | **R-04** | **Расхождение `aoclang-wasm` и нативного компилятора (`golden_parity.rs`)**: новые типы, `import`, 32-битный `usize` на `wasm32`. | Высокая | Высокое | Сбой `golden_parity.rs`, ошибки индексации $\ge 2^{32}$. | (1) Строгий `usize::try_from` (`SKILL.md:25`); (2) расширение `golden_parity.rs` на каждую фичу ядра; (3) матрица Tier 1–3. | Строгий отказ `E_WASM_NATIVE_FFI` (Tier 3) вместо неполной эмуляции FFI в браузере. |
 | **R-05** | **Ловушки C++ ABI (`std::exception` не ловится `catch_unwind`, конфликт `/MD` vs `/MT` и `libstdc++` vs `libc++`)**. | Высокая | Высокое | Ошибки линковки `LNK2038`, `undefined symbol: std::__1::...`, `abort` при исключении из C++. | (1) Обязательный `cxx` (`try/catch` в C++) для C++; (2) фиксация `crt` (Windows) и `CXXSTDLIB` (Unix) в `.aocbuild/build.rs`; (3) запрет сырых `std::*` через `extern "C"`. | Ручные `extern "C"` шимы с локальным `try/catch` и статической линковкой C++ внутрь изолированного `.so`/`.dll`. |
 | **R-06** | **Скрытые аллокации, паники и утечка FPU в `no_std`/драйверах и ISR** + unaligned UB в `packed` (`E0793`). | Средняя | Критическое | Появление `alloc::alloc` или `core::panicking::panic` в бинарнике (`nm`), kernel panic / `#NM`, `E0793`. | (1) `Profile::NoStd { alloc: false, fpu: "forbid" }` + `DriverVerifier` в HIR; (2) `RuntimePolicy::{TrapAbort, ReturnResult}` + link-test без паник; (3) `addr_of!`/`read_unaligned` для `packed`. | Переключение на bounded `heapless`-буферы с фиксированной ёмкостью. |
@@ -1642,8 +1659,8 @@ when target(arch = "wasm32", feature = "frontend"):
 | **R-08** | **Потеря точности `i64` vs JS `Number`/`BigInt` и утечка серверных секретов в `.wasm` (Full-Stack Web)**. | Высокая | Высокое | Искажение ID $> 2^{53}-1$, `TypeError` в `JSON.stringify`, утечка ключей БД/символов `sqlx` в клиентский бандл. | (1) HIR-отсечение веток `when target(...)` до кодогенерации + taint `E_CROSS_BOUNDARY_LEAK`; (2) `json_i64 = "string"` / `JsInt` (`i53`) / бинарный RPC; (3) раздельные `.aocbuild/server` и `.aocbuild/client`. | Полный переход на бинарный RPC (`postcard` поверх `Uint8Array`) между сервером и клиентом. |
 | **R-09** | **Рассинхронизация `devtools/`, `docs/`, `editors/vscode/` и 4 подсветчиков**: поломка `.mdx` сниппетов и `presets.json`. | Высокая | Среднее | Падение `docs_mdx_code_blocks_and_try_in_playground_compile` (`integration.rs:659`) или расхождение `short_type`. | (1) Phase-gate на синхронное обновление всех 4 подсветчиков (`SKILL.md:29-33`) и прохождение `integration.rs`; (2) `devtools/` фиксирован в `Profile::Aoc`. | Автогенерация таблиц ключевых слов/типов для 4 подсветчиков из единого JSON-манифеста в `aoclang-core`. |
 | **R-10** | **Деградация IDE UX в `in_rust_analyzer()`**: `Span::source_text()` возвращает `None` (`aoclang-macros/src/lib.rs:37-43`), скрывая ошибки `import`. | Высокая | Среднее | Отсутствие подсказок и диагностики `import` до ручного `cargo build`. | (1) На Phase 1–4: `cargo check` (on-save) + `aoclang check`, заглушки `pub mod` для `module!`; (2) на Phase 5: выделенный `aoclang-lsp`, читающий `.aoc` и `.rs` с диска. | Интегрированная задача VS Code `problemMatcher` поверх JSON-вывода `aoclang watch`/`check` до готовности LSP. |
-| **R-11** | **Пропуски инкрементальной пересборки `aoc!` на stable Rust** при изменении импортированного `./shared.aoc`. | Средняя | Высокое | Повторный `cargo run --bin day01` использует устаревший бинарник после правки `shared.aoc`. | Генерация стабильного маркера `const _: &[u8] = include_bytes!("<abs_path>");` в `aoclang-macros` для всех транзитивных `.aoc`-импортов. | Однострочный `build.rs` с `cargo:rerun-if-changed` в проектах, где абсолютные пути невозможны. |
-| **R-12** | **Реентерабельная паника `RefCell::borrow_mut()` и конфликт `!Send`/`'static` в `rt::FuncN` (`rt.rs:782-852`)**. | Высокая | Критическое | Runtime panic `BorrowMutError` в десктопном GUI; `rustc E0277` в `tokio`/`axum`. | Полная замена `rt::FuncN` на 4-уровневую модель (`FnPtr`, `LocalFuncN` без `RefCell`, `SyncFuncN`, `CTrampoline`), оставив `FuncN` только в `Profile::Aoc`. | Принудительная очередь сообщений (command/event channel) для мутирующих GUI-обработчиков. |
+| **R-11** | **Пропуски инкрементальной пересборки `aoc!` на stable Rust** при изменении импортированного `./shared.aoc`. | Средняя | Высокое | Повторный `cargo run --bin day01` использует устаревший бинарник после правки `shared.aoc`. | Генерация переносимого стабильного маркера `const _: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/..."));` в `aoclang-macros` для всех транзитивных `.aoc`-импортов (без машинно-зависимых абсолютных путей). | Однострочный `build.rs` с `cargo:rerun-if-changed` для экзотических графов за пределами относительных путей. |
+| **R-12** | **Реентерабельная паника `RefCell::borrow_mut()` и конфликт `!Send`/`'static` в `rt::FuncN` (`rt.rs:782-852`)**. | Высокая | Критическое | Runtime panic `BorrowMutError` в десктопном GUI; `rustc E0277` в `tokio`/`axum`. | Полное удаление `RefCell` в `Profile::Core`/`NoStd` (4-уровневая модель `FnPtr`, `LocalFuncN` на `Rc<dyn Fn>`, `SyncFuncN`, `CTrampoline`) и для читающих хранимых замыканий в `Profile::Aoc` (как `is_forest` в `day03.rs`). **Остаточный риск**: узкий legacy-случай хранимого замыкания в `Profile::Aoc`, мутирующего `AocCommon` (`ctx_mut`), сохраняет `Rc<RefCell<...>>`, но вызывает `try_borrow_mut()` с диагностикой строки `aoc-lang` вместо сырой паники Rust. | Принудительная очередь сообщений (command/event channel) для мутирующих GUI-обработчиков; запрет рекурсивного вызова мутирующей хранимой лямбды в `Profile::Aoc`. |
 | **R-13** | **Конфликт аллокаторов (`malloc` vs `GlobalAlloc`) и висячий `user_data` в C-коллбэках**. | Средняя | Критическое | `SIGSEGV`/`STATUS_HEAP_CORRUPTION` на границах FFI (особенно на Windows или с `jemalloc`). | (1) Разделение `CAllocated<T>` и `RustBoxed<T>`; (2) генерация парных `__drop_trampoline` / `CallbackGuard` для регистрируемых коллбэков. | Передача срезов `(ptr, len)` с копированием на границе вместо передачи владения сырыми аллоцированными буферами. |
 | **R-14** | **Недоступность `cargo rustdoc --output-format json` на stable Rust для `rustmeta`**. | Высокая | Среднее | Сбой `aoclang build` на стабильном тулчейне при `import rust::...`. | Двухуровневый экстрактор в `aoclang-rustmeta`: (1) `syn` + `cargo check --message-format=json` (100% stable Rust); (2) кэшируемый `rustdoc-json` при наличии nightly. | Ручные/полуавтоматические блоки `extern rust` для редких макро-сгенерированных API. |
 
@@ -1653,11 +1670,12 @@ when target(arch = "wasm32", feature = "frontend"):
 
 ```text
 Phase 0: Baseline & Stabilization
-   │  (CompileOptions, golden_parity, usize::try_from, эталоны src/2026)
+   │  (Закрытие открытых дефектов ревью Н-01/Н-02/Н-11..14/Н-19,
+   │   CompileOptions, golden_parity, usize::try_from, герметичный CI-контур)
    ▼
 Phase 1: Core/AoC Decoupling & `import` in AoC
-   │  (Profile::{Core, NoStd, Aoc}, контекстные keywords, разделение прелюдий,
-   │   program!/module!/tests!, локальный `import` + include_bytes!, aoclangc + aoclang.toml)
+   │  (Profile::{Core, NoStd, Aoc}, профильные keywords без поломки AoC, разделение 146 BUILTINS,
+   │   program!/module!/tests!, локальный `import` + переносимый include_bytes!, aoclangc + aoclang.toml)
    ▼
 Phase 2: Nominal Types, Sized Ints, `Result`, Modular Inference & `no_std`/`alloc` Split
    │  (struct/enum/pub, i8..u128/isize/usize/f32/Bytes, Result+?, .aocmeta,
@@ -1667,45 +1685,54 @@ Phase 3: Rust Crate & C/C++ FFI Bridge
    │  (unsafe, extern "C"/"C-unwind", when target(...), Ptr/NonNull/packed,
    │   aoclang-rustmeta + import rust::..., bindgen + cxx + .h, CTrampoline, .aocmap)
    ▼
-Phase 4: Domain Profiles (4A Systems & Drivers → 4B Desktop → 4C Mobile → 4D Full-Stack Web)
-   │  (no_std/zero-alloc/FPU-forbid/MMIO/ISR, winit/GUI non-reentrant + RuntimeSink,
-   │   iOS staticlib/xcframework & Android 16KB ELF/JNI, server/wasm32 code-split)
+Phase 4: Domain Profiles (вертикальные срезы: 4A-sys → 4B Desktop / 4D Web → 4A-drv no_std / 4C Mobile)
+   │  (CLI/async-сервисы, GUI non-reentrant + RuntimeSink, server/wasm32 code-split,
+   │   no_std/zero-alloc/FPU-forbid/MMIO/ISR, iOS staticlib/xcframework & Android 16KB ELF/JNI)
    ▼
 Phase 5: Tooling, LSP, `aoclang-wasm` & Docs Parity
-      (aoclang-lsp, VFS в aoclang-wasm + Tier 1..3, devtools/ AoC+import,
-       4 подсветчика + *.aoc, docs/ .mdx + presets.json полный паритет)
+      (aoclang-lsp, VFS в aoclang-wasm + Tier 1..3, devtools/ AoC+import + e2e,
+       4 подсветчика + *.aoc, содержательная переработка docs/ + presets.json)
 ```
 
-### Phase 0: Базовая стабилизация и фиксация регрессионного контура (Baseline & Stabilization)
-- **Цели и затрагиваемые файлы**: подготовка границ `aoclang-core/src/{lib,diag,types}.rs`, `aoclang-macros/src/lib.rs`, `aoclang/src/{grid,rt,seq,text}.rs`, `aoclang-wasm/src/{eval,stdlib,value}.rs`, `aoclang-wasm/tests/golden_parity.rs` без изменения поведения.
+### Phase 0: Базовая стабилизация, закрытие дефектов ревью и фиксация регрессионного контура (Baseline & Stabilization)
+- **Цели и затрагиваемые файлы**: устранение открытых дефектов из `review/2026-12-06_FINAL.md` и `review/2026-12-06_RECHECK_FINDINGS.md`, укрепление тестового стенда и CI-паритета, подготовка границ `aoclang-core/src/{lib,diag,types}.rs`, `aoclang-macros/src/lib.rs`, `aoclang/src/{comb,geom,grid,rt,seq,text}.rs`, `aoclang-wasm/src/{eval,geom,stdlib,value}.rs`, `aoclang-wasm/tests/golden_parity.rs`, `devtools/`, `.github/workflows/docs.yml` без изменения публичного поведения языка.
 - **Задачи**:
+  0. **Входной барьер стабилизации по открытым находкам код-ревью (`review/2026-12-06_RECHECK_FINDINGS.md`)** *(закрывается до начала архитектурного ветвления Phase 1)*:
+     - **Дефекты P2**: `Н-01` (в `devtools/src/adapters/wasmWorkerRunner.ts` таймаут `LINT`/`CHECK` отклоняет только свой запрос и не завершает воркер с активным `RUN_SUITE`) и `Н-02` / остаток `Б10` (проверка `try_check_alloc` и передача `line` в нативном `aoclang/src/comb.rs::all_pairs` и `aoclang-core/src/codegen/data.rs` для паритета с WASM);
+     - **Паритет натив ↔ WASM и спецификация**: согласование текстов и порядка проверки лимита памяти до `usize::try_from` на 32-битном `wasm32` (`Н-03`, `Н-04`, `Н-05`), фиксация и тестирование поперечного допуска дробной геометрии (`Н-06`), проверка холодного старта глубокой рекурсии в браузерном воркере (`Б14`), актуальность формулировки стека WASM/ОС (`Н-18` в `SPEC.md:647` и `docs/src/content/docs/reference/errors.mdx:120`);
+     - **Укрепление тестового стенда (`aoclang-core/tests/support/mod.rs`)**: принудительный `env_remove` для `AOC_INPUT`/`AOC_PART`/`AOC_SESSION` (`Н-11`), таймауты сборки/запуска (`Н-12`), межпроцессная изоляция временного Cargo-проекта для `cargo nextest` (`Н-13`), очистка `inputs/` (`Н-14`) и усиление регрессионных тестов (`Н-08`–`Н-10`, `Н-15`–`Н-17`);
+     - **CI, редакторы и Studio**: расширение паритет-гейта `.github/workflows/docs.yml` (`Н-19` — проверка свежести `aoclang_wasm.js`/`.wasm` при пересборке из `aoclang-wasm`, а не только `.d.ts`, + предупреждение в `docs/scripts/ensure-wasm.mjs` по `Н-23`), подсветка «голого» `fn` (`Н-22`), поднятие версии и проверка Python ≥ 3.10 в `editors/vscode` (`Н-20`, `Н-21`), закрытие P3-дефектов Studio (`Н-24`–`Н-34`) и регламент прогона сквозных тестов `npm --prefix devtools run test:e2e`.
   1. Инкапсуляция `CompileOptions` и `compile_with_options(name, source, opts)` в `aoclang-core/src/lib.rs` (при сохранении `compile` как обёртки с `Profile::Aoc`).
   2. Аудит и фиксация `usize::try_from(...)` вместо `as usize` на 32-битных целях (`aoclang` и `aoclang-wasm`).
-  3. Заморозка регрессионного контура (`tests/cases/*`, `examples/src/bin/y*.rs`, read-only прогон `src/2026/day01..05`) и введение `RuntimeErrorKind` в `diag.rs`/`rt.rs`.
+  3. Заморозка **герметичного CI-контура**: добавление обезличенных синтетических тестов в `aoclang-core/tests/cases/` с маленькими фикстурами `AOC_INPUT`, покрывающих все паттерны `day01..day05` (без личных данных AoC), проверка всех 9 бинарников `examples/` и введение `RuntimeErrorKind` в `diag.rs`/`rt.rs`.
 - **Ключевое решение 0.1**: введение лёгкого слоя **MIR-like HIR** между `infer`/`params` и `codegen` для постепенного отделения семантического lowering от текстовой эмиссии Rust и сбора `.aocmap`.
-- **Ворота выхода (Exit Gates)**: `cargo test --offline --workspace`, `cargo test --offline --manifest-path aoclang-wasm/Cargo.toml` (`golden_parity.rs` + `integration.rs`), побайтовое совпадение вывода `src/2026/day01..05`, прохождение `devtools` (`typecheck && test && build`) и `docs` (`check && build:pages`).
+- **Ворота выхода (Exit Gates)**:
+  - **Герметичный CI (обязательный)**: `cargo test --offline --workspace` (включая синтетические фикстуры паттернов AoC и укреплённый стенд `Н-11`..`Н-14`), `cargo check --offline --bins -p examples`, `cargo test --offline --manifest-path aoclang-wasm/Cargo.toml` (`golden_parity.rs` + `integration.rs`), усиленный WASM-гейт `Н-19`, `devtools` (`typecheck && test && build`, плюс локальный/выделенный прогон `test:e2e`) и `docs` (`check && build:pages`).
+  - **Локальная приёмка разработчика (опционально, вне CI при наличии `../src/2026` и личных входов)**: сборка и сравнение вывода `../src/2026/src/bin/day01.rs`..`day05.rs`.
 - **Активные риски**: `R-03`, `R-04`.
 
 ### Phase 1: Отделение ядра от AoC-контекста и `import` внутри AoC
 - **Цели и затрагиваемые файлы**: `aoclang-core/src/{lexer,parser,ast,types,params,lib}.rs`, `infer/mod.rs`, `codegen/mod.rs`; `aoclang-macros/src/lib.rs`; `aoclang/src/{lib,rt,input,show}.rs`; новый крейт `aoclangc`; минимальная синхронизация 4 подсветчиков.
 - **Задачи**:
-  1. Контекстуализация `common`/`part1`/`part2`/`X`/`Y`/`Z`/`it`, добавление ключевых слов ядра (`import`, `pub`, `type`, `as`, `let`, `mut`, `test`), разделение `BUILTINS` на `core::prelude`, `std::prelude`, `aoc::prelude`, поддержка `Profile::{Core, NoStd, Aoc}` в парсере.
+  1. Контекстуализация `common`/`part1`/`part2`/`X`/`Y`/`Z`/`it`; ввод профильных ключевых слов `Profile::Core`/`NoStd` (`import`, `pub`, `struct`, `enum`, `impl`, `unsafe`, `extern`, `when`, `type`, `as`, `let`, `mut`, `async`, `await`, `test`) **без добавления новых жёстких ключевых слов внутри секций `Profile::Aoc`** (контекстный `import` в прологе до секций; `target`/`own`/`ref`/`cfg` — не ключевые слова ни в одном профиле); полное разбиение всех 146 записей `BUILTINS` ($22 + 33 + 91$) на `core::prelude`, `std::prelude`, `aoc::prelude`; поддержка `Profile::{Core, NoStd, Aoc}` в парсере.
   2. Реализация 4 макросов в `aoclang-macros`: `aoc!`, `program!`, `module!`, `tests!` (с корректным `emit_errors` и `in_rust_analyzer()`).
-  3. Локальный `import ./mod` (с детекцией циклов Тарьяна/DFS), жёсткая изоляция `AocCommon` (без скрытого `__ctx` в импортированных модулях, с учётом `record_indirect_common_mutations`) и стабильное отслеживание зависимостей через `include_bytes!`.
-  4. Выпуск CLI `aoclangc` (`init`/`build`/`run`/`test`/`check`), чтение `aoclang.toml` и генерация `.aocbuild/{Cargo.toml, build.rs, src/*.rs}`.
+  3. Локальный `import ./mod` (с детекцией циклов Тарьяна/DFS), жёсткая изоляция `AocCommon` (без скрытого `__ctx` в импортированных модулях, с учётом `record_indirect_common_mutations`) и переносимое отслеживание зависимостей через `include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/..."))`.
+  4. Выпуск CLI `aoclangc` (`init`/`build`/`run`/`test`/`check`), чтение `aoclang.toml` (`lang_edition = "1"`) и генерация `.aocbuild/{Cargo.toml, build.rs, src/*.rs}` (`edition = "2024"`).
 - **Ключевое решение 1.1**: в Phase 1 до полного внедрения аннотаций типов локальный `import ./helper` в одном пакете временно мономорфизируется через объединение AST, а с Phase 2 переходит на строгие контракты `.aocmeta` на границе `pub`.
-- **Ворота выхода**: 0 регрессий на `src/2026` и `examples/`; тесты `Profile::Core` (с переменными `common`/`part1`/`X`/`Y`/`Z`/`input`), инкрементальной пересборки `aoc!` при правке `shared.aoc`, ошибки цикла импортов, запрета чтения чужого `common` и совместной сборки `program!`+`module!`+`tests!` без коллизии `fn main()`; синхронизация 4 подсветчиков.
+- **Ворота выхода**:
+  - **Герметичный CI**: 0 регрессий в `tests/cases/*` (включая `target` в `pipelines.rs:322`), `examples/`, `presets.json` (`algo-cycles`) и `.mdx` (`combinatorics.mdx`); тесты `Profile::Core` (с переменными `common`/`part1`/`X`/`Y`/`Z`/`input`/`target`), инкрементальной пересборки `aoc!` при правке `shared.aoc` без абсолютных путей в `AOCLANG_DUMP`, ошибки цикла импортов, запрета чтения чужого `common` и совместной сборки `program!`+`module!`+`tests!` без коллизии `fn main()`; синхронизация 4 подсветчиков.
+  - **Локальная приёмка (вне CI)**: сборка и прогон `../src/2026`.
 - **Зависимости и риски**: от Phase 0; `R-03`, `R-09`, `R-10`, `R-11`.
 
 ### Phase 2: Номинальные типы, размерные целые, `Result`, модульный вывод и разделение `no_std`/`alloc`
 - **Цели и затрагиваемые файлы**: `aoclang-core/src/{lexer,parser,ast,types,params,diag}.rs`, `infer/*`, `codegen/*`; разделение `aoclang` на `aoclang-rt-{core,alloc,std}` + `aoclang-aoc` (под фасадом `aoclang`); `aoclang-wasm/src/{value,eval,lib}.rs` + `golden_parity.rs`; 4 подсветчика + `devtools/src/editor/typeResolver.ts`.
 - **Задачи**:
   1. Расширение `Type` (`i8..u128`, `isize`, `usize`, `f32`, `Bytes`, `Slice`, `StrSlice`, `Struct`, `Enum`, `impl`, `Result<T, E>` + `?`), обновление `occurs`/`unify_concrete`/`freshen_shape`/`contains_func`.
-  2. Реализация `Flex::IntLit { neg, mag }` (`u8 = -1` запрещён, `u128::MAX` и `i128::MIN` поддерживаются), сохранение `Int` (`i64`) с Pythonic `idiv`/`imod`, `.div_trunc()`/`.rem_trunc()`, и политики переполнения (`checked` в dev и release / `wrapping` / `saturating`).
+  2. Реализация `Flex::IntLit { neg, mag }` (`u8 = -1` запрещён, `u128::MAX` и `i128::MIN` поддерживаются), сохранение `Int` (`i64`) с Pythonic `idiv`/`imod`, `.div_trunc()`/`.rem_trunc()`, и профильных политик переполнения (`overflow = "checked"` в dev и release для `Profile::Core`, `"cargo-default"` с сохранением `SPEC.md:643-644` для `Profile::Aoc`, `"wrapping"` для `Profile::NoStd`), а также разведение `max_single_alloc_bytes` и `wasm_max_total_alloc_bytes`.
   3. Модульный вывод типов и формат `.aocmeta`: обязательные явные сигнатуры и `mut`/`own` на `pub fn`/`pub struct`/`pub enum`, полиморфные `pub fn<T: ...>`, сохранение 3-проходного HM внутри модулей.
-  4. Физическое выделение `aoclang-rt-core` (`#![no_std]`) и `aoclang-rt-alloc`; замена `rt::fail -> exit(101)` на `RuntimePolicy::{Exit101, Panic, TrapAbort, ReturnResult}`, ввод `RuntimeSink` и замена `rt::FuncN` на 4-уровневую модель (`FnPtr`, иммутабельный `LocalFuncN` без `RefCell`, `SyncFuncN` на `Arc`/`Arc<Mutex>`, `Rc`/`Arc` CoW).
-- **Ключевые решения**: `pub fn<T: Trait>` транслируется 1:1 в Rust-дженерики как основной путь; `aoclang` сохраняется как фасад с дефолтной фичей `aoc` для `src/2026`.
-- **Ворота выхода**: `src/2026` + `examples/` + `workspace` pass; `cargo check --no-default-features --target thumbv7em-none-eabihf` на `aoclang-rt-core` (подтверждение чистого `#![no_std]`); тесты `u8 = -1`, `overflow = "checked"` в release, `Result` + `?`, `SyncFuncN` в `std::thread::spawn`, реентерабельных замыканий без `BorrowMutError` и расширенный `golden_parity.rs`.
+  4. Физическое выделение `aoclang-rt-core` (`#![no_std]`) и `aoclang-rt-alloc`; замена `rt::fail -> exit(101)` на `RuntimePolicy::{Exit101, Panic, TrapAbort, ReturnResult}`, ввод `RuntimeSink` и замена `rt::FuncN` на 4-уровневую модель (`FnPtr`, `LocalFuncN` на `Rc<dyn Fn>` без `RefCell` включая читающие `'static` лямбды в `AocCommon`, `SyncFuncN` на `Arc`/`Arc<Mutex>`, `Rc`/`Arc` CoW; `try_borrow_mut()` для остаточного `ctx_mut` в `Profile::Aoc`).
+- **Ключевые решения**: `pub fn<T: Trait>` транслируется 1:1 в Rust-дженерики как основной путь; `aoclang` сохраняется как фасад с дефолтной фичей `aoc` для `../src/2026`.
+- **Ворота выхода**: **Герметичный CI** — `workspace` + `examples/` + `golden_parity.rs` pass; `cargo check --no-default-features --target thumbv7em-none-eabihf` на `aoclang-rt-core` (подтверждение чистого `#![no_std]`); тесты `u8 = -1`, `overflow = "checked"` в `Profile::Core` (release) при сохранении `overflow = "cargo-default"` в `Profile::Aoc`, `Result` + `?`, `SyncFuncN` в `std::thread::spawn`, реентерабельных замыканий без `BorrowMutError`; **локально** — регрессия `../src/2026`.
 - **Зависимости и риски**: от Phase 1; `R-01`, `R-03`, `R-04`, `R-12`.
 
 ### Phase 3: Прямой импорт Rust-крейтов и C/C++ FFI-мост
@@ -1714,30 +1741,34 @@ Phase 5: Tooling, LSP, `aoclang-wasm` & Docs Parity
   1. Языковые конструкции: `unsafe`, `extern "C"` / `"C-unwind"`, `Ptr`/`NonNull<T>?`/`CStr`/`CString`, `@repr(C/transparent/packed/align)`, `union`, `bitfield`, `when target(...)`, генерация `addr_of!`/`read_unaligned`/`write_unaligned` для `packed` (устранение `E0793`), `ScopedBorrow` и `pinned = true` (`Pin`).
   2. `import rust::...` через `aoclang-rustmeta` (`syn` + `cargo check --message-format=json` на stable Rust, `rustdoc-json` опционально), отображение типов, `@derive(...)`, `async fn`/`await`, проброс Rust-макросов.
   3. `import c::...` (`bindgen` с `ctypes_prefix("core::ffi")`) и `import cpp::...` (`cxx` по умолчанию, `autocxx` opt-in, контроль `CXXSTDLIB` и Windows `/MD` vs `/MT`), `CTrampoline` с обязательным `catch_unwind` на `extern "C"` и `try/catch` в C++, `CAllocated<T>` vs `RustBoxed<T>`, экспорт `.h` из `.aocmeta`.
-  4. Трассировка `.aocmap` и опциональный dev-бэкенд `cranelift` + `sccache`/`lld`/`mold`.
-- **Ворота выхода**: сквозные тесты `import rust::serde_json` + `tokio`, `import c::...` (с `packed`, `NonNull<T>?`, `CTrampoline` + перехват паники через `catch_unwind`), `import cpp::...` (`cxx` `UniquePtr`/`Pin` + ловля `std::exception`), экспорт `staticlib`/`.h` в C-тест, проверка `.aocmap` на ошибку типов Rust-крейта, регрессия `src/2026` и диагностика `E_WASM_NATIVE_FFI` в `aoclang-wasm`.
+  4. Спан-индексированная трассировка `.aocmap` (`SymbolOrigin` без текстовых коллизий) и опциональный dev-бэкенд `cranelift` + `sccache`/`lld`/`mold`.
+- **Ворота выхода**: **Герметичный CI** — сквозные тесты `import rust::serde_json` + `tokio`, `import c::...` (с `packed`, `NonNull<T>?`, `CTrampoline` + перехват паники через `catch_unwind`), `import cpp::...` (`cxx` `UniquePtr`/`Pin` + ловля `std::exception`), экспорт `staticlib`/`.h` в C-тест, проверка `.aocmap` на ошибку типов Rust-крейта и затенённые переменные, диагностика `E_WASM_NATIVE_FFI` в `aoclang-wasm`; **локально** — регрессия `../src/2026`.
 - **Зависимости и риски**: от Phase 2; `R-01`, `R-02`, `R-05`, `R-13`, `R-14`.
 
-### Phase 4: Целевые домены и профили исполнения (`4A → 4B → 4C → 4D`)
-- **4A (Системные приложения и драйверы)**: zero-copy `&[u8]`/`Bytes`, `tokio`/POSIX/Win32, `musl`/LTO; `Profile::NoStd` (`#![no_std]`, `#![no_main]`, `DriverVerifier`: запрет скрытых аллокаций при `alloc = false`, `fpu = "forbid"`/`FpuGuard`, `@isr`/`@irql`, `forbid_implicit_panics` + link-test без `core::panicking::panic`, `MmioReg<T>`, `Kbuild`/WDK/`embedded-hal`). *Ворота*: bare-metal ELF в QEMU без `alloc`/`panic`/`fpu`, драйверный `packed`+MMIO тест, статический `musl` CLI.
-- **4B (Десктопные приложения)**: `winit`/`egui`/`iced`/`slint`/Qt `cxx`, `#![windows_subsystem = "windows"]` + десктопный `RuntimeSink` (файл + `OutputDebugStringW` + диалог), реентерабельная устойчивость без `RefCell`, упаковка `.app`/`.dmg`/`.msi`/`.AppImage`. *Ворота*: многопоточный GUI-тест с реентерабельными событиями и проверкой `subsystem = "windows"`.
-- **4C (Мобильные iOS и Android)**: iOS AOT `staticlib`→`.xcframework` + `uniffi` Swift `throws` + `os_log`; Android `cdylib` `.so` с `-Wl,-z,max-page-size=16384` (16 КБ ELF), автокопированием `libc++_shared.so`, `jni-rs` (`JavaVM::attach_current_thread`, `LocalRef` frame, `throw_new` + sentinel return), `logcat`. *Ворота*: iOS simulator XCTest с `throws`; Android `llvm-readelf -l` (`Align >= 0x4000`) + JNI-тест.
-- **4D (Full-Stack Веб)**: HIR-отсечение `when target(feature = "server")` + taint `E_CROSS_BOUNDARY_LEAK`, `json_i64 = "string"`/`JsInt`/бинарный RPC, `SyncFuncN` в `axum` vs `LocalFuncN` + RAII DOM `Closure` в `wasm32-unknown-unknown`, `aoclang dev --fullstack`. *Ворота*: сборка `shared` + `axum` + `wasm32`, аудит отсутствия секретов в `.wasm` (`wasm-objdump`/`strings`), проверка точности `i64::MAX` через границу.
-- **Зависимости и риски**: от Phase 3 (подэтапы 4A–4D допускают параллелизацию после общих профильных механизмов); `R-06`, `R-07`, `R-08`, `R-12`.
+### Phase 4: Целевые домены и профили исполнения (поэтапные вертикальные срезы `4A-sys → 4B / 4D → 4A-drv / 4C`)
+Архитектура всех 5 доменов зафиксирована в Части III с равной детализацией, но **реализация выполняется поэтапно вертикальными срезами** с независимыми воротами (чтобы не блокировать ранний выход универсального языка разработкой сразу пяти платформенных стеков):
+- **4A-sys (Системные приложения — первый приоритет)**: zero-copy `&[u8]`/`Bytes`, `tokio`/POSIX/Win32, `musl`/LTO, graceful shutdown. *Ворота*: статический `musl` CLI/TCP-сервис с `zstd` C-FFI и тестом `CancellationToken`.
+- **4B (Десктопные приложения) и 4D (Full-Stack Веб) — вторая волна**:
+  - **4B**: `winit`/`egui`/`iced`/`slint`/Qt `cxx`, `#![windows_subsystem = "windows"]` + десктопный `RuntimeSink` (файл + `OutputDebugStringW` + диалог), реентерабельная устойчивость без `RefCell`, упаковка `.app`/`.dmg`/`.msi`/`.AppImage`. *Ворота*: многопоточный GUI-тест с реентерабельными событиями и проверкой `subsystem = "windows"`.
+  - **4D**: HIR-отсечение `when target(feature = "server")` + taint `E_CROSS_BOUNDARY_LEAK`, `json_i64 = "string"`/`JsInt`/бинарный RPC, `SyncFuncN` в `axum` vs `LocalFuncN` + RAII DOM `Closure` в `wasm32-unknown-unknown`, `aoclang dev --fullstack`. *Ворота*: сборка `shared` + `axum` + `wasm32`, аудит отсутствия секретов в `.wasm` (`wasm-objdump`/`strings`), проверка точности `i64::MAX` через границу.
+- **4A-drv (Драйверы `no_std`) и 4C (Мобильные iOS и Android) — третья волна**:
+  - **4A-drv**: `Profile::NoStd` (`#![no_std]`, `#![no_main]`, `DriverVerifier`: запрет скрытых аллокаций при `alloc = false`, `fpu = "forbid"` + опциональный изолированный FPU-подкрейт с указательным `extern "C"` ABI, `@isr`/`@irql`, `forbid_implicit_panics` на безопасных `slice.get`/`NonZero*` без `unsafe`-индексирования + link-test без `core::panicking::panic`, `MmioReg<T>`, `Kbuild`/WDK/`embedded-hal`). *Ворота*: bare-metal ELF в QEMU без `alloc`/`panic`/`fpu`, драйверный `packed`+MMIO тест под Miri.
+  - **4C**: iOS AOT `staticlib`→`.xcframework` + `uniffi` Swift `throws` + `os_log`; Android `cdylib` `.so` с `-Wl,-z,max-page-size=16384` (16 КБ ELF), автокопированием `libc++_shared.so`, `jni-rs` (`JavaVM::attach_current_thread`, `LocalRef` frame, `throw_new` + sentinel return), `logcat`. *Ворота*: iOS simulator XCTest с `throws`; Android `llvm-readelf -l` (`Align >= 0x4000`) + JNI-тест.
+- **Зависимости и риски**: от Phase 3 (подэтапы внутри волн независимы и допускают параллельную разработку); `R-06`, `R-07`, `R-08`, `R-12`.
 
-### Phase 5: Паритет инструментария, LSP, `aoclang-wasm` и портала документации
+### Phase 5: Паритет инструментария, LSP, `aoclang-wasm` и содержательная переработка документации
 - **Цели и затрагиваемые файлы**: новый `aoclang-lsp`; `aoclang-wasm/src/*` и `tests/{golden_parity,integration}.rs`; `devtools/src/*`; `docs/src/*`; `editors/vscode/*`.
 - **Задачи**:
-  1. **`aoclang-lsp` + VS Code**: полноценный LSP на базе `aoclang-core`, читающий `.aoc`, `aoclang.toml`, `.aocmeta`, `rustmeta` и блоки `aoc!`/`program!`/`module!`/`tests!` напрямую с диска (решение `R-10`), + грамматика `source.aoclang` для `*.aoc`.
+  1. **`aoclang-lsp` + VS Code**: полноценный LSP на базе `aoclang-core`, читающий `.aoc`, `aoclang.toml`, `.aocmeta`, `rustmeta` и блоки `aoc!`/`program!`/`module!`/`tests!` напрямую с диска (решение `R-10`), + грамматика `source.aoclang` для `*.aoc` и обновление версии расширения (`Н-20`).
   2. **`aoclang-wasm` (Tier 1–3)**: `*_project_json` с VFS `BTreeMap<String, String>` (обратно совместимо со старыми экспортами), поддержка новых типов ядра в `Evaluator` и диагностика `E_WASM_NATIVE_FFI`.
-  3. **`devtools/`**: поддержка локальных `import` и новых типов ядра в рамках `Profile::Aoc` (`schemas.ts`, `builtinsCatalog.ts`, `typeResolver.ts`, `aoclangCompletion.ts`, `aoclangHover.ts`).
-  4. **Строгий паритет 4 подсветчиков и `docs/`**: синхронизация всех 4 грамматик, обновление `docs/src/content/docs/*.mdx` (с атрибутами `profile="core"`, `check-only`, `snippet`, `compile-error`) и `presets.json`, пересборка WASM в `docs/public/wasm` с сохранением `docs/public/wasm-worker.js`.
-- **Ворота выхода (полный чеклист по `SKILL.md`)**:
-  1. `cargo test --offline --workspace` и `cargo test --offline --manifest-path aoclang-wasm/Cargo.toml` (`golden_parity.rs` + `integration.rs`) — 100% pass.
-  2. `wasm-pack build --target web --release --out-dir ../docs/public/wasm --out-name aoclang_wasm` + `npm --prefix devtools run sync:wasm && typecheck && test && build` — 0 ошибок.
+  3. **`devtools/`**: поддержка локальных `import` и новых типов ядра в рамках `Profile::Aoc` (`schemas.ts`, `builtinsCatalog.ts`, `typeResolver.ts`, `aoclangCompletion.ts`, `aoclangHover.ts`), включение сквозного прогона `test:e2e` в регулярный чеклист релиза.
+  4. **Строгий паритет 4 подсветчиков и содержательная переработка `docs/`**: синхронизация всех 4 грамматик; обновление `docs/src/content/docs/*.mdx` (разделение вводного трека `Core` и олимпиадного раздела `AoC`, простой и ясный язык изложения, единый **словарь терминов**, раздел **«Под капотом»**, проверяемые первоисточники с факт-чекингом, атрибуты `profile="core"`, `check-only`, `snippet`, `compile-error`) и `presets.json` (с сохранением 16 существующих записей без поля `profile` как `Profile::Aoc` по умолчанию); пересборка WASM в `docs/public/wasm` с сохранением `docs/public/wasm-worker.js`.
+- **Ворота выхода (полный чеклист по `.agents/skills/aoclang-dev/SKILL.md`)**:
+  1. **Герметичный CI**: `cargo test --offline --workspace` и `cargo test --offline --manifest-path aoclang-wasm/Cargo.toml` (`golden_parity.rs` + `integration.rs`) — 100% pass.
+  2. `wasm-pack build --target web --release --out-dir ../docs/public/wasm --out-name aoclang_wasm` + `npm --prefix devtools run sync:wasm && typecheck && test && build` (плюс проверка свежести бандла `Н-19` и прогон `npm --prefix devtools run test:e2e`) — 0 ошибок.
   3. `npm --prefix docs run check && npm --prefix docs run build:pages` + проверка смонтированного `docs/dist` на `/aoc-lang/` в headless Chrome (0 ошибок консоли/HTTP >= 400, `fontSize >= 12px`).
   4. Интеграционный тест `aoclang-lsp` (Go to Definition через `import`, диагностика `.aoc` и `aoc!`).
-  5. Финальная регрессия всех бинарников `/Users/diver/prj/adventofcode/src/2026` и `examples/`.
+  5. **Опциональная локальная приёмка (вне CI)**: финальная регрессия всех бинарников `../src/2026` и 9 бинарников `examples/`.
 
 ---
 
@@ -1745,29 +1776,23 @@ Phase 5: Tooling, LSP, `aoclang-wasm` & Docs Parity
 
 | Инвариант | Phase 0 | Phase 1 | Phase 2 | Phase 3 | Phase 4 | Phase 5 |
 |---|---|---|---|---|---|---|
-| **`src/2026/day01..05` и `examples/` собираются без правок кода** | Обязательно | Обязательно | Обязательно | Обязательно | Обязательно | Обязательно |
-| **Путевая зависимость `../src/2026` от `aoclang` всегда компилируется (`SKILL.md:34`)** | Да | Да | Да | Да | Да | Да |
-| **Стабильный тулчейн Rust (`edition = "2024"`, без mandatory nightly)** | Да | Да (`include_bytes!`) | Да | Да (`syn` probe) | Да | Да |
-| **`golden_parity.rs` (натив ↔ `aoclang-wasm` для чистого ядра/AoC)** | Заморожен | Расширен (`import` VFS) | Расширен (`struct`/`enum`/`Result`/ints) | Tier 3 (`E_WASM_NATIVE_FFI`) | Поддержка `when target` | Полный Tier 1–3 паритет |
-| **Паритет 4 подсветчиков + `.mdx` compile-check** | Без изменений грамматики | Синхронизация Phase 1 | Синхронизация Phase 2 | Синхронизация Phase 3 | Синхронизация атрибутов | Финальный аудит + VS Code `*.aoc` |
+| **Герметичный CI (`tests/cases/*`, 9 бинарников `examples/`, 16 `presets.json`) без правок** | Обязательно | Обязательно | Обязательно | Обязательно | Обязательно | Обязательно |
+| **Локальный приёмочный прогон внешнего `../src/2026` (при наличии входов)** | Обязательно (локально) | Обязательно (локально) | Обязательно (локально) | Обязательно (локально) | Обязательно (локально) | Обязательно (локально) |
+| **Стабильный тулчейн Rust (`edition = "2024"` в Cargo, без mandatory nightly)** | Да | Да (`include_bytes!` + `CARGO_MANIFEST_DIR`) | Да | Да (`syn` probe) | Да | Да |
+| **`golden_parity.rs` (натив ↔ `aoclang-wasm` для чистого ядра/AoC)** | Заморожен + закрыты `Н-02`..`Н-05`, `Н-08`..`Н-10` | Расширен (`import` VFS) | Расширен (`struct`/`enum`/`Result`/ints) | Tier 3 (`E_WASM_NATIVE_FFI`) | Поддержка `when target` | Полный Tier 1–3 паритет |
+| **Паритет 4 подсветчиков + `.mdx` compile-check** | Фикс `fn` (`Н-22`) | Синхронизация Phase 1 | Синхронизация Phase 2 | Синхронизация Phase 3 | Синхронизация атрибутов | Финальный аудит + VS Code `*.aoc` + переработка `docs/` |
 
 ---
 
-# Часть V. Приложение: верификация инвариантов и подтверждение отсутствия правок кода
+# Часть V. Приложение: трассируемость к требованиям
 
-## 5.1 Трассируемость к критериям приёмки (`ORIGINAL_REQUEST.md` и `SPEC.md`)
+## 5.1 Матрица трассируемости к требованиям R1–R4 и замечаниям ревью
 
-| Критерий из `ORIGINAL_REQUEST.md` / `SPEC.md` | Раздел настоящего документа |
+| Область требований / источник аудита | Раздел настоящего документа |
 |---|---|
-| Ссылка на реальные компоненты `/Users/diver/prj/adventofcode/aoc-lang` (`aoclang-core`, `aoclang-macros`, `aoclang`, `aoclang-wasm`, `devtools/`, `docs/`, `editors/vscode/`) и `/Users/diver/prj/adventofcode/src/2026` | Часть I (§1.1.1–1.1.5), конкретные номера строк в `lexer.rs`, `parser.rs`, `types.rs`, `infer/mod.rs`, `params.rs`, `codegen/mod.rs`, `rt.rs`, `input.rs`, `show.rs`, `value.rs`, `eval.rs`, `integration.rs`. |
-| Отделение ядра от AoC-контекста, 100% обратная совместимость (`const`/`common`/`part1`/`part2`) и `import` в AoC (`common` изоляция, stable Rust `include_bytes!`, `in_rust_analyzer()`, `aoclang-wasm`) | Часть I (§1.2–1.8). |
-| Приоритет экосистемы Rust, `aoclang.toml` → `.aocbuild/`, компромиссы транспиляции, модульный вывод `.aocmeta`, расширение `Type` / целых, `import` (`.aoc`/Rust/C/C++), все крайние случаи ABI/владения/`Pin`/4-уровневых замыканий/`std::exception`/`RuntimePolicy`/аллокаторов | Часть II (§2.1–2.4). |
-| Равнозначная 8-секционная проработка всех 5 целевых доменов с конкретными сквозными примерами и фазами | Часть III: Домен 1 (§1.1–1.8), Домен 2 (§2.1–2.8), Домен 3 (§3.1–3.8), Домен 4 (§4.1–4.8), Домен 5 (§5.1–5.8). |
-| Оценка альтернатив (бэкенд, память, C/C++ FFI), комплексный реестр рисков (`R-01`..`R-14`) и поэтапная дорожная карта `Phase 0`..`Phase 5` с воротами выхода | Часть IV (§4.1–4.6). |
-
-## 5.2 Протокол проверки отсутствия изменений в исходных репозиториях (R4)
-
-Исходные репозитории `/Users/diver/prj/adventofcode/aoc-lang` и `/Users/diver/prj/adventofcode/src/2026` не модифицировались. Контрольные суммы SHA-256 состояния рабочих деревьев до и после синтеза:
-- `git -C /Users/diver/prj/adventofcode/aoc-lang status --short | shasum -a 256`: `56fd384f7ecdac18b2b8ffa3848184168a3fd7b0da0c97ef9dc6363b35ac70c4`
-- `git -C /Users/diver/prj/adventofcode/aoc-lang diff | shasum -a 256`: `26615f51e504c24b53075c1ef8391ecac1265aa5691f0c56a4b2f9288eae1346`
-- `find /Users/diver/prj/adventofcode/src/2026 -maxdepth 3 -not -path '*/target*' -type f | sort | xargs shasum -a 256 | shasum -a 256`: `c804f7ead07a0fb7b81e693aab615f2af50582c801a73ae362da9cddc3f6a87b`
+| **Baseline**: привязка к реальным компонентам репозитория (`aoclang-core`, `aoclang-macros`, `aoclang`, `aoclang-wasm`, `devtools/`, `docs/`, `editors/vscode/`, `examples/`) и внешнему корпусу `../src/2026` | Часть I (§1.1.1–1.1.5), конкретные номера строк в `lexer.rs`, `parser.rs`, `types.rs`, `infer/mod.rs`, `infer/pipe.rs`, `params.rs`, `codegen/mod.rs`, `rt.rs`, `input.rs`, `show.rs`, `value.rs`, `eval.rs`, `integration.rs`. |
+| **R1**: отделение ядра от AoC-контекста, полное разбиение 146 `BUILTINS` ($22 + 33 + 91$), обратная совместимость AoC без новых жёстких ключевых слов и без смены `release`-переполнения, `import` в AoC (`common`-изоляция, переносимый `include_bytes!`, `in_rust_analyzer()`, `aoclang-wasm`) | Часть I (§1.2–1.8). |
+| **R2**: приоритет экосистемы Rust, `aoclang.toml` (`lang_edition = "1"`) → `.aocbuild/` (`edition = "2024"`), компромиссы транспиляции, спан-индексированный `.aocmap`, модульный вывод `.aocmeta`, расширение `Type`/целых, `import` (`.aoc`/Rust/C/C++), крайние случаи ABI/владения/`Pin`/4-уровневых замыканий/`std::exception`/`RuntimePolicy`/аллокаторов | Часть II (§2.1–2.4). |
+| **R3**: равнозначная 8-секционная проработка всех 5 целевых доменов (вкл. изолированный FPU-подкрейт и безопасное безпаническое понижение без `unsafe`-индексирования в драйверах) | Часть III: Домен 1 (§1.1–1.8), Домен 2 (§2.1–2.8), Домен 3 (§3.1–3.8), Домен 4 (§4.1–4.8), Домен 5 (§5.1–5.8). |
+| **R4**: оценка альтернатив (бэкенд, память, C/C++ интероперабельность), комплексный реестр рисков (`R-01`..`R-14`) и поэтапная дорожная карта `Phase 0`..`Phase 5` с разделением герметичных CI-ворот и локальных проверок | Часть IV (§4.1–4.6). |
+| **Аудит и открытые дефекты**: учёт всех замечаний `review/2026-12-06_ROADMAP_REVIEW.md` и включение закрытия открытых находок `review/2026-12-06_FINAL.md` и `review/2026-12-06_RECHECK_FINDINGS.md` (`Н-01`..`Н-34`, `Б10`, `Б14`) во входной барьер `Phase 0` + переработка портала `docs/` в `Phase 5` | Шапка документа, Часть I (§1.1–1.8), Часть II (§2.1–2.2), Часть III (Домены 1–2), Часть IV (§4.3–4.6). |

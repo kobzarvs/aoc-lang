@@ -41,7 +41,7 @@
     "category": "Тур",
     "blockName": "y2022d12",
     "description": "Встроенная сетка Grid, безопасная проверка null и поиск кратчайшего пути g.path с предикатом passable.",
-    "hint": "Откройте вкладку generated.rs, чтобы увидеть, во какой чистый нативный Rust разворачивается этот код.",
+    "hint": "Откройте вкладку generated.rs, чтобы увидеть, в какой чистый нативный Rust разворачивается этот код.",
     "code": "common:\n    g = Grid(input())\n    start = g.find(\"S\")\n    goal = g.find(\"E\")\n    if start != null and goal != null:\n        g[start] = \"a\"\n        g[goal] = \"z\"\n\npart1:\n    if start != null and goal != null:\n        route = g.path(start, goal, passable=(a, b) => b.code() - a.code() <= 1)\n        if route != null:\n            print(len(route) - 1)\n\npart2:\n    if goal == null:\n        return\n    best = g.w * g.h\n    for x, y in g:\n        if g[x, y] == \"a\":\n            route = g.path((x, y), goal, passable=(a, b) => b.code() - a.code() <= 1)\n            if route != null and len(route) - 1 < best:\n                best = len(route) - 1\n    print(best)",
     "input": "Sabqponm\nabcryxxl\naccszExk\nacctuvwj\nabdefghi",
     "initialPart1": "31\n",

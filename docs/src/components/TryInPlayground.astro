@@ -11,7 +11,7 @@ interface Props {
   label?: string;
 }
 
-const { preset, title, code, input, name } = Astro.props;
+const { preset, title, code, input, name, label } = Astro.props;
 
 function toBase64Url(value: string): string {
   return Buffer.from(value, 'utf-8').toString('base64url');
@@ -104,7 +104,7 @@ const serializedPayload = JSON.stringify({
         data-role="open-ide-link"
         title="Открыть этот пример в полноэкранной IDE Playground"
       >
-        <span>Открыть в Playground</span>
+        <span>{label || 'Открыть в Playground'}</span>
         <span aria-hidden="true">↗</span>
       </a>
     </div>
@@ -155,6 +155,7 @@ const serializedPayload = JSON.stringify({
       </div>
 
       <div class="aoc-try-err" data-role="error-banner" hidden></div>
+      <div class="aoc-try-warn" data-role="warn-banner" hidden></div>
 
       <div class="aoc-try-parts" data-role="parts-grid">
         <div class="aoc-try-part aoc-try-part--wide is-interrupted" data-role="common-box" hidden>
@@ -191,188 +192,21 @@ const serializedPayload = JSON.stringify({
 </div>
 
 <script>
+  import {
+    classifyWorkerFailure,
+    createCancelledFailure,
+    createWasmRunner,
+    type RunResult,
+  } from '../lib/wasmRunner';
+  import { buildShareUrl } from '../lib/shareCodec';
+  import { renderPartOutputs } from '../lib/editorUi';
+
   interface TryPayload {
     name: string;
     title: string;
     code: string;
     input: string;
     defaultHref: string;
-  }
-
-  interface DiagnosticItem {
-    line: number;
-    message: string;
-  }
-
-  interface PartResult {
-    output: string;
-    ms: number;
-    interrupted?: boolean;
-  }
-
-  interface RunResult {
-    ok: boolean;
-    diagnostics: DiagnosticItem[];
-    setup_output?: string | null;
-    part1: PartResult | null;
-    part2: PartResult | null;
-    runtime_error: string | null;
-  }
-
-  interface WorkerFailure {
-    stage: 'init' | 'trap' | 'cancelled';
-    errorName: string;
-    errorMessage: string;
-  }
-
-  interface WorkerResponseMessage {
-    id: number;
-    ok: boolean;
-    json?: string;
-    stage?: 'init' | 'trap';
-    errorName?: string;
-    errorMessage?: string;
-  }
-
-  // Shared singleton WebAssembly.Module + Worker across all inline runners on the page
-  let sharedModulePromise: Promise<WebAssembly.Module> | null = null;
-  let sharedWorker: Worker | null = null;
-  let nextReqId = 1;
-  const pendingReqs = new Map<
-    number,
-    { resolve: (json: string) => void; reject: (err: WorkerFailure) => void }
-  >();
-
-  function getSharedModule(wasmBgHref: string): Promise<WebAssembly.Module> {
-    if (!sharedModulePromise) {
-      sharedModulePromise = (async () => {
-        const resp = await fetch(wasmBgHref);
-        if (!resp.ok) throw new Error(`HTTP ${resp.status} ${resp.statusText}`);
-        if (typeof WebAssembly.compileStreaming === 'function') {
-          try {
-            return await WebAssembly.compileStreaming(resp.clone());
-          } catch {
-            // fallback
-          }
-        }
-        return await WebAssembly.compile(await resp.arrayBuffer());
-      })();
-      sharedModulePromise.catch(() => {
-        sharedModulePromise = null;
-      });
-    }
-    return sharedModulePromise;
-  }
-
-  function resetSharedWorker(failure?: WorkerFailure) {
-    if (sharedWorker) {
-      sharedWorker.terminate();
-      sharedWorker = null;
-    }
-    if (failure && pendingReqs.size > 0) {
-      const all = Array.from(pendingReqs.values());
-      pendingReqs.clear();
-      all.forEach((p) => p.reject(failure));
-    }
-  }
-
-  async function runInSharedWorker(
-    wasmJsHref: string,
-    wasmBgHref: string,
-    wasmWorkerHref: string,
-    name: string,
-    source: string,
-    input: string
-  ): Promise<string> {
-    let wasmModule: WebAssembly.Module;
-    try {
-      wasmModule = await getSharedModule(wasmBgHref);
-    } catch (err) {
-      throw {
-        stage: 'init',
-        errorName: err instanceof Error ? err.name : 'Error',
-        errorMessage: err instanceof Error ? err.message : String(err),
-      } satisfies WorkerFailure;
-    }
-
-    if (!sharedWorker) {
-      const worker = new Worker(wasmWorkerHref, { type: 'module' });
-      worker.addEventListener('message', (ev: MessageEvent<WorkerResponseMessage>) => {
-        const msg = ev.data;
-        if (!msg || typeof msg.id !== 'number') return;
-        const pending = pendingReqs.get(msg.id);
-        if (!pending) return;
-        pendingReqs.delete(msg.id);
-
-        if (msg.ok && typeof msg.json === 'string') {
-          pending.resolve(msg.json);
-        } else {
-          const failure: WorkerFailure = {
-            stage: msg.stage === 'init' ? 'init' : 'trap',
-            errorName: msg.errorName || 'RuntimeError',
-            errorMessage: msg.errorMessage || 'неизвестная ошибка WebAssembly',
-          };
-          resetSharedWorker(failure);
-          pending.reject(failure);
-        }
-      });
-      worker.addEventListener('error', (ev: ErrorEvent) => {
-        ev.preventDefault();
-        resetSharedWorker({
-          stage: 'trap',
-          errorName: 'WorkerError',
-          errorMessage: ev.message || 'ошибка Web Worker',
-        });
-      });
-
-      try {
-        worker.postMessage({
-          type: 'init',
-          wasmJsUrl: wasmJsHref,
-          wasmBgUrl: wasmBgHref,
-          wasmModule,
-        });
-      } catch {
-        worker.postMessage({
-          type: 'init',
-          wasmJsUrl: wasmJsHref,
-          wasmBgUrl: wasmBgHref,
-          wasmModule: null,
-        });
-      }
-      sharedWorker = worker;
-    }
-
-    const id = nextReqId++;
-    return new Promise<string>((resolve, reject) => {
-      pendingReqs.set(id, { resolve, reject });
-      sharedWorker!.postMessage({
-        type: 'request',
-        id,
-        kind: 'run',
-        name,
-        source,
-        input,
-        maxSteps: 5000000,
-        wasmJsUrl: wasmJsHref,
-        wasmBgUrl: wasmBgHref,
-      });
-    });
-  }
-
-  function encodeBase64Url(text: string): string {
-    const bytes = new TextEncoder().encode(text);
-    let binary = '';
-    for (let i = 0; i < bytes.length; i++) {
-      binary += String.fromCharCode(bytes[i]);
-    }
-    return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  }
-
-  function formatMs(ms: number): string {
-    if (ms < 0.01) return '< 0.01 ms';
-    if (ms < 10) return `${ms.toFixed(2)} ms`;
-    return `${ms.toFixed(1)} ms`;
   }
 
   function initTryBlock(root: HTMLElement) {
@@ -400,6 +234,7 @@ const serializedPayload = JSON.stringify({
     const inlineInput = root.querySelector<HTMLTextAreaElement>('[data-role="inline-input"]')!;
     const resetInputBtn = root.querySelector<HTMLButtonElement>('[data-role="reset-input-btn"]')!;
     const errBanner = root.querySelector<HTMLElement>('[data-role="error-banner"]')!;
+    const warnBanner = root.querySelector<HTMLElement>('[data-role="warn-banner"]')!;
     const partsGrid = root.querySelector<HTMLElement>('[data-role="parts-grid"]')!;
     const commonBox = root.querySelector<HTMLElement>('[data-role="common-box"]')!;
     const commonOut = root.querySelector<HTMLElement>('[data-role="common-out"]')!;
@@ -412,13 +247,20 @@ const serializedPayload = JSON.stringify({
     const part1Ms = root.querySelector<HTMLElement>('[data-role="part1-ms"]')!;
     const part2Ms = root.querySelector<HTMLElement>('[data-role="part2-ms"]')!;
 
-    const wasmJsHref = new URL(root.dataset.wasmUrl || '/wasm/aoclang_wasm.js', window.location.origin).href;
-    const wasmBgHref = new URL(root.dataset.wasmBgUrl || '/wasm/aoclang_wasm_bg.wasm', window.location.origin).href;
-    const wasmWorkerHref = new URL(root.dataset.wasmWorkerUrl || '/wasm-worker.js', window.location.origin).href;
+    const wasmBgUrl = root.dataset.wasmBgUrl || '/wasm/aoclang_wasm_bg.wasm';
     const playgroundUrl = root.dataset.playgroundUrl || '/playground/';
+
+    // Per-block lazy Worker runner: shares page-level compiled WebAssembly.Module
+    // while keeping each block's Stop / trap recovery strictly isolated (А11, Б14).
+    const runner = createWasmRunner({
+      wasmJsHref: new URL(root.dataset.wasmUrl || '/wasm/aoclang_wasm.js', window.location.origin).href,
+      wasmBgHref: new URL(wasmBgUrl, window.location.origin).href,
+      wasmWorkerHref: new URL(root.dataset.wasmWorkerUrl || '/wasm-worker.js', window.location.origin).href,
+    });
 
     let isRunning = false;
     let runSeq = 0;
+    let activeAbort: AbortController | null = null;
 
     function syncInputMeta() {
       const currentInput = inlineInput.value;
@@ -427,12 +269,12 @@ const serializedPayload = JSON.stringify({
       toggleInputBtn.textContent = `Вход (${lines}) ${open ? '▴' : '▾'}`;
 
       if (currentInput !== payload.input) {
-        const params = new URLSearchParams();
-        params.set('code', encodeBase64Url(payload.code));
-        params.set('input', encodeBase64Url(currentInput));
-        params.set('name', payload.name);
-        params.set('title', payload.title);
-        openLink!.href = `${playgroundUrl}#${params.toString()}`;
+        openLink!.href = buildShareUrl(playgroundUrl, {
+          code: payload.code,
+          input: currentInput,
+          name: payload.name,
+          title: payload.title,
+        });
       } else {
         openLink!.href = payload.defaultHref;
       }
@@ -442,27 +284,40 @@ const serializedPayload = JSON.stringify({
       if (isRunning) return;
       isRunning = true;
       const mySeq = ++runSeq;
+      const controller = new AbortController();
+      activeAbort = controller;
 
       drawer!.hidden = false;
       runBtn!.disabled = true;
       stopBtn!.hidden = false;
       errBanner.hidden = true;
       errBanner.textContent = '';
+      warnBanner.hidden = true;
+      warnBanner.textContent = '';
       statusDot.dataset.state = 'loading';
       statusText.textContent = 'Компиляция и выполнение в WASM…';
 
       try {
-        const raw = await runInSharedWorker(
-          wasmJsHref,
-          wasmBgHref,
-          wasmWorkerHref,
-          payload.name,
-          payload.code,
-          inlineInput.value
+        const raw = await runner.call(
+          {
+            kind: 'run',
+            name: payload.name,
+            source: payload.code,
+            input: inlineInput.value,
+            maxSteps: 5000000,
+          },
+          controller.signal
         );
         if (mySeq !== runSeq) return;
 
         const res = JSON.parse(raw) as RunResult;
+
+        if (res.warnings && res.warnings.length > 0) {
+          warnBanner.hidden = false;
+          warnBanner.textContent = res.warnings
+            .map((w) => (w.line > 0 ? `Предупреждение (строка ${w.line}): ${w.message}` : `Предупреждение: ${w.message}`))
+            .join('\n');
+        }
 
         if (!res.ok && res.diagnostics && res.diagnostics.length > 0) {
           partsGrid.hidden = true;
@@ -476,41 +331,23 @@ const serializedPayload = JSON.stringify({
           return;
         }
 
-        const timings: string[] = [];
-
-        if (res.setup_output && res.setup_output.length > 0) {
-          commonBox.hidden = false;
-          commonOut.textContent = res.setup_output.trimEnd() || res.setup_output;
-        } else {
-          commonBox.hidden = true;
-        }
-
-        if (res.part1 && (!res.part1.interrupted || res.part1.output.length > 0)) {
-          part1Box.hidden = false;
-          const interrupted = Boolean(res.part1.interrupted);
-          part1Box.classList.toggle('is-interrupted', interrupted);
-          part1Label.textContent = interrupted ? 'part1 · прервано' : 'part1';
-          part1Out.textContent = res.part1.output.trimEnd() || '(нет вывода)';
-          part1Ms.textContent = formatMs(res.part1.ms);
-          timings.push(`part1: ${formatMs(res.part1.ms)}`);
-        } else {
-          part1Box.hidden = true;
-        }
-
-        if (res.part2 && (!res.part2.interrupted || res.part2.output.length > 0)) {
-          part2Box.hidden = false;
-          const interrupted = Boolean(res.part2.interrupted);
-          part2Box.classList.toggle('is-interrupted', interrupted);
-          part2Label.textContent = interrupted ? 'part2 · прервано' : 'part2';
-          part2Out.textContent = res.part2.output.trimEnd() || '(нет вывода)';
-          part2Ms.textContent = formatMs(res.part2.ms);
-          timings.push(`part2: ${formatMs(res.part2.ms)}`);
-        } else {
-          part2Box.hidden = true;
-        }
-
-        partsGrid.hidden = commonBox.hidden && part1Box.hidden && part2Box.hidden;
-        timingBadge.textContent = timings.join('  ·  ');
+        renderPartOutputs(
+          {
+            partsGrid,
+            commonBox,
+            commonOut,
+            part1Box,
+            part1Label,
+            part1Out,
+            part1Ms,
+            part2Box,
+            part2Label,
+            part2Out,
+            part2Ms,
+            timingBadge,
+          },
+          res
+        );
 
         if (res.runtime_error) {
           errBanner.hidden = false;
@@ -526,15 +363,15 @@ const serializedPayload = JSON.stringify({
         runLabel.textContent = 'Перезапустить';
       } catch (err) {
         if (mySeq !== runSeq) return;
-        const msg =
-          err && typeof err === 'object' && 'errorMessage' in err
-            ? String((err as WorkerFailure).errorMessage)
-            : String(err);
+        const info = classifyWorkerFailure(err, wasmBgUrl);
         errBanner.hidden = false;
-        errBanner.textContent = msg;
-        statusDot.dataset.state = 'error';
-        statusText.textContent = 'Выполнение прервано';
+        errBanner.textContent = info.bannerText;
+        statusDot.dataset.state = info.statusState;
+        statusText.textContent = info.statusText;
       } finally {
+        if (activeAbort === controller) {
+          activeAbort = null;
+        }
         if (mySeq === runSeq) {
           isRunning = false;
           runBtn!.disabled = false;
@@ -549,17 +386,18 @@ const serializedPayload = JSON.stringify({
 
     stopBtn.addEventListener('click', () => {
       if (!isRunning) return;
+      const ctrl = activeAbort;
+      activeAbort = null;
       runSeq++;
       isRunning = false;
       runBtn.disabled = false;
       stopBtn.hidden = true;
-      resetSharedWorker({
-        stage: 'cancelled',
-        errorName: 'AbortError',
-        errorMessage: 'Выполнение остановлено пользователем',
-      });
-      statusDot.dataset.state = 'error';
-      statusText.textContent = 'Выполнение остановлено';
+      ctrl?.abort();
+      const info = classifyWorkerFailure(createCancelledFailure(), wasmBgUrl);
+      errBanner.hidden = false;
+      errBanner.textContent = info.bannerText;
+      statusDot.dataset.state = info.statusState;
+      statusText.textContent = info.statusText;
     });
 
     toggleInputBtn.addEventListener('click', () => {
@@ -713,6 +551,13 @@ const serializedPayload = JSON.stringify({
     background: var(--aoc-emerald-soft);
   }
 
+  @media (max-width: 640px) {
+    .aoc-try-open-btn {
+      white-space: normal;
+      line-height: 1.3;
+    }
+  }
+
   /* Inline Output Drawer */
   .aoc-try-drawer {
     color-scheme: dark;
@@ -851,6 +696,18 @@ const serializedPayload = JSON.stringify({
     font-family: var(--sl-font-mono);
     font-size: 0.8125rem;
     color: #fecaca;
+    white-space: pre-wrap;
+  }
+
+  .aoc-try-warn {
+    padding: 0.5rem 0.7rem;
+    margin-bottom: 0.6rem;
+    background: rgba(245, 158, 11, 0.12);
+    border: 1px solid rgba(245, 158, 11, 0.45);
+    border-radius: 4px;
+    font-family: var(--sl-font-mono);
+    font-size: 0.8125rem;
+    color: #fde68a;
     white-space: pre-wrap;
   }
 

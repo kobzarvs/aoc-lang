@@ -7,7 +7,7 @@
     },
     "ghcr.io/devcontainers/features/github-cli:1": {}
   },
-  "postCreateCommand": "rustup target add wasm32-unknown-unknown && (command -v wasm-pack >/dev/null 2>&1 || curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh) && (python3 editors/vscode/install.py || true) && cargo check --workspace && cargo check --manifest-path aoclang-wasm/Cargo.toml && npm --prefix docs ci",
+  "postCreateCommand": "rustup target add wasm32-unknown-unknown && (command -v wasm-pack >/dev/null 2>&1 || curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh) && python3 editors/vscode/install.py --allow-headless && cargo check --workspace && cargo check --manifest-path aoclang-wasm/Cargo.toml && (cd aoclang-wasm && wasm-pack build --target web --release --out-dir ../docs/public/wasm --out-name aoclang_wasm) && npm --prefix docs ci && npm --prefix devtools ci",
   "postStartCommand": "sh -c 'pgrep -f \"astro dev\" >/dev/null 2>&1 || nohup npm --prefix docs run dev -- --host 0.0.0.0 --port 4321 >/tmp/aoclang-docs.log 2>&1 </dev/null &'",
   "customizations": {
     "vscode": {

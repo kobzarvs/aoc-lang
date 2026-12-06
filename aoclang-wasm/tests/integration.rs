@@ -158,7 +158,10 @@ part2:
     let res = run_program_result("parsing", code, input_ok, 500_000);
     assert!(res.ok, "{:?} {:?}", res.diagnostics, res.runtime_error);
     assert_eq!(res.part1.unwrap().output, "5\n81\nPortal\ntrue\n");
-    assert_eq!(res.part2.unwrap().output, "100\n[\"zero\", \"small\", \"big\"]\n-1\n40\n");
+    assert_eq!(
+        res.part2.unwrap().output,
+        "100\n[\"zero\", \"small\", \"big\"]\n-1\n40\n"
+    );
 }
 
 #[test]
@@ -436,7 +439,7 @@ part1:
 }
 
 #[test]
-fn runs_all_14_docs_playground_presets() {
+fn runs_all_docs_playground_presets() {
     let presets_path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../docs/src/data/presets.json");
     let text = std::fs::read_to_string(&presets_path)
@@ -458,10 +461,20 @@ fn runs_all_14_docs_playground_presets() {
         );
         assert!(res.diagnostics.is_empty(), "preset {id} had diagnostics");
         assert!(res.runtime_error.is_none(), "preset {id} had runtime_error");
-        let p1 = res.part1.unwrap_or_else(|| panic!("preset {id} missing part1"));
-        let p2 = res.part2.unwrap_or_else(|| panic!("preset {id} missing part2"));
-        assert!(!p1.output.trim().is_empty(), "preset {id} empty part1 output");
-        assert!(!p2.output.trim().is_empty(), "preset {id} empty part2 output");
+        let p1 = res
+            .part1
+            .unwrap_or_else(|| panic!("preset {id} missing part1"));
+        let p2 = res
+            .part2
+            .unwrap_or_else(|| panic!("preset {id} missing part2"));
+        assert!(
+            !p1.output.trim().is_empty(),
+            "preset {id} empty part1 output"
+        );
+        assert!(
+            !p2.output.trim().is_empty(),
+            "preset {id} empty part2 output"
+        );
 
         let init1 = preset
             .get("initialPart1")
@@ -551,7 +564,6 @@ part1:
     assert!(r2.runtime_error.unwrap().contains("цикл"));
 }
 
-
 fn collect_mdx_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -621,6 +633,28 @@ fn extract_jsx_prop(tag: &str, prop: &str) -> Option<String> {
     None
 }
 
+fn extract_fence_attr(info: &str, attr: &str) -> Option<String> {
+    let pat = format!("{attr}=\"");
+    let start = info.find(&pat)?;
+    let rest = &info[start + pat.len()..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn indent_block(body: &str, spaces: usize) -> String {
+    let pad = " ".repeat(spaces);
+    body.lines()
+        .map(|l| {
+            if l.trim().is_empty() {
+                String::new()
+            } else {
+                format!("{pad}{l}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[test]
 fn docs_mdx_code_blocks_and_try_in_playground_compile() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -667,11 +701,7 @@ fn docs_mdx_code_blocks_and_try_in_playground_compile() {
                     let dedented = f_body
                         .iter()
                         .map(|l| {
-                            let strip = l
-                                .bytes()
-                                .take(f_indent)
-                                .take_while(|&b| b == b' ')
-                                .count();
+                            let strip = l.bytes().take(f_indent).take_while(|&b| b == b' ').count();
                             &l[strip..]
                         })
                         .collect::<Vec<_>>()
@@ -685,10 +715,41 @@ fn docs_mdx_code_blocks_and_try_in_playground_compile() {
                         } else if words.contains(&"compile-error") {
                             checked_compile_errors += 1;
                             let chk = check_program_result("doc_err", &dedented);
-                            if chk.ok {
+                            let expected = extract_fence_attr(&f_info, "expect");
+                            if chk.ok || chk.diagnostics.is_empty() {
                                 failures.push(format!(
                                     "{rel}:{f_start}: `aoclang compile-error` block unexpectedly compiled!\n{dedented}"
                                 ));
+                            } else {
+                                let joined = chk
+                                    .diagnostics
+                                    .iter()
+                                    .map(|d| d.message.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(" | ");
+                                if let Some(exp) = expected.as_deref()
+                                    && !joined.contains(exp)
+                                {
+                                    failures.push(format!(
+                                        "{rel}:{f_start}: `aoclang compile-error` expected diagnostic containing {exp:?}, got: {joined:?}"
+                                    ));
+                                }
+                                let allow_section = expected
+                                    .as_deref()
+                                    .is_some_and(|e| e.contains("ожидается секция"));
+                                let allow_unknown =
+                                    expected.as_deref().is_some_and(|e| e.contains("неизвестн"));
+                                if !allow_section && joined.contains("ожидается секция")
+                                {
+                                    failures.push(format!(
+                                        "{rel}:{f_start}: `aoclang compile-error` failed accidentally with missing section: {joined:?}"
+                                    ));
+                                }
+                                if !allow_unknown && joined.contains("неизвестн") {
+                                    failures.push(format!(
+                                        "{rel}:{f_start}: `aoclang compile-error` failed accidentally with unknown identifier: {joined:?}"
+                                    ));
+                                }
                             }
                         } else {
                             checked_aoc_blocks += 1;
@@ -763,7 +824,8 @@ fn docs_mdx_code_blocks_and_try_in_playground_compile() {
                         ));
                     } else if let Some(inline_input) = extract_jsx_prop(&tag_buf, "input") {
                         executed_try_inline += 1;
-                        let run = run_program_result(&block_name, &inline_code, &inline_input, 5_000_000);
+                        let run =
+                            run_program_result(&block_name, &inline_code, &inline_input, 5_000_000);
                         if !run.ok {
                             failures.push(format!(
                                 "{rel}:{start_ln}: <TryInPlayground name={block_name:?}> failed at runtime: {:?}",
@@ -785,12 +847,27 @@ fn docs_mdx_code_blocks_and_try_in_playground_compile() {
         failures.len(),
         failures.join("\n\n")
     );
-    assert!(checked_aoc_blocks >= 30, "checked_aoc_blocks={checked_aoc_blocks}");
-    assert!(skipped_snippets >= 15, "skipped_snippets={skipped_snippets}");
-    assert!(checked_compile_errors >= 2, "checked_compile_errors={checked_compile_errors}");
+    assert!(
+        checked_aoc_blocks >= 30,
+        "checked_aoc_blocks={checked_aoc_blocks}"
+    );
+    assert!(
+        skipped_snippets >= 15,
+        "skipped_snippets={skipped_snippets}"
+    );
+    assert!(
+        checked_compile_errors >= 2,
+        "checked_compile_errors={checked_compile_errors}"
+    );
     assert!(checked_rust_aoc >= 2, "checked_rust_aoc={checked_rust_aoc}");
-    assert!(checked_try_tags >= 20, "checked_try_tags={checked_try_tags}");
-    assert!(executed_try_inline >= 8, "executed_try_inline={executed_try_inline}");
+    assert!(
+        checked_try_tags >= 20,
+        "checked_try_tags={checked_try_tags}"
+    );
+    assert!(
+        executed_try_inline >= 8,
+        "executed_try_inline={executed_try_inline}"
+    );
 }
 
 #[test]
@@ -1207,5 +1284,130 @@ part2:
             .contains("64 МиБ"),
         "unexpected error: {:?}",
         sub_err.runtime_error
+    );
+}
+
+#[test]
+fn spec_md_code_blocks_compile() {
+    let spec_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../SPEC.md");
+    let content = std::fs::read_to_string(&spec_path)
+        .unwrap_or_else(|e| panic!("failed reading {}: {e}", spec_path.display()));
+
+    let mut blocks: Vec<(String, usize, String)> = Vec::new();
+    let mut open: Option<(usize, String, usize, Vec<String>)> = None;
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw_line.trim_start();
+        if let Some((f_ticks, f_info, f_start, mut f_body)) = open.take() {
+            let close_ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+            if close_ticks >= f_ticks && trimmed[close_ticks..].trim().is_empty() {
+                blocks.push((f_info, f_start, f_body.join("\n")));
+            } else {
+                f_body.push(raw_line.to_string());
+                open = Some((f_ticks, f_info, f_start, f_body));
+            }
+            continue;
+        }
+        let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+        if ticks >= 3 && !trimmed[ticks..].contains('`') {
+            open = Some((
+                ticks,
+                trimmed[ticks..].trim().to_string(),
+                line_no,
+                Vec::new(),
+            ));
+        }
+    }
+
+    assert!(open.is_none(), "SPEC.md contains an unclosed code fence");
+    assert_eq!(blocks.len(), 7, "expected 7 fenced code blocks in SPEC.md");
+
+    // #1: directory tree snippet
+    assert!(blocks[0].2.contains("Cargo.toml"));
+
+    // #2: full Rust `aoc! { day01 { ... } }` example
+    let chk2 = check_program_result("spec_day01", &blocks[1].2);
+    assert!(
+        chk2.ok,
+        "SPEC.md block #2 (line {}) failed: {:?}",
+        blocks[1].1, chk2.diagnostics
+    );
+
+    // #3: `match line:` statement snippet wrapped in a minimal valid part1 section
+    let wrapped3 = format!(
+        "part1:\n    pts = set()\n    folds = []\n    line = \"\"\n{}",
+        indent_block(&blocks[2].2, 4)
+    );
+    let chk3 = check_program_result("spec_match", &wrapped3);
+    assert!(
+        chk3.ok,
+        "SPEC.md block #3 (line {}) failed: {:?}",
+        blocks[2].1, chk3.diagnostics
+    );
+
+    // #4: `start = g.find("S")` flow-narrowing snippet wrapped with a Grid
+    let wrapped4 = format!(
+        "part1:\n    g = Grid(\"S\")\n{}",
+        indent_block(&blocks[3].2, 4)
+    );
+    let chk4 = check_program_result("spec_opt", &wrapped4);
+    assert!(
+        chk4.ok,
+        "SPEC.md block #4 (line {}) failed: {:?}",
+        blocks[3].1, chk4.diagnostics
+    );
+
+    // #5: self-contained negative flow-typing block (while resets Opt check)
+    let chk5 = check_program_result("spec_while_opt", &blocks[4].2);
+    assert!(
+        !chk5.ok && !chk5.diagnostics.is_empty(),
+        "SPEC.md block #5 (line {}) unexpectedly compiled",
+        blocks[4].1
+    );
+    let diag5 = chk5
+        .diagnostics
+        .iter()
+        .map(|d| d.message.as_str())
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(
+        diag5.contains("значение может оказаться null"),
+        "SPEC.md block #5 unexpected diagnostics: {diag5:?}"
+    );
+    assert!(
+        !diag5.contains("ожидается секция") && !diag5.contains("неизвестн"),
+        "SPEC.md block #5 failed accidentally: {diag5:?}"
+    );
+
+    // #6: self-contained negative stored-lambda Opt block
+    let chk6 = check_program_result("spec_lambda_opt", &blocks[5].2);
+    assert!(
+        !chk6.ok && !chk6.diagnostics.is_empty(),
+        "SPEC.md block #6 (line {}) unexpectedly compiled",
+        blocks[5].1
+    );
+    let diag6 = chk6
+        .diagnostics
+        .iter()
+        .map(|d| d.message.as_str())
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(
+        diag6.contains("стрелочная функция «g» использует «p», которое здесь может оказаться null"),
+        "SPEC.md block #6 unexpected diagnostics: {diag6:?}"
+    );
+    assert!(
+        !diag6.contains("ожидается секция") && !diag6.contains("неизвестн"),
+        "SPEC.md block #6 failed accidentally: {diag6:?}"
+    );
+
+    // #7: Octave dataset snippet wrapped in part1
+    let wrapped7 = format!("part1:\n{}", indent_block(&blocks[6].2, 4));
+    let chk7 = check_program_result("spec_octave", &wrapped7);
+    assert!(
+        chk7.ok,
+        "SPEC.md block #7 (line {}) failed: {:?}",
+        blocks[6].1, chk7.diagnostics
     );
 }

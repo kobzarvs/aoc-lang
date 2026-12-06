@@ -167,9 +167,9 @@ import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
 | Конструктор / функция | Сигнатура и ключевые операции | Описание |
 |---|---|---|
 | Векторы 2D/3D | `dot(a, b)`, `cross(a, b)`, `ccw(a, b, c)`, `perp(v)`, `unit_step(v)`, `dist(a, b)`, `dist2(a, b)`, `is_parallel(g1, g2)`, `is_perp(g1, g2)` | Векторная алгебра для 2D/3D кортежей (`Int` и `Float`), ориентация троек точек и точные 256-битные проверки параллельности/перпендикулярности без переполнения на координатах до $10^{18}$ |
-| `Rectangle` / `Box` / `bbox` | `Rectangle(p1, p2)`, `Box(p1, p2)` (`2D \| 3D`), `bbox(pts)` | Осевой прямоугольник / 3D-параллелепипед: `.resize(d \| delta \| [d_lo, d_hi])`, `.shift(delta)`, `+`, `-`, `r1 & r2` → `Opt`, `p in box`, `.contains(p[, border=])`, `.overlaps(other[, border=])`, `.intersect(other)`, `.corners()`, `len(box)` |
-| `Segment` / `Ray` / `Line` | `Segment(a, b)`, `Ray(origin, dir)`, `Ray.through(a, b)`, `Line(a, b \| dir=v)` (`2D \| 3D`) | Отрезки, лучи и прямые: `p in g`, `.at(t)`, `.project(p)`, `.dist(p)`, в 2D — `.perp_at(p)`, `seg.lattice_points()`, `.intersects(other[, border=])`, `.intersect(other[, border=])` |
-| `Circle` / `Sphere` | `Circle(center, r)` (`2D`), `Sphere(center, r)` (`3D`) | Окружность и сфера: `p in c`, `.contains(p[, border=])`, `.intersects(other[, border=])`; в 2D также `.intersect(other)`, `.tangents_from(p)` → `List<(Float, Float)>`, `.tangent_lines(p)` → `List<Line>` |
+| `Rectangle` / `Rect` / `Box` / `bbox` | `Rectangle(p1, p2)` / `Rect(p1, p2)`, `Box(p1, p2)` (`2D \| 3D`), `bbox(pts)` | Осевой прямоугольник / 3D-параллелепипед: `.resize(...)` (4 целые формы: скаляр `d`, кортеж `(dx, dy)` / `(dx, dy, dz)`, список двух угловых кортежей `[d_lo, d_hi]` или пара угловых кортежей `(d_lo, d_hi)`; плоский список чисел `[1, 2]` — ошибка!), `.shift(delta)`, `+`, `-`, `r1 & r2` → `Opt`, `p in box`, `.contains(p[, border=])`, `.overlaps(other[, border=])`, `.intersect(other)`, `.corners()`, `len(box)` |
+| `Segment` / `Ray` / `Line` | `Segment(a, b)`, `Ray(origin, dir)` / `Ray(a, b, through=true)` / `Ray.through(a, b)` / `ray_through(a, b)`, `Line(a, b \| dir=v)` (`2D \| 3D`) | Отрезки, лучи и прямые: `p in g`, `.at(t)`, `.project(p)`, `.dist(p)`, в 2D — `.perp_at(p)`, `seg.lattice_points()`, методы `.intersects(other[, border=])`, `.intersect(other[, border=])` и свободные функции `intersects(g1, g2[, border=])`, `intersect(g1, g2[, border=])` |
+| `Circle` / `Sphere` | `Circle(center, r)` (`2D`), `Sphere(center, r)` (`3D`) | Окружность и сфера: `p in c`, `.contains(p[, border=])`, `.intersects(other[, border=])` / `intersects(g1, g2[, border=])`; в 2D также `.intersect(other)` / `intersect(g1, g2[, border=])`, `.tangents_from(p)` → `List<(Float, Float)>`, `.tangent_lines(p)` → `List<Line>` |
 
 ---
 
@@ -385,6 +385,9 @@ part2:
 ```aoclang
 common:
     area = Rectangle((8, 8), (26, 26))
+    // 4 допустимые формы .resize (все аргументы целые):
+    // area.resize(1), area.resize((1, 1)), area.resize([(-1, -1), (1, 1)]), area.resize(((-1, -1), (1, 1)))
+    // Внимание: плоский список чисел area.resize([1, 2]) — ошибка компиляции!
     offset = [(-1, -1), (1, 1)]
     zone = area.resize(offset)   // [7..=27] × [7..=27]
 
@@ -427,6 +430,7 @@ part2:
 3. **Переполнение `i64` в `shoelace2` и `lcm`.** Промежуточная сумма `shoelace2` считается точно в 192 битах, но если итоговая удвоенная площадь $2A$ превышает `i64::MAX` ($\approx 9.22 \times 10^{18}$), `shoelace2` останавливает программу; аналогично `lcm` проверяет переполнение `i64`.
 4. **Отрицательные числа в `digits`.** `digits(-42)` возвращает цифры модуля числа (`[4, 2]`), а `digits(0)` возвращает `[0]`. Для обратного преобразования `from_digits` проверяйте знак отдельно.
 5. **Отрицательное `n` в `isqrt` или `e < 0` / `m <= 0` в `mod_pow`.** Эти случаи останавливают программу с номером строки; для отрицательной степени по модулю найдите обратный `inv = mod_inv(a, m)` и возводите `mod_pow(inv, -e, m)`.
+6. **Аргумент `Rectangle.resize(...)` и `Box.resize(...)`.** Принимаются ровно 4 целочисленные формы: скаляр `r.resize(1)` (расширение всех сторон на `1`), кортеж по осям `r.resize((1, 2))` (или `(1, 2, 3)` для 3D), список двух угловых кортежей `r.resize([(-1, -2), (3, 4)])` или пара двух угловых кортежей `r.resize(((-1, -2), (3, 4)))`. Плоский список скаляров вроде `r.resize([1, 2])` отклоняется компилятором — используйте кортеж `(1, 2)`.
 
 ---
 

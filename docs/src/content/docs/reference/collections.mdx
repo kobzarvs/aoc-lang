@@ -223,8 +223,9 @@ import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
     | `s.any(p)`, `s.all(p)`, `s.count(x)`, `s.count_if(p)`, `s.count_distinct_by(key)` | Проверки и подсчёты по элементам множества |
     | `s.join([sep])`, `sep.join(s)` | Склейка элементов по возрастанию в строку |
     | `s.nums()` | Извлечение всех целых чисел из `Set<Str>` |
-    | `sum(s)`, `prod(s)`, `min(s)`, `max(s)`, `mean(s)`, `median(s)`, `lcm(s)` | Числовые агрегаты напрямую по множеству |
-    | `combinations(s, k)`, `choices(s, k)`, `permutations(s)`, `subsets(s)`, `all_pairs(s)`, `product(...)` | Комбинаторика напрямую по множеству (по возрастанию элементов) |
+    | `sum(s)`, `prod(s)`, `min(s)`, `max(s)`, `mean(s)`, `median(s)`, `cumsum(s)`, `diff(s)`, `lcm(s)`, `abs(s)`, `sign(s)`, `sqrt(s)` | Числовые агрегаты, префиксные суммы, разности и поэлементные функции напрямую по множеству (по возрастанию элементов) |
+    | `combinations(s, k)`, `comb_rep(s, k)`, `choices(s, k)`, `permutations(s)`, `subsets(s)`, `all_pairs(s)`, `product(...)` | Комбинаторика напрямую по множеству (по возрастанию элементов) |
+    | `graph(s)`, `digraph(s)`, `wgraph(s)`, `wdigraph(s)`, `bfs_multi(s, ...)`, `components(s, ...)`, `merge_intervals(s)`, `subtract_intervals(s, ...)`, `covered_len(s)` | Графовые и интервальные функции, принимающие `Set` рёбер, стартов, вершин или интервалов напрямую |
 
     ### Допустимые типы элементов
 

@@ -153,6 +153,11 @@ small {
   font-size: max(0.75rem, 1em);
 }
 
+sub,
+sup {
+  font-size: max(0.75rem, 0.8em);
+}
+
 /* Disable programming ligatures so ==, !=, =>, <=, >= stay unambiguous */
 code,
 pre,
@@ -246,6 +251,19 @@ main h1#_top {
   font-size: max(0.75rem, 1em);
 }
 
+/* Enforce >= 12px inside Pagefind search modal (NEW-W2) */
+#starlight__search {
+  --pagefind-ui-scale: 0.875;
+}
+
+#starlight__search .pagefind-ui__search-clear,
+#starlight__search .pagefind-ui__result-tag,
+#starlight__search .pagefind-ui__filter-value,
+#starlight__search .pagefind-ui__filter-label,
+#starlight__search .pagefind-ui__message,
+#starlight__search code,
+#starlight__search mark,
+#starlight__search small,
 .pagefind-ui__result-nested .pagefind-ui__result-link {
   font-size: max(0.75rem, 0.9em) !important;
 }

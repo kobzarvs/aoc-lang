@@ -5,13 +5,13 @@ const widgetId = `aoc-oct-viz-${Math.random().toString(36).slice(2, 8)}`;
 <div id={widgetId} class="aoc-ov not-content" data-octave-visualizer>
   <div class="aoc-ov-head">
     <div class="aoc-ov-presets">
-      <button type="button" class="aoc-ov-pill is-active" data-dataset="classic">
+      <button type="button" class="aoc-ov-pill is-active" data-dataset="classic" aria-pressed="true">
         xs = [3, 1, 4, 1, 5, 9, 2, 6]
       </button>
-      <button type="button" class="aoc-ov-pill" data-dataset="sensors">
+      <button type="button" class="aoc-ov-pill" data-dataset="sensors" aria-pressed="false">
         xs = [-2, 4, 0, 7, 3, 8, 1, 5]
       </button>
-      <button type="button" class="aoc-ov-pill" data-dataset="steps">
+      <button type="button" class="aoc-ov-pill" data-dataset="steps" aria-pressed="false">
         xs = [2, 2, 5, 1, 6, 4, 9, 3]
       </button>
     </div>
@@ -68,11 +68,11 @@ const widgetId = `aoc-oct-viz-${Math.random().toString(36).slice(2, 8)}`;
         Алгебра наборов: <code>a = [3, 1, 4, 1, 5]</code> и <code>b = [1, 2, 3, 5, 8]</code>
       </div>
       <div class="aoc-ov-op-tabs">
-        <button type="button" class="aoc-ov-op is-active" data-setop="++">a ++ b</button>
-        <button type="button" class="aoc-ov-op" data-setop="--">a -- b</button>
-        <button type="button" class="aoc-ov-op" data-setop="&">a &amp; b</button>
-        <button type="button" class="aoc-ov-op" data-setop="|">a | b</button>
-        <button type="button" class="aoc-ov-op" data-setop="^">a ^ b</button>
+        <button type="button" class="aoc-ov-op is-active" data-setop="++" aria-pressed="true">a ++ b</button>
+        <button type="button" class="aoc-ov-op" data-setop="--" aria-pressed="false">a -- b</button>
+        <button type="button" class="aoc-ov-op" data-setop="&" aria-pressed="false">a &amp; b</button>
+        <button type="button" class="aoc-ov-op" data-setop="|" aria-pressed="false">a | b</button>
+        <button type="button" class="aoc-ov-op" data-setop="^" aria-pressed="false">a ^ b</button>
       </div>
     </div>
     <div class="aoc-ov-sets-out">
@@ -227,7 +227,11 @@ const widgetId = `aoc-oct-viz-${Math.random().toString(36).slice(2, 8)}`;
     presetBtns.forEach((b) => {
       b.addEventListener('click', () => {
         currentKey = b.dataset.dataset || 'classic';
-        presetBtns.forEach((x) => x.classList.toggle('is-active', x === b));
+        presetBtns.forEach((x) => {
+          const active = x === b;
+          x.classList.toggle('is-active', active);
+          x.setAttribute('aria-pressed', active ? 'true' : 'false');
+        });
         renderVectors();
       });
     });
@@ -237,7 +241,11 @@ const widgetId = `aoc-oct-viz-${Math.random().toString(36).slice(2, 8)}`;
     setOpBtns.forEach((b) => {
       b.addEventListener('click', () => {
         currentOp = (b.dataset.setop as SetOp) || '++';
-        setOpBtns.forEach((x) => x.classList.toggle('is-active', x === b));
+        setOpBtns.forEach((x) => {
+          const active = x === b;
+          x.classList.toggle('is-active', active);
+          x.setAttribute('aria-pressed', active ? 'true' : 'false');
+        });
         renderSetOp();
       });
     });

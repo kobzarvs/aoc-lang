@@ -152,6 +152,7 @@ const twistFilters = [
             type="button"
             class={`aoc-sel-pill ${idx === 0 ? 'is-active' : ''}`}
             data-filter-input={f.id}
+            aria-pressed={idx === 0 ? 'true' : 'false'}
           >
             {f.label}
           </button>
@@ -167,6 +168,7 @@ const twistFilters = [
             type="button"
             class={`aoc-sel-pill ${idx === 0 ? 'is-active' : ''}`}
             data-filter-twist={f.id}
+            aria-pressed={idx === 0 ? 'true' : 'false'}
           >
             {f.label}
           </button>
@@ -238,7 +240,11 @@ const twistFilters = [
     inputBtns.forEach((btn) => {
       btn.addEventListener('click', () => {
         activeInput = btn.dataset.filterInput || 'all';
-        inputBtns.forEach((b) => b.classList.toggle('is-active', b === btn));
+        inputBtns.forEach((b) => {
+          const active = b === btn;
+          b.classList.toggle('is-active', active);
+          b.setAttribute('aria-pressed', active ? 'true' : 'false');
+        });
         applyFilters();
       });
     });
@@ -246,7 +252,11 @@ const twistFilters = [
     twistBtns.forEach((btn) => {
       btn.addEventListener('click', () => {
         activeTwist = btn.dataset.filterTwist || 'all';
-        twistBtns.forEach((b) => b.classList.toggle('is-active', b === btn));
+        twistBtns.forEach((b) => {
+          const active = b === btn;
+          b.classList.toggle('is-active', active);
+          b.setAttribute('aria-pressed', active ? 'true' : 'false');
+        });
         applyFilters();
       });
     });

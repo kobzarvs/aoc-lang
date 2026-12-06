@@ -275,6 +275,7 @@ const initialPart2Text =
     </div>
 
     <div class="aoc-pg-diag-list" data-role="diagnostics" hidden></div>
+    <div class="aoc-pg-warn-list" data-role="warnings" hidden></div>
     <div class="aoc-pg-runtime-err" data-role="runtime-error" hidden></div>
 
     <div class="aoc-pg-parts" data-role="parts-grid">
@@ -316,6 +317,21 @@ const initialPart2Text =
 
 <script>
   import { highlightAocLine, highlightRustCode } from '../data/highlight';
+  import {
+    classifyWorkerFailure,
+    createCancelledFailure,
+    createWasmRunner,
+    isWorkerFailure,
+    type CheckResult,
+    type DiagnosticItem,
+    type RunResult,
+  } from '../lib/wasmRunner';
+  import { buildPresetHref, buildShareUrl, parseShareUrl } from '../lib/shareCodec';
+  import {
+    bindRovingTablist,
+    handleEditorKeydown,
+    renderPartOutputs,
+  } from '../lib/editorUi';
 
   interface PresetItem {
     id: string;
@@ -330,113 +346,8 @@ const initialPart2Text =
     initialPart2?: string;
   }
 
-  interface DiagnosticItem {
-    line: number;
-    message: string;
-  }
-
-  interface PartResult {
-    output: string;
-    ms: number;
-    interrupted?: boolean;
-  }
-
-  interface RunResult {
-    ok: boolean;
-    diagnostics: DiagnosticItem[];
-    generated_rust: string;
-    setup_output?: string | null;
-    part1: PartResult | null;
-    part2: PartResult | null;
-    runtime_error: string | null;
-    runtime_error_line?: number | null;
-  }
-
-  interface CheckResult {
-    ok: boolean;
-    diagnostics: DiagnosticItem[];
-    generated_rust: string;
-  }
-
-  interface WorkerFailure {
-    stage: 'init' | 'trap' | 'cancelled';
-    errorName: string;
-    errorMessage: string;
-  }
-
-  interface WorkerResponseMessage {
-    id: number;
-    ok: boolean;
-    json?: string;
-    stage?: 'init' | 'trap';
-    errorName?: string;
-    errorMessage?: string;
-  }
-
-  const VALID_BLOCK_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
   const PLACEHOLDER_RUST_INITIAL = '// Нажмите «Запустить» для генерации Rust…';
   const PLACEHOLDER_RUST_ERROR = '// Код Rust появится после успешной компиляции без ошибок.';
-
-  // Compiled WebAssembly.Module is cached once per page and cloned into fresh Workers on crash/stop.
-  let cachedWasmModulePromise: Promise<WebAssembly.Module> | null = null;
-
-  function getCompiledWasmModule(wasmBgHref: string): Promise<WebAssembly.Module> {
-    if (!cachedWasmModulePromise) {
-      cachedWasmModulePromise = (async () => {
-        const resp = await fetch(wasmBgHref);
-        if (!resp.ok) {
-          throw new Error(`HTTP ${resp.status} ${resp.statusText}`);
-        }
-        if (typeof WebAssembly.compileStreaming === 'function') {
-          try {
-            return await WebAssembly.compileStreaming(resp.clone());
-          } catch {
-            // Fallback to arrayBuffer compilation when MIME type is not application/wasm
-          }
-        }
-        const bytes = await resp.arrayBuffer();
-        return await WebAssembly.compile(bytes);
-      })();
-      cachedWasmModulePromise.catch(() => {
-        cachedWasmModulePromise = null;
-      });
-    }
-    return cachedWasmModulePromise;
-  }
-
-  function isWorkerFailure(err: unknown): err is WorkerFailure {
-    return Boolean(err && typeof err === 'object' && 'stage' in err && 'errorMessage' in err);
-  }
-
-  function encodeBase64Url(text: string): string {
-    const bytes = new TextEncoder().encode(text);
-    let binary = '';
-    for (let i = 0; i < bytes.length; i++) {
-      binary += String.fromCharCode(bytes[i]);
-    }
-    return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  }
-
-  function decodeBase64Url(b64: string): string | null {
-    try {
-      const normalized = b64.replace(/-/g, '+').replace(/_/g, '/');
-      const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
-      const binary = atob(padded);
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i++) {
-        bytes[i] = binary.charCodeAt(i);
-      }
-      return new TextDecoder().decode(bytes);
-    } catch {
-      return null;
-    }
-  }
-
-  function formatMs(ms: number): string {
-    if (ms < 0.01) return '< 0.01 ms';
-    if (ms < 10) return `${ms.toFixed(2)} ms`;
-    return `${ms.toFixed(1)} ms`;
-  }
 
   function initPlayground(root: HTMLElement) {
     if (root.dataset.initialized === '1') return;
@@ -448,9 +359,11 @@ const initialPart2Text =
     const wasmWorkerUrl = root.dataset.wasmWorkerUrl || '/wasm-worker.js';
     const playgroundUrl = root.dataset.playgroundUrl || '/playground/';
 
-    const wasmJsHref = new URL(wasmUrl, window.location.origin).href;
-    const wasmBgHref = new URL(wasmBgUrl, window.location.origin).href;
-    const wasmWorkerHref = new URL(wasmWorkerUrl, window.location.origin).href;
+    const runner = createWasmRunner({
+      wasmJsHref: new URL(wasmUrl, window.location.origin).href,
+      wasmBgHref: new URL(wasmBgUrl, window.location.origin).href,
+      wasmWorkerHref: new URL(wasmWorkerUrl, window.location.origin).href,
+    });
 
     const presetsEl = root.querySelector<HTMLScriptElement>('[data-role="presets-json"]');
     const presets: PresetItem[] = presetsEl ? JSON.parse(presetsEl.textContent || '[]') : [];
@@ -480,6 +393,7 @@ const initialPart2Text =
     const copyRustBtn = root.querySelector<HTMLButtonElement>('[data-role="copy-rust-btn"]')!;
 
     const diagEl = root.querySelector<HTMLElement>('[data-role="diagnostics"]')!;
+    const warnEl = root.querySelector<HTMLElement>('[data-role="warnings"]')!;
     const runtimeErrEl = root.querySelector<HTMLElement>('[data-role="runtime-error"]')!;
     const partsGrid = root.querySelector<HTMLElement>('[data-role="parts-grid"]')!;
     const commonBox = root.querySelector<HTMLElement>('[data-role="common-box"]')!;
@@ -494,7 +408,9 @@ const initialPart2Text =
     const part2Ms = root.querySelector<HTMLElement>('[data-role="part2-ms"]')!;
     const hintText = root.querySelector<HTMLElement>('[data-role="hint-text"]')!;
 
-    let currentBlockName = presets.find((p) => p.id === presetSelect.value)?.blockName || 'day01';
+    let activePreset: PresetItem | undefined =
+      presets.find((p) => p.id === presetSelect.value) || presets[0];
+    let currentBlockName = activePreset?.blockName || 'day01';
     let errorLines = new Set<number>();
     let checkTimer: number | null = null;
     let isRunning = false;
@@ -503,127 +419,29 @@ const initialPart2Text =
     let hasExecutedOnce = false;
     let checkSeq = 0;
     let runSeq = 0;
+    let activeRunAbort: AbortController | null = null;
+    let activeCheckAbort: AbortController | null = null;
 
-    // Dedicated Web Worker manager with automatic re-instantiation after trap / stop.
-    let activeWorker: Worker | null = null;
-    let nextWorkerReqId = 1;
-    const pendingWorkerReqs = new Map<
-      number,
-      { resolve: (json: string) => void; reject: (reason: WorkerFailure) => void }
-    >();
-
-    function terminateActiveWorker(failure?: WorkerFailure) {
-      if (activeWorker) {
-        activeWorker.terminate();
-        activeWorker = null;
-      }
-      if (failure && pendingWorkerReqs.size > 0) {
-        const entries = Array.from(pendingWorkerReqs.values());
-        pendingWorkerReqs.clear();
-        entries.forEach((entry) => entry.reject(failure));
-      }
-    }
-
-    async function ensureWorker(): Promise<Worker> {
-      let wasmModule: WebAssembly.Module;
-      try {
-        wasmModule = await getCompiledWasmModule(wasmBgHref);
-      } catch (err) {
-        throw {
-          stage: 'init',
-          errorName: err instanceof Error ? err.name : 'Error',
-          errorMessage: err instanceof Error ? err.message : String(err),
-        } satisfies WorkerFailure;
-      }
-
-      if (!activeWorker) {
-        let worker: Worker;
-        try {
-          worker = new Worker(wasmWorkerHref, { type: 'module' });
-        } catch (err) {
-          throw {
-            stage: 'init',
-            errorName: err instanceof Error ? err.name : 'Error',
-            errorMessage: err instanceof Error ? err.message : String(err),
-          } satisfies WorkerFailure;
-        }
-
-        worker.addEventListener('message', (ev: MessageEvent<WorkerResponseMessage>) => {
-          const msg = ev.data;
-          if (!msg || typeof msg.id !== 'number') return;
-          const pending = pendingWorkerReqs.get(msg.id);
-          if (!pending) return;
-          pendingWorkerReqs.delete(msg.id);
-
-          if (msg.ok && typeof msg.json === 'string') {
-            pending.resolve(msg.json);
-          } else {
-            const stage = msg.stage === 'init' ? 'init' : 'trap';
-            const failure: WorkerFailure = {
-              stage,
-              errorName: msg.errorName || 'RuntimeError',
-              errorMessage: msg.errorMessage || 'неизвестная ошибка WebAssembly',
-            };
-            // Poisoned WASM instance or failed init — destroy Worker so next run gets a fresh instance.
-            terminateActiveWorker(failure);
-            pending.reject(failure);
-          }
+    function syncExpandLink() {
+      if (!expandLink) return;
+      if (
+        activePreset &&
+        codeInput.value === activePreset.code &&
+        puzzleInput.value === activePreset.input
+      ) {
+        expandLink.href = buildPresetHref(playgroundUrl, activePreset.id);
+      } else {
+        expandLink.href = buildShareUrl(playgroundUrl, {
+          code: codeInput.value,
+          input: puzzleInput.value,
+          name: currentBlockName,
         });
-
-        worker.addEventListener('error', (ev: ErrorEvent) => {
-          ev.preventDefault();
-          terminateActiveWorker({
-            stage: 'trap',
-            errorName: 'WorkerError',
-            errorMessage: ev.message || 'необработанное исключение в Web Worker',
-          });
-        });
-
-        try {
-          worker.postMessage({
-            type: 'init',
-            wasmJsUrl: wasmJsHref,
-            wasmBgUrl: wasmBgHref,
-            wasmModule,
-          });
-        } catch {
-          // Fallback if browser disallows structured-cloning WebAssembly.Module
-          worker.postMessage({
-            type: 'init',
-            wasmJsUrl: wasmJsHref,
-            wasmBgUrl: wasmBgHref,
-            wasmModule: null,
-          });
-        }
-
-        activeWorker = worker;
       }
-
-      return activeWorker;
-    }
-
-    async function callWorker(
-      payload:
-        | { kind: 'check'; name: string; source: string }
-        | { kind: 'run'; name: string; source: string; input: string; maxSteps: number }
-    ): Promise<string> {
-      const worker = await ensureWorker();
-      const id = nextWorkerReqId++;
-      return new Promise<string>((resolve, reject) => {
-        pendingWorkerReqs.set(id, { resolve, reject });
-        worker.postMessage({
-          type: 'request',
-          id,
-          wasmJsUrl: wasmJsHref,
-          wasmBgUrl: wasmBgHref,
-          ...payload,
-        });
-      });
     }
 
     async function prewarmWorker() {
       try {
-        await ensureWorker();
+        await runner.prewarm();
         if (!hasExecutedOnce && !isRunning && mode === 'hero') {
           setStatus('ready', 'WASM-движок готов — нажмите «Запустить»');
         }
@@ -779,9 +597,39 @@ const initialPart2Text =
       });
     }
 
+    function renderWarnings(warnings?: DiagnosticItem[]) {
+      const list = warnings || [];
+      if (list.length === 0) {
+        warnEl.hidden = true;
+        warnEl.innerHTML = '';
+        return;
+      }
+
+      warnEl.hidden = false;
+      warnEl.innerHTML = '';
+      list.forEach((w) => {
+        const row = document.createElement('div');
+        row.className = 'aoc-pg-warn-item';
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'aoc-pg-warn-line-btn';
+        btn.textContent = w.line > 0 ? `Предупреждение · стр. ${w.line}` : 'Предупреждение';
+        btn.addEventListener('click', () => {
+          if (w.line > 0) jumpToLine(w.line);
+        });
+        const msg = document.createElement('span');
+        msg.className = 'aoc-pg-warn-msg';
+        msg.textContent = w.message;
+        row.appendChild(btn);
+        row.appendChild(msg);
+        warnEl.appendChild(row);
+      });
+    }
+
     function renderStaticPresetPreview(preset: PresetItem) {
       clearRuntimeBanner();
       renderDiagnostics([]);
+      renderWarnings([]);
       commonBox.hidden = true;
       commonOut.textContent = '';
       timingBadge.textContent = '';
@@ -801,62 +649,49 @@ const initialPart2Text =
       setStatus('ready', 'Пример готов — нажмите «Запустить» для пересчёта в WASM');
     }
 
-    function applyPreset(preset: PresetItem) {
+    function applyPreset(preset: PresetItem, updateHistory = false) {
+      activePreset = preset;
       currentBlockName = preset.blockName;
       blockNameLabel.textContent = `aoc! { ${preset.blockName} }`;
       codeInput.value = preset.code;
       puzzleInput.value = preset.input;
       hintText.textContent = preset.hint;
       presetSelect.value = preset.id;
-      if (expandLink) {
-        expandLink.href = `${playgroundUrl}?preset=${encodeURIComponent(preset.id)}`;
-      }
       errorLines.clear();
+      renderWarnings([]);
       updateGeneratedRust('', PLACEHOLDER_RUST_INITIAL);
       renderEditor();
       updateInputBadge();
-    }
+      syncExpandLink();
 
-    function buildShareUrl(): string {
-      const url = new URL(playgroundUrl, window.location.origin);
-      const params = new URLSearchParams();
-      params.set('code', encodeBase64Url(codeInput.value));
-      params.set('input', encodeBase64Url(puzzleInput.value));
-      params.set('name', currentBlockName);
-      url.hash = params.toString();
-      return url.toString();
+      if (updateHistory && mode === 'full') {
+        try {
+          window.history.replaceState(null, '', buildPresetHref(playgroundUrl, preset.id));
+        } catch {
+          // ignore history restrictions
+        }
+      }
     }
 
     function reportWorkerFailure(err: unknown) {
-      if (isWorkerFailure(err)) {
-        if (err.stage === 'cancelled') {
-          setStatus('ready', 'Выполнение остановлено пользователем');
-          renderRuntimeBanner('', 'Выполнение остановлено пользователем. Нажмите «Запустить», чтобы запустить программу заново.');
-          return;
-        }
-        if (err.stage === 'trap') {
-          const detail = `${err.errorName}: ${err.errorMessage}`;
-          const isStack =
-            err.errorName === 'RangeError' ||
-            /call stack|out of bounds/i.test(err.errorMessage);
-          const hint = isStack
-            ? 'вероятно, превышена глубина рекурсии или стек WebAssembly'
-            : 'нехватка памяти или внутренняя ловушка WebAssembly';
-          setStatus('error', 'Аварийная остановка WASM (среда перезапущена)');
-          renderRuntimeBanner(
-            '',
-            `Выполнение прервано ловушкой WebAssembly (${detail} — ${hint}). Изолированный воркер автоматически перезапущен.`
-          );
-          return;
-        }
-        setStatus('error', 'WASM-модуль ещё не собран или недоступен');
-        renderRuntimeBanner('', `Не удалось загрузить WASM (${wasmBgUrl}): ${err.errorMessage}`);
+      const info = classifyWorkerFailure(err, wasmBgUrl);
+      setStatus(info.statusState, info.statusText);
+      renderRuntimeBanner('', info.bannerText);
+    }
+
+    function onCodeMutated() {
+      renderEditor();
+      syncExpandLink();
+      if (isRunning) {
+        codeEditedDuringRun = true;
+        pendingCheckAfterRun = true;
         return;
       }
-
-      const msg = err instanceof Error ? err.message : String(err);
-      setStatus('error', 'WASM-модуль ещё не собран или недоступен');
-      renderRuntimeBanner('', `Не удалось инициализировать WASM: ${msg}`);
+      if (checkTimer !== null) window.clearTimeout(checkTimer);
+      checkTimer = window.setTimeout(() => {
+        checkTimer = null;
+        void runCheckOnly();
+      }, 550);
     }
 
     async function runCheckOnly() {
@@ -864,17 +699,24 @@ const initialPart2Text =
         pendingCheckAfterRun = true;
         return;
       }
+      activeCheckAbort?.abort();
+      const controller = new AbortController();
+      activeCheckAbort = controller;
       const mySeq = ++checkSeq;
       try {
-        const raw = await callWorker({
-          kind: 'check',
-          name: currentBlockName,
-          source: codeInput.value,
-        });
+        const raw = await runner.call(
+          {
+            kind: 'check',
+            name: currentBlockName,
+            source: codeInput.value,
+          },
+          controller.signal
+        );
         if (mySeq !== checkSeq || isRunning) return;
         const res = JSON.parse(raw) as CheckResult;
         updateGeneratedRust(res.generated_rust || '');
         renderDiagnostics(res.diagnostics || []);
+        renderWarnings(res.warnings);
         if (res.ok) {
           setStatus('ready', 'Проверка компилятора: без ошибок');
         } else {
@@ -886,6 +728,10 @@ const initialPart2Text =
           updateGeneratedRust('');
           reportWorkerFailure(err);
         }
+      } finally {
+        if (activeCheckAbort === controller) {
+          activeCheckAbort = null;
+        }
       }
     }
 
@@ -894,13 +740,11 @@ const initialPart2Text =
         window.clearTimeout(checkTimer);
         checkTimer = null;
       }
-      // If a previous run is somehow active, cancel it cleanly before starting a fresh run.
-      if (isRunning) {
-        terminateActiveWorker({
-          stage: 'cancelled',
-          errorName: 'AbortError',
-          errorMessage: 'Предыдущий запуск прерван',
-        });
+      activeCheckAbort?.abort();
+      activeCheckAbort = null;
+      if (activeRunAbort) {
+        activeRunAbort.abort();
+        activeRunAbort = null;
       }
 
       hasExecutedOnce = true;
@@ -910,27 +754,39 @@ const initialPart2Text =
       const myRunSeq = ++runSeq;
       checkSeq++;
 
+      const controller = new AbortController();
+      activeRunAbort = controller;
+
+      // Clear stale gutter error highlights before starting a new run (NEW-W5)
+      errorLines.clear();
+      renderEditor();
+      renderWarnings([]);
+      clearRuntimeBanner();
+
       runBtn.disabled = true;
       stopBtn.hidden = false;
       setStatus('loading', 'Компиляция aoclang-core и выполнение…');
-      clearRuntimeBanner();
 
       const maxSteps = Number(maxStepsSelect.value) || 5000000;
 
       try {
-        const raw = await callWorker({
-          kind: 'run',
-          name: currentBlockName,
-          source: codeInput.value,
-          input: puzzleInput.value,
-          maxSteps,
-        });
+        const raw = await runner.call(
+          {
+            kind: 'run',
+            name: currentBlockName,
+            source: codeInput.value,
+            input: puzzleInput.value,
+            maxSteps,
+          },
+          controller.signal
+        );
         if (myRunSeq !== runSeq) return;
 
         const res = JSON.parse(raw) as RunResult;
 
         updateGeneratedRust(res.generated_rust || '');
         renderDiagnostics(res.diagnostics || []);
+        renderWarnings(res.warnings);
 
         if (!res.ok && res.diagnostics && res.diagnostics.length > 0) {
           commonBox.hidden = true;
@@ -940,53 +796,23 @@ const initialPart2Text =
           return;
         }
 
-        const timings: string[] = [];
-
-        // Setup (const / common) partial stdout before runtime error
-        if (res.setup_output && res.setup_output.length > 0) {
-          commonBox.hidden = false;
-          commonOut.textContent = res.setup_output.trimEnd() || res.setup_output;
-        } else {
-          commonBox.hidden = true;
-          commonOut.textContent = '';
-        }
-
-        // Part 1 box
-        if (res.part1 && (!res.part1.interrupted || res.part1.output.length > 0)) {
-          part1Box.hidden = false;
-          const interrupted = Boolean(res.part1.interrupted);
-          part1Box.classList.toggle('is-interrupted', interrupted);
-          part1Label.textContent = interrupted ? 'part1 · прервано' : 'part1';
-          part1Out.textContent = interrupted
-            ? res.part1.output.trimEnd() || res.part1.output
-            : res.part1.output.trimEnd() || '(нет вывода)';
-          part1Ms.textContent = formatMs(res.part1.ms);
-          timings.push(`part1: ${formatMs(res.part1.ms)}`);
-        } else {
-          part1Box.hidden = true;
-          part1Box.classList.remove('is-interrupted');
-          part1Label.textContent = 'part1';
-        }
-
-        // Part 2 box
-        if (res.part2 && (!res.part2.interrupted || res.part2.output.length > 0)) {
-          part2Box.hidden = false;
-          const interrupted = Boolean(res.part2.interrupted);
-          part2Box.classList.toggle('is-interrupted', interrupted);
-          part2Label.textContent = interrupted ? 'part2 · прервано' : 'part2';
-          part2Out.textContent = interrupted
-            ? res.part2.output.trimEnd() || res.part2.output
-            : res.part2.output.trimEnd() || '(нет вывода)';
-          part2Ms.textContent = formatMs(res.part2.ms);
-          timings.push(`part2: ${formatMs(res.part2.ms)}`);
-        } else {
-          part2Box.hidden = true;
-          part2Box.classList.remove('is-interrupted');
-          part2Label.textContent = 'part2';
-        }
-
-        partsGrid.hidden = commonBox.hidden && part1Box.hidden && part2Box.hidden;
-        timingBadge.textContent = timings.join('  ·  ');
+        renderPartOutputs(
+          {
+            partsGrid,
+            commonBox,
+            commonOut,
+            part1Box,
+            part1Label,
+            part1Out,
+            part1Ms,
+            part2Box,
+            part2Label,
+            part2Out,
+            part2Ms,
+            timingBadge,
+          },
+          res
+        );
 
         if (res.runtime_error) {
           renderRuntimeBanner('Ошибка выполнения: ', res.runtime_error, res.runtime_error_line);
@@ -998,6 +824,9 @@ const initialPart2Text =
         if (myRunSeq !== runSeq) return;
         reportWorkerFailure(err);
       } finally {
+        if (activeRunAbort === controller) {
+          activeRunAbort = null;
+        }
         if (myRunSeq === runSeq) {
           isRunning = false;
           runBtn.disabled = false;
@@ -1012,79 +841,49 @@ const initialPart2Text =
     }
 
     // Read URL preset or shared hash in full mode
-    function hydrateFromUrl() {
-      if (mode !== 'full') return;
-      const hash = window.location.hash.replace(/^#/, '');
-      if (hash) {
-        const hp = new URLSearchParams(hash);
-        const encCode = hp.get('code');
-        if (encCode) {
-          const decodedCode = decodeBase64Url(encCode);
-          if (decodedCode !== null) {
-            codeInput.value = decodedCode;
-            const encInput = hp.get('input');
-            if (encInput !== null) {
-              const decodedInput = decodeBase64Url(encInput);
-              if (decodedInput !== null) puzzleInput.value = decodedInput;
-            }
-            const rawName = (hp.get('name') || '').trim();
-            currentBlockName = VALID_BLOCK_NAME_RE.test(rawName) ? rawName : 'solution';
-            blockNameLabel.textContent = `aoc! { ${currentBlockName} }`;
-            presetSelect.value = '__custom__';
+    function hydrateFromUrl(): boolean {
+      if (mode !== 'full') return false;
+      const parsed = parseShareUrl(window.location);
+      if (!parsed) return false;
 
-            const rawTitle = (hp.get('title') || '')
-              .replace(/[\u0000-\u001f\u007f]/g, '')
-              .trim()
-              .slice(0, 120);
-            hintText.textContent = rawTitle
-              ? `Загружен пример «${rawTitle}». Редактируйте код или input.txt и нажмите Ctrl/⌘+Enter.`
-              : 'Загружен код по ссылке. Вы можете редактировать решение и входные данные прямо здесь.';
-
-            errorLines.clear();
-            updateGeneratedRust('', PLACEHOLDER_RUST_INITIAL);
-            renderEditor();
-            updateInputBadge();
-            return;
-          }
+      if (parsed.kind === 'hash') {
+        activePreset = undefined;
+        codeInput.value = parsed.code;
+        if (parsed.input !== null) {
+          puzzleInput.value = parsed.input;
         }
+        currentBlockName = parsed.blockName;
+        blockNameLabel.textContent = `aoc! { ${currentBlockName} }`;
+        presetSelect.value = '__custom__';
+        hintText.textContent = parsed.title
+          ? `Загружен пример «${parsed.title}». Редактируйте код или input.txt и нажмите Ctrl/⌘+Enter.`
+          : 'Загружен код по ссылке. Вы можете редактировать решение и входные данные прямо здесь.';
+        errorLines.clear();
+        renderWarnings([]);
+        updateGeneratedRust('', PLACEHOLDER_RUST_INITIAL);
+        renderEditor();
+        updateInputBadge();
+        syncExpandLink();
+        return true;
       }
 
-      const qp = new URLSearchParams(window.location.search);
-      const presetId = qp.get('preset') || qp.get('example');
-      if (presetId) {
-        const found = presets.find((p) => p.id === presetId);
-        if (found) applyPreset(found);
+      const found = presets.find((p) => p.id === parsed.presetId);
+      if (found) {
+        applyPreset(found, false);
+        return true;
       }
+      return false;
     }
 
     // Event bindings: Tabs + WAI-ARIA ArrowLeft/ArrowRight/Home/End navigation
-    tabBtns.forEach((btn, idx) => {
-      btn.addEventListener('click', () => {
-        if (btn.dataset.tab) switchTab(btn.dataset.tab);
-      });
-      btn.addEventListener('keydown', (e) => {
-        let nextIdx = -1;
-        if (e.key === 'ArrowRight') {
-          nextIdx = (idx + 1) % tabBtns.length;
-        } else if (e.key === 'ArrowLeft') {
-          nextIdx = (idx - 1 + tabBtns.length) % tabBtns.length;
-        } else if (e.key === 'Home') {
-          nextIdx = 0;
-        } else if (e.key === 'End') {
-          nextIdx = tabBtns.length - 1;
-        }
-        if (nextIdx >= 0) {
-          e.preventDefault();
-          const targetTab = tabBtns[nextIdx]?.dataset.tab;
-          if (targetTab) switchTab(targetTab, true);
-        }
-      });
+    bindRovingTablist(tabBtns, (btn, focusTab) => {
+      if (btn.dataset.tab) switchTab(btn.dataset.tab, focusTab);
     });
 
     presetSelect.addEventListener('change', () => {
       const found = presets.find((p) => p.id === presetSelect.value);
       if (found) {
-        applyPreset(found);
+        applyPreset(found, true);
         void runCode();
       }
     });
@@ -1092,7 +891,7 @@ const initialPart2Text =
     resetPresetBtn.addEventListener('click', () => {
       const found = presets.find((p) => p.id === presetSelect.value) || presets[0];
       if (found) {
-        applyPreset(found);
+        applyPreset(found, true);
         void runCode();
       }
     });
@@ -1103,15 +902,24 @@ const initialPart2Text =
 
     stopBtn.addEventListener('click', () => {
       if (!isRunning) return;
-      terminateActiveWorker({
-        stage: 'cancelled',
-        errorName: 'AbortError',
-        errorMessage: 'Выполнение остановлено пользователем',
-      });
+      const ctrl = activeRunAbort;
+      activeRunAbort = null;
+      runSeq++;
+      isRunning = false;
+      codeEditedDuringRun = false;
+      pendingCheckAfterRun = false;
+      runBtn.disabled = false;
+      stopBtn.hidden = true;
+      ctrl?.abort();
+      reportWorkerFailure(createCancelledFailure());
     });
 
     shareBtn.addEventListener('click', async () => {
-      const shareUrl = buildShareUrl();
+      const shareUrl = buildShareUrl(playgroundUrl, {
+        code: codeInput.value,
+        input: puzzleInput.value,
+        name: currentBlockName,
+      });
       if (mode === 'full') {
         try {
           window.history.replaceState(null, '', shareUrl);
@@ -1150,77 +958,23 @@ const initialPart2Text =
       if (!file) return;
       puzzleInput.value = await file.text();
       updateInputBadge();
+      syncExpandLink();
       void runCode();
     });
 
     puzzleInput.addEventListener('input', () => {
       updateInputBadge();
+      syncExpandLink();
     });
 
     codeInput.addEventListener('scroll', syncScroll);
-
-    codeInput.addEventListener('input', () => {
-      renderEditor();
-      if (isRunning) {
-        codeEditedDuringRun = true;
-        pendingCheckAfterRun = true;
-        return;
-      }
-      if (checkTimer !== null) window.clearTimeout(checkTimer);
-      checkTimer = window.setTimeout(() => {
-        checkTimer = null;
-        void runCheckOnly();
-      }, 550);
-    });
+    codeInput.addEventListener('input', onCodeMutated);
 
     codeInput.addEventListener('keydown', (e) => {
-      // Ctrl/Cmd + Enter => Run
-      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-        e.preventDefault();
-        void runCode();
-        return;
-      }
-
-      // Tab / Shift+Tab indentation (4 spaces)
-      if (e.key === 'Tab') {
-        e.preventDefault();
-        const start = codeInput.selectionStart;
-        const end = codeInput.selectionEnd;
-        const val = codeInput.value;
-        if (!e.shiftKey) {
-          codeInput.value = val.slice(0, start) + '    ' + val.slice(end);
-          codeInput.selectionStart = codeInput.selectionEnd = start + 4;
-        } else {
-          const lineStart = val.lastIndexOf('\n', start - 1) + 1;
-          const linePrefix = val.slice(lineStart, lineStart + 4);
-          const spaces = linePrefix.match(/^ {1,4}/)?.[0].length || 0;
-          if (spaces > 0) {
-            codeInput.value = val.slice(0, lineStart) + val.slice(lineStart + spaces);
-            codeInput.selectionStart = Math.max(lineStart, start - spaces);
-            codeInput.selectionEnd = Math.max(lineStart, end - spaces);
-          }
-        }
-        renderEditor();
-        return;
-      }
-
-      // Auto-indent on Enter
-      if (e.key === 'Enter' && !e.shiftKey && !e.altKey) {
-        const start = codeInput.selectionStart;
-        const end = codeInput.selectionEnd;
-        const val = codeInput.value;
-        const lineStart = val.lastIndexOf('\n', start - 1) + 1;
-        const currentLine = val.slice(lineStart, start);
-        const baseIndent = currentLine.match(/^ */)?.[0] || '';
-        const extra = currentLine.trimEnd().endsWith(':') ? '    ' : '';
-        if (baseIndent.length > 0 || extra.length > 0) {
-          e.preventDefault();
-          const insert = '\n' + baseIndent + extra;
-          codeInput.value = val.slice(0, start) + insert + val.slice(end);
-          codeInput.selectionStart = codeInput.selectionEnd = start + insert.length;
-          renderEditor();
-        }
-      }
+      handleEditorKeydown(e, codeInput, {
+        onRun: () => void runCode(),
+        onCodeMutated,
+      });
     });
 
     puzzleInput.addEventListener('keydown', (e) => {
@@ -1230,10 +984,19 @@ const initialPart2Text =
       }
     });
 
+    if (mode === 'full') {
+      window.addEventListener('hashchange', () => {
+        if (hydrateFromUrl()) {
+          void runCode();
+        }
+      });
+    }
+
     // Initial render + hydrate
     hydrateFromUrl();
     renderEditor();
     updateInputBadge();
+    syncExpandLink();
 
     if (mode === 'full') {
       void runCode();
@@ -1739,6 +1502,37 @@ const initialPart2Text =
     background: rgba(248, 113, 113, 0.25);
     color: #fff;
     border: 1px solid rgba(248, 113, 113, 0.5);
+    border-radius: 3px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .aoc-pg-warn-list {
+    display: grid;
+    gap: 0.4rem;
+    margin-bottom: 0.65rem;
+  }
+
+  .aoc-pg-warn-list :global(.aoc-pg-warn-item) {
+    display: flex;
+    align-items: baseline;
+    gap: 0.6rem;
+    padding: 0.5rem 0.7rem;
+    background: rgba(245, 158, 11, 0.12);
+    border: 1px solid rgba(245, 158, 11, 0.42);
+    border-radius: 4px;
+    font-size: 0.875rem;
+    color: #fde68a;
+  }
+
+  .aoc-pg-warn-list :global(.aoc-pg-warn-line-btn) {
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    font-weight: 600;
+    padding: 0.15rem 0.45rem;
+    background: rgba(245, 158, 11, 0.24);
+    color: #fef3c7;
+    border: 1px solid rgba(245, 158, 11, 0.55);
     border-radius: 3px;
     cursor: pointer;
     flex-shrink: 0;

@@ -1,15 +1,20 @@
-name: Build and Deploy aoclang Docs
+name: CI and Deploy aoclang Docs
 
 on:
   push:
     branches: [main, master]
     paths:
       - 'docs/**'
+      - 'devtools/**'
       - 'aoclang/**'
       - 'aoclang-core/**'
       - 'aoclang-macros/**'
       - 'aoclang-wasm/**'
       - 'examples/**'
+      - 'kb/**'
+      - 'editors/**'
+      - 'SPEC.md'
+      - '.devcontainer/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/docs.yml'
@@ -17,11 +22,16 @@ on:
     branches: [main, master]
     paths:
       - 'docs/**'
+      - 'devtools/**'
       - 'aoclang/**'
       - 'aoclang-core/**'
       - 'aoclang-macros/**'
       - 'aoclang-wasm/**'
       - 'examples/**'
+      - 'kb/**'
+      - 'editors/**'
+      - 'SPEC.md'
+      - '.devcontainer/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/docs.yml'
@@ -41,9 +51,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Rust with wasm32 target
+      - name: Setup Rust with wasm32 target, rustfmt, and clippy
         uses: dtolnay/rust-toolchain@stable
         with:
+          components: rustfmt, clippy
           targets: wasm32-unknown-unknown
 
       - name: Install wasm-pack
@@ -56,11 +67,29 @@ jobs:
             . -> target
             aoclang-wasm -> target
 
+      - name: Check Rust formatting (root workspace)
+        run: cargo fmt --all -- --check
+
+      - name: Check Rust formatting (aoclang-wasm)
+        run: cargo fmt --manifest-path aoclang-wasm/Cargo.toml --all -- --check
+
+      - name: Run Clippy (root workspace)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run Clippy (aoclang-wasm)
+        run: cargo clippy --locked --manifest-path aoclang-wasm/Cargo.toml --all-targets -- -D warnings
+
       - name: Run root workspace tests
         run: cargo test --locked --workspace
 
       - name: Run aoclang-wasm tests
         run: cargo test --locked --manifest-path aoclang-wasm/Cargo.toml
+
+      - name: Lint knowledge base
+        run: python3 -I kb/tools/lint.py
+
+      - name: Verify VS Code syntax extension package
+        run: python3 editors/vscode/install.py --verify-only
 
       - name: Build aoclang-wasm bundle
         working-directory: aoclang-wasm
@@ -71,7 +100,20 @@ jobs:
         with:
           node-version: '22'
           cache: npm
-          cache-dependency-path: docs/package-lock.json
+          cache-dependency-path: |
+            docs/package-lock.json
+            devtools/package-lock.json
+
+      - name: Sync and verify devtools WASM TypeScript bindings
+        run: npm --prefix devtools run sync:wasm && git diff --exit-code devtools/src/adapters/wasm-pkg/aoclang_wasm.d.ts
+
+      - name: Install, typecheck, test, and build DevTools Studio
+        working-directory: devtools
+        run: |
+          npm ci
+          npm run typecheck
+          npm run test
+          npm run build
 
       - name: Install docs dependencies
         working-directory: docs
@@ -89,14 +131,14 @@ jobs:
         run: npm run build
 
       - name: Upload GitHub Pages artifact
-        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
         uses: actions/upload-pages-artifact@v3
         with:
           path: docs/dist
 
   deploy:
     needs: build
-    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
     runs-on: ubuntu-latest
     permissions:
       contents: read

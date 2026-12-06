@@ -123,16 +123,18 @@ const widgetId = `aoc-iv-viz-${Math.random().toString(36).slice(2, 8)}`;
     const TRACK_W = 760 - PAD_L - PAD_R;
     const sx = (v: number) => PAD_L + (v / MAX_X) * TRACK_W;
 
-    function renderPills() {
+    function buildPillsOnce() {
       pillsWrap.innerHTML = '';
       state.forEach((item) => {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = `aoc-iv-pill ${item.active ? 'is-active' : ''}`;
+        btn.setAttribute('aria-pressed', item.active ? 'true' : 'false');
         btn.textContent = `[${item.range[0]}, ${item.range[1]})`;
         btn.addEventListener('click', () => {
           item.active = !item.active;
-          renderPills();
+          btn.classList.toggle('is-active', item.active);
+          btn.setAttribute('aria-pressed', item.active ? 'true' : 'false');
           renderSvg();
         });
         pillsWrap.appendChild(btn);
@@ -260,7 +262,7 @@ const widgetId = `aoc-iv-viz-${Math.random().toString(36).slice(2, 8)}`;
     cutLoInput.addEventListener('input', renderSvg);
     cutHiInput.addEventListener('input', renderSvg);
 
-    renderPills();
+    buildPillsOnce();
     renderSvg();
   }
 

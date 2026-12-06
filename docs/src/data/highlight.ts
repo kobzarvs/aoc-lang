@@ -35,7 +35,6 @@ const AOC_KW_CONST = new Set([
   'true',
   'false',
   'null',
-  'None',
   'NORTH',
   'EAST',
   'SOUTH',
@@ -50,6 +49,8 @@ const AOC_KW_CONST = new Set([
   'Y',
   'Z',
 ]);
+
+const AOC_MUT_FNS = new Set(['sorted', 'rotate', 'roll', 'rotate_to', 'roll_to']);
 
 const RUST_KEYWORDS = new Set([
   'as',
@@ -124,16 +125,7 @@ function highlightAocLineRaw(line: string): string {
       break;
     }
 
-    // Inline block comment /* ... */
-    if (line[i] === '/' && line[i + 1] === '*') {
-      const end = line.indexOf('*/', i + 2);
-      const j = end >= 0 ? end + 2 : n;
-      out += `<span class="tok-cm">${escapeHtml(line.slice(i, j))}</span>`;
-      i = j;
-      continue;
-    }
-
-    // Raw string r#"..."#
+    // Raw string r#"..."# (outer Rust wrapper)
     if (line[i] === 'r' && (line[i + 1] === '#' || line[i + 1] === '"')) {
       let hashes = 0;
       let k = i + 1;
@@ -151,10 +143,11 @@ function highlightAocLineRaw(line: string): string {
       }
     }
 
-    // Regular double-quoted string "..."
-    if (line[i] === '"') {
+    // Regular double-quoted "..." or single-quoted '...' string
+    if (line[i] === '"' || line[i] === '\'') {
+      const quote = line[i];
       let j = i + 1;
-      while (j < n && line[j] !== '"') {
+      while (j < n && line[j] !== quote) {
         if (line[j] === '\\' && j + 1 < n) j += 2;
         else j += 1;
       }
@@ -168,11 +161,11 @@ function highlightAocLineRaw(line: string): string {
       continue;
     }
 
-    // Numeric literals (stop before `..` range operator)
+    // Numeric literals (stop before `..` range operator or method call like `10.chr()`)
     if (/[0-9]/.test(line[i])) {
       let j = i;
       while (j < n && /[0-9._eE]/.test(line[j])) {
-        if (line[j] === '.' && line[j + 1] === '.') break;
+        if (line[j] === '.' && (line[j + 1] === '.' || !/[0-9]/.test(line[j + 1] || ''))) break;
         if ((line[j] === 'e' || line[j] === 'E') && (line[j + 1] === '+' || line[j + 1] === '-')) {
           j += 2;
           continue;
@@ -188,7 +181,14 @@ function highlightAocLineRaw(line: string): string {
     if (/[A-Za-z_]/.test(line[i])) {
       let j = i;
       while (j < n && /[A-Za-z0-9_]/.test(line[j])) j += 1;
-      if (j < n && line[j] === '!' && (line.slice(i, j) === 'aoc' || line[j + 1] === '(')) {
+      const baseWord = line.slice(i, j);
+      if (
+        j < n &&
+        line[j] === '!' &&
+        (baseWord === 'aoc' ||
+          line[j + 1] === '(' ||
+          (AOC_MUT_FNS.has(baseWord) && !/[A-Za-z0-9_=]/.test(line[j + 1] || '')))
+      ) {
         j += 1;
       }
       const word = line.slice(i, j);
@@ -196,6 +196,7 @@ function highlightAocLineRaw(line: string): string {
       const beforeTrim = line.slice(0, i).trim();
       const afterDot = i > 0 && line[i - 1] === '.';
       const afterPipe = /(?:\|\?>>|\|\?>|\|>>|\|>)\s*$/.test(line.slice(0, i));
+      const isMutatorStep = word.endsWith('!') && AOC_MUT_FNS.has(baseWord);
 
       if (word === 'aoc!') {
         out += `<span class="tok-sec">${escapeHtml(word)}</span>`;
@@ -205,7 +206,10 @@ function highlightAocLineRaw(line: string): string {
         out += `<span class="tok-kw">${escapeHtml(word)}</span>`;
       } else if (!afterDot && AOC_KW_CONST.has(word)) {
         out += `<span class="tok-const">${escapeHtml(word)}</span>`;
-      } else if (/^[a-z_]/.test(word) && (/^\s*\(/.test(restAfter) || (afterPipe && !/^\s*=>/.test(restAfter)))) {
+      } else if (
+        /^[a-z_]/.test(word) &&
+        (/^\s*\(/.test(restAfter) || isMutatorStep || (afterPipe && !/^\s*=>/.test(restAfter)))
+      ) {
         out += `<span class="tok-fn">${escapeHtml(word)}</span>`;
       } else if (/^[A-Z]/.test(word)) {
         out += `<span class="tok-type">${escapeHtml(word)}</span>`;

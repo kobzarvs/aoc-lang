@@ -1,7 +1,7 @@
 {
   "name": "aoclang-syntax",
   "displayName": "aoclang Syntax Highlighting",
-  "description": "Syntax highlighting for aoc! { ... } blocks in Rust files (elif, case, pass, assert, and/or/not, null, sections).",
+  "description": "Syntax highlighting for aoc! { ... } and aoc! { name r#\"...\"# } blocks in Rust files (const/common/part1/part2, pipelines |>, single/double strings, X/Y/Z, NORTH..BACK, and built-in types).",
   "version": "0.1.0",
   "publisher": "aoclang",
   "engines": {

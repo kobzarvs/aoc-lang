@@ -28,6 +28,29 @@
       },
       "patterns": [
         {
+          "include": "#aoc-raw-body"
+        },
+        {
+          "include": "#aoc-body"
+        }
+      ]
+    },
+    "aoc-raw-body": {
+      "name": "meta.embedded.block.aoclang.raw",
+      "begin": "\\b(r(#*)\")",
+      "beginCaptures": {
+        "1": {
+          "name": "punctuation.definition.string.raw.rust"
+        }
+      },
+      "end": "\"\\2",
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.definition.string.raw.rust"
+        }
+      },
+      "patterns": [
+        {
           "include": "#aoc-body"
         }
       ]
@@ -54,13 +77,10 @@
     "aoc-body": {
       "patterns": [
         {
-          "include": "source.rust#block-comments"
+          "include": "#aoc-comments"
         },
         {
-          "include": "source.rust#comments"
-        },
-        {
-          "include": "source.rust#strings"
+          "include": "#aoc-strings"
         },
         {
           "include": "#aoc-braces"
@@ -75,7 +95,10 @@
           "include": "#aoc-keywords"
         },
         {
-          "include": "source.rust#constants"
+          "include": "#aoc-constants"
+        },
+        {
+          "include": "#aoc-numbers"
         },
         {
           "include": "#aoc-operators"
@@ -91,6 +114,54 @@
         },
         {
           "include": "#aoc-variables"
+        }
+      ]
+    },
+    "aoc-comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.aoclang",
+          "match": "//.*$"
+        }
+      ]
+    },
+    "aoc-strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.aoclang",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "include": "#aoc-string-escapes"
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.single.aoclang",
+          "begin": "'",
+          "end": "'",
+          "patterns": [
+            {
+              "include": "#aoc-string-escapes"
+            }
+          ]
+        }
+      ]
+    },
+    "aoc-string-escapes": {
+      "patterns": [
+        {
+          "name": "constant.character.escape.aoclang",
+          "match": "\\\\."
+        },
+        {
+          "name": "constant.character.escape.brace.aoclang",
+          "match": "\\{\\{|\\}\\}"
+        },
+        {
+          "name": "variable.parameter.placeholder.aoclang",
+          "match": "\\{(int|uint|float|ident|word|char|rest|ws|_)\\}"
         }
       ]
     },
@@ -129,11 +200,25 @@
           "comment": "pipeline topic variable",
           "name": "variable.language.it.aoclang keyword.other.it.aoclang",
           "match": "(?<!\\.)\\bit\\b"
-        },
+        }
+      ]
+    },
+    "aoc-constants": {
+      "patterns": [
         {
           "comment": "null literal",
           "name": "constant.language.null.aoclang",
           "match": "(?<!\\.)\\bnull\\b"
+        },
+        {
+          "comment": "boolean literals",
+          "name": "constant.language.boolean.aoclang",
+          "match": "(?<!\\.)\\b(true|false)\\b"
+        },
+        {
+          "comment": "direction and shift constants",
+          "name": "constant.language.direction.aoclang",
+          "match": "(?<!\\.)\\b(NORTH|EAST|SOUTH|WEST|DIRS4|DIRS8|LEFT|RIGHT|FORWARD|BACK)\\b"
         },
         {
           "comment": "axis constant keywords",
@@ -142,10 +227,22 @@
         }
       ]
     },
+    "aoc-numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.float.aoclang",
+          "match": "\\b\\d[\\d_]*(?:\\.\\d[\\d_]*(?:[eE][+-]?\\d[\\d_]*)?|[eE][+-]?\\d[\\d_]*)\\b"
+        },
+        {
+          "name": "constant.numeric.integer.aoclang",
+          "match": "\\b\\d[\\d_]*\\b"
+        }
+      ]
+    },
     "aoc-operators": {
       "patterns": [
         {
-          "match": "(\\|\\?>>|\\|\\?>|\\|>>|\\|>)\\s+(?!it\\b|match\\b|not\\b|null\\b|true\\b|false\\b)([a-z_][A-Za-z0-9_]*!?)(?!\\s*=>)\\b",
+          "match": "(\\|\\?>>|\\|\\?>|\\|>>|\\|>)\\s+(?!it\\b|match\\b|not\\b|null\\b|true\\b|false\\b)([a-z_][A-Za-z0-9_]*(?:!|\\b))(?!\\s*=>)",
           "captures": {
             "1": { "name": "keyword.operator.pipe.aoclang" },
             "2": { "name": "entity.name.function.aoclang" }
@@ -182,8 +279,16 @@
       }
     },
     "aoc-types": {
-      "name": "entity.name.type.aoclang",
-      "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+      "patterns": [
+        {
+          "name": "support.class.builtin.aoclang entity.name.type.aoclang",
+          "match": "\\b(Grid|RectIndex|Rectangle|Rect|Box|Segment|Ray|Line|Circle|Sphere)\\b"
+        },
+        {
+          "name": "entity.name.type.aoclang",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
     },
     "aoc-variables": {
       "name": "variable.other.aoclang",

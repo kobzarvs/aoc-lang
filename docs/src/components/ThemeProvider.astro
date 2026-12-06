@@ -2,21 +2,56 @@
 import { Icon } from '@astrojs/starlight/components';
 ---
 
-{/* Default to editorial light theme on first visit while respecting saved user preference. */}
+{/* Default to editorial light theme on first visit while respecting saved dark/light/auto preference without FOUC. */}
 <script is:inline>
   window.StarlightThemeProvider = (() => {
-    const storedTheme =
-      typeof localStorage !== 'undefined' && localStorage.getItem('starlight-theme');
-    const theme = storedTheme || 'light';
-    document.documentElement.dataset.theme = theme === 'dark' ? 'dark' : 'light';
+    const ALLOWED_THEMES = { dark: 'dark', light: 'light', auto: 'auto' };
+    let storedTheme = null;
+    try {
+      storedTheme = typeof localStorage !== 'undefined' ? localStorage.getItem('starlight-theme') : null;
+    } catch {
+      storedTheme = null;
+    }
+
+    let initialTheme;
+    if (storedTheme === null) {
+      // First visit: seed editorial light preference so Starlight's ThemeSelect agrees on mount (zero FOUC).
+      initialTheme = 'light';
+      try {
+        if (typeof localStorage !== 'undefined') {
+          localStorage.setItem('starlight-theme', 'light');
+        }
+      } catch {
+        // Ignore storage restrictions
+      }
+    } else if (storedTheme === 'dark' || storedTheme === 'light') {
+      initialTheme = storedTheme;
+    } else {
+      // Starlight persists 'auto' as empty string '' in localStorage.
+      initialTheme = 'auto';
+    }
+
+    const resolveVisualTheme = (theme) => {
+      if (theme === 'dark' || theme === 'light') return theme;
+      return window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches
+        ? 'light'
+        : 'dark';
+    };
+
+    document.documentElement.dataset.theme = resolveVisualTheme(initialTheme);
+
     return {
-      updatePickers(theme = storedTheme || 'light') {
+      updatePickers(theme = initialTheme) {
+        const safeTheme =
+          typeof theme === 'string' && Object.prototype.hasOwnProperty.call(ALLOWED_THEMES, theme)
+            ? ALLOWED_THEMES[theme]
+            : 'auto';
         document.querySelectorAll('starlight-theme-select').forEach((picker) => {
           const select = picker.querySelector('select');
-          if (select) select.value = theme;
+          if (select) select.value = safeTheme;
           /** @type {HTMLTemplateElement | null} */
           const tmpl = document.querySelector('#theme-icons');
-          const newIcon = tmpl && tmpl.content.querySelector('.' + theme);
+          const newIcon = tmpl && tmpl.content.querySelector('.' + safeTheme);
           if (newIcon) {
             const oldIcon = picker.querySelector('svg.label-icon');
             if (oldIcon) {

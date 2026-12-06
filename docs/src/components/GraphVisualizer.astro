@@ -54,9 +54,9 @@ const widgetId = `aoc-graph-viz-${Math.random().toString(36).slice(2, 8)}`;
     <div class="aoc-gv-brush-bar">
       <div class="aoc-gv-brushes">
         <span class="aoc-gv-brush-label">Кисть (клик по клетке):</span>
-        <button type="button" class="aoc-gv-brush is-active" data-brush="#">Стена <code>#</code></button>
-        <button type="button" class="aoc-gv-brush" data-brush="~">Болото <code>~</code> (вес 4)</button>
-        <button type="button" class="aoc-gv-brush" data-brush=".">Проход <code>.</code> (вес 1)</button>
+        <button type="button" class="aoc-gv-brush is-active" data-brush="#" aria-pressed="true">Стена <code>#</code></button>
+        <button type="button" class="aoc-gv-brush" data-brush="~" aria-pressed="false">Болото <code>~</code> (вес 4)</button>
+        <button type="button" class="aoc-gv-brush" data-brush="." aria-pressed="false">Проход <code>.</code> (вес 1)</button>
       </div>
 
       <div class="aoc-gv-stats">
@@ -67,7 +67,7 @@ const widgetId = `aoc-graph-viz-${Math.random().toString(36).slice(2, 8)}`;
     </div>
 
     <div class="aoc-gv-plate">
-      <div class="aoc-gv-grid" data-role="grid" role="grid" aria-label="Интерактивная карта 11 на 7"></div>
+      <div class="aoc-gv-grid" data-role="grid" role="group" aria-label="Интерактивная карта 11 на 7"></div>
       <div class="aoc-gv-legend">
         <span class="aoc-gv-leg"><i class="sw sw-start"></i>Старт S</span>
         <span class="aoc-gv-leg"><i class="sw sw-goal"></i>Цель E</span>
@@ -291,6 +291,27 @@ const widgetId = `aoc-graph-viz-${Math.random().toString(36).slice(2, 8)}`;
       codeSnippet.innerHTML = highlightAocCode(info.code);
     }
 
+    const cellButtons: HTMLButtonElement[] = [];
+
+    function buildGridOnce() {
+      gridEl.innerHTML = '';
+      for (let idx = 0; idx < W * H; idx++) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'aoc-gv-cell';
+        btn.addEventListener('click', () => {
+          if (idx === START || idx === GOAL) return;
+          stopAnim();
+          cells[idx] = cells[idx] === brush ? '.' : brush;
+          snapshot = solveGrid(cells, algo);
+          shownCount = snapshot.expandedOrder.length;
+          renderGrid();
+        });
+        cellButtons.push(btn);
+        gridEl.appendChild(btn);
+      }
+    }
+
     function renderGrid() {
       const shownSet = new Set<number>();
       const orderRank = new Map<number, number>();
@@ -304,50 +325,61 @@ const widgetId = `aoc-graph-viz-${Math.random().toString(36).slice(2, 8)}`;
       const isDone = snapshot !== null && shownCount >= snapshot.expandedOrder.length;
       const pathSet = new Set<number>(isDone && snapshot ? snapshot.path : []);
 
-      gridEl.innerHTML = '';
       for (let idx = 0; idx < W * H; idx++) {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'aoc-gv-cell';
+        const btn = cellButtons[idx];
         const kind = cells[idx];
+        const [x, y] = idxToXY(idx);
+        const classes = ['aoc-gv-cell'];
+        let kindDesc = 'проход (вес 1)';
 
-        if (idx === START) btn.classList.add('is-start');
-        else if (idx === GOAL) btn.classList.add('is-goal');
-        else if (kind === '#') btn.classList.add('is-wall');
-        else if (kind === '~') btn.classList.add('is-swamp');
+        if (idx === START) {
+          classes.push('is-start');
+          kindDesc = 'старт S';
+        } else if (idx === GOAL) {
+          classes.push('is-goal');
+          kindDesc = 'цель E';
+        } else if (kind === '#') {
+          classes.push('is-wall');
+          kindDesc = 'стена';
+        } else if (kind === '~') {
+          classes.push('is-swamp');
+          kindDesc = 'болото (вес 4)';
+        }
 
-        if (shownSet.has(idx)) {
-          btn.classList.add('is-visited');
+        const isVisited = shownSet.has(idx);
+        const isPath = pathSet.has(idx);
+        if (isVisited) {
+          classes.push('is-visited');
           const total = Math.max(1, snapshot?.expandedOrder.length || 1);
           const rank = orderRank.get(idx) || 0;
           const intensity = 0.14 + 0.24 * (1 - rank / total);
-          if (idx !== START && idx !== GOAL && !pathSet.has(idx)) {
+          if (idx !== START && idx !== GOAL && !isPath) {
             btn.style.setProperty('--wave-alpha', intensity.toFixed(2));
+          } else {
+            btn.style.removeProperty('--wave-alpha');
           }
+        } else {
+          btn.style.removeProperty('--wave-alpha');
         }
-        if (pathSet.has(idx)) btn.classList.add('is-path');
+        if (isPath) classes.push('is-path');
+
+        btn.className = classes.join(' ');
 
         let label = '';
+        let distDesc = '';
         if (idx === START) label = 'S';
         else if (idx === GOAL) label = 'E';
         else if (kind === '#') label = '#';
-        else if (shownSet.has(idx) && snapshot?.dist.has(idx)) {
-          label = String(snapshot.dist.get(idx));
+        else if (isVisited && snapshot?.dist.has(idx)) {
+          const d = snapshot.dist.get(idx);
+          label = String(d);
+          distDesc = `, цена ${d}`;
         } else if (kind === '~') {
           label = '~';
         }
         btn.textContent = label;
-
-        btn.addEventListener('click', () => {
-          if (idx === START || idx === GOAL) return;
-          stopAnim();
-          cells[idx] = cells[idx] === brush ? '.' : brush;
-          snapshot = solveGrid(cells, algo);
-          shownCount = snapshot.expandedOrder.length;
-          renderGrid();
-        });
-
-        gridEl.appendChild(btn);
+        const pathDesc = isPath ? ', на маршруте' : '';
+        btn.setAttribute('aria-label', `Клетка (${x}, ${y}): ${kindDesc}${distDesc}${pathDesc}`);
       }
 
       statExpanded.textContent = String(shownCount);
@@ -433,7 +465,11 @@ const widgetId = `aoc-graph-viz-${Math.random().toString(36).slice(2, 8)}`;
     brushBtns.forEach((b) => {
       b.addEventListener('click', () => {
         brush = (b.dataset.brush as CellKind) || '#';
-        brushBtns.forEach((x) => x.classList.toggle('is-active', x === b));
+        brushBtns.forEach((x) => {
+          const active = x === b;
+          x.classList.toggle('is-active', active);
+          x.setAttribute('aria-pressed', active ? 'true' : 'false');
+        });
       });
     });
 
@@ -448,6 +484,7 @@ const widgetId = `aoc-graph-viz-${Math.random().toString(36).slice(2, 8)}`;
     });
 
     loadDefaultCells();
+    buildGridOnce();
     updateCode();
     snapshot = solveGrid(cells, algo);
     shownCount = snapshot.expandedOrder.length;
@@ -635,6 +672,13 @@ const widgetId = `aoc-graph-viz-${Math.random().toString(36).slice(2, 8)}`;
   .aoc-gv-grid :global(.aoc-gv-cell:hover) {
     transform: scale(1.04);
     border-color: #2f5a2e;
+  }
+
+  .aoc-gv-grid :global(.aoc-gv-cell:focus-visible),
+  .aoc-gv-btn:focus-visible,
+  .aoc-gv-brush:focus-visible {
+    outline: 2px solid var(--aoc-emerald);
+    outline-offset: 2px;
   }
 
   .aoc-gv-grid :global(.aoc-gv-cell.is-wall) {

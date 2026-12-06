@@ -4,10 +4,16 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
+    "predev": "node ./scripts/ensure-wasm.mjs",
     "dev": "astro dev",
+    "prestart": "node ./scripts/ensure-wasm.mjs",
     "start": "astro dev",
+    "prebuild": "node ./scripts/ensure-wasm.mjs",
     "build": "astro build",
+    "prebuild:pages": "node ./scripts/ensure-wasm.mjs",
     "build:pages": "DOCS_BASE=/aoc-lang astro build",
+    "build:wasm": "wasm-pack build ../aoclang-wasm --target web --release --out-dir ../docs/public/wasm --out-name aoclang_wasm",
+    "sync:wasm": "node ./scripts/ensure-wasm.mjs --sync",
     "preview": "astro preview",
     "check": "astro check"
   },

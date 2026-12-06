@@ -158,6 +158,7 @@ import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
 | Поиск символов | `g.find(c)` → `Opt<Pt>`, `g.only(c)` → `Pt`, `g.find_all(c)` → `List<Pt>`, `g.count(c)` → `Int` | $O(N)$ | `g.only("S")` гарантирует уникальность маркера старта |
 | Соседи | `g.neighbors(p, diag=false)` → `List<Pt>` | $O(1)$ | Только клетки внутри границ сетки (4 или 8 направлений) |
 | Повороты и зеркала | `g.rotate()`, `g.flip()`, `g.transpose()` → `Grid` | $O(N)$ | 90° по часовой; строки наоборот; обмен осей `x` и `y` |
+| Печать сетки | `g.show()` → `Unit` | $O(N)$ | Печать сетки построчно в `stdout` (аналогично `print(g)`) |
 | BFS от старта | `g.bfs(start, passable=, diag=false)` → `Dict<Pt, Int>` | $O(N \log N)$ | Расстояния до всех достижимых клеток при цене шага `1` |
 | Мульти-старт BFS | `g.bfs_multi(starts, passable=, diag=false)` → `Dict<Pt, Int>` | $O(N \log N)$ | Расстояние от ближайшего из множества стартов за один проход |
 | Кратчайший путь | `g.path(start, goal, passable=, diag=false)` → `Opt<List<Pt>>` | $O(N \log N)$ | Нужен сам маршрут (список позиций, включая `start` и `goal`) |

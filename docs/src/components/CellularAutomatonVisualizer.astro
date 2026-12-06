@@ -64,16 +64,16 @@ const widgetId = `aoc-ca-viz-${Math.random().toString(36).slice(2, 8)}`;
     <div class="aoc-ca-toolbar">
       <div class="aoc-ca-brushes" role="group" aria-label="Режим клика по клетке">
         <span class="aoc-ca-tool-label">Клик:</span>
-        <button type="button" class="aoc-ca-brush is-active" data-brush="inspect">
+        <button type="button" class="aoc-ca-brush is-active" data-brush="inspect" aria-pressed="true">
           Осмотр
         </button>
-        <button type="button" class="aoc-ca-brush" data-brush="L">
+        <button type="button" class="aoc-ca-brush" data-brush="L" aria-pressed="false">
           Пустое кресло <code>L</code>
         </button>
-        <button type="button" class="aoc-ca-brush" data-brush="#">
+        <button type="button" class="aoc-ca-brush" data-brush="#" aria-pressed="false">
           Занятое кресло <code>#</code>
         </button>
-        <button type="button" class="aoc-ca-brush" data-brush=".">
+        <button type="button" class="aoc-ca-brush" data-brush="." aria-pressed="false">
           Пол <code>.</code>
         </button>
       </div>
@@ -98,7 +98,7 @@ const widgetId = `aoc-ca-viz-${Math.random().toString(36).slice(2, 8)}`;
           <div
             class="aoc-ca-grid"
             data-role="grid"
-            role="grid"
+            role="group"
             aria-label="Сетка зала ожидания 10 на 10"
           ></div>
 
@@ -859,6 +859,7 @@ for x, y in cur:
         pill.type = 'button';
         pill.className = 'aoc-ca-t-pill';
         if (i === frameIdx) pill.classList.add('is-active');
+        pill.setAttribute('aria-pressed', i === frameIdx ? 'true' : 'false');
         if (f.isConfirm) pill.classList.add('is-confirm');
 
         pill.textContent = f.isConfirm ? '✓ Стоп' : f.round === 0 ? 'Старт' : `Раунд ${f.round}`;
@@ -1023,7 +1024,11 @@ for x, y in cur:
     brushBtns.forEach((btn) => {
       btn.addEventListener('click', () => {
         brush = (btn.dataset.brush as Brush) || 'inspect';
-        brushBtns.forEach((x) => x.classList.toggle('is-active', x === btn));
+        brushBtns.forEach((x) => {
+          const active = x === btn;
+          x.classList.toggle('is-active', active);
+          x.setAttribute('aria-pressed', active ? 'true' : 'false');
+        });
         renderInspector();
       });
     });
@@ -1063,6 +1068,13 @@ for x, y in cur:
     gridEl.addEventListener('mouseleave', () => {
       hoveredIdx = null;
       renderGridHighlightsAndInspector();
+    });
+
+    gridEl.addEventListener('focusout', (e) => {
+      if (!gridEl.contains(e.relatedTarget as Node | null)) {
+        hoveredIdx = null;
+        renderGridHighlightsAndInspector();
+      }
     });
 
     buildGridOnce();

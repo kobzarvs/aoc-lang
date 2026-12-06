@@ -155,16 +155,56 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
 
   {/* Mobile Pane Switcher (only shown on narrow screens <= 960px) */}
   <div class="aoc-ide-mobile-tabs" role="tablist" aria-label="Панели среды">
-    <button type="button" class="aoc-ide-mob-tab is-active" data-role="mob-tab" data-mob="editor">
+    <button
+      id="aoc-ide-mob-tab-editor"
+      type="button"
+      role="tab"
+      aria-selected="true"
+      aria-controls="aoc-ide-editor-pane"
+      tabindex="0"
+      class="aoc-ide-mob-tab is-active"
+      data-role="mob-tab"
+      data-mob="editor"
+    >
       solution.aoc
     </button>
-    <button type="button" class="aoc-ide-mob-tab" data-role="mob-tab" data-mob="aux-input">
+    <button
+      id="aoc-ide-mob-tab-input"
+      type="button"
+      role="tab"
+      aria-selected="false"
+      aria-controls="aoc-ide-panel-input"
+      tabindex="-1"
+      class="aoc-ide-mob-tab"
+      data-role="mob-tab"
+      data-mob="aux-input"
+    >
       input.txt
     </button>
-    <button type="button" class="aoc-ide-mob-tab" data-role="mob-tab" data-mob="aux-rust">
+    <button
+      id="aoc-ide-mob-tab-rust"
+      type="button"
+      role="tab"
+      aria-selected="false"
+      aria-controls="aoc-ide-panel-rust"
+      tabindex="-1"
+      class="aoc-ide-mob-tab"
+      data-role="mob-tab"
+      data-mob="aux-rust"
+    >
       generated.rs
     </button>
-    <button type="button" class="aoc-ide-mob-tab" data-role="mob-tab" data-mob="output">
+    <button
+      id="aoc-ide-mob-tab-output"
+      type="button"
+      role="tab"
+      aria-selected="false"
+      aria-controls="aoc-ide-output-pane"
+      tabindex="-1"
+      class="aoc-ide-mob-tab"
+      data-role="mob-tab"
+      data-mob="output"
+    >
       Вывод
     </button>
   </div>
@@ -220,7 +260,12 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
     </aside>
 
     {/* Center Pane: Code Editor (solution.aoc) */}
-    <section class="aoc-ide-editor-pane" data-role="editor-pane" aria-label="Редактор кода solution.aoc">
+    <section
+      id="aoc-ide-editor-pane"
+      class="aoc-ide-editor-pane"
+      data-role="editor-pane"
+      aria-label="Редактор кода solution.aoc"
+    >
       <div class="aoc-ide-pane-bar">
         <div class="aoc-ide-pane-tabs">
           <span class="aoc-ide-file-tab is-active">
@@ -274,8 +319,13 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
       class="aoc-ide-splitter-v"
       data-role="splitter-v"
       role="separator"
+      tabindex="0"
       aria-orientation="vertical"
-      title="Потяните для изменения ширины панелей (двойной клик — сброс)"
+      aria-label="Изменить ширину редактора и правой панели"
+      aria-valuemin="24"
+      aria-valuemax="65"
+      aria-valuenow="42"
+      title="Потяните или используйте стрелки для изменения ширины панелей (двойной клик / Enter — сброс)"
     ></div>
 
     {/* Right Dock: Top (input.txt / generated.rs) + Bottom (Output & Diagnostics) */}
@@ -290,6 +340,7 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
               role="tab"
               aria-selected="true"
               aria-controls="aoc-ide-panel-input"
+              tabindex="0"
               class="aoc-ide-aux-tab is-active"
               data-role="aux-tab"
               data-aux="input"
@@ -303,6 +354,7 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
               role="tab"
               aria-selected="false"
               aria-controls="aoc-ide-panel-rust"
+              tabindex="-1"
               class="aoc-ide-aux-tab"
               data-role="aux-tab"
               data-aux="rust"
@@ -363,12 +415,22 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
         class="aoc-ide-splitter-h"
         data-role="splitter-h"
         role="separator"
+        tabindex="0"
         aria-orientation="horizontal"
-        title="Потяните для изменения высоты вывода (двойной клик — сброс)"
+        aria-label="Изменить высоту верхней и нижней правых панелей"
+        aria-valuemin="22"
+        aria-valuemax="76"
+        aria-valuenow="48"
+        title="Потяните или используйте стрелки для изменения высоты вывода (двойной клик / Enter — сброс)"
       ></div>
 
       {/* Bottom-Right Pane: Output, Diagnostics & Timing */}
-      <section class="aoc-ide-output-pane" data-role="output-pane" aria-label="Вывод программы и диагностика">
+      <section
+        id="aoc-ide-output-pane"
+        class="aoc-ide-output-pane"
+        data-role="output-pane"
+        aria-label="Вывод программы и диагностика"
+      >
         <div class="aoc-ide-pane-bar aoc-ide-output-bar">
           <div class="aoc-ide-output-title">
             <span class="aoc-ide-console-icon" aria-hidden="true">›_</span>
@@ -379,6 +441,7 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
 
         <div class="aoc-ide-output-scroll">
           <div class="aoc-ide-diag-list" data-role="diagnostics" hidden></div>
+          <div class="aoc-ide-warn-list" data-role="warnings" hidden></div>
           <div class="aoc-ide-runtime-err" data-role="runtime-error" hidden></div>
 
           <div class="aoc-ide-parts" data-role="parts-grid">
@@ -441,6 +504,22 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
 
 <script>
   import { highlightAocLine, highlightRustCode } from '../data/highlight';
+  import {
+    classifyWorkerFailure,
+    createCancelledFailure,
+    createWasmRunner,
+    isWorkerFailure,
+    type CheckResult,
+    type DiagnosticItem,
+    type RunResult,
+  } from '../lib/wasmRunner';
+  import { buildPresetHref, buildShareUrl, parseShareUrl } from '../lib/shareCodec';
+  import {
+    bindAccessibleSplitter,
+    bindRovingTablist,
+    handleEditorKeydown,
+    renderPartOutputs,
+  } from '../lib/editorUi';
 
   interface PresetItem {
     id: string;
@@ -453,112 +532,8 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
     input: string;
   }
 
-  interface DiagnosticItem {
-    line: number;
-    message: string;
-  }
-
-  interface PartResult {
-    output: string;
-    ms: number;
-    interrupted?: boolean;
-  }
-
-  interface RunResult {
-    ok: boolean;
-    diagnostics: DiagnosticItem[];
-    generated_rust: string;
-    setup_output?: string | null;
-    part1: PartResult | null;
-    part2: PartResult | null;
-    runtime_error: string | null;
-    runtime_error_line?: number | null;
-  }
-
-  interface CheckResult {
-    ok: boolean;
-    diagnostics: DiagnosticItem[];
-    generated_rust: string;
-  }
-
-  interface WorkerFailure {
-    stage: 'init' | 'trap' | 'cancelled';
-    errorName: string;
-    errorMessage: string;
-  }
-
-  interface WorkerResponseMessage {
-    id: number;
-    ok: boolean;
-    json?: string;
-    stage?: 'init' | 'trap';
-    errorName?: string;
-    errorMessage?: string;
-  }
-
-  const VALID_BLOCK_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
   const PLACEHOLDER_RUST_INITIAL = '// Нажмите «Запустить» для генерации Rust…';
   const PLACEHOLDER_RUST_ERROR = '// Код Rust появится после успешной компиляции без ошибок.';
-
-  let cachedWasmModulePromise: Promise<WebAssembly.Module> | null = null;
-
-  function getCompiledWasmModule(wasmBgHref: string): Promise<WebAssembly.Module> {
-    if (!cachedWasmModulePromise) {
-      cachedWasmModulePromise = (async () => {
-        const resp = await fetch(wasmBgHref);
-        if (!resp.ok) {
-          throw new Error(`HTTP ${resp.status} ${resp.statusText}`);
-        }
-        if (typeof WebAssembly.compileStreaming === 'function') {
-          try {
-            return await WebAssembly.compileStreaming(resp.clone());
-          } catch {
-            // fallback below
-          }
-        }
-        const bytes = await resp.arrayBuffer();
-        return await WebAssembly.compile(bytes);
-      })();
-      cachedWasmModulePromise.catch(() => {
-        cachedWasmModulePromise = null;
-      });
-    }
-    return cachedWasmModulePromise;
-  }
-
-  function isWorkerFailure(err: unknown): err is WorkerFailure {
-    return Boolean(err && typeof err === 'object' && 'stage' in err && 'errorMessage' in err);
-  }
-
-  function encodeBase64Url(text: string): string {
-    const bytes = new TextEncoder().encode(text);
-    let binary = '';
-    for (let i = 0; i < bytes.length; i++) {
-      binary += String.fromCharCode(bytes[i]);
-    }
-    return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  }
-
-  function decodeBase64Url(b64: string): string | null {
-    try {
-      const normalized = b64.replace(/-/g, '+').replace(/_/g, '/');
-      const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
-      const binary = atob(padded);
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i++) {
-        bytes[i] = binary.charCodeAt(i);
-      }
-      return new TextDecoder().decode(bytes);
-    } catch {
-      return null;
-    }
-  }
-
-  function formatMs(ms: number): string {
-    if (ms < 0.01) return '< 0.01 ms';
-    if (ms < 10) return `${ms.toFixed(2)} ms`;
-    return `${ms.toFixed(1)} ms`;
-  }
 
   function initIde(root: HTMLElement) {
     if (root.dataset.initialized === '1') return;
@@ -569,9 +544,11 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
     const wasmWorkerUrl = root.dataset.wasmWorkerUrl || '/wasm-worker.js';
     const playgroundUrl = root.dataset.playgroundUrl || '/playground/';
 
-    const wasmJsHref = new URL(wasmUrl, window.location.origin).href;
-    const wasmBgHref = new URL(wasmBgUrl, window.location.origin).href;
-    const wasmWorkerHref = new URL(wasmWorkerUrl, window.location.origin).href;
+    const runner = createWasmRunner({
+      wasmJsHref: new URL(wasmUrl, window.location.origin).href,
+      wasmBgHref: new URL(wasmBgUrl, window.location.origin).href,
+      wasmWorkerHref: new URL(wasmWorkerUrl, window.location.origin).href,
+    });
 
     const presetsEl = root.querySelector<HTMLScriptElement>('[data-role="presets-json"]');
     const presets: PresetItem[] = presetsEl ? JSON.parse(presetsEl.textContent || '[]') : [];
@@ -618,6 +595,7 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
     const rustOutput = root.querySelector<HTMLElement>('[data-role="rust-output"]')!;
 
     const diagEl = root.querySelector<HTMLElement>('[data-role="diagnostics"]')!;
+    const warnEl = root.querySelector<HTMLElement>('[data-role="warnings"]')!;
     const runtimeErrEl = root.querySelector<HTMLElement>('[data-role="runtime-error"]')!;
     const partsGrid = root.querySelector<HTMLElement>('[data-role="parts-grid"]')!;
     const commonBox = root.querySelector<HTMLElement>('[data-role="common-box"]')!;
@@ -640,120 +618,8 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
     let pendingCheckAfterRun = false;
     let checkSeq = 0;
     let runSeq = 0;
-
-    let activeWorker: Worker | null = null;
-    let nextWorkerReqId = 1;
-    const pendingWorkerReqs = new Map<
-      number,
-      { resolve: (json: string) => void; reject: (reason: WorkerFailure) => void }
-    >();
-
-    function terminateActiveWorker(failure?: WorkerFailure) {
-      if (activeWorker) {
-        activeWorker.terminate();
-        activeWorker = null;
-      }
-      if (failure && pendingWorkerReqs.size > 0) {
-        const entries = Array.from(pendingWorkerReqs.values());
-        pendingWorkerReqs.clear();
-        entries.forEach((entry) => entry.reject(failure));
-      }
-    }
-
-    async function ensureWorker(): Promise<Worker> {
-      let wasmModule: WebAssembly.Module;
-      try {
-        wasmModule = await getCompiledWasmModule(wasmBgHref);
-      } catch (err) {
-        throw {
-          stage: 'init',
-          errorName: err instanceof Error ? err.name : 'Error',
-          errorMessage: err instanceof Error ? err.message : String(err),
-        } satisfies WorkerFailure;
-      }
-
-      if (!activeWorker) {
-        let worker: Worker;
-        try {
-          worker = new Worker(wasmWorkerHref, { type: 'module' });
-        } catch (err) {
-          throw {
-            stage: 'init',
-            errorName: err instanceof Error ? err.name : 'Error',
-            errorMessage: err instanceof Error ? err.message : String(err),
-          } satisfies WorkerFailure;
-        }
-
-        worker.addEventListener('message', (ev: MessageEvent<WorkerResponseMessage>) => {
-          const msg = ev.data;
-          if (!msg || typeof msg.id !== 'number') return;
-          const pending = pendingWorkerReqs.get(msg.id);
-          if (!pending) return;
-          pendingWorkerReqs.delete(msg.id);
-
-          if (msg.ok && typeof msg.json === 'string') {
-            pending.resolve(msg.json);
-          } else {
-            const stage = msg.stage === 'init' ? 'init' : 'trap';
-            const failure: WorkerFailure = {
-              stage,
-              errorName: msg.errorName || 'RuntimeError',
-              errorMessage: msg.errorMessage || 'неизвестная ошибка WebAssembly',
-            };
-            terminateActiveWorker(failure);
-            pending.reject(failure);
-          }
-        });
-
-        worker.addEventListener('error', (ev: ErrorEvent) => {
-          ev.preventDefault();
-          terminateActiveWorker({
-            stage: 'trap',
-            errorName: 'WorkerError',
-            errorMessage: ev.message || 'необработанное исключение в Web Worker',
-          });
-        });
-
-        try {
-          worker.postMessage({
-            type: 'init',
-            wasmJsUrl: wasmJsHref,
-            wasmBgUrl: wasmBgHref,
-            wasmModule,
-          });
-        } catch {
-          worker.postMessage({
-            type: 'init',
-            wasmJsUrl: wasmJsHref,
-            wasmBgUrl: wasmBgHref,
-            wasmModule: null,
-          });
-        }
-
-        activeWorker = worker;
-      }
-
-      return activeWorker;
-    }
-
-    async function callWorker(
-      payload:
-        | { kind: 'check'; name: string; source: string }
-        | { kind: 'run'; name: string; source: string; input: string; maxSteps: number }
-    ): Promise<string> {
-      const worker = await ensureWorker();
-      const id = nextWorkerReqId++;
-      return new Promise<string>((resolve, reject) => {
-        pendingWorkerReqs.set(id, { resolve, reject });
-        worker.postMessage({
-          type: 'request',
-          id,
-          wasmJsUrl: wasmJsHref,
-          wasmBgUrl: wasmBgHref,
-          ...payload,
-        });
-      });
-    }
+    let activeRunAbort: AbortController | null = null;
+    let activeCheckAbort: AbortController | null = null;
 
     function syncPresetTreeSelection(activeId: string) {
       const isCustom = activeId === '__custom__';
@@ -815,6 +681,7 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
         const active = btn.dataset.aux === target;
         btn.classList.toggle('is-active', active);
         btn.setAttribute('aria-selected', active ? 'true' : 'false');
+        btn.tabIndex = active ? 0 : -1;
         if (active && focusTab) btn.focus();
       });
       auxPanels.forEach((panel) => {
@@ -829,10 +696,14 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
       }
     }
 
-    function switchMobileView(view: string) {
+    function switchMobileView(view: string, focusTab = false) {
       workbench.dataset.mobView = view;
       mobTabBtns.forEach((b) => {
-        b.classList.toggle('is-active', b.dataset.mob === view);
+        const active = b.dataset.mob === view;
+        b.classList.toggle('is-active', active);
+        b.setAttribute('aria-selected', active ? 'true' : 'false');
+        b.tabIndex = active ? 0 : -1;
+        if (active && focusTab) b.focus();
       });
       if (view === 'aux-input') switchAuxTab('input');
       if (view === 'aux-rust') switchAuxTab('rust');
@@ -931,7 +802,36 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
       });
     }
 
-    function applyPreset(preset: PresetItem) {
+    function renderWarnings(warnings?: DiagnosticItem[]) {
+      const list = warnings || [];
+      if (list.length === 0) {
+        warnEl.hidden = true;
+        warnEl.innerHTML = '';
+        return;
+      }
+
+      warnEl.hidden = false;
+      warnEl.innerHTML = '';
+      list.forEach((w) => {
+        const row = document.createElement('div');
+        row.className = 'aoc-ide-warn-item';
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'aoc-ide-warn-line-btn';
+        btn.textContent = w.line > 0 ? `Предупреждение · стр. ${w.line}` : 'Предупреждение';
+        btn.addEventListener('click', () => {
+          if (w.line > 0) jumpToLine(w.line);
+        });
+        const msg = document.createElement('span');
+        msg.className = 'aoc-ide-warn-msg';
+        msg.textContent = w.message;
+        row.appendChild(btn);
+        row.appendChild(msg);
+        warnEl.appendChild(row);
+      });
+    }
+
+    function applyPreset(preset: PresetItem, updateHistory = false) {
       currentBlockName = preset.blockName;
       blockNameLabel.textContent = `aoc! { ${preset.blockName} }`;
       codeInput.value = preset.code;
@@ -940,55 +840,40 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
       presetSelect.value = preset.id;
       syncPresetTreeSelection(preset.id);
       errorLines.clear();
+      renderWarnings([]);
       updateGeneratedRust('', PLACEHOLDER_RUST_INITIAL);
       renderEditor();
       updateInputBadge();
       updateCursorPos();
-    }
 
-    function buildShareUrl(): string {
-      const url = new URL(playgroundUrl, window.location.origin);
-      const params = new URLSearchParams();
-      params.set('code', encodeBase64Url(codeInput.value));
-      params.set('input', encodeBase64Url(puzzleInput.value));
-      params.set('name', currentBlockName);
-      url.hash = params.toString();
-      return url.toString();
+      if (updateHistory) {
+        try {
+          window.history.replaceState(null, '', buildPresetHref(playgroundUrl, preset.id));
+        } catch {
+          // ignore history restrictions
+        }
+      }
     }
 
     function reportWorkerFailure(err: unknown) {
-      if (isWorkerFailure(err)) {
-        if (err.stage === 'cancelled') {
-          setStatus('ready', 'Выполнение остановлено пользователем');
-          renderRuntimeBanner(
-            '',
-            'Выполнение остановлено пользователем. Нажмите «Запустить», чтобы выполнить заново.'
-          );
-          return;
-        }
-        if (err.stage === 'trap') {
-          const detail = `${err.errorName}: ${err.errorMessage}`;
-          const isStack =
-            err.errorName === 'RangeError' ||
-            /call stack|out of bounds/i.test(err.errorMessage);
-          const hint = isStack
-            ? 'вероятно, превышена глубина рекурсии или стек WebAssembly'
-            : 'нехватка памяти или внутренняя ловушка WebAssembly';
-          setStatus('error', 'Аварийная остановка WASM (воркер перезапущен)');
-          renderRuntimeBanner(
-            '',
-            `Выполнение прервано ловушкой WebAssembly (${detail} — ${hint}). Изолированный воркер перезапущен.`
-          );
-          return;
-        }
-        setStatus('error', 'WASM-модуль недоступен');
-        renderRuntimeBanner('', `Не удалось загрузить WASM (${wasmBgUrl}): ${err.errorMessage}`);
+      const info = classifyWorkerFailure(err, wasmBgUrl);
+      setStatus(info.statusState, info.statusText);
+      renderRuntimeBanner('', info.bannerText);
+    }
+
+    function onCodeMutated() {
+      renderEditor();
+      updateCursorPos();
+      if (isRunning) {
+        codeEditedDuringRun = true;
+        pendingCheckAfterRun = true;
         return;
       }
-
-      const msg = err instanceof Error ? err.message : String(err);
-      setStatus('error', 'WASM-модуль недоступен');
-      renderRuntimeBanner('', `Не удалось инициализировать WASM: ${msg}`);
+      if (checkTimer !== null) window.clearTimeout(checkTimer);
+      checkTimer = window.setTimeout(() => {
+        checkTimer = null;
+        void runCheckOnly();
+      }, 500);
     }
 
     async function runCheckOnly() {
@@ -996,17 +881,24 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
         pendingCheckAfterRun = true;
         return;
       }
+      activeCheckAbort?.abort();
+      const controller = new AbortController();
+      activeCheckAbort = controller;
       const mySeq = ++checkSeq;
       try {
-        const raw = await callWorker({
-          kind: 'check',
-          name: currentBlockName,
-          source: codeInput.value,
-        });
+        const raw = await runner.call(
+          {
+            kind: 'check',
+            name: currentBlockName,
+            source: codeInput.value,
+          },
+          controller.signal
+        );
         if (mySeq !== checkSeq || isRunning) return;
         const res = JSON.parse(raw) as CheckResult;
         updateGeneratedRust(res.generated_rust || '');
         renderDiagnostics(res.diagnostics || []);
+        renderWarnings(res.warnings);
         if (res.ok) {
           setStatus('ready', 'Проверка компилятора: без ошибок');
         } else {
@@ -1018,6 +910,10 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
           updateGeneratedRust('');
           reportWorkerFailure(err);
         }
+      } finally {
+        if (activeCheckAbort === controller) {
+          activeCheckAbort = null;
+        }
       }
     }
 
@@ -1026,12 +922,11 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
         window.clearTimeout(checkTimer);
         checkTimer = null;
       }
-      if (isRunning) {
-        terminateActiveWorker({
-          stage: 'cancelled',
-          errorName: 'AbortError',
-          errorMessage: 'Предыдущий запуск прерван',
-        });
+      activeCheckAbort?.abort();
+      activeCheckAbort = null;
+      if (activeRunAbort) {
+        activeRunAbort.abort();
+        activeRunAbort = null;
       }
 
       isRunning = true;
@@ -1040,10 +935,18 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
       const myRunSeq = ++runSeq;
       checkSeq++;
 
+      const controller = new AbortController();
+      activeRunAbort = controller;
+
+      // Clear stale gutter error marks before executing
+      errorLines.clear();
+      renderEditor();
+      renderWarnings([]);
+      clearRuntimeBanner();
+
       runBtn.disabled = true;
       stopBtn.hidden = false;
       setStatus('loading', 'Компиляция aoclang-core и выполнение…');
-      clearRuntimeBanner();
 
       if (window.innerWidth <= 960) {
         switchMobileView('output');
@@ -1052,19 +955,23 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
       const maxSteps = Number(maxStepsSelect.value) || 5000000;
 
       try {
-        const raw = await callWorker({
-          kind: 'run',
-          name: currentBlockName,
-          source: codeInput.value,
-          input: puzzleInput.value,
-          maxSteps,
-        });
+        const raw = await runner.call(
+          {
+            kind: 'run',
+            name: currentBlockName,
+            source: codeInput.value,
+            input: puzzleInput.value,
+            maxSteps,
+          },
+          controller.signal
+        );
         if (myRunSeq !== runSeq) return;
 
         const res = JSON.parse(raw) as RunResult;
 
         updateGeneratedRust(res.generated_rust || '');
         renderDiagnostics(res.diagnostics || []);
+        renderWarnings(res.warnings);
 
         if (!res.ok && res.diagnostics && res.diagnostics.length > 0) {
           commonBox.hidden = true;
@@ -1074,50 +981,23 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
           return;
         }
 
-        const timings: string[] = [];
-
-        if (res.setup_output && res.setup_output.length > 0) {
-          commonBox.hidden = false;
-          commonOut.textContent = res.setup_output.trimEnd() || res.setup_output;
-        } else {
-          commonBox.hidden = true;
-          commonOut.textContent = '';
-        }
-
-        if (res.part1 && (!res.part1.interrupted || res.part1.output.length > 0)) {
-          part1Box.hidden = false;
-          const interrupted = Boolean(res.part1.interrupted);
-          part1Box.classList.toggle('is-interrupted', interrupted);
-          part1Label.textContent = interrupted ? 'part1 · прервано' : 'part1';
-          part1Out.textContent = interrupted
-            ? res.part1.output.trimEnd() || res.part1.output
-            : res.part1.output.trimEnd() || '(нет вывода)';
-          part1Ms.textContent = formatMs(res.part1.ms);
-          timings.push(`part1: ${formatMs(res.part1.ms)}`);
-        } else {
-          part1Box.hidden = true;
-          part1Box.classList.remove('is-interrupted');
-          part1Label.textContent = 'part1';
-        }
-
-        if (res.part2 && (!res.part2.interrupted || res.part2.output.length > 0)) {
-          part2Box.hidden = false;
-          const interrupted = Boolean(res.part2.interrupted);
-          part2Box.classList.toggle('is-interrupted', interrupted);
-          part2Label.textContent = interrupted ? 'part2 · прервано' : 'part2';
-          part2Out.textContent = interrupted
-            ? res.part2.output.trimEnd() || res.part2.output
-            : res.part2.output.trimEnd() || '(нет вывода)';
-          part2Ms.textContent = formatMs(res.part2.ms);
-          timings.push(`part2: ${formatMs(res.part2.ms)}`);
-        } else {
-          part2Box.hidden = true;
-          part2Box.classList.remove('is-interrupted');
-          part2Label.textContent = 'part2';
-        }
-
-        partsGrid.hidden = commonBox.hidden && part1Box.hidden && part2Box.hidden;
-        timingBadge.textContent = timings.join('  ·  ');
+        renderPartOutputs(
+          {
+            partsGrid,
+            commonBox,
+            commonOut,
+            part1Box,
+            part1Label,
+            part1Out,
+            part1Ms,
+            part2Box,
+            part2Label,
+            part2Out,
+            part2Ms,
+            timingBadge,
+          },
+          res
+        );
 
         if (res.runtime_error) {
           renderRuntimeBanner('Ошибка выполнения: ', res.runtime_error, res.runtime_error_line);
@@ -1129,6 +1009,9 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
         if (myRunSeq !== runSeq) return;
         reportWorkerFailure(err);
       } finally {
+        if (activeRunAbort === controller) {
+          activeRunAbort = null;
+        }
         if (myRunSeq === runSeq) {
           isRunning = false;
           runBtn.disabled = false;
@@ -1142,50 +1025,37 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
       }
     }
 
-    function hydrateFromUrl() {
-      const hash = window.location.hash.replace(/^#/, '');
-      if (hash) {
-        const hp = new URLSearchParams(hash);
-        const encCode = hp.get('code');
-        if (encCode) {
-          const decodedCode = decodeBase64Url(encCode);
-          if (decodedCode !== null) {
-            codeInput.value = decodedCode;
-            const encInput = hp.get('input');
-            if (encInput !== null) {
-              const decodedInput = decodeBase64Url(encInput);
-              if (decodedInput !== null) puzzleInput.value = decodedInput;
-            }
-            const rawName = (hp.get('name') || '').trim();
-            currentBlockName = VALID_BLOCK_NAME_RE.test(rawName) ? rawName : 'solution';
-            blockNameLabel.textContent = `aoc! { ${currentBlockName} }`;
-            presetSelect.value = '__custom__';
-            syncPresetTreeSelection('__custom__');
+    function hydrateFromUrl(): boolean {
+      const parsed = parseShareUrl(window.location);
+      if (!parsed) return false;
 
-            const rawTitle = (hp.get('title') || '')
-              .replace(/[\u0000-\u001f\u007f]/g, '')
-              .trim()
-              .slice(0, 120);
-            hintText.textContent = rawTitle
-              ? `Загружен пример «${rawTitle}». Редактируйте код или input.txt и нажмите Ctrl/⌘+Enter.`
-              : 'Загружен код по ссылке. Вы можете редактировать решение и входные данные прямо здесь.';
-
-            errorLines.clear();
-            updateGeneratedRust('', PLACEHOLDER_RUST_INITIAL);
-            renderEditor();
-            updateInputBadge();
-            updateCursorPos();
-            return;
-          }
+      if (parsed.kind === 'hash') {
+        codeInput.value = parsed.code;
+        if (parsed.input !== null) {
+          puzzleInput.value = parsed.input;
         }
+        currentBlockName = parsed.blockName;
+        blockNameLabel.textContent = `aoc! { ${currentBlockName} }`;
+        presetSelect.value = '__custom__';
+        syncPresetTreeSelection('__custom__');
+        hintText.textContent = parsed.title
+          ? `Загружен пример «${parsed.title}». Редактируйте код или input.txt и нажмите Ctrl/⌘+Enter.`
+          : 'Загружен код по ссылке. Вы можете редактировать решение и входные данные прямо здесь.';
+        errorLines.clear();
+        renderWarnings([]);
+        updateGeneratedRust('', PLACEHOLDER_RUST_INITIAL);
+        renderEditor();
+        updateInputBadge();
+        updateCursorPos();
+        return true;
       }
 
-      const qp = new URLSearchParams(window.location.search);
-      const presetId = qp.get('preset') || qp.get('example');
-      if (presetId) {
-        const found = presets.find((p) => p.id === presetId);
-        if (found) applyPreset(found);
+      const found = presets.find((p) => p.id === parsed.presetId);
+      if (found) {
+        applyPreset(found, false);
+        return true;
       }
+      return false;
     }
 
     // Sidebar toggle & Zen Focus mode
@@ -1203,80 +1073,46 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
       zenBtn.textContent = zen ? '⤡ Панели' : '⤢ Фокус';
     });
 
-    // Draggable Vertical Splitter (Editor <-> Right Dock)
-    splitterV.addEventListener('pointerdown', (e) => {
-      if (window.innerWidth <= 960) return;
-      e.preventDefault();
-      splitterV.setPointerCapture(e.pointerId);
-      splitterV.classList.add('is-dragging');
-      const onMove = (ev: PointerEvent) => {
-        const rect = workbench.getBoundingClientRect();
-        const rightWidth = rect.right - ev.clientX;
-        const pct = Math.min(65, Math.max(24, (rightWidth / rect.width) * 100));
-        workbench.style.setProperty('--ide-right-w', `${pct.toFixed(2)}%`);
-      };
-      const onUp = () => {
-        splitterV.classList.remove('is-dragging');
-        splitterV.removeEventListener('pointermove', onMove);
-        splitterV.removeEventListener('pointerup', onUp);
-        splitterV.removeEventListener('pointercancel', onUp);
-      };
-      splitterV.addEventListener('pointermove', onMove);
-      splitterV.addEventListener('pointerup', onUp);
-      splitterV.addEventListener('pointercancel', onUp);
+    // Accessible Draggable + Keyboard Splitters (Б15)
+    bindAccessibleSplitter({
+      splitter: splitterV,
+      container: workbench,
+      cssVar: '--ide-right-w',
+      orientation: 'vertical',
+      minPct: 24,
+      maxPct: 65,
+      defaultPct: 42,
+      invertAxis: true,
+      isDisabled: () => window.innerWidth <= 960,
     });
 
-    splitterV.addEventListener('dblclick', () => {
-      workbench.style.removeProperty('--ide-right-w');
+    bindAccessibleSplitter({
+      splitter: splitterH,
+      container: rightDock,
+      cssVar: '--ide-aux-h',
+      orientation: 'horizontal',
+      minPct: 22,
+      maxPct: 76,
+      defaultPct: 48,
+      invertAxis: false,
+      isDisabled: () => window.innerWidth <= 960,
     });
 
-    // Draggable Horizontal Splitter (Aux Pane <-> Output Pane)
-    splitterH.addEventListener('pointerdown', (e) => {
-      if (window.innerWidth <= 960) return;
-      e.preventDefault();
-      splitterH.setPointerCapture(e.pointerId);
-      splitterH.classList.add('is-dragging');
-      const onMove = (ev: PointerEvent) => {
-        const rect = rightDock.getBoundingClientRect();
-        const topHeight = ev.clientY - rect.top;
-        const pct = Math.min(76, Math.max(22, (topHeight / rect.height) * 100));
-        rightDock.style.setProperty('--ide-aux-h', `${pct.toFixed(2)}%`);
-      };
-      const onUp = () => {
-        splitterH.classList.remove('is-dragging');
-        splitterH.removeEventListener('pointermove', onMove);
-        splitterH.removeEventListener('pointerup', onUp);
-        splitterH.removeEventListener('pointercancel', onUp);
-      };
-      splitterH.addEventListener('pointermove', onMove);
-      splitterH.addEventListener('pointerup', onUp);
-      splitterH.addEventListener('pointercancel', onUp);
+    // Roving-tabindex tablists (Б15)
+    bindRovingTablist(auxTabBtns, (btn, focusTab) => {
+      const target = btn.dataset.aux === 'rust' ? 'rust' : 'input';
+      switchAuxTab(target, focusTab);
     });
 
-    splitterH.addEventListener('dblclick', () => {
-      rightDock.style.removeProperty('--ide-aux-h');
+    bindRovingTablist(mobTabBtns, (btn, focusTab) => {
+      if (btn.dataset.mob) switchMobileView(btn.dataset.mob, focusTab);
     });
 
-    // Aux tabs (input.txt | generated.rs)
-    auxTabBtns.forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const target = btn.dataset.aux === 'rust' ? 'rust' : 'input';
-        switchAuxTab(target);
-      });
-    });
-
-    // Mobile view tabs
-    mobTabBtns.forEach((btn) => {
-      btn.addEventListener('click', () => {
-        if (btn.dataset.mob) switchMobileView(btn.dataset.mob);
-      });
-    });
-
-    // Preset select & Explorer tree clicks
+    // Preset select & Explorer tree clicks (NEW-W4: clear stale #code=... hash)
     presetSelect.addEventListener('change', () => {
       const found = presets.find((p) => p.id === presetSelect.value);
       if (found) {
-        applyPreset(found);
+        applyPreset(found, true);
         void runCode();
       }
     });
@@ -1285,7 +1121,7 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
       btn.addEventListener('click', () => {
         const found = presets.find((p) => p.id === btn.dataset.presetId);
         if (found) {
-          applyPreset(found);
+          applyPreset(found, true);
           void runCode();
         }
       });
@@ -1294,7 +1130,7 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
     resetPresetBtn.addEventListener('click', () => {
       const found = presets.find((p) => p.id === presetSelect.value) || presets[0];
       if (found) {
-        applyPreset(found);
+        applyPreset(found, true);
         void runCode();
       }
     });
@@ -1303,17 +1139,27 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
       void runCode();
     });
 
+    // Immediate same-tick cancellation even during .wasm download/compile (А11)
     stopBtn.addEventListener('click', () => {
       if (!isRunning) return;
-      terminateActiveWorker({
-        stage: 'cancelled',
-        errorName: 'AbortError',
-        errorMessage: 'Выполнение остановлено пользователем',
-      });
+      const ctrl = activeRunAbort;
+      activeRunAbort = null;
+      runSeq++;
+      isRunning = false;
+      codeEditedDuringRun = false;
+      pendingCheckAfterRun = false;
+      runBtn.disabled = false;
+      stopBtn.hidden = true;
+      ctrl?.abort();
+      reportWorkerFailure(createCancelledFailure());
     });
 
     shareBtn.addEventListener('click', async () => {
-      const shareUrl = buildShareUrl();
+      const shareUrl = buildShareUrl(playgroundUrl, {
+        code: codeInput.value,
+        input: puzzleInput.value,
+        name: currentBlockName,
+      });
       try {
         window.history.replaceState(null, '', shareUrl);
       } catch {
@@ -1362,74 +1208,25 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
     codeInput.addEventListener('click', updateCursorPos);
     codeInput.addEventListener('keyup', updateCursorPos);
     codeInput.addEventListener('select', updateCursorPos);
-
-    codeInput.addEventListener('input', () => {
-      renderEditor();
-      updateCursorPos();
-      if (isRunning) {
-        codeEditedDuringRun = true;
-        pendingCheckAfterRun = true;
-        return;
-      }
-      if (checkTimer !== null) window.clearTimeout(checkTimer);
-      checkTimer = window.setTimeout(() => {
-        checkTimer = null;
-        void runCheckOnly();
-      }, 500);
-    });
+    codeInput.addEventListener('input', onCodeMutated);
 
     codeInput.addEventListener('keydown', (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-        e.preventDefault();
-        void runCode();
-        return;
-      }
-
-      if (e.key === 'Tab') {
-        e.preventDefault();
-        const start = codeInput.selectionStart;
-        const end = codeInput.selectionEnd;
-        const val = codeInput.value;
-        if (!e.shiftKey) {
-          codeInput.value = val.slice(0, start) + '    ' + val.slice(end);
-          codeInput.selectionStart = codeInput.selectionEnd = start + 4;
-        } else {
-          const lineStart = val.lastIndexOf('\n', start - 1) + 1;
-          const linePrefix = val.slice(lineStart, lineStart + 4);
-          const spaces = linePrefix.match(/^ {1,4}/)?.[0].length || 0;
-          if (spaces > 0) {
-            codeInput.value = val.slice(0, lineStart) + val.slice(lineStart + spaces);
-            codeInput.selectionStart = Math.max(lineStart, start - spaces);
-            codeInput.selectionEnd = Math.max(lineStart, end - spaces);
-          }
-        }
-        renderEditor();
-        updateCursorPos();
-        return;
-      }
-
-      if (e.key === 'Enter' && !e.shiftKey && !e.altKey) {
-        const start = codeInput.selectionStart;
-        const end = codeInput.selectionEnd;
-        const val = codeInput.value;
-        const lineStart = val.lastIndexOf('\n', start - 1) + 1;
-        const currentLine = val.slice(lineStart, start);
-        const baseIndent = currentLine.match(/^ */)?.[0] || '';
-        const extra = currentLine.trimEnd().endsWith(':') ? '    ' : '';
-        if (baseIndent.length > 0 || extra.length > 0) {
-          e.preventDefault();
-          const insert = '\n' + baseIndent + extra;
-          codeInput.value = val.slice(0, start) + insert + val.slice(end);
-          codeInput.selectionStart = codeInput.selectionEnd = start + insert.length;
-          renderEditor();
-          updateCursorPos();
-        }
-      }
+      handleEditorKeydown(e, codeInput, {
+        onRun: () => void runCode(),
+        onCodeMutated,
+      });
     });
 
     puzzleInput.addEventListener('keydown', (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
+        void runCode();
+      }
+    });
+
+    // React when user pastes a new #code=... URL into an already-open tab (NEW-W4)
+    window.addEventListener('hashchange', () => {
+      if (hydrateFromUrl()) {
         void runCode();
       }
     });
@@ -1483,13 +1280,13 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
 
   /* 1. Top IDE Menubar */
   .aoc-ide-header {
-    height: 48px;
+    min-height: 48px;
     flex-shrink: 0;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 0.75rem;
-    padding: 0 0.85rem;
+    gap: 0.6rem;
+    padding: 0 0.75rem;
     background: #171e17;
     border-bottom: 1px solid #2b372b;
   }
@@ -1499,12 +1296,17 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
   .aoc-ide-header-right {
     display: flex;
     align-items: center;
-    gap: 0.55rem;
-    min-width: 0;
+    gap: 0.5rem;
+  }
+
+  .aoc-ide-header-left,
+  .aoc-ide-header-right {
+    flex: 0 0 auto;
   }
 
   .aoc-ide-header-center {
-    flex: 1 1 auto;
+    flex: 1 1 10rem;
+    min-width: 0;
     justify-content: center;
     max-width: 34rem;
   }
@@ -1617,8 +1419,9 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
   }
 
   .aoc-ide-preset-select {
-    flex: 1 1 auto;
-    min-width: 10rem;
+    flex: 1 1 0;
+    width: 0;
+    min-width: 7.5rem;
     max-width: 24rem;
     padding: 0.34rem 0.6rem;
     background: #202820;
@@ -1629,6 +1432,9 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
     font-size: 0.8125rem;
     font-weight: 500;
     cursor: pointer;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .aoc-ide-steps-select {
@@ -1729,6 +1535,11 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
   .aoc-ide-mob-tab.is-active {
     color: #dafa7b;
     border-bottom-color: #dafa7b;
+  }
+
+  .aoc-ide-mob-tab:focus-visible {
+    outline: 2px solid #dafa7b;
+    outline-offset: -2px;
   }
 
   /* 2. Multi-Pane Workbench */
@@ -1888,11 +1699,14 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
     align-items: center;
     gap: 0.35rem;
     height: 100%;
+    flex: 1 1 auto;
     min-width: 0;
+    overflow: hidden;
   }
 
   .aoc-ide-file-tab {
     height: 100%;
+    flex-shrink: 0;
     display: inline-flex;
     align-items: center;
     gap: 0.4rem;
@@ -1903,6 +1717,7 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
     font-size: 0.8125rem;
     font-weight: 600;
     background: rgba(218, 250, 123, 0.06);
+    white-space: nowrap;
   }
 
   .aoc-ide-file-icon {
@@ -1918,6 +1733,9 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
     background: #212b21;
     border: 1px solid #314031;
     color: #b7c6b0;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
     white-space: nowrap;
   }
 
@@ -1925,6 +1743,8 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
     display: flex;
     align-items: center;
     gap: 0.4rem;
+    flex: 0 0 auto;
+    flex-shrink: 0;
   }
 
   .aoc-ide-mini-btn {
@@ -2054,12 +1874,20 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
     border-left: 1px solid #273227;
     border-right: 1px solid #273227;
     cursor: col-resize;
+    touch-action: none;
     transition: background-color 0.12s ease;
   }
 
   .aoc-ide-splitter-v:hover,
   .aoc-ide-splitter-v.is-dragging {
     background: #8cc63f;
+  }
+
+  .aoc-ide-splitter-v:focus-visible,
+  .aoc-ide-splitter-h:focus-visible {
+    background: #dafa7b;
+    outline: 2px solid #dafa7b;
+    outline-offset: 1px;
   }
 
   .aoc-ide-splitter-h {
@@ -2069,6 +1897,7 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
     border-top: 1px solid #273227;
     border-bottom: 1px solid #273227;
     cursor: row-resize;
+    touch-action: none;
     transition: background-color 0.12s ease;
   }
 
@@ -2124,6 +1953,11 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
 
   .aoc-ide-aux-tab:hover {
     color: #eef1e6;
+  }
+
+  .aoc-ide-aux-tab:focus-visible {
+    outline: 2px solid #dafa7b;
+    outline-offset: -2px;
   }
 
   .aoc-ide-aux-tab.is-active {
@@ -2186,6 +2020,14 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
     background: #141a14;
   }
 
+  .aoc-ide-output-bar {
+    height: auto;
+    min-height: 36px;
+    padding: 0.25rem 0.65rem;
+    flex-wrap: wrap;
+    row-gap: 0.2rem;
+  }
+
   .aoc-ide-output-title {
     display: inline-flex;
     align-items: center;
@@ -2194,6 +2036,7 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
     font-size: 0.8125rem;
     font-weight: 600;
     color: #d6e0ce;
+    white-space: nowrap;
   }
 
   .aoc-ide-console-icon {
@@ -2205,6 +2048,7 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
     font-family: var(--sl-font-mono);
     font-size: 0.75rem;
     color: #dafa7b;
+    white-space: nowrap;
   }
 
   .aoc-ide-output-scroll {
@@ -2242,6 +2086,36 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
     background: rgba(248, 113, 113, 0.25);
     color: #fff;
     border: 1px solid rgba(248, 113, 113, 0.5);
+    border-radius: 3px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .aoc-ide-warn-list {
+    display: grid;
+    gap: 0.4rem;
+  }
+
+  .aoc-ide-warn-list :global(.aoc-ide-warn-item) {
+    display: flex;
+    align-items: baseline;
+    gap: 0.55rem;
+    padding: 0.48rem 0.65rem;
+    background: rgba(245, 158, 11, 0.12);
+    border: 1px solid rgba(245, 158, 11, 0.42);
+    border-radius: 4px;
+    font-size: 0.8125rem;
+    color: #fde68a;
+  }
+
+  .aoc-ide-warn-list :global(.aoc-ide-warn-line-btn) {
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    font-weight: 600;
+    padding: 0.14rem 0.45rem;
+    background: rgba(245, 158, 11, 0.24);
+    color: #fef3c7;
+    border: 1px solid rgba(245, 158, 11, 0.55);
     border-radius: 3px;
     cursor: pointer;
     flex-shrink: 0;
@@ -2399,10 +2273,24 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
     opacity: 0.5;
   }
 
-  /* Responsive adjustments */
-  @media (max-width: 1200px) {
+  /* Responsive adjustments (А13) */
+  @media (max-width: 1440px) {
     .aoc-ide-docnav {
       display: none;
+    }
+  }
+
+  @media (max-width: 1120px) {
+    .aoc-ide-brand-tag {
+      display: none;
+    }
+
+    .aoc-ide-sidebar {
+      width: 212px;
+    }
+
+    .aoc-ide-workbench {
+      --ide-right-w: 40%;
     }
   }
 
@@ -2411,6 +2299,18 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
       flex-wrap: wrap;
       height: auto;
       padding: 0.45rem 0.65rem;
+      row-gap: 0.45rem;
+    }
+
+    .aoc-ide-header-center {
+      order: 3;
+      flex: 1 1 100%;
+      max-width: none;
+      justify-content: flex-start;
+    }
+
+    .aoc-ide-preset-select {
+      max-width: none;
     }
 
     .aoc-ide-tool-btn[data-role='sidebar-toggle'],
@@ -2423,6 +2323,15 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
 
     .aoc-ide-mobile-tabs {
       display: flex;
+      padding: 0 0.25rem;
+      gap: 0.1rem;
+    }
+
+    .aoc-ide-mob-tab {
+      padding: 0.48rem 0.45rem;
+      flex: 1 1 auto;
+      text-align: center;
+      font-size: 0.75rem;
     }
 
     .aoc-ide-workbench {
@@ -2457,6 +2366,24 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
 
     .aoc-ide-status-right {
       display: none;
+    }
+  }
+
+  @media (max-width: 600px) {
+    .aoc-ide-header-left {
+      flex: 1 1 auto;
+      min-width: 0;
+    }
+
+    .aoc-ide-header-right {
+      flex: 1 1 100%;
+      flex-wrap: wrap;
+      justify-content: flex-start;
+      gap: 0.35rem;
+    }
+
+    .aoc-ide-header-right .aoc-ide-gh-link {
+      margin-left: auto;
     }
   }
 </style>

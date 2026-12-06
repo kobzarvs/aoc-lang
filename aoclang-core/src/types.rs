@@ -26,6 +26,8 @@ pub enum Type {
     Line(u8),
     Ball(u8),
     Unit,
+    /// Тип расходящегося выражения (например, `fail(...)`): сочетается с любым ожидаемым типом.
+    Never,
     /// Тип значения `null`, пока неизвестно, чего именно не оказалось.
     Null,
     /// Значение, в котором уже найдена ошибка: сочетается с чем угодно, чтобы не сыпать сообщениями дальше.
@@ -154,6 +156,30 @@ impl TypeTable {
             };
             let null_a = type_a == Some(Type::Null);
             let null_b = type_b == Some(Type::Null);
+            let never_a = type_a == Some(Type::Never);
+            let never_b = type_b == Some(Type::Never);
+            if never_a && never_b {
+                if x != y {
+                    self.links[y] = Some(Type::Var(x));
+                }
+                return Ok(());
+            }
+            if never_a && type_b.is_none() {
+                self.links[x] = Some(Type::Var(y));
+                return Ok(());
+            }
+            if never_b && type_a.is_none() {
+                self.links[y] = Some(Type::Var(x));
+                return Ok(());
+            }
+            if never_a && null_b {
+                self.links[x] = Some(Type::Var(y));
+                return Ok(());
+            }
+            if never_b && null_a {
+                self.links[y] = Some(Type::Var(x));
+                return Ok(());
+            }
             // корнем остаётся переменная, равная null: её связь с null не должна потеряться
             if null_a && null_b {
                 return self.link(x, y);
@@ -243,6 +269,13 @@ impl TypeTable {
             self.links[var] = Some(Type::Opt(Box::new(default.clone())));
             return self.unify(&default, inner);
         }
+        if t == Type::Never {
+            if self.flex[var] != Flex::None {
+                return Ok(());
+            }
+            self.links[var] = Some(Type::Never);
+            return Ok(());
+        }
         if t == Type::Null {
             if self.flex[var] != Flex::None {
                 return self.optional_from_literal(var, None, t);
@@ -257,14 +290,14 @@ impl TypeTable {
             (Flex::IntLit, _) => {
                 return Err(UnifyError(format!(
                     "числовой литерал не может быть {}",
-                    name(&t)
+                    name(&self.resolve_default(&t))
                 )));
             }
             (Flex::CharLit, Type::Char | Type::Str) => {}
             (Flex::CharLit, _) => {
                 return Err(UnifyError(format!(
                     "строковый литерал не может быть {}",
-                    name(&t)
+                    name(&self.resolve_default(&t))
                 )));
             }
             (Flex::None, _) => {}
@@ -291,6 +324,33 @@ impl TypeTable {
         };
         match (a, b) {
             (Error, _) | (_, Error) => Ok(()),
+            (Never, Never) => Ok(()),
+            (Never, other) => {
+                if let Some(v) = var_a {
+                    if self.occurs(other, v) {
+                        return Err(UnifyError("бесконечный тип".to_string()));
+                    }
+                    let target = match var_b {
+                        Some(vb) if vb != v => Type::Var(vb),
+                        _ => other.clone(),
+                    };
+                    self.links[v] = Some(target);
+                }
+                Ok(())
+            }
+            (other, Never) => {
+                if let Some(v) = var_b {
+                    if self.occurs(other, v) {
+                        return Err(UnifyError("бесконечный тип".to_string()));
+                    }
+                    let target = match var_a {
+                        Some(va) if va != v => Type::Var(va),
+                        _ => other.clone(),
+                    };
+                    self.links[v] = Some(target);
+                }
+                Ok(())
+            }
             (Null, Null) => Ok(()),
             (Null, _) => {
                 // «может отсутствовать» не вкладывается: готовый Opt не заворачивается ещё раз
@@ -343,7 +403,11 @@ impl TypeTable {
                 self.unify(r1, r2)
             }
             (x, y) if x == y => Ok(()),
-            (x, y) => Err(UnifyError(format!("{} и {}", name(x), name(y)))),
+            (x, y) => Err(UnifyError(format!(
+                "{} и {}",
+                name(&self.resolve_default(x)),
+                name(&self.resolve_default(y))
+            ))),
         }
     }
     /// Ещё не решённая переменная (без конкретного типа).
@@ -459,6 +523,7 @@ pub fn name(t: &Type) -> String {
         Ball(3) => "сфера".to_string(),
         Ball(d) => format!("{d}D-шар"),
         Unit => "отсутствие значения".to_string(),
+        Never => "расходящееся выражение".to_string(),
         Error => "значение с ошибкой".to_string(),
         Null => "null".to_string(),
         List(x) => format!("список из {}", name(x)),
@@ -683,5 +748,48 @@ mod tests {
         let a = t.fresh();
         let err = t.unify(&a, &Type::List(Box::new(a.clone()))).unwrap_err();
         assert_eq!(err.0, "бесконечный тип");
+    }
+
+    #[test]
+    fn never_joins_as_bottom_and_preserves_literal_flex() {
+        // (1 if cond else fail("x")) * 0.5
+        let mut t = TypeTable::new();
+        let res = t.fresh();
+        let lit = t.fresh_flex(Flex::IntLit);
+        t.unify(&res, &lit).unwrap();
+        t.unify(&res, &Type::Never).unwrap();
+        t.unify(&res, &Type::Float).unwrap();
+        assert_eq!(resolved(&t, &res), Type::Float);
+        assert_eq!(resolved(&t, &lit), Type::Float);
+
+        // (fail("x") if cond else 1) * 0.5
+        let mut t = TypeTable::new();
+        let res = t.fresh();
+        let lit = t.fresh_flex(Flex::IntLit);
+        t.unify(&res, &Type::Never).unwrap();
+        t.unify(&res, &lit).unwrap();
+        t.unify(&res, &Type::Float).unwrap();
+        assert_eq!(resolved(&t, &res), Type::Float);
+        assert_eq!(resolved(&t, &lit), Type::Float);
+
+        // Never unified with Null stays Null (not Opt(Never))
+        let mut t = TypeTable::new();
+        let res = t.fresh();
+        t.unify(&res, &Type::Never).unwrap();
+        t.unify(&res, &Type::Null).unwrap();
+        assert_eq!(resolved(&t, &res), Type::Null);
+    }
+
+    #[test]
+    fn mismatch_formats_flex_defaults() {
+        let mut t = TypeTable::new();
+        let elem = t.fresh_flex(Flex::IntLit);
+        let list = Type::List(Box::new(elem));
+        let lit = t.fresh_flex(Flex::IntLit);
+        let err = t.unify(&lit, &list).unwrap_err();
+        assert_eq!(
+            err.0,
+            "числовой литерал не может быть список из целое число"
+        );
     }
 }

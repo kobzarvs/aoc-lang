@@ -35,7 +35,7 @@ enum CompTarget<'e> {
 }
 
 /// Методы, меняющие контейнер на месте.
-const MUTATING: &[&str] = &[
+pub(super) const MUTATING: &[&str] = &[
     "append",
     "extend",
     "pop",
@@ -52,10 +52,6 @@ const MUTATING: &[&str] = &[
     "add",
     "discard",
 ];
-
-fn mutating_rotation(name: &str) -> bool {
-    matches!(name, "rotate!" | "roll!" | "rotate_to!" | "roll_to!")
-}
 
 /// Функция-значение в роли аргумента: встроенное замыкание передаётся само, первоклассная `FuncN` — через обёртку.
 pub(super) fn callback(code: &Code) -> String {
@@ -173,47 +169,49 @@ impl<'a> Gen<'a> {
             return false;
         };
         let mut stable = true;
-        crate::params::walk_expr(index, &self.analysis.lowered, &mut |node| match &node.kind {
-            ExprKind::Method { recv, name, .. }
-                if MUTATING.contains(&name.as_str())
-                    && crate::params::place_root(recv, &self.analysis.lowered)
-                        == Some(source.as_str()) =>
-            {
-                stable = false
-            }
-            ExprKind::Call { func, args } => {
-                let ExprKind::Name(name) = &func.kind else {
-                    stable = false;
-                    return;
-                };
-                if matches!(
-                    name.as_str(),
-                    "rotate!" | "roll!" | "rotate_to!" | "roll_to!" | "sorted!"
-                ) && args
-                    .iter()
-                    .find(|arg| arg.name.is_none())
-                    .and_then(|arg| crate::params::place_root(&arg.value, &self.analysis.lowered))
-                    == Some(source.as_str())
+        crate::params::walk_expr(
+            index,
+            &self.analysis.lowered,
+            &mut |node| match &node.kind {
+                ExprKind::Method { recv, name, .. }
+                    if MUTATING.contains(&name.as_str())
+                        && crate::params::place_root(recv, &self.analysis.lowered)
+                            == Some(source.as_str()) =>
                 {
-                    stable = false;
-                } else if let Some(key) = self.function_key(name) {
-                    let modes = &self.analysis.param_modes[&key];
-                    if self.ctx_mut.contains(&key)
-                        && self.owner_of(&self.name_key(recv)) == Scope::Common
-                        || args.iter().zip(modes).any(|(arg, mode)| {
-                            *mode == ParamMode::Mutate
-                                && crate::params::place_root(&arg.value, &self.analysis.lowered)
-                                    == Some(source.as_str())
-                        })
+                    stable = false
+                }
+                ExprKind::Call { func, args } => {
+                    let ExprKind::Name(name) = &func.kind else {
+                        stable = false;
+                        return;
+                    };
+                    if matches!(
+                        name.as_str(),
+                        "rotate!" | "roll!" | "rotate_to!" | "roll_to!" | "sorted!"
+                    ) && args.iter().find(|arg| arg.name.is_none()).and_then(|arg| {
+                        crate::params::place_root(&arg.value, &self.analysis.lowered)
+                    }) == Some(source.as_str())
                     {
                         stable = false;
+                    } else if let Some(key) = self.function_key(name) {
+                        let modes = &self.analysis.param_modes[&key];
+                        if self.ctx_mut.contains(&key)
+                            && self.owner_of(&self.name_key(recv)) == Scope::Common
+                            || args.iter().zip(modes).any(|(arg, mode)| {
+                                *mode == ParamMode::Mutate
+                                    && crate::params::place_root(&arg.value, &self.analysis.lowered)
+                                        == Some(source.as_str())
+                            })
+                        {
+                            stable = false;
+                        }
+                    } else if self.analysis.names.contains_key(&func.id) {
+                        stable = false;
                     }
-                } else if self.analysis.names.contains_key(&func.id) {
-                    stable = false;
                 }
-            }
-            _ => {}
-        });
+                _ => {}
+            },
+        );
         stable
     }
 
@@ -229,12 +227,18 @@ impl<'a> Gen<'a> {
         let scope = self.scope();
         // Строка из внешнего цикла постоянна только на протяжении его текущей итерации.
         let first = if key.contains('#') {
-            self.loop_strings.iter().rposition(|frame| frame.scope == scope && frame.iteration_names.contains(&key))? + 1
+            self.loop_strings
+                .iter()
+                .rposition(|frame| frame.scope == scope && frame.iteration_names.contains(&key))?
+                + 1
         } else {
             0
         };
         for (depth, frame) in self.loop_strings.iter_mut().enumerate().skip(first) {
-            if frame.scope == scope && !frame.rebound.contains(source) {
+            if frame.scope == scope
+                && !frame.rebound.contains(source)
+                && !frame.modified.contains(&key)
+            {
                 let cache = format!("__chars_{depth}_{}", rust_ident(&key));
                 frame.caches.insert(cache.clone());
                 return Some(cache);
@@ -279,6 +283,9 @@ impl<'a> Gen<'a> {
         } else {
             self.materialize_pair(r, i)
         };
+        if r.ty == Type::Never || i.ty == Type::Never {
+            return self.never_code_from(pre, &[r, i], ty);
+        }
         let deferred_effect = r.deferred_effect || i.deferred_effect;
         let val = match recv_ty {
             Type::List(_) if matches!(&i.ty, Type::List(inner) if matches!(**inner, Type::Bool)) => {
@@ -344,6 +351,9 @@ impl<'a> Gen<'a> {
         let r = self.expr(recv);
         let i = self.expr(index);
         let (mut pre, [r, i]) = self.materialize_pair(r, i);
+        if r.ty == Type::Never || i.ty == Type::Never {
+            return self.never_code_from(pre, &[r, i], ty);
+        }
         let opt_temp = self.fresh();
         pre.push(stmt_line(format!(
             "let {opt_temp} = ({}).get({}).cloned();",
@@ -364,6 +374,9 @@ impl<'a> Gen<'a> {
         let mut i = self.expr(index);
         let mut pre = r.pre.clone();
         pre.extend(i.pre.iter().cloned());
+        if r.ty == Type::Never || i.ty == Type::Never {
+            return self.never_code_from(pre, &[r, i], ty);
+        }
         // Замораживаем индекс до последующих аргументов изменяемого вызова (`groups[i].append(bump())`).
         if !is_frozen(&i) {
             let temp = self.fresh();
@@ -412,6 +425,9 @@ impl<'a> Gen<'a> {
             raw.push(self.expr(st));
         }
         let (pre, codes) = self.materialize(raw);
+        if codes.iter().any(|c| c.ty == Type::Never) {
+            return self.never_code_from(pre, &codes, ty);
+        }
         let deferred_effect = codes.iter().any(|c| c.deferred_effect);
         let mut iter = codes.into_iter();
         let r = iter.next().expect("получатель среза");
@@ -455,7 +471,7 @@ impl<'a> Gen<'a> {
 
     pub(super) fn contains(
         &mut self,
-        _expr: &Expr,
+        expr: &Expr,
         item: &Expr,
         container: &Expr,
         negated: bool,
@@ -470,6 +486,9 @@ impl<'a> Gen<'a> {
             let s = self.expr(start);
             let e = self.expr(stop);
             let (pre, codes) = self.materialize(vec![it, s, e]);
+            if codes.iter().any(|c| c.ty == Type::Never) {
+                return self.never_code_from(pre, &codes, self.ty(expr));
+            }
             let deferred_effect = codes.iter().any(|c| c.deferred_effect);
             let call = format!(
                 "aoclang::rt::in_range({}, {}, {}, {inclusive})",
@@ -487,6 +506,9 @@ impl<'a> Gen<'a> {
         let it = self.expr(item);
         let c = self.expr(container);
         let (pre, [it, c]) = self.materialize_pair(it, c);
+        if it.ty == Type::Never || c.ty == Type::Never {
+            return self.never_code_from(pre, &[it, c], self.ty(expr));
+        }
         let deferred_effect = it.deferred_effect || c.deferred_effect;
         let text = self.membership_text(&it, &c);
         Code {
@@ -524,12 +546,12 @@ impl<'a> Gen<'a> {
                 c.place()
             ),
             Type::RectIndex => format!("{}.contains({})", c.place(), it.value()),
-            Type::AABox(_)
-            | Type::Segment(_)
-            | Type::Ray(_)
-            | Type::Line(_)
-            | Type::Ball(_) => geom::geom_membership_text(it, c),
-            _ => unreachable!("in для списка, словаря, множества, строки, сетки или примитива геометрии"),
+            Type::AABox(_) | Type::Segment(_) | Type::Ray(_) | Type::Line(_) | Type::Ball(_) => {
+                geom::geom_membership_text(it, c)
+            }
+            _ => unreachable!(
+                "in для списка, словаря, множества, строки, сетки или примитива геометрии"
+            ),
         }
     }
 
@@ -608,6 +630,9 @@ impl<'a> Gen<'a> {
             raw.push(self.expr_as(v, val_ty));
         }
         let (pre, codes) = self.materialize(raw);
+        if codes.iter().any(|c| c.ty == Type::Never) {
+            return self.never_code_from(pre, &codes, ty);
+        }
         let deferred_effect = codes.iter().any(|c| c.deferred_effect);
         let mut parts = Vec::with_capacity(pairs.len());
         let mut iter = codes.into_iter();
@@ -708,7 +733,9 @@ impl<'a> Gen<'a> {
                 )));
                 (positions, None)
             }
-            _ => unreachable!("перебор списка, строки, словаря, множества, сетки или прямоугольника"),
+            _ => {
+                unreachable!("перебор списка, строки, словаря, множества, сетки или прямоугольника")
+            }
         }
     }
 
@@ -754,10 +781,13 @@ impl<'a> Gen<'a> {
             .unwrap_or_else(|| format!("{current}[{index}]"));
         let mut out = Vec::new();
         if matches!(parts.first(), Some(Part::At(_))) {
-            out.push(deep(level, format!(
-                "aoclang::rt::check_unpack_len({current}[{index}].len(), {}, {line});",
-                parts.len()
-            )));
+            out.push(deep(
+                level,
+                format!(
+                    "aoclang::rt::check_unpack_len({current}[{index}].len(), {}, {line});",
+                    parts.len()
+                ),
+            ));
         }
         for ((key, part), ty) in keys
             .iter()
@@ -891,10 +921,16 @@ impl<'a> Gen<'a> {
     fn range_loop(&mut self, iter: &Expr, targets: &[String]) -> Option<Vec<Line>> {
         let line = iter.line;
         let (start, stop, step, inclusive) = match &iter.kind {
-            ExprKind::Range { start, stop, inclusive } => {
-                (self.expr(start), self.expr(stop), None, *inclusive)
-            }
-            ExprKind::Call { func, args } if matches!(&func.kind, ExprKind::Name(n) if n == "range") => {
+            ExprKind::Range {
+                start,
+                stop,
+                inclusive,
+            } => (self.expr(start), self.expr(stop), None, *inclusive),
+            ExprKind::Call { func, args }
+                if matches!(&func.kind, ExprKind::Name(n) if n == "range")
+                    && !self.analysis.names.contains_key(&func.id)
+                    && self.function_key("range").is_none() =>
+            {
                 let (start, stop, step) = match args.as_slice() {
                     [stop] => (Code::owned("0i64", Type::Int), self.expr(&stop.value), None),
                     [start, stop] => (self.expr(&start.value), self.expr(&stop.value), None),
@@ -909,6 +945,23 @@ impl<'a> Gen<'a> {
             }
             _ => return None,
         };
+        if start.ty == Type::Never
+            || stop.ty == Type::Never
+            || step.as_ref().is_some_and(|s| s.ty == Type::Never)
+        {
+            let mut raw = vec![start, stop];
+            if let Some(s) = step {
+                raw.push(s);
+            }
+            let (mut pre, codes) = self.materialize(raw);
+            for c in &codes {
+                if c.ty == Type::Never && !matches!(&c.val, Val::Owned(s) if is_temp_ident(s)) {
+                    pre.push(stmt_line(format!("let _ = {};", c.value())));
+                }
+            }
+            pre.push(stmt_line("for _ in 0..0usize {"));
+            return Some(pre);
+        }
         let range = if let Some(step) = step {
             let (mut pre, materialized) = self.materialize(vec![start, stop, step]);
             let mut it = materialized.into_iter();
@@ -936,10 +989,16 @@ impl<'a> Gen<'a> {
         };
         let (mut pre, range) = range;
         let (element, index) = targets.split_last().expect("диапазон имеет образец");
-        let value = if element == "_" { "_".to_owned() } else { self.fresh() };
+        let value = if element == "_" {
+            "_".to_owned()
+        } else {
+            self.fresh()
+        };
         if let [key] = index {
             let idx = self.fresh();
-            pre.push(stmt_line(format!("for ({idx}, {value}) in {range}.enumerate() {{")));
+            pre.push(stmt_line(format!(
+                "for ({idx}, {value}) in {range}.enumerate() {{"
+            )));
             if key != "_" {
                 let number = self.wrap_optional(key, &Type::Int, format!("({idx} as i64)"));
                 pre.push(deep(1, format!("{} = {number};", rust_ident(key))));
@@ -959,6 +1018,17 @@ impl<'a> Gen<'a> {
         let keys = self.analysis.loop_vars[&stmt.id].clone();
         let it = self.expr(iter);
         self.emit(&it);
+        if it.ty == Type::Never {
+            if !matches!(&it.val, Val::Owned(s) if is_temp_ident(s)) {
+                self.line(&format!("let _ = {};", it.value()));
+            }
+            self.line("for _ in 0..0usize {");
+            self.indent += 1;
+            self.stmts(body);
+            self.indent -= 1;
+            self.line("}");
+            return;
+        }
         let mut pre = Vec::new();
         let outer_sources = self.loop_sources.len();
         let mut saved_source = None;
@@ -1054,14 +1124,16 @@ impl<'a> Gen<'a> {
         }
         let id = self.next_loop_id();
         let scope = self.scope();
-        let modified =
-            crate::params::loop_modified_vars(self.analysis, &scope, &[], &extra_exprs);
+        let modified = crate::params::loop_modified_vars(self.analysis, &scope, &[], &extra_exprs);
         self.loop_strings.push(LoopStrings {
             id,
             scope,
             rebound: HashSet::new(),
             modified,
-            iteration_names: meta.iter().flat_map(|(names, _)| names.iter().cloned()).collect(),
+            iteration_names: meta
+                .iter()
+                .flat_map(|(names, _)| names.iter().cloned())
+                .collect(),
             caches: BTreeSet::new(),
             rect_caches: BTreeSet::new(),
         });
@@ -1088,24 +1160,34 @@ impl<'a> Gen<'a> {
             } else {
                 let it = self.expr(&clause.iter);
                 pre.extend(shift(it.pre.clone(), level));
-                let mut setup_pre = Vec::new();
-                let (current, dict) = self.iteration_setup(&clause.iter, None, &it, &mut setup_pre);
-                pre.extend(shift(setup_pre, level));
-                let counter = self.fresh();
-                pre.push(deep(level, format!("let mut {counter}: usize = 0;")));
-                pre.push(deep(level, format!("while {counter} < {current}.len() {{")));
-                open_braces.push(level);
-                level += 1;
-                let iteration = Iteration {
-                    keys: &keys,
-                    current: &current,
-                    dict: dict.as_deref(),
-                    index: &counter,
-                    line: expr.line,
-                };
-                let mut bindings = self.bind(&clause.pattern, &element, &iteration, level);
-                pre.append(&mut bindings);
-                pre.push(deep(level, format!("{counter} += 1;")));
+                if it.ty == Type::Never {
+                    if !matches!(&it.val, Val::Owned(s) if is_temp_ident(s)) {
+                        pre.push(deep(level, format!("let _ = {};", it.value())));
+                    }
+                    pre.push(deep(level, "for _ in 0..0usize {"));
+                    open_braces.push(level);
+                    level += 1;
+                } else {
+                    let mut setup_pre = Vec::new();
+                    let (current, dict) =
+                        self.iteration_setup(&clause.iter, None, &it, &mut setup_pre);
+                    pre.extend(shift(setup_pre, level));
+                    let counter = self.fresh();
+                    pre.push(deep(level, format!("let mut {counter}: usize = 0;")));
+                    pre.push(deep(level, format!("while {counter} < {current}.len() {{")));
+                    open_braces.push(level);
+                    level += 1;
+                    let iteration = Iteration {
+                        keys: &keys,
+                        current: &current,
+                        dict: dict.as_deref(),
+                        index: &counter,
+                        line: expr.line,
+                    };
+                    let mut bindings = self.bind(&clause.pattern, &element, &iteration, level);
+                    pre.append(&mut bindings);
+                    pre.push(deep(level, format!("{counter} += 1;")));
+                }
             }
             if let Some(cond) = &clause.cond {
                 let condition = self.truth(cond);
@@ -1587,6 +1669,10 @@ impl<'a> Gen<'a> {
         let ty = self.ty(expr);
         let recv_ty = self.ty(recv);
         let r = self.expr(recv);
+        if r.ty == Type::Never || recv_ty == Type::Never {
+            let pre = r.pre.clone();
+            return self.never_code_from(pre, &[r], ty);
+        }
         let place = r.place();
         let text = match &recv_ty {
             Type::Grid => match name {
@@ -1594,11 +1680,9 @@ impl<'a> Gen<'a> {
                 "rows" | "cols" => format!("({place}).{name}()"),
                 _ => unreachable!("у сетки есть поля w, h, rows, cols"),
             },
-            Type::AABox(_)
-            | Type::Segment(_)
-            | Type::Ray(_)
-            | Type::Line(_)
-            | Type::Ball(_) => geom::geom_attr_text(&place, &recv_ty, name, expr.line),
+            Type::AABox(_) | Type::Segment(_) | Type::Ray(_) | Type::Line(_) | Type::Ball(_) => {
+                geom::geom_attr_text(&place, &recv_ty, name, expr.line)
+            }
             _ => unreachable!("поля у сетки или примитивов геометрии"),
         };
         Code {
@@ -1635,25 +1719,48 @@ impl<'a> Gen<'a> {
         {
             let raw: Vec<Code> = args.iter().map(|a| self.expr(&a.value)).collect();
             let (pre, codes) = self.materialize(raw);
+            if codes.iter().any(|c| c.ty == Type::Never) {
+                return self.never_code_from(pre, &codes, ty);
+            }
             let text = geom::geom_ray_through_text(&codes[0], &codes[1]);
             return self.result(text, ty, pre);
         }
         let recv_ty = self.ty(recv);
         let mutating = MUTATING.contains(&name);
+        let cb_mut_ctx = self.inline_args_need_mut_ctx(args);
         let mut raw = Vec::with_capacity(args.len() + 1);
         let mut keep_place = Vec::with_capacity(args.len() + 1);
-        raw.push(if mutating {
+        let recv_code = if mutating {
             self.expr_mut(recv)
         } else {
-            self.expr(recv)
-        });
+            let code = self.expr(recv);
+            if (cb_mut_ctx && self.touches_common_place(&code))
+                || self.inline_args_mutate_var(args, recv)
+            {
+                self.snapshot(code)
+            } else {
+                code
+            }
+        };
+        raw.push(recv_code);
         keep_place.push(mutating);
         for arg in args {
             let code = self.expr(&arg.value);
-            raw.push(if mutating_rotation(name) { self.snapshot(code) } else { code });
+            let should_snapshot = !matches!(code.ty, Type::Func(..))
+                && (mutating
+                    || (cb_mut_ctx && self.touches_common_place(&code))
+                    || self.inline_args_mutate_var(args, &arg.value));
+            raw.push(if should_snapshot {
+                self.snapshot(code)
+            } else {
+                code
+            });
             keep_place.push(false);
         }
         let (mut pre, mut codes) = self.materialize_except(raw, &keep_place);
+        if codes.iter().any(|c| c.ty == Type::Never) {
+            return self.never_code_from(pre, &codes, ty);
+        }
         let deferred_effect = codes.iter().any(|c| c.deferred_effect);
         let r = codes.remove(0);
         let mut positional = Vec::new();
@@ -1665,10 +1772,21 @@ impl<'a> Gen<'a> {
             }
         }
         // место, начинающееся с разыменования, берётся в скобки: (*at_mut(..)).push(..)
-        let place = match &r.val {
+        let mut taken: Vec<(String, String)> = Vec::new();
+        let common_prefix = if self.building_common {
+            "c.c_"
+        } else {
+            "__ctx.c_"
+        };
+        let mut place = match &r.val {
             Val::Place(s) if s.starts_with('*') => format!("({s})"),
             _ => r.place(),
         };
+        if mutating && cb_mut_ctx && place.contains(common_prefix) {
+            let (lines, local) = self.take_common(&place, common_prefix, &mut taken);
+            pre.extend(lines);
+            place = local;
+        }
         let refer = r.refer();
         let arg = |index: usize| positional[index].value();
         let arg_ref = |index: usize| positional[index].refer();
@@ -1749,7 +1867,10 @@ impl<'a> Gen<'a> {
             }
             (Type::Str, "rotate" | "roll") => {
                 let dir = named_text("dir", "aoclang::seq::DIR_LEFT");
-                format!("aoclang::seq::rotate_str({refer}, {}, {dir}, {line})", arg(0))
+                format!(
+                    "aoclang::seq::rotate_str({refer}, {}, {dir}, {line})",
+                    arg(0)
+                )
             }
             (Type::Str, "rotate!" | "roll!") => {
                 let dir = named_text("dir", "aoclang::seq::DIR_LEFT");
@@ -2359,11 +2480,7 @@ impl<'a> Gen<'a> {
                 }
             }
             (
-                Type::AABox(_)
-                | Type::Segment(_)
-                | Type::Ray(_)
-                | Type::Line(_)
-                | Type::Ball(_),
+                Type::AABox(_) | Type::Segment(_) | Type::Ray(_) | Type::Line(_) | Type::Ball(_),
                 _,
             ) => {
                 let border = named_text("border", "true");
@@ -2371,6 +2488,24 @@ impl<'a> Gen<'a> {
             }
             _ => unreachable!("метод «{name}» проверен выводом типов"),
         };
+        if !taken.is_empty() {
+            let returns_value = ty != Type::Unit;
+            let mut block = String::from("{\n");
+            let inner = INDENT.repeat(self.indent + 1);
+            if returns_value {
+                let _ = writeln!(block, "{inner}let result = {text};");
+            } else {
+                let _ = writeln!(block, "{inner}{text};");
+            }
+            for (field, copy) in &taken {
+                let _ = writeln!(block, "{inner}{field} = {copy};");
+            }
+            if returns_value {
+                let _ = writeln!(block, "{inner}result");
+            }
+            let _ = write!(block, "{}}}", INDENT.repeat(self.indent));
+            return self.result(block, ty, pre);
+        }
         self.result(text, ty, pre)
     }
 
@@ -2388,6 +2523,7 @@ impl<'a> Gen<'a> {
             name,
             "rotate!" | "roll!" | "rotate_to!" | "roll_to!" | "sorted!"
         );
+        let cb_mut_ctx = self.inline_args_need_mut_ctx(args);
         let mut raw = Vec::with_capacity(args.len());
         let mut keep_place = Vec::with_capacity(args.len());
         let mut first_pos_seen = false;
@@ -2400,12 +2536,23 @@ impl<'a> Gen<'a> {
                 self.expr_mut(&arg.value)
             } else {
                 let code = self.expr(&arg.value);
-                if mutating_rotation(name) { self.snapshot(code) } else { code }
+                let should_snapshot = !matches!(code.ty, Type::Func(..))
+                    && (mutating
+                        || (cb_mut_ctx && self.touches_common_place(&code))
+                        || self.inline_args_mutate_var(args, &arg.value));
+                if should_snapshot {
+                    self.snapshot(code)
+                } else {
+                    code
+                }
             };
             raw.push(code);
             keep_place.push(is_target);
         }
         let (mut pre, materialized) = self.materialize_except(raw, &keep_place);
+        if materialized.iter().any(|c| c.ty == Type::Never) {
+            return Some(self.never_code_from(pre, &materialized, ty));
+        }
         let mut codes = Vec::new();
         let mut pos_exprs: Vec<&Expr> = Vec::new();
         let mut key: Option<Code> = None;
@@ -2521,11 +2668,22 @@ impl<'a> Gen<'a> {
                 (None, None) => format!("aoclang::seq::sorted({}, {reverse})", slice_ref(0)),
             },
             "sorted!" => {
-                let place0 = match &codes[0].val {
+                let mut taken: Vec<(String, String)> = Vec::new();
+                let common_prefix = if self.building_common {
+                    "c.c_"
+                } else {
+                    "__ctx.c_"
+                };
+                let mut place0 = match &codes[0].val {
                     Val::Place(s) if s.starts_with('*') => format!("({s})"),
                     _ => codes[0].place(),
                 };
-                match (&key, &first) {
+                if cb_mut_ctx && place0.contains(common_prefix) {
+                    let (lines, local) = self.take_common(&place0, common_prefix, &mut taken);
+                    pre.extend(lines);
+                    place0 = local;
+                }
+                let call = match (&key, &first) {
                     (Some(key), Some(n)) => format!(
                         "aoclang::seq::sort_by_first(&mut {place0}, {}, {}, {reverse}, {line})",
                         callback(key),
@@ -2540,11 +2698,26 @@ impl<'a> Gen<'a> {
                         callback(key)
                     ),
                     (None, None) => format!("aoclang::seq::sort(&mut {place0}, {reverse})"),
+                };
+                if taken.is_empty() {
+                    call
+                } else {
+                    let mut block = String::from("{\n");
+                    let inner = INDENT.repeat(self.indent + 1);
+                    let _ = writeln!(block, "{inner}{call};");
+                    for (field, copy) in &taken {
+                        let _ = writeln!(block, "{inner}{field} = {copy};");
+                    }
+                    let _ = write!(block, "{}}}", INDENT.repeat(self.indent));
+                    block
                 }
             }
             "reversed" => match &codes[0].ty {
                 Type::Str => format!("{}.chars().rev().collect::<String>()", codes[0].place()),
-                Type::Set(_) => format!("({}).iter().rev().cloned().collect::<Vec<_>>()", codes[0].place()),
+                Type::Set(_) => format!(
+                    "({}).iter().rev().cloned().collect::<Vec<_>>()",
+                    codes[0].place()
+                ),
                 _ => format!("aoclang::seq::reversed({})", refer(0)),
             },
             "repeat_to" => match &codes[0].ty {
@@ -2579,10 +2752,7 @@ impl<'a> Gen<'a> {
                 Type::List(elem_ty) => {
                     let wild = self.opt_elem_arg(wild_code.as_ref(), elem_ty);
                     let fill = self.opt_elem_arg(fill_code.as_ref(), elem_ty);
-                    format!(
-                        "aoclang::seq::period_list({}, {wild}, {fill})",
-                        refer(0)
-                    )
+                    format!("aoclang::seq::period_list({}, {wild}, {fill})", refer(0))
                 }
                 _ => unreachable!("period у списка или строки"),
             },
@@ -2674,8 +2844,16 @@ impl<'a> Gen<'a> {
             }
             "pairs" => format!("aoclang::seq::pairs({})", slice_ref(0)),
             "triples" => format!("aoclang::seq::triples({})", slice_ref(0)),
-            "windows" => format!("aoclang::seq::windows({}, {}, {line})", slice_ref(0), value(1)),
-            "chunks" => format!("aoclang::seq::chunks({}, {}, {line})", slice_ref(0), value(1)),
+            "windows" => format!(
+                "aoclang::seq::windows({}, {}, {line})",
+                slice_ref(0),
+                value(1)
+            ),
+            "chunks" => format!(
+                "aoclang::seq::chunks({}, {}, {line})",
+                slice_ref(0),
+                value(1)
+            ),
             "take" => format!("aoclang::seq::take({}, {}, {line})", slice_ref(0), value(1)),
             "drop" => format!("aoclang::seq::drop({}, {}, {line})", slice_ref(0), value(1)),
             "enumerate" => format!("aoclang::seq::enumerate({})", slice_ref(0)),
@@ -2730,7 +2908,11 @@ impl<'a> Gen<'a> {
                 callback(&codes[1]),
                 value(2)
             ),
-            "repeat" => format!("aoclang::seq::repeat({}, {})", refer(0), value(1)),
+            "repeat" => format!(
+                "aoclang::seq::repeat_at({}, {}, {line})",
+                refer(0),
+                value(1)
+            ),
             "set" => {
                 if codes.is_empty() {
                     let elem_ty = match &ty {
@@ -2753,7 +2935,9 @@ impl<'a> Gen<'a> {
                     format!("Vec::<{elem_ty}>::new()")
                 } else {
                     match &codes[0].ty {
-                        Type::Str => format!("({}).chars().collect::<Vec<char>>()", codes[0].place()),
+                        Type::Str => {
+                            format!("({}).chars().collect::<Vec<char>>()", codes[0].place())
+                        }
                         Type::Set(_) => format!("aoclang::seq::set_to_vec({})", refer(0)),
                         _ => format!("({}).clone()", codes[0].place()),
                     }
@@ -2762,7 +2946,7 @@ impl<'a> Gen<'a> {
             // ---- комбинаторика
             "permutations" => {
                 if codes.len() == 1 {
-                    format!("aoclang::comb::permutations({})", slice_ref(0))
+                    format!("aoclang::comb::permutations_at({}, {line})", slice_ref(0))
                 } else {
                     format!(
                         "aoclang::comb::permutations_k({}, {}, {line})",
@@ -2784,13 +2968,13 @@ impl<'a> Gen<'a> {
             "product" => {
                 if codes.len() == 2 {
                     format!(
-                        "aoclang::comb::product2({}, {})",
+                        "aoclang::comb::product2_at({}, {}, {line})",
                         slice_ref(0),
                         slice_ref(1)
                     )
                 } else {
                     format!(
-                        "aoclang::comb::product3({}, {}, {})",
+                        "aoclang::comb::product3_at({}, {}, {}, {line})",
                         slice_ref(0),
                         slice_ref(1),
                         slice_ref(2)
@@ -2854,10 +3038,14 @@ impl<'a> Gen<'a> {
             }
             "manhattan" => {
                 let helper = match &codes[0].ty {
-                    Type::Tuple(items) if items.len() == 3 => "manhattan3",
-                    _ => "manhattan2",
+                    Type::Tuple(items) if items.len() == 3 => "manhattan3_at",
+                    _ => "manhattan2_at",
                 };
-                format!("aoclang::grid::{helper}({}, {})", value(0), value(1))
+                format!(
+                    "aoclang::grid::{helper}({}, {}, {line})",
+                    value(0),
+                    value(1)
+                )
             }
             // ---- сетка и графы
             "Grid" => match &codes[0].ty {
@@ -2936,7 +3124,11 @@ impl<'a> Gen<'a> {
                             } else {
                                 "in_rect_set_box"
                             };
-                            format!("aoclang::rt::{helper}({}, {}, {border})", refer(0), refer(1))
+                            format!(
+                                "aoclang::rt::{helper}({}, {}, {border})",
+                                refer(0),
+                                refer(1)
+                            )
                         } else {
                             let helper = if is_count {
                                 "count_in_rect_set"
@@ -2959,11 +3151,7 @@ impl<'a> Gen<'a> {
                                 } else {
                                     "any_slice_box"
                                 };
-                                format!(
-                                    "{cache}.{method}({}, {}, {border})",
-                                    refer(0),
-                                    refer(1)
-                                )
+                                format!("{cache}.{method}({}, {}, {border})", refer(0), refer(1))
                             } else {
                                 let method = if is_count { "count_slice" } else { "any_slice" };
                                 format!(
@@ -2979,7 +3167,11 @@ impl<'a> Gen<'a> {
                             } else {
                                 "in_rect_slice_box"
                             };
-                            format!("aoclang::rt::{helper}({}, {}, {border})", refer(0), refer(1))
+                            format!(
+                                "aoclang::rt::{helper}({}, {}, {border})",
+                                refer(0),
+                                refer(1)
+                            )
                         } else {
                             let helper = if is_count {
                                 "count_in_rect_slice"
@@ -3082,7 +3274,7 @@ impl<'a> Gen<'a> {
                 slice_ref(0),
                 slice_ref(1)
             ),
-            "covered_len" => format!("aoclang::algo::covered_len({})", slice_ref(0)),
+            "covered_len" => format!("aoclang::algo::covered_len_at({}, {line})", slice_ref(0)),
             "components" => format!(
                 "aoclang::algo::components({}, {})",
                 slice_ref(0),

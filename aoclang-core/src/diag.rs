@@ -43,7 +43,24 @@ pub fn render_one(name: &str, source: &str, error: &CompileError) -> String {
     if text.is_empty() {
         format_header(name, error)
     } else {
-        format!("{}\n    {text}\n    ^", format_header(name, error))
+        let caret_prefix = match error.col.filter(|&c| c > 1) {
+            Some(col) => {
+                let mut pad = String::new();
+                for ch in text.chars().take((col - 1) as usize) {
+                    if ch == '\t' {
+                        pad.push('\t');
+                    } else {
+                        pad.push(' ');
+                    }
+                }
+                pad
+            }
+            None => String::new(),
+        };
+        format!(
+            "{}\n    {text}\n    {caret_prefix}^",
+            format_header(name, error)
+        )
     }
 }
 
@@ -71,6 +88,20 @@ mod tests {
         assert_eq!(
             text,
             "aoc! day01, строка 2: типы не совпадают\n    y = \"a\" + 2\n    ^"
+        );
+    }
+
+    #[test]
+    fn render_aligns_caret_to_column_and_preserves_tabs() {
+        let source = "\tprint(best)\n";
+        let text = render_one(
+            "day01",
+            source,
+            &CompileError::with_col(1, 8, "неизвестное имя «best»"),
+        );
+        assert_eq!(
+            text,
+            "aoc! day01, строка 1: неизвестное имя «best»\n    \tprint(best)\n    \t      ^"
         );
     }
 }

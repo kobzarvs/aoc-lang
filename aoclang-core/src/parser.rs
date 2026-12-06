@@ -208,7 +208,8 @@ impl<'a> Parser<'a> {
                 Tok::Kw("part1") => SectionKind::Part1,
                 Tok::Kw("part2") => SectionKind::Part2,
                 _ => {
-                    return self.error("внутри блока ожидается секция const, common, part1 или part2");
+                    return self
+                        .error("внутри блока ожидается секция const, common, part1 или part2");
                 }
             };
             self.bump();
@@ -320,10 +321,16 @@ impl<'a> Parser<'a> {
         let mut otherwise = None;
         loop {
             if self.at_kw("elif") {
+                if arms.len() > 256 {
+                    return self.error("слишком много ветвей elif (больше 256)");
+                }
                 self.bump();
             } else if self.at_kw("else") {
                 self.bump();
                 if self.at_kw("if") {
+                    if arms.len() > 256 {
+                        return self.error("слишком много ветвей elif (больше 256)");
+                    }
                     self.bump();
                 } else {
                     self.expect_punct(":")?;
@@ -346,8 +353,9 @@ impl<'a> Parser<'a> {
     fn cond(&mut self) -> PResult<Cond> {
         if self.has_top_level_assign_before_colon() {
             let line = self.peek().line;
+            let col = self.peek().col;
             let pattern = self.pattern()?;
-            Self::check_unique_pattern_names(&pattern, line)?;
+            Self::check_unique_pattern_names(&pattern, line, col)?;
             self.expect_punct("=")?;
             let value = self.expression()?;
             Ok(Cond::Let { pattern, value })
@@ -374,14 +382,20 @@ impl<'a> Parser<'a> {
         false
     }
 
-    fn check_unique_pattern_names(pattern: &Pattern, line: u32) -> PResult<()> {
-        fn collect(pat: &Pattern, seen: &mut std::collections::HashSet<String>, line: u32) -> PResult<()> {
+    fn check_unique_pattern_names(pattern: &Pattern, line: u32, col: u32) -> PResult<()> {
+        fn collect(
+            pat: &Pattern,
+            seen: &mut std::collections::HashSet<String>,
+            line: u32,
+            col: u32,
+        ) -> PResult<()> {
             match pat {
                 Pattern::Wild => Ok(()),
                 Pattern::Name(name) => {
                     if !seen.insert(name.clone()) {
-                        return Err(CompileError::new(
+                        return Err(CompileError::with_col(
                             line,
+                            col,
                             format!("имя «{name}» встречается в привязке дважды"),
                         ));
                     }
@@ -389,14 +403,14 @@ impl<'a> Parser<'a> {
                 }
                 Pattern::Tuple { parts, .. } => {
                     for p in parts {
-                        collect(p, seen, line)?;
+                        collect(p, seen, line, col)?;
                     }
                     Ok(())
                 }
             }
         }
         let mut seen = std::collections::HashSet::new();
-        collect(pattern, &mut seen, line)
+        collect(pattern, &mut seen, line, col)
     }
 
     /// Верхнеуровневая стрелка в первом элементе отличает ветви от литерала
@@ -614,14 +628,16 @@ impl<'a> Parser<'a> {
 
     fn match_pat(&mut self) -> PResult<MatchPat> {
         let line = self.peek().line;
+        let col = self.peek().col;
         let pat = self.match_pat_or()?;
         let mut seen = HashSet::new();
-        check_no_duplicate_bindings(&pat, line, &mut seen)?;
+        check_no_duplicate_bindings(&pat, line, col, &mut seen)?;
         Ok(pat)
     }
 
     fn match_pat_or(&mut self) -> PResult<MatchPat> {
         let line = self.peek().line;
+        let col = self.peek().col;
         let first = self.match_pat_atom()?;
         if !self.at_punct("|") {
             return Ok(first);
@@ -631,10 +647,18 @@ impl<'a> Parser<'a> {
         while self.eat_punct("|") {
             let next = self.match_pat_atom()?;
             push_or_alt(&mut alts, next);
+            if alts.len() > 512 {
+                return Err(CompileError::with_col(
+                    line,
+                    col,
+                    "слишком длинная цепочка «|» (больше 512)",
+                ));
+            }
         }
         if alts.iter().any(pat_has_bindings) {
-            return Err(CompileError::new(
+            return Err(CompileError::with_col(
                 line,
+                col,
                 "в шаблоне с «|» нельзя связывать переменные",
             ));
         }
@@ -643,6 +667,7 @@ impl<'a> Parser<'a> {
 
     fn match_pat_atom(&mut self) -> PResult<MatchPat> {
         let line = self.peek().line;
+        let col = self.peek().col;
         match self.peek().tok.clone() {
             Tok::Kw("null") => {
                 self.bump();
@@ -668,10 +693,11 @@ impl<'a> Parser<'a> {
                 let value: f64 = text
                     .replace('_', "")
                     .parse()
-                    .map_err(|_| CompileError::new(line, "неверное дробное число"))?;
+                    .map_err(|_| CompileError::with_col(line, col, "неверное дробное число"))?;
                 if self.at_punct("..") || self.at_punct("..=") {
-                    return Err(CompileError::new(
+                    return Err(CompileError::with_col(
                         line,
+                        col,
                         "диапазон в шаблоне допускает только целые числа",
                     ));
                 }
@@ -740,7 +766,7 @@ impl<'a> Parser<'a> {
                 if name == "_" {
                     Ok(MatchPat::Wild)
                 } else if name == "parse" && self.at_punct("(") {
-                    self.match_pat_parse(line)
+                    self.match_pat_parse(line, col)
                 } else {
                     Ok(MatchPat::Name(name))
                 }
@@ -751,6 +777,7 @@ impl<'a> Parser<'a> {
 
     fn match_pat_number_or_range(&mut self) -> PResult<MatchPat> {
         let line = self.peek().line;
+        let col = self.peek().col;
         let neg = self.eat_punct("-");
         if let Some(val) = const_int_kw(&self.peek().tok) {
             self.bump();
@@ -768,7 +795,7 @@ impl<'a> Parser<'a> {
         match self.peek().tok.clone() {
             Tok::Int(text) => {
                 self.bump();
-                let lo = parse_i64_literal(&text, neg, line)?;
+                let lo = parse_i64_literal(&text, neg, line, col)?;
                 let inclusive = if self.eat_punct("..") {
                     false
                 } else if self.eat_punct("..=") {
@@ -784,10 +811,11 @@ impl<'a> Parser<'a> {
                 let value: f64 = text
                     .replace('_', "")
                     .parse()
-                    .map_err(|_| CompileError::new(line, "неверное дробное число"))?;
+                    .map_err(|_| CompileError::with_col(line, col, "неверное дробное число"))?;
                 if self.at_punct("..") || self.at_punct("..=") {
-                    return Err(CompileError::new(
+                    return Err(CompileError::with_col(
                         line,
+                        col,
                         "диапазон в шаблоне допускает только целые числа",
                     ));
                 }
@@ -799,6 +827,7 @@ impl<'a> Parser<'a> {
 
     fn parse_signed_int_bound(&mut self) -> PResult<i64> {
         let line = self.peek().line;
+        let col = self.peek().col;
         let neg = self.eat_punct("-");
         if let Some(val) = const_int_kw(&self.peek().tok) {
             self.bump();
@@ -807,27 +836,30 @@ impl<'a> Parser<'a> {
         match self.peek().tok.clone() {
             Tok::Int(text) => {
                 self.bump();
-                parse_i64_literal(&text, neg, line)
+                parse_i64_literal(&text, neg, line, col)
             }
-            Tok::Float(_) => Err(CompileError::new(
+            Tok::Float(_) => Err(CompileError::with_col(
                 line,
+                col,
                 "диапазон в шаблоне допускает только целые числа",
             )),
             _ => self.expected("целое число"),
         }
     }
 
-    fn match_pat_parse(&mut self, line: u32) -> PResult<MatchPat> {
+    fn match_pat_parse(&mut self, line: u32, col: u32) -> PResult<MatchPat> {
         self.expect_punct("(")?;
         let tpl_line = self.peek().line;
+        let tpl_col = self.peek().col;
         let template_str = match self.peek().tok.clone() {
             Tok::Str(s) => {
                 self.bump();
                 s
             }
             _ => {
-                return Err(CompileError::new(
+                return Err(CompileError::with_col(
                     tpl_line,
+                    tpl_col,
                     "первым аргументом parse(...) в шаблоне должен быть строковый литерал",
                 ));
             }
@@ -852,14 +884,16 @@ impl<'a> Parser<'a> {
         };
         self.expect_punct(")")?;
         if num_captures == 0 && inner.is_some() {
-            return Err(CompileError::new(
+            return Err(CompileError::with_col(
                 line,
+                col,
                 "шаблон parse(...) без захватываемых полей не принимает внутренний шаблон",
             ));
         }
         if num_captures >= 1 && inner.is_none() {
-            return Err(CompileError::new(
+            return Err(CompileError::with_col(
                 line,
+                col,
                 "шаблон parse(...) с захватываемыми полями требует второй аргумент-шаблон",
             ));
         }
@@ -969,11 +1003,7 @@ impl<'a> Parser<'a> {
             self.bump();
             let (value, guard) = self.statement_expr_or_postfix_if()?;
             let targets = self.assign_targets(first)?;
-            return Ok(self.wrap_postfix_if(
-                line,
-                StmtKind::Assign { targets, value },
-                guard,
-            ));
+            return Ok(self.wrap_postfix_if(line, StmtKind::Assign { targets, value }, guard));
         }
         let op = match &self.peek().tok {
             Tok::Punct("+=") => Some(BinOp::Add),
@@ -987,8 +1017,9 @@ impl<'a> Parser<'a> {
             self.bump();
             let (value, guard) = self.expr_or_postfix_if()?;
             if matches!(&first.kind, ExprKind::Name(n) if n == "_") {
-                return Err(CompileError::new(
+                return Err(CompileError::with_col(
                     first.line,
+                    first.col,
                     "«_» нельзя использовать в присваивании с операцией",
                 ));
             }
@@ -1276,6 +1307,9 @@ impl<'a> Parser<'a> {
     fn or_expr(&mut self) -> PResult<Expr> {
         let mut operands = vec![self.and_expr()?];
         while self.at_kw("or") {
+            if operands.len() >= 512 {
+                return self.error("слишком длинная цепочка «or» (больше 512)");
+            }
             self.bump();
             operands.push(self.and_expr()?);
         }
@@ -1298,6 +1332,9 @@ impl<'a> Parser<'a> {
     fn and_expr(&mut self) -> PResult<Expr> {
         let mut operands = vec![self.not_expr()?];
         while self.at_kw("and") {
+            if operands.len() >= 512 {
+                return self.error("слишком длинная цепочка «and» (больше 512)");
+            }
             self.bump();
             operands.push(self.not_expr()?);
         }
@@ -1352,6 +1389,9 @@ impl<'a> Parser<'a> {
             } else {
                 break;
             };
+            if rest.len() >= 32 {
+                return self.error("слишком длинная цепочка сравнений (больше 32)");
+            }
             self.bump();
             let rhs = self.pipe_expr()?;
             rest.push((op, rhs));
@@ -1452,8 +1492,24 @@ impl<'a> Parser<'a> {
                 && !matches!(
                     &self.peek().tok,
                     Tok::Punct(
-                        "(" | "[" | "." | "!" | "**" | "*" | "/" | "%" | "+" | "-" | "++" | "--"
-                            | "<<" | ">>" | "&" | "^" | "|" | ".." | "..="
+                        "(" | "["
+                            | "."
+                            | "!"
+                            | "**"
+                            | "*"
+                            | "/"
+                            | "%"
+                            | "+"
+                            | "-"
+                            | "++"
+                            | "--"
+                            | "<<"
+                            | ">>"
+                            | "&"
+                            | "^"
+                            | "|"
+                            | ".."
+                            | "..="
                     )
                 )
             {
@@ -1807,13 +1863,22 @@ impl<'a> Parser<'a> {
 
     fn comp_clauses(&mut self) -> PResult<Vec<CompClause>> {
         let mut clauses = Vec::new();
+        let mut depth = 0usize;
         while self.at_kw("for") {
+            depth += 1;
+            if depth > crate::lexer::MAX_NESTING {
+                return self.error("слишком глубокая вложенность включения");
+            }
             self.bump();
             let pattern = self.pattern()?;
             self.expect_kw("in")?;
             let iter = self.coalesce()?;
             let mut conds = Vec::new();
             while self.at_kw("if") {
+                depth += 1;
+                if depth > crate::lexer::MAX_NESTING {
+                    return self.error("слишком глубокая вложенность включения");
+                }
                 self.bump();
                 conds.push(self.coalesce()?);
             }
@@ -2089,11 +2154,11 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn parse_i64_literal(text: &str, neg: bool, line: u32) -> PResult<i64> {
+fn parse_i64_literal(text: &str, neg: bool, line: u32, col: u32) -> PResult<i64> {
     let digits = text.replace('_', "");
     let raw = if neg { format!("-{digits}") } else { digits };
     raw.parse::<i64>()
-        .map_err(|_| CompileError::new(line, "целое не помещается в 64 бита"))
+        .map_err(|_| CompileError::with_col(line, col, "целое не помещается в 64 бита"))
 }
 
 fn const_int_kw(tok: &Tok) -> Option<i64> {
@@ -2134,13 +2199,15 @@ fn pat_has_bindings(pat: &MatchPat) -> bool {
 fn check_no_duplicate_bindings(
     pat: &MatchPat,
     line: u32,
+    col: u32,
     seen: &mut HashSet<String>,
 ) -> PResult<()> {
     match pat {
         MatchPat::Name(name) => {
             if !seen.insert(name.clone()) {
-                return Err(CompileError::new(
+                return Err(CompileError::with_col(
                     line,
+                    col,
                     format!("имя «{name}» повторяется в шаблоне"),
                 ));
             }
@@ -2148,22 +2215,22 @@ fn check_no_duplicate_bindings(
         }
         MatchPat::Tuple(parts) | MatchPat::Or(parts) => {
             for part in parts {
-                check_no_duplicate_bindings(part, line, seen)?;
+                check_no_duplicate_bindings(part, line, col, seen)?;
             }
             Ok(())
         }
         MatchPat::List { prefix, rest } => {
             for part in prefix {
-                check_no_duplicate_bindings(part, line, seen)?;
+                check_no_duplicate_bindings(part, line, col, seen)?;
             }
             if let Some(rest) = rest {
-                check_no_duplicate_bindings(rest, line, seen)?;
+                check_no_duplicate_bindings(rest, line, col, seen)?;
             }
             Ok(())
         }
         MatchPat::Parse { inner, .. } => {
             if let Some(inner) = inner {
-                check_no_duplicate_bindings(inner, line, seen)?;
+                check_no_duplicate_bindings(inner, line, col, seen)?;
             }
             Ok(())
         }
@@ -2555,7 +2622,9 @@ mod tests {
         };
         assert_eq!(arms.len(), 3);
         let nested = otherwise.as_ref().expect("ветка else");
-        assert!(matches!(&nested[0].kind, StmtKind::If { arms, otherwise: None } if arms.len() == 1));
+        assert!(
+            matches!(&nested[0].kind, StmtKind::If { arms, otherwise: None } if arms.len() == 1)
+        );
 
         // `else` без `:` перед переносом строки не склеивается со следующим `if`
         assert!(
@@ -2564,7 +2633,9 @@ mod tests {
         );
 
         // `else if` без условия — ошибка
-        assert!(parse_src("part1:\n    if x:\n        pass\n    else if:\n        pass\n").is_err());
+        assert!(
+            parse_src("part1:\n    if x:\n        pass\n    else if:\n        pass\n").is_err()
+        );
 
         // `else if` после `else:` — ошибка
         assert!(
@@ -3133,10 +3204,18 @@ mod tests {
         // Пустой отступной match
         assert!(parse_src("part1:\n    x = match y:\n    print(x)\n").is_err());
         // Два выражения / оператор в отступной ветви выражения match
-        assert!(parse_src("part1:\n    x = match y:\n        1 =>\n            a = 1\n            a\n").is_err());
-        assert!(parse_src("part1:\n    x = match y:\n        1 =>\n            1\n            2\n").is_err());
+        assert!(
+            parse_src("part1:\n    x = match y:\n        1 =>\n            a = 1\n            a\n")
+                .is_err()
+        );
+        assert!(
+            parse_src("part1:\n    x = match y:\n        1 =>\n            1\n            2\n")
+                .is_err()
+        );
         // Отступной match в заголовке `if` без `:` условия
-        assert!(parse_src("part1:\n    if match x:\n        1 => true\n        _ => false\n").is_err());
+        assert!(
+            parse_src("part1:\n    if match x:\n        1 => true\n        _ => false\n").is_err()
+        );
     }
 
     #[test]
@@ -3217,43 +3296,41 @@ mod tests {
             }
         }
 
-        let program = parse_src(
-            concat!(
-                "common:\n",
-                "    fn sq(x): return x * x\n",
-                "    fn clamp(x):\n",
-                "        return 0 if x < 0\n",
-                "        return 10 if x > 10\n",
-                "        return x if x != 5 else 6\n",
-                "    fn pair_opt(x):\n",
-                "        return x, x + 1 if x > 0\n",
-                "        return 0, 0 if x == 0 else -1\n",
-                "part1:\n",
-                "    total = 0\n",
-                "    for x in 0..10:\n",
-                "        if x == 1: continue\n",
-                "        elif x == 2:\n",
-                "            pass\n",
-                "        else if x == 3: pass\n",
-                "        else: total += x\n",
-                "        continue if x == 4\n",
-                "        break if x == 8\n",
-                "        pass if x == 5\n",
-                "        total += 1 if x > 5\n",
-                "        total += 1 if x > 5 else 2\n",
-                "        assert x >= 0 if x != 0\n",
-                "        print(x) if x == 7\n",
-                "    while total > 0: total -= 1\n",
-                "    for x in 0..3: total += x if x > 0\n",
-                "    best = 0\n",
-                "    best = total if total > best\n",
-                "    best = total if total > best else 1\n",
-                "    a, b = 1, 2\n",
-                "    a, b = 3, 4 if best > 0\n",
-                "    a, b = 5, 6 if best > 0 else 7\n",
-                "    return if best < 0\n",
-            ),
-        )
+        let program = parse_src(concat!(
+            "common:\n",
+            "    fn sq(x): return x * x\n",
+            "    fn clamp(x):\n",
+            "        return 0 if x < 0\n",
+            "        return 10 if x > 10\n",
+            "        return x if x != 5 else 6\n",
+            "    fn pair_opt(x):\n",
+            "        return x, x + 1 if x > 0\n",
+            "        return 0, 0 if x == 0 else -1\n",
+            "part1:\n",
+            "    total = 0\n",
+            "    for x in 0..10:\n",
+            "        if x == 1: continue\n",
+            "        elif x == 2:\n",
+            "            pass\n",
+            "        else if x == 3: pass\n",
+            "        else: total += x\n",
+            "        continue if x == 4\n",
+            "        break if x == 8\n",
+            "        pass if x == 5\n",
+            "        total += 1 if x > 5\n",
+            "        total += 1 if x > 5 else 2\n",
+            "        assert x >= 0 if x != 0\n",
+            "        print(x) if x == 7\n",
+            "    while total > 0: total -= 1\n",
+            "    for x in 0..3: total += x if x > 0\n",
+            "    best = 0\n",
+            "    best = total if total > best\n",
+            "    best = total if total > best else 1\n",
+            "    a, b = 1, 2\n",
+            "    a, b = 3, 4 if best > 0\n",
+            "    a, b = 5, 6 if best > 0 else 7\n",
+            "    return if best < 0\n",
+        ))
         .expect("однострочники и постфиксный if должны разбираться");
 
         // У всех операторов, включая развёрнутые из постфиксного if, уникальные последовательные id
@@ -3275,7 +3352,10 @@ mod tests {
         ));
         assert!(matches!(
             &body[2].kind,
-            StmtKind::Return(Some(Expr { kind: ExprKind::IfExp { .. }, .. }))
+            StmtKind::Return(Some(Expr {
+                kind: ExprKind::IfExp { .. },
+                ..
+            }))
         ));
 
         // Проверим `return x, y if c` vs `return 0, 0 if c else -1`
@@ -3332,10 +3412,7 @@ mod tests {
             "(|> xs (index (-- (..= 1 (call len s)) it) 0))"
         );
         assert_eq!(shown("a ++ b |> unique"), "(|> (++ a b) unique)");
-        assert_eq!(
-            shown("a |> f == b |> g"),
-            "(|> a f) Eq (|> b g)"
-        );
+        assert_eq!(shown("a |> f == b |> g"), "(|> a f) Eq (|> b g)");
         assert_eq!(
             shown("route |?> len(it) - 1 ?? -1"),
             "(?? (|?> route (- (call len it) 1)) (- 1))"
@@ -3353,15 +3430,15 @@ mod tests {
             shown("xs |>> a => a + 1 |> sum"),
             "(|> (|>> xs (lambda a (+ a 1))) sum)"
         );
-        assert_eq!(
-            shown("p |> (a, b) => a + b"),
-            "(|> p (lambda a,b (+ a b)))"
-        );
+        assert_eq!(shown("p |> (a, b) => a + b"), "(|> p (lambda a,b (+ a b)))");
         assert_eq!(
             shown("c |> match { \"(\" => 1, _ => 0 }"),
             "(|> c (lambda __match_λ (match __match_λ (\"(\" => 1) (_ => 0))))"
         );
-        assert_eq!(shown("s => s |> nums |> sum"), "(lambda s (|> (|> s nums) sum))");
+        assert_eq!(
+            shown("s => s |> nums |> sum"),
+            "(lambda s (|> (|> s nums) sum))"
+        );
 
         for bad in [
             "part1:\n    it = 1\n",
@@ -3382,7 +3459,10 @@ mod tests {
         assert_eq!(shown("X"), "0");
         assert_eq!(shown("Y"), "1");
         assert_eq!(shown("Z"), "2");
-        assert_eq!(shown("p[X] + p[Y] + p[Z]"), "(+ (+ (index p 0) (index p 1)) (index p 2))");
+        assert_eq!(
+            shown("p[X] + p[Y] + p[Z]"),
+            "(+ (+ (index p 0) (index p 1)) (index p 2))"
+        );
         assert_eq!(shown("X..=Z"), "(..= 0 2)");
         assert_eq!(
             shown("match a { X => 10, Y..=Z => 20, -Y => 30, _ => 0 }"),
@@ -3435,5 +3515,90 @@ mod review_limits {
             let error = parser::parse(&tokens).unwrap_err();
             assert!(error.message.contains("дважды"));
         }
+    }
+
+    #[test]
+    fn flat_construct_caps_and_pattern_columns() {
+        // Б5: 256 ветвей elif допустимы, 257 — ошибка разбора.
+        let make_elif = |n: usize| {
+            let mut s = String::from("part1:\n    if x == 0:\n        pass\n");
+            for i in 1..=n {
+                s.push_str(&format!("    elif x == {i}:\n        pass\n"));
+            }
+            s
+        };
+        assert!(parser::parse(&lexer::lex(&make_elif(256)).unwrap()).is_ok());
+        let err = parser::parse(&lexer::lex(&make_elif(257)).unwrap()).unwrap_err();
+        assert!(err.message.contains("elif"), "ошибка: {}", err.message);
+
+        // Б5: 32 сравнения в цепочке допустимы, 33 — ошибка.
+        let ok_cmp = format!(
+            "part1:\n    print({})\n",
+            (0..=32)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(" < ")
+        );
+        let bad_cmp = format!(
+            "part1:\n    print({})\n",
+            (0..=33)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(" < ")
+        );
+        assert!(parser::parse(&lexer::lex(&ok_cmp).unwrap()).is_ok());
+        let err = parser::parse(&lexer::lex(&bad_cmp).unwrap()).unwrap_err();
+        assert!(err.message.contains("цепочк"), "ошибка: {}", err.message);
+
+        // Б5: 32 клаузы/фильтра включения допустимы, 33 — ошибка.
+        let make_comp = |n: usize| {
+            let clauses = (0..n)
+                .map(|i| format!("for x{i} in [1]"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("part1:\n    xs = [1 {clauses}]\n")
+        };
+        assert!(parser::parse(&lexer::lex(&make_comp(32)).unwrap()).is_ok());
+        let err = parser::parse(&lexer::lex(&make_comp(33)).unwrap()).unwrap_err();
+        assert!(err.message.contains("включен"), "ошибка: {}", err.message);
+
+        // Б5: 512 операндов or/and/MatchPat::Or допустимы, 513 — ошибка.
+        let ok_or = format!("part1:\n    print({})\n", vec!["true"; 512].join(" or "));
+        let bad_or = format!("part1:\n    print({})\n", vec!["true"; 513].join(" or "));
+        assert!(parser::parse(&lexer::lex(&ok_or).unwrap()).is_ok());
+        assert!(parser::parse(&lexer::lex(&bad_or).unwrap()).is_err());
+
+        let ok_and = format!("part1:\n    print({})\n", vec!["true"; 512].join(" and "));
+        let bad_and = format!("part1:\n    print({})\n", vec!["true"; 513].join(" and "));
+        assert!(parser::parse(&lexer::lex(&ok_and).unwrap()).is_ok());
+        assert!(parser::parse(&lexer::lex(&bad_and).unwrap()).is_err());
+
+        let ok_pat_or = format!(
+            "part1:\n    match 1:\n        {} => pass\n",
+            (0..512)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        );
+        let bad_pat_or = format!(
+            "part1:\n    match 1:\n        {} => pass\n",
+            (0..513)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        );
+        assert!(parser::parse(&lexer::lex(&ok_pat_or).unwrap()).is_ok());
+        assert!(parser::parse(&lexer::lex(&bad_pat_or).unwrap()).is_err());
+
+        // NEW-C9: колонка сохраняется в check_unique_pattern_names и match_pat_or.
+        let dup_pat = "part1:\n    if x, x = opt:\n        pass\n";
+        let err = parser::parse(&lexer::lex(dup_pat).unwrap()).unwrap_err();
+        assert_eq!(err.line, 2);
+        assert!(err.col.is_some(), "ожидалась колонка: {err:?}");
+
+        let or_bind = "part1:\n    match v:\n        1 | x => pass\n";
+        let err = parser::parse(&lexer::lex(or_bind).unwrap()).unwrap_err();
+        assert_eq!(err.line, 3);
+        assert!(err.col.is_some(), "ожидалась колонка: {err:?}");
     }
 }

@@ -208,7 +208,7 @@ fn strings_are_joined_repeated_and_owned() {
     assert_contains(
         text,
         &[
-            "v_s = aoclang::rt::str_add(String::from(\"ab\").repeat(aoclang::rt::repeat_count(3i64)), \
+            "v_s = aoclang::rt::str_add(String::from(\"ab\").repeat(aoclang::rt::repeat_count_at(3i64, 2)), \
              &(String::from(\"c\")));",
             "v_t = aoclang::rt::str_add(String::from(\"x\"), &v_s);",
         ],
@@ -471,12 +471,12 @@ fn chained_comparison_short_circuits_tail_operands() {
     let text = "part1:\n    xs = [1]\n    print(3 < 2 < xs.pop())\n";
     let code = generated(text);
     let first_cmp = code
-        .find("((&__t1) < (&__t2)) && {")
-        .expect("короткое замыкание");
+        .find("if !((&__t2) < (&__t3)) { break '__cmp1 false; }")
+        .expect("короткое замыкание через плоский блок");
     let pop_pos = code.find("v_xs.pop()").expect("pop внутри ленивого блока");
     assert!(
         first_cmp < pop_pos,
-        "xs.pop() должен быть после && {{:\n{code}"
+        "xs.pop() должен быть после проверки первого сравнения:\n{code}"
     );
 }
 
@@ -669,11 +669,11 @@ fn ranges_emit_direct_loops_in_range_and_range_vec() {
         "{code}"
     );
     assert!(
-        code.contains("aoclang::rt::range_vec(0i64, 4i64, false)"),
+        code.contains("aoclang::rt::range_vec_at(0i64, 4i64, false, 7)"),
         "{code}"
     );
     assert!(
-        code.contains("aoclang::rt::range_vec(1i64, 3i64, true)"),
+        code.contains("aoclang::rt::range_vec_at(1i64, 3i64, true, 8)"),
         "{code}"
     );
 }
@@ -870,10 +870,7 @@ fn match_stmt_expr_subjectless_parse_and_loop_control() {
         code.contains("aoclang::text::Field::Lit(\"addx \")"),
         "{code}"
     );
-    assert!(
-        code.contains("aoclang::text::Field::Int"),
-        "{code}"
-    );
+    assert!(code.contains("aoclang::text::Field::Int"), "{code}");
     assert!(code.contains("aoclang::rt::fail("), "{code}");
 }
 
@@ -919,12 +916,12 @@ fn templates_combinatorics_graphs_sequences_and_grid_builtins() {
     let code = generated(text);
     for expected in [
         "aoclang::text::scan_template(",
-        "aoclang::comb::permutations(",
+        "aoclang::comb::permutations_at(",
         "aoclang::comb::permutations_k(",
         "aoclang::comb::combinations(",
         "aoclang::comb::comb_rep(",
-        "aoclang::comb::product2(",
-        "aoclang::comb::product3(",
+        "aoclang::comb::product2_at(",
+        "aoclang::comb::product3_at(",
         "aoclang::comb::choices(",
         "aoclang::comb::subsets(",
         "aoclang::comb::all_pairs(",
@@ -944,12 +941,12 @@ fn templates_combinatorics_graphs_sequences_and_grid_builtins() {
         "aoclang::algo::bsearch(",
         "aoclang::algo::merge_intervals(",
         "aoclang::algo::subtract_intervals(",
-        "aoclang::algo::covered_len(",
+        "aoclang::algo::covered_len_at(",
         "aoclang::grid::turn_left(",
         "aoclang::grid::turn_right(",
         "aoclang::grid::turn_back(",
-        "aoclang::grid::manhattan2(",
-        "aoclang::grid::manhattan3(",
+        "aoclang::grid::manhattan2_at(",
+        "aoclang::grid::manhattan3_at(",
         "aoclang::seq::mod_pow(",
         "aoclang::seq::mod_inv(",
         "aoclang::seq::digits(",

@@ -58,28 +58,40 @@ part1:
     ),
     Program::new(
         "review_assert_membership",
-        "part1:\n    xs = [1, 2]\n    assert 5 in xs\n", "",
-    ).stops_with("5 in [1, 2]"),
+        "part1:\n    xs = [1, 2]\n    assert 5 in xs\n",
+        "",
+    )
+    .stops_with("5 in [1, 2]"),
     Program::new(
         "review_assert_null",
-        "part1:\n    p = Grid(\"abc\").find(\"X\")\n    assert p != null\n", "",
-    ).stops_with("null != null"),
+        "part1:\n    p = Grid(\"abc\").find(\"X\")\n    assert p != null\n",
+        "",
+    )
+    .stops_with("null != null"),
     Program::new(
         "review_lcm_overflow",
-        "part1:\n    print(lcm([4294967294, 8589934587]))\n", "",
-    ).stops_with("строка 2: lcm: результат не помещается"),
+        "part1:\n    print(lcm([4294967294, 8589934587]))\n",
+        "",
+    )
+    .stops_with("строка 2: lcm: результат не помещается"),
     Program::new(
         "review_abs_overflow",
-        "part1:\n    print(abs([-9223372036854775808]))\n", "",
-    ).stops_with("строка 2: abs: результат не помещается"),
+        "part1:\n    print(abs([-9223372036854775808]))\n",
+        "",
+    )
+    .stops_with("строка 2: abs: результат не помещается"),
     Program::new(
         "review_div_overflow",
-        "part1:\n    print(divmod(-9223372036854775808, -1))\n", "",
-    ).stops_with("строка 2: переполнение при делении"),
+        "part1:\n    print(divmod(-9223372036854775808, -1))\n",
+        "",
+    )
+    .stops_with("строка 2: переполнение при делении"),
     Program::new(
         "review_round_overflow",
-        "part1:\n    print(floor(1e30))\n", "",
-    ).stops_with("строка 2: результат округления не помещается"),
+        "part1:\n    print(floor(1e30))\n",
+        "",
+    )
+    .stops_with("строка 2: результат округления не помещается"),
     Program::new(
         "review_loop_constraints",
         r#"common:
@@ -474,7 +486,10 @@ pub const BROKEN: &[Broken] = &[
     Broken {
         name: "review_write_default",
         source: "part1:\n    m = {1: [1]}\n    m[1, default=[]].append(2)\n    m[2, default=[]][0] = 5\n",
-        messages: &["строка 3: результат чтения с default=", "строка 4: результат чтения с default="],
+        messages: &[
+            "строка 3: результат чтения с default=",
+            "строка 4: результат чтения с default=",
+        ],
     },
     Broken {
         name: "revision_early_common_through_call",
@@ -539,7 +554,9 @@ part1:
     Broken {
         name: "in_rect_bad_target_type",
         source: "part1:\n    print(in_rect(42, (0, 0), (10, 10)))\n",
-        messages: &["строка 2: «in_rect» ожидает точку (x, y), список/множество точек или RectIndex"],
+        messages: &[
+            "строка 2: «in_rect» ожидает точку (x, y), список/множество точек или RectIndex",
+        ],
     },
     Broken {
         name: "in_rect_non_bool_border",

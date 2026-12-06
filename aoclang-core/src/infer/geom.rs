@@ -72,7 +72,7 @@ impl<'a> Infer<'a> {
                 self.unify(expr.line, ty, &shape);
                 Some(self.table.resolve_default(&coord))
             }
-            Type::Error => None,
+            Type::Error | Type::Never => None,
             other => {
                 let what = self.type_name(&other);
                 self.error_at_expr(
@@ -90,7 +90,28 @@ impl<'a> Infer<'a> {
         if self.unchecked(expr, ty) {
             return;
         }
-        self.unify_at_expr(line, expr, &int_vec(dim), ty);
+        let d = dim as usize;
+        match self.resolved_fresh(line, ty, Some(expr)) {
+            Type::Tuple(items) if items.len() == d => {
+                for item in &items {
+                    self.unify(expr.line, &Type::Int, item);
+                }
+            }
+            Type::Var(_) => {
+                self.unify_at_expr(line, expr, &int_vec(dim), ty);
+            }
+            Type::Error | Type::Never => {}
+            other => {
+                let what = self.type_name(&other);
+                self.error_at_expr(
+                    line,
+                    expr,
+                    format!(
+                        "ожидалась {dim}D-точка (кортеж из {dim} целых чисел), а получено {what}"
+                    ),
+                );
+            }
+        }
     }
 
     fn error_at_expr(&mut self, line: u32, expr: &Expr, msg: impl Into<String>) -> Type {
@@ -135,6 +156,7 @@ impl<'a> Infer<'a> {
                 Ok((d, coord, is_float))
             }
             Type::Var(_) => Err(self.silent()),
+            Type::Never => Err(Type::Never),
             Type::Error => Err(Type::Error),
             other => {
                 let what = self.type_name(&other);
@@ -152,6 +174,7 @@ impl<'a> Infer<'a> {
     /// Пара 2D- или 3D-точек одинаковой размерности.
     /// Возвращает `(dim, any_float)`. Если один из аргументов — кортеж из подвижных целочисленных
     /// литералов, а второй дробный, литералы автоматически продвигаются до `Float`.
+    #[allow(clippy::too_many_arguments)]
     fn pair_num_vecs(
         &mut self,
         line: u32,
@@ -264,6 +287,7 @@ impl<'a> Infer<'a> {
                 }
                 Err(self.silent())
             }
+            (Type::Never, _) | (_, Type::Never) => Err(Type::Never),
             (Type::Error, _) | (_, Type::Error) => Err(Type::Error),
             _ => {
                 let bad = if !matches!(ak, Type::Tuple(ref p) if p.len() == 2 || p.len() == 3) {
@@ -471,18 +495,19 @@ impl<'a> Infer<'a> {
                 if self.arity(line, name, args, 1..=1, &["border"]) {
                     let (other_expr, other_ty) = self.arg(scope, args, 0, state);
                     if !self.unchecked(&other_expr, &other_ty) {
-                        self.unify_at_expr(other_expr.line, &other_expr, &Type::AABox(*d), &other_ty);
+                        self.unify_at_expr(
+                            other_expr.line,
+                            &other_expr,
+                            &Type::AABox(*d),
+                            &other_ty,
+                        );
                     }
                     self.bool_option(scope, args, "border", state);
                 }
                 Type::Bool
             }
             (
-                Type::AABox(d)
-                | Type::Segment(d)
-                | Type::Ray(d)
-                | Type::Line(d)
-                | Type::Ball(d),
+                Type::AABox(d) | Type::Segment(d) | Type::Ray(d) | Type::Line(d) | Type::Ball(d),
                 "contains",
             ) => {
                 if self.arity(line, name, args, 1..=1, &["border"]) {
@@ -543,11 +568,7 @@ impl<'a> Infer<'a> {
             }
             // ---- Универсальные пересечения .intersects / .intersect
             (
-                Type::AABox(_)
-                | Type::Segment(2)
-                | Type::Ray(2)
-                | Type::Line(2)
-                | Type::Ball(_),
+                Type::AABox(_) | Type::Segment(2) | Type::Ray(2) | Type::Line(2) | Type::Ball(_),
                 "intersects",
             ) => {
                 if self.arity(line, name, args, 1..=1, &["border"]) {
@@ -558,11 +579,7 @@ impl<'a> Infer<'a> {
                 Type::Bool
             }
             (
-                Type::AABox(_)
-                | Type::Segment(2)
-                | Type::Ray(2)
-                | Type::Line(2)
-                | Type::Ball(2),
+                Type::AABox(_) | Type::Segment(2) | Type::Ray(2) | Type::Line(2) | Type::Ball(2),
                 "intersect",
             ) => {
                 if !self.arity(line, name, args, 1..=1, &["border"]) {
@@ -574,8 +591,8 @@ impl<'a> Infer<'a> {
             }
             (other, method) => {
                 let hint = suggest_method(other, method);
-                self.error(
-                    line,
+                self.error_expr(
+                    expr,
                     format!("у {} нет метода «{method}»{hint}", owner_name(other)),
                 )
             }
@@ -588,14 +605,47 @@ impl<'a> Infer<'a> {
         }
         let d = dim as usize;
         match self.resolved_fresh(line, ty, Some(expr)) {
-            Type::Int => {}
+            Type::Int | Type::Never => {}
             Type::List(item) => {
-                self.unify(expr.line, &int_vec(dim), &item);
+                if let ExprKind::List(elems) = &expr.kind
+                    && elems.len() != 2
+                {
+                    self.error_at_expr(
+                        line,
+                        expr,
+                        "список угловых смещений в resize должен содержать ровно 2 элемента [d_lo, d_hi]",
+                    );
+                    return;
+                }
+                match self.resolved_fresh(expr.line, &item, None) {
+                    Type::Tuple(coords) if coords.len() == d => {
+                        self.unify(expr.line, &int_vec(dim), &item);
+                    }
+                    Type::Var(_) => {
+                        self.unify(expr.line, &int_vec(dim), &item);
+                    }
+                    Type::Error | Type::Never => {}
+                    _ => {
+                        let example = if dim == 2 {
+                            "[(dx1, dy1), (dx2, dy2)]"
+                        } else {
+                            "[(dx1, dy1, dz1), (dx2, dy2, dz2)]"
+                        };
+                        let single = if dim == 2 { "(dx, dy)" } else { "(dx, dy, dz)" };
+                        self.error_at_expr(
+                            line,
+                            expr,
+                            format!(
+                                "в resize список задаёт два угловых смещения {example}; для одного {dim}D-смещения используйте кортеж {single}"
+                            ),
+                        );
+                    }
+                }
             }
             Type::Tuple(items) => {
-                let first_is_tuple = items.first().is_some_and(|first| {
-                    matches!(self.table.resolve(first), Type::Tuple(_))
-                });
+                let first_is_tuple = items
+                    .first()
+                    .is_some_and(|first| matches!(self.table.resolve(first), Type::Tuple(_)));
                 if items.len() == 2 && first_is_tuple {
                     let corner = int_vec(dim);
                     self.unify(expr.line, &corner, &items[0]);
@@ -642,7 +692,7 @@ impl<'a> Infer<'a> {
         }
         let rk = self.resolved_fresh(line, right_ty, Some(right_expr));
         match (left_kind, &rk) {
-            (_, Type::Var(_) | Type::Error) => {}
+            (_, Type::Var(_) | Type::Never | Type::Error) => {}
             (
                 Type::AABox(2) | Type::Segment(2) | Type::Ray(2) | Type::Line(2) | Type::Ball(2),
                 Type::AABox(2) | Type::Segment(2) | Type::Ray(2) | Type::Line(2) | Type::Ball(2),
@@ -686,6 +736,7 @@ impl<'a> Infer<'a> {
             | (Type::Ball(2), Type::Ball(2) | Type::AABox(2))
             | (Type::AABox(2), Type::Ball(2)) => list(float_vec(2)),
             (_, Type::Var(_)) => self.silent(),
+            (_, Type::Never) => Type::Never,
             (_, Type::Error) => Type::Error,
             _ => {
                 let l_name = self.type_name(left_kind);
@@ -868,7 +919,11 @@ impl<'a> Infer<'a> {
                                         self.unify(pts_expr.line, &int_vec(d), &item);
                                         Type::AABox(d)
                                     }
-                                    Type::Var(_) => self.silent(),
+                                    Type::Var(_) => {
+                                        self.need_element(line, &item, "bbox");
+                                        self.silent()
+                                    }
+                                    Type::Never => Type::Never,
                                     Type::Error => Type::Error,
                                     other => self.error_at_expr(
                                         pts_expr.line,
@@ -881,6 +936,7 @@ impl<'a> Infer<'a> {
                                 }
                             }
                             Type::Var(_) => self.silent(),
+                            Type::Never => Type::Never,
                             Type::Error => Type::Error,
                             other => self.error_at_expr(
                                 pts_expr.line,
@@ -992,7 +1048,7 @@ impl<'a> Infer<'a> {
                     self.bool_option(scope, args, "border", state);
                     if !self.unchecked(&a_expr, &a_ty) {
                         let ak = self.resolved_fresh(line, &a_ty, Some(&a_expr));
-                        if matches!(ak, Type::Var(_) | Type::Error) {
+                        if matches!(ak, Type::Var(_) | Type::Never | Type::Error) {
                             // ждём следующего прохода
                         } else if geom_dim(&ak).is_some() {
                             self.check_intersects_pair(line, &ak, &b_expr, &b_ty);
@@ -1001,7 +1057,9 @@ impl<'a> Infer<'a> {
                             self.error_at_expr(
                                 a_expr.line,
                                 &a_expr,
-                                format!("intersects ожидает геометрические примитивы, а получено {what}"),
+                                format!(
+                                    "intersects ожидает геометрические примитивы, а получено {what}"
+                                ),
                             );
                         }
                     }
@@ -1021,6 +1079,7 @@ impl<'a> Infer<'a> {
                         let ak = self.resolved_fresh(line, &a_ty, Some(&a_expr));
                         match ak {
                             Type::Var(_) => self.silent(),
+                            Type::Never => Type::Never,
                             Type::Error => Type::Error,
                             _ if geom_dim(&ak).is_some() => {
                                 self.check_intersect_pair(line, &ak, &b_expr, &b_ty)
@@ -1053,7 +1112,7 @@ impl<'a> Infer<'a> {
                 Some(items.len() as u8)
             }
             Type::Segment(d) | Type::Ray(d) | Type::Line(d) => Some(*d),
-            Type::Var(_) | Type::Error => None,
+            Type::Var(_) | Type::Never | Type::Error => None,
             other => {
                 let what = self.type_name(other);
                 self.error_at_expr(

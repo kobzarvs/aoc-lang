@@ -249,6 +249,26 @@ fn default_read(expr: &Expr, lowered: &HashMap<usize, Expr>) -> bool {
     }
 }
 
+fn tuple_indexed(
+    expr: &Expr,
+    lowered: &HashMap<usize, Expr>,
+    expr_types: &HashMap<usize, Type>,
+) -> bool {
+    if let Some(low) = lowered.get(&expr.id) {
+        return tuple_indexed(low, lowered, expr_types);
+    }
+    match &expr.kind {
+        ExprKind::Index { recv, .. } => {
+            matches!(expr_types.get(&recv.id), Some(Type::Tuple(_)))
+                || tuple_indexed(recv, lowered, expr_types)
+        }
+        ExprKind::Unwrap(recv) | ExprKind::Attr { recv, .. } => {
+            tuple_indexed(recv, lowered, expr_types)
+        }
+        _ => false,
+    }
+}
+
 /// Имя переменной, в которой лежит значение выражения-места: само имя, элемент по индексу,
 /// поле. Остальные выражения — временные значения, они ни с чем не совпадают.
 fn place_root_expr<'a>(
@@ -760,61 +780,68 @@ fn check_inline_callback_mutations(
             let mut inner_bound = outer_bound.to_vec();
             inner_bound.push(lam_params.as_slice());
             let mut mutated = false;
-            walk_expr_scoped(lam_body, lowered, &mut inner_bound, &mut |sub, inner_bound| {
-                if mutated {
-                    return;
-                }
-                let same_var = |target: &Expr| -> bool {
-                    let Some((target_root, target_name)) = place_root_expr(target, lowered) else {
-                        return false;
-                    };
-                    target_name == root_name
-                        && names.get(&target_root.id) == names.get(&container_root.id)
-                        && !inner_bound[outer_depth..]
-                            .iter()
-                            .any(|ps| ps.iter().any(|p| p == target_name))
-                };
-                match &sub.kind {
-                    ExprKind::Method { recv, name, .. } if is_mutating_method(name) => {
-                        if same_var(recv) {
-                            mutated = true;
-                        }
+            walk_expr_scoped(
+                lam_body,
+                lowered,
+                &mut inner_bound,
+                &mut |sub, inner_bound| {
+                    if mutated {
+                        return;
                     }
-                    ExprKind::Call {
-                        func,
-                        args: sub_args,
-                    } => {
-                        let ExprKind::Name(callee) = &func.kind else {
-                            return;
+                    let same_var = |target: &Expr| -> bool {
+                        let Some((target_root, target_name)) = place_root_expr(target, lowered)
+                        else {
+                            return false;
                         };
-                        if let Some(key) = resolve_callee(scope, callee, functions) {
-                            if let Some(param_modes) = modes.get(&key)
-                                && param_modes.len() == sub_args.len()
-                            {
-                                for (sub_arg, mode) in sub_args.iter().zip(param_modes) {
-                                    if *mode == ParamMode::Mutate && same_var(&sub_arg.value) {
-                                        mutated = true;
-                                        return;
+                        target_name == root_name
+                            && names.get(&target_root.id) == names.get(&container_root.id)
+                            && !inner_bound[outer_depth..]
+                                .iter()
+                                .any(|ps| ps.iter().any(|p| p == target_name))
+                    };
+                    match &sub.kind {
+                        ExprKind::Method { recv, name, .. } if is_mutating_method(name) => {
+                            if same_var(recv) {
+                                mutated = true;
+                            }
+                        }
+                        ExprKind::Call {
+                            func,
+                            args: sub_args,
+                        } => {
+                            let ExprKind::Name(callee) = &func.kind else {
+                                return;
+                            };
+                            if let Some(key) = resolve_callee(scope, callee, functions) {
+                                if let Some(param_modes) = modes.get(&key)
+                                    && param_modes.len() == sub_args.len()
+                                {
+                                    for (sub_arg, mode) in sub_args.iter().zip(param_modes) {
+                                        if *mode == ParamMode::Mutate && same_var(&sub_arg.value) {
+                                            mutated = true;
+                                            return;
+                                        }
                                     }
                                 }
-                            }
-                            if container_is_common
-                                && trans_muts.get(&key).is_some_and(|s| s.contains(root_name))
+                                if container_is_common
+                                    && trans_muts.get(&key).is_some_and(|s| s.contains(root_name))
+                                {
+                                    mutated = true;
+                                }
+                            } else if matches!(
+                                callee.as_str(),
+                                "rotate!" | "roll!" | "rotate_to!" | "roll_to!" | "sorted!"
+                            ) && let Some(first_pos) =
+                                sub_args.iter().find(|a| a.name.is_none())
+                                && same_var(&first_pos.value)
                             {
                                 mutated = true;
                             }
-                        } else if matches!(
-                            callee.as_str(),
-                            "rotate!" | "roll!" | "rotate_to!" | "roll_to!" | "sorted!"
-                        ) && let Some(first_pos) = sub_args.iter().find(|a| a.name.is_none())
-                            && same_var(&first_pos.value)
-                        {
-                            mutated = true;
                         }
+                        _ => {}
                     }
-                    _ => {}
-                }
-            });
+                },
+            );
             if mutated {
                 errors.push(CompileError::new(
                     lam_expr.line,
@@ -837,6 +864,7 @@ pub fn aliasing_errors(
     functions: &HashMap<(Scope, String), FnInfo>,
     modes: &HashMap<(Scope, String), Vec<ParamMode>>,
     vars: &HashMap<(Scope, String), Type>,
+    expr_types: &HashMap<usize, Type>,
     names: &HashMap<usize, String>,
     lowered: &HashMap<usize, Expr>,
     common_reads: &HashMap<Scope, BTreeSet<String>>,
@@ -940,6 +968,13 @@ pub fn aliasing_errors(
                 for (arg, mode) in args.iter().zip(param_modes) {
                     if *mode == ParamMode::Mutate && default_read(&arg.value, lowered) {
                         errors.push(CompileError::new(arg.value.line, DEFAULT_READ_ONLY));
+                    }
+                    if *mode == ParamMode::Mutate && tuple_indexed(&arg.value, lowered, expr_types)
+                    {
+                        errors.push(CompileError::new(
+                            arg.value.line,
+                            "кортеж неизменяем: нельзя изменять вложенный контейнер через индекс кортежа",
+                        ));
                     }
                     if *mode == ParamMode::Mutate
                         && let Some((root_expr, root_name)) = place_root_expr(&arg.value, lowered)
@@ -1415,10 +1450,22 @@ fn collect_loop_mods_expr(
                 collect_loop_mods_expr(analysis, fn_owner, v, out, may_touch_common);
             }
         }
-        ExprKind::Lambda { body, .. } => {
+        ExprKind::Lambda { params, body } => {
+            for p in params {
+                if p != "_" {
+                    out.insert(p.clone());
+                }
+            }
             collect_loop_mods_expr(analysis, fn_owner, body, out, may_touch_common);
         }
-        ExprKind::Comprehension { expr: item, clauses } | ExprKind::SetComp { expr: item, clauses } => {
+        ExprKind::Comprehension {
+            expr: item,
+            clauses,
+        }
+        | ExprKind::SetComp {
+            expr: item,
+            clauses,
+        } => {
             if let Some(meta) = analysis.comp_clauses.get(&expr.id) {
                 for (names, _) in meta {
                     for n in names {

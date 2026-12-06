@@ -291,7 +291,7 @@ fn loop_variables_shadow_outer_names() {
         messages("part1:\n    for x in [1]:\n        pass\n    print(x)\n"),
         vec![(
             4,
-            "имя «x» принадлежит циклу или списковому включению: снаружи оно не видно".to_string()
+            "имя «x» принадлежит циклу for: снаружи оно не видно".to_string()
         )]
     );
 }
@@ -1299,8 +1299,7 @@ fn bitwise_ops_and_tuple_coordinate_arithmetic() {
         messages("part1:\n    x = (1, 2) * (3, 4)\n"),
         vec![(
             2,
-            "умножение кортежа определено для пары или тройки чисел и скаляра"
-                .to_string()
+            "умножение кортежа определено для пары или тройки чисел и скаляра".to_string()
         )]
     );
     // Литеральный кортеж продвигается до дробного при умножении на Float, а закреплённый Int-кортеж — нет
@@ -1457,7 +1456,7 @@ fn match_stmt_expr_patterns_opt_and_flow() {
         messages(leak),
         vec![(
             4,
-            "имя «v» принадлежит циклу или списковому включению: снаружи оно не видно".to_string()
+            "имя «v» принадлежит ветви match: снаружи оно не видно".to_string()
         )]
     );
 
@@ -1915,7 +1914,10 @@ fn input_accepts_zero_year_file_or_year_and_file() {
     );
     assert_eq!(
         messages("part1:\n    print(input(2026, \"a.txt\", 3))\n"),
-        vec![(2, "«input» принимает от 0 до 2 аргументов, а передано 3".to_string())]
+        vec![(
+            2,
+            "«input» принимает от 0 до 2 аргументов, а передано 3".to_string()
+        )]
     );
 }
 
@@ -1989,12 +1991,14 @@ fn empty_list_siblings_and_lambda_mutation_checks() {
     assert!(
         messages("part1:\n    f = (ys, v) => ys.append(v)\n    xs = [1]\n    f(xs, 2)\n")
             .iter()
-            .any(|(_, msg)| msg.contains("параметр «ys» стрелочной функции нельзя изменять на месте"))
+            .any(|(_, msg)| msg
+                .contains("параметр «ys» стрелочной функции нельзя изменять на месте"))
     );
     assert!(
         messages("part1:\n    f = ys => rotate!(ys, 1)\n    xs = [1]\n    f(xs)\n")
             .iter()
-            .any(|(_, msg)| msg.contains("параметр «ys» стрелочной функции нельзя изменять на месте"))
+            .any(|(_, msg)| msg
+                .contains("параметр «ys» стрелочной функции нельзя изменять на месте"))
     );
     assert!(
         messages(
@@ -2008,18 +2012,24 @@ fn empty_list_siblings_and_lambda_mutation_checks() {
     assert!(
         messages("part1:\n    xs = [1, 2]\n    print(xs.filter(x => xs.pop() > 0))\n")
             .iter()
-            .any(|(_, msg)| msg.contains("нельзя изменять контейнер «xs» внутри переданной ему стрелочной функции"))
+            .any(|(_, msg)| msg.contains(
+                "нельзя изменять контейнер «xs» внутри переданной ему стрелочной функции"
+            ))
     );
     assert!(
         messages("part1:\n    xs = [1, 2]\n    print(sorted(xs, key=x => xs.pop()))\n")
             .iter()
-            .any(|(_, msg)| msg.contains("нельзя изменять контейнер «xs» внутри переданной ему стрелочной функции"))
+            .any(|(_, msg)| msg.contains(
+                "нельзя изменять контейнер «xs» внутри переданной ему стрелочной функции"
+            ))
     );
 
     // затенённое локальное имя включения внутри лямбды — собственная копия и разрешено
     assert!(
-        analyze_src("part1:\n    xs = [1, 2]\n    print(xs.map(x => [xs.pop() for xs in [[x]]][0]))\n")
-            .is_ok()
+        analyze_src(
+            "part1:\n    xs = [1, 2]\n    print(xs.map(x => [xs.pop() for xs in [[x]]][0]))\n"
+        )
+        .is_ok()
     );
 }
 
@@ -2120,7 +2130,13 @@ fn if_elif_while_let_unwrap_and_typo_guard() {
     );
     // Дублирующиеся имена в шаблоне запрещены
     assert!(
-        crate::parser::parse(&crate::lexer::lex("part1:\n    if a, a = \"1,2\".parse(\"{int},{int}\"):\n        pass\n").unwrap()).is_err()
+        crate::parser::parse(
+            &crate::lexer::lex(
+                "part1:\n    if a, a = \"1,2\".parse(\"{int},{int}\"):\n        pass\n"
+            )
+            .unwrap()
+        )
+        .is_err()
     );
 }
 

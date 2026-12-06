@@ -98,9 +98,19 @@ pub(super) fn geom_membership_text(it: &Code, c: &Code) -> String {
             }
         }
         Type::Segment(d) | Type::Ray(d) => {
-            format!("{}.contains_tuple({}, true)", c.place(), f64_tuple(it, *d))
+            if is_int_tuple(&it.ty) {
+                format!("{}.contains_int({}, true)", c.place(), i64_arr(it, *d))
+            } else {
+                format!("{}.contains_tuple({}, true)", c.place(), f64_tuple(it, *d))
+            }
         }
-        Type::Line(d) => format!("{}.contains_tuple({})", c.place(), f64_tuple(it, *d)),
+        Type::Line(d) => {
+            if is_int_tuple(&it.ty) {
+                format!("{}.contains_int({}, true)", c.place(), i64_arr(it, *d))
+            } else {
+                format!("{}.contains_tuple({})", c.place(), f64_tuple(it, *d))
+            }
+        }
         _ => unreachable!(),
     }
 }
@@ -305,15 +315,27 @@ pub(super) fn geom_method_text(
             }
         }
         (Type::Segment(d) | Type::Ray(d), "contains") => {
-            format!(
-                "{place}.contains_tuple({}, {border})",
-                f64_tuple(&positional[0], *d)
-            )
+            let pt = &positional[0];
+            if is_int_tuple(&pt.ty) {
+                format!("{place}.contains_int({}, {border})", i64_arr(pt, *d))
+            } else {
+                format!("{place}.contains_tuple({}, {border})", f64_tuple(pt, *d))
+            }
         }
-        (Type::Line(d), "contains") => format!(
-            "{{ let _ = {border}; {place}.contains_tuple({}) }}",
-            f64_tuple(&positional[0], *d)
-        ),
+        (Type::Line(d), "contains") => {
+            let pt = &positional[0];
+            if is_int_tuple(&pt.ty) {
+                format!(
+                    "{{ let _ = {border}; {place}.contains_int({}, true) }}",
+                    i64_arr(pt, *d)
+                )
+            } else {
+                format!(
+                    "{{ let _ = {border}; {place}.contains_tuple({}) }}",
+                    f64_tuple(pt, *d)
+                )
+            }
+        }
         (Type::Segment(_) | Type::Ray(_) | Type::Line(_), "at") => {
             format!("{place}.at_tuple({})", f64_scalar(&positional[0]))
         }

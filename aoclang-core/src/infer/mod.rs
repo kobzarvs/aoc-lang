@@ -132,6 +132,8 @@ pub struct Analysis {
     pub lowered: HashMap<usize, Expr>,
     /// Номера `ExprKind::Lambda`, принимающих один кортеж и автоматически распаковывающих его в параметры.
     pub tuple_lambdas: HashSet<usize>,
+    /// Нефатальные предупреждения компилятора (например, неявное дробное деление переменной из целого литерала).
+    pub warnings: Vec<CompileError>,
 }
 
 /// Как функция пользователя получает параметр.
@@ -219,6 +221,8 @@ fn run(program: &Program, previous: Option<&Analysis>) -> (Analysis, Vec<Compile
         pre_inferred: HashMap::new(),
         lowered: HashMap::new(),
         tuple_lambdas: HashSet::new(),
+        int_lit_vars: HashSet::new(),
+        div_var_uses: Vec::new(),
     }
     .whole_program()
 }
@@ -460,6 +464,43 @@ struct Infer<'a> {
     pub(super) lowered: HashMap<usize, Expr>,
     /// Номера лямбд с автораспаковкой кортежа в одноаргументном слоте.
     pub(super) tuple_lambdas: HashSet<usize>,
+    /// Переменные, которым хотя бы раз присваивался чистый целый литерал (`Flex::IntLit`).
+    int_lit_vars: HashSet<(Scope, String)>,
+    /// Использование переменных в `/` или `%` без явного дробного операнда (для предупреждения Б7).
+    pub(super) div_var_uses: Vec<DivVarUse>,
+}
+
+pub(super) struct DivVarUse {
+    key: (Scope, String),
+    shown: String,
+    op: BinOp,
+    line: u32,
+    col: Option<u32>,
+}
+
+fn is_pure_int_lit(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Int(_) => true,
+        ExprKind::Unary {
+            op: UnOp::Neg,
+            operand,
+        } => matches!(operand.kind, ExprKind::Int(_)),
+        _ => false,
+    }
+}
+
+fn is_explicit_float_expr(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Float(_) => true,
+        ExprKind::Unary {
+            op: UnOp::Neg,
+            operand,
+        } => matches!(operand.kind, ExprKind::Float(_)),
+        ExprKind::Call { func, .. } => {
+            matches!(&func.kind, ExprKind::Name(n) if n == "float")
+        }
+        _ => false,
+    }
 }
 
 /// Переменная, упомянутая в сообщении о типах.
@@ -737,13 +778,24 @@ fn collect_free_tvars(ty: &Type, out: &mut HashSet<crate::types::TVar>) {
         Type::Var(v) => {
             out.insert(*v);
         }
+        Type::List(item) | Type::Set(item) | Type::Opt(item) => {
+            collect_free_tvars(item, out);
+        }
+        Type::Dict(k, v) => {
+            collect_free_tvars(k, out);
+            collect_free_tvars(v, out);
+        }
+        Type::Tuple(items) => {
+            for item in items {
+                collect_free_tvars(item, out);
+            }
+        }
         Type::Func(ps, r) => {
             for p in ps {
                 collect_free_tvars(p, out);
             }
             collect_free_tvars(r, out);
         }
-        Type::Opt(inner) => collect_free_tvars(inner, out),
         _ => {}
     }
 }
@@ -780,6 +832,7 @@ impl<'a> Infer<'a> {
                         ));
                         continue;
                     }
+                    let key = (Scope::from_section(section.kind), name.clone());
                     let types = (0..params.len()).map(|_| self.table.fresh()).collect();
                     let ret = self.table.fresh();
                     let info = FnInfo {
@@ -787,7 +840,6 @@ impl<'a> Infer<'a> {
                         ret,
                         may_return_null: false,
                     };
-                    let key = (Scope::from_section(section.kind), name.clone());
                     if self.functions.insert(key.clone(), info).is_some() {
                         let where_ = section_name(section.kind);
                         self.errors.push(CompileError::new(
@@ -972,14 +1024,23 @@ impl<'a> Infer<'a> {
                 _ => self.unify(line, &var, &element),
             }
         }
-        self.table.realize_defaults();
         for (param, arg, line, col) in std::mem::take(&mut self.pending_args) {
-            match self.table.resolve(&arg) {
-                Type::Opt(inner) => self.unify_at(line, col, &param, &inner),
-                Type::Var(_) | Type::Null | Type::Error => {}
-                other => self.unify_at(line, col, &param, &other),
+            let arg_clean = match self.table.resolve(&arg) {
+                Type::Opt(inner) => *inner,
+                Type::Null | Type::Error => continue,
+                other => other,
+            };
+            match self.table.resolve(&param) {
+                Type::Opt(p_inner) => self.unify_at(line, col, &p_inner, &arg_clean),
+                Type::Null => {
+                    let idx = self.table.fresh_index();
+                    self.table.rebind_optional(&param, idx);
+                    self.unify_at(line, col, &Type::Var(idx), &arg_clean);
+                }
+                _ => self.unify_at(line, col, &param, &arg_clean),
             }
         }
+        self.table.realize_defaults();
         let mut join_errors = Vec::new();
         for (line, item, strict) in std::mem::take(&mut self.join_sites) {
             if strict {
@@ -987,7 +1048,7 @@ impl<'a> Infer<'a> {
                     Type::Var(_) => {
                         let _ = self.table.unify(&item, &Type::Str);
                     }
-                    Type::Str | Type::Char | Type::Error => {}
+                    Type::Str | Type::Char | Type::Never | Type::Error => {}
                     other => {
                         join_errors.push(CompileError::new(
                             line,
@@ -1042,12 +1103,13 @@ impl<'a> Infer<'a> {
             let line = *self.var_lines.get(key).unwrap_or(&1);
             if let Scope::Fn { name: owner, .. } = &key.0
                 && owner.starts_with('λ')
+                && !key.1.contains('#')
                 && unresolved_func_sig(&resolved)
             {
                 collect_free_tvars(&resolved, &mut reported_lambda_tvars);
                 let message = if key.1 == crate::parser::IMPLICIT_MATCH_ARG {
                     "не удалось вывести тип аргумента выражения match".to_string()
-                } else if key.1.starts_with("__pipe_el_") || key.1.starts_with("__ufcs_") {
+                } else if key.1.starts_with("__pipe_el_λ") || key.1.starts_with("__ufcs_λ") {
                     "не удалось вывести тип элемента".to_string()
                 } else {
                     format!(
@@ -1056,11 +1118,32 @@ impl<'a> Infer<'a> {
                     )
                 };
                 unresolved.push(CompileError::new(line, message));
-            } else if !matches!(key.0, Scope::Fn { .. }) && matches!(resolved, Type::Var(_)) {
-                let message = format!("не удалось вывести тип переменной «{}»", shown_name(&key.1));
-                unresolved.push(CompileError::new(line, message));
             }
             vars.insert(key.clone(), resolved);
+        }
+        for (key, resolved) in &vars {
+            let line = *self.var_lines.get(key).unwrap_or(&1);
+            if let Scope::Fn { name: owner, .. } = &key.0 {
+                if owner.starts_with('λ')
+                    && key.1.contains('#')
+                    && let Type::Var(v) = resolved
+                    && !reported_lambda_tvars.contains(v)
+                {
+                    let message = if key.1.starts_with(pipe::PIPE_VAR_SOURCE) {
+                        "не удалось вывести тип значения в конвейере".to_string()
+                    } else {
+                        format!("не удалось вывести тип переменной «{}»", shown_name(&key.1))
+                    };
+                    unresolved.push(CompileError::new(line, message));
+                }
+            } else if matches!(resolved, Type::Var(_)) {
+                let message = if key.1.starts_with(pipe::PIPE_VAR_SOURCE) {
+                    "не удалось вывести тип значения в конвейере".to_string()
+                } else {
+                    format!("не удалось вывести тип переменной «{}»", shown_name(&key.1))
+                };
+                unresolved.push(CompileError::new(line, message));
+            }
         }
         let mut expr_types = HashMap::new();
         for (id, ty) in &self.expr_types {
@@ -1160,12 +1243,19 @@ impl<'a> Infer<'a> {
         errors.sort_by_key(|e| (e.line, e.message.clone(), e.col.is_none()));
         errors.dedup_by(|a, b| a.line == b.line && a.message == b.message);
         if errors.is_empty() {
-            unresolved.sort_by(|a, b| (a.line, &a.message).cmp(&(b.line, &b.message)));
+            unresolved.sort_by_key(|e| (e.line, e.message.clone(), e.col.is_none()));
+            unresolved.dedup_by(|a, b| a.line == b.line && a.message == b.message);
             errors = unresolved;
         }
         // способ передачи параметров зависит от всех функций сразу — считается отдельно
         let param_modes = if errors.is_empty() {
-            crate::params::analyze(program, &functions, &self.mutated, &self.names, &self.lowered)
+            crate::params::analyze(
+                program,
+                &functions,
+                &self.mutated,
+                &self.names,
+                &self.lowered,
+            )
         } else {
             HashMap::new()
         };
@@ -1187,6 +1277,7 @@ impl<'a> Infer<'a> {
                 &functions,
                 &param_modes,
                 &vars,
+                &expr_types,
                 &self.names,
                 &self.lowered,
                 &self.common_reads,
@@ -1223,6 +1314,31 @@ impl<'a> Infer<'a> {
             .filter(|(scope, _)| matches!(scope, Scope::Fn { .. }))
             .flat_map(|(_, names)| names.iter().cloned())
             .collect();
+        let mut warnings = Vec::new();
+        if errors.is_empty() {
+            for DivVarUse {
+                key,
+                shown,
+                op,
+                line,
+                col,
+            } in std::mem::take(&mut self.div_var_uses)
+            {
+                if self.int_lit_vars.contains(&key) && vars.get(&key) == Some(&Type::Float) {
+                    let op_str = if op == BinOp::Div { "/" } else { "%" };
+                    let message = format!(
+                        "переменная «{shown}» выведена как Float во всей секции, поэтому «{op_str}» здесь выполняет дробное деление; чтобы сохранить целое «{shown}», используйте float({shown}) в дробном выражении"
+                    );
+                    let warn = match col.filter(|&c| c > 0) {
+                        Some(c) => CompileError::with_col(line, c, message),
+                        None => CompileError::new(line, message),
+                    };
+                    warnings.push(warn);
+                }
+            }
+            warnings.sort_by_key(|w| (w.line, w.message.clone(), w.col.is_none()));
+            warnings.dedup_by(|a, b| a.line == b.line && a.message == b.message);
+        }
         let analysis = Analysis {
             table: self.table,
             expr_types,
@@ -1251,6 +1367,7 @@ impl<'a> Infer<'a> {
             constants: self.constants,
             lowered: self.lowered,
             tuple_lambdas: self.tuple_lambdas,
+            warnings,
         };
         (analysis, errors)
     }
@@ -1584,7 +1701,7 @@ impl<'a> Infer<'a> {
             return false;
         }
         match self.resolved(ty, Some(expr)) {
-            Type::Int | Type::Float | Type::Var(_) | Type::Error => true,
+            Type::Int | Type::Float | Type::Var(_) | Type::Never | Type::Error => true,
             other => {
                 let message = format!("ожидалось число, а получено {}", name(&other));
                 self.error_expr(expr, message);
@@ -1602,8 +1719,7 @@ impl<'a> Infer<'a> {
                     "маска — не логическое значение: сведите её через all(…), any(…) или sum(…)",
                 );
             }
-            Type::Opt(inner)
-                if matches!(&*inner, Type::List(item) if matches!(**item, Type::Bool)) =>
+            Type::Opt(inner) if matches!(&*inner, Type::List(item) if matches!(**item, Type::Bool)) =>
             {
                 self.error_expr(
                     expr,
@@ -1622,6 +1738,7 @@ impl<'a> Infer<'a> {
             | Type::AABox(_)
             | Type::Opt(_)
             | Type::Null
+            | Type::Never
             | Type::Var(_)
             | Type::Error => {}
             other => {
@@ -1712,8 +1829,8 @@ impl<'a> Infer<'a> {
         match &stmt.kind {
             StmtKind::Pass => false,
             StmtKind::Expr(expr) => {
-                self.expr(scope, expr, state);
-                self.is_fail_call(scope, expr)
+                let ty = self.expr(scope, expr, state);
+                self.is_fail_call(scope, expr) || self.table.resolve(&ty) == Type::Never
             }
             StmtKind::Assert(expr) => {
                 self.condition(scope, expr, state);
@@ -1767,11 +1884,14 @@ impl<'a> Infer<'a> {
                         },
                     ) => {
                         let key = (Scope::from_section(*section), fname.clone());
-                        self.value_returns.insert(key.clone());
                         let ty = self.expr(scope, expr, state);
                         if let ExprKind::Name(ret_name) = &expr.kind {
                             self.check_stored_lambda_use(stmt.line, scope, ret_name, state);
                         }
+                        if self.resolved(&ty, Some(expr)) == Type::Never {
+                            return true;
+                        }
+                        self.value_returns.insert(key.clone());
                         let may_return_null = if matches!(expr.kind, ExprKind::Null) {
                             // null не участвует в унификации, иначе необязательным стал бы тип параметра
                             true
@@ -1815,6 +1935,7 @@ impl<'a> Infer<'a> {
             StmtKind::AugAssign { target, op, value } => {
                 let current = self.expr(scope, target, state);
                 let rhs = self.expr(scope, value, state);
+                self.record_div_var_use(scope, *op, target.line, target.col, target, value);
                 let ty = self.binary_type(target.line, *op, &current, target, &rhs, value);
                 if let ExprKind::IndexDefault { recv, .. } = &target.kind {
                     self.unify(target.line, &current, &ty);
@@ -1849,7 +1970,10 @@ impl<'a> Infer<'a> {
                             self.alloc_cond_pattern_names(pattern, &mut leaves);
                             self.cond_vars.insert(
                                 (stmt.id, arm_idx),
-                                leaves.iter().map(|(_, internal)| internal.clone()).collect(),
+                                leaves
+                                    .iter()
+                                    .map(|(_, internal)| internal.clone())
+                                    .collect(),
                             );
                             let payload_ty = self.unwrap_cond_let(scope, value, &on_false);
                             self.cond_payloads
@@ -1898,7 +2022,10 @@ impl<'a> Infer<'a> {
                         self.alloc_cond_pattern_names(pattern, &mut leaves);
                         self.cond_vars.insert(
                             (stmt.id, 0),
-                            leaves.iter().map(|(_, internal)| internal.clone()).collect(),
+                            leaves
+                                .iter()
+                                .map(|(_, internal)| internal.clone())
+                                .collect(),
                         );
                         leaves
                     }
@@ -1915,6 +2042,8 @@ impl<'a> Infer<'a> {
                         self.pending_strip.len(),
                         self.element_uses.len(),
                         self.join_sites.len(),
+                        self.div_var_uses.len(),
+                        self.pending_args.len(),
                     );
                     let mut probe = current.clone();
                     self.continue_states.push(Vec::new());
@@ -1949,6 +2078,8 @@ impl<'a> Infer<'a> {
                     self.pending_strip.truncate(marks.1);
                     self.element_uses.truncate(marks.2);
                     self.join_sites.truncate(marks.3);
+                    self.div_var_uses.truncate(marks.4);
+                    self.pending_args.truncate(marks.5);
                     let iter_end = (!diverged)
                         .then_some(probe)
                         .into_iter()
@@ -2057,7 +2188,10 @@ impl<'a> Infer<'a> {
                 // генерации нужно внутреннее имя и для цели присваивания
                 let internal = self.bind_key(scope, name);
                 if self.building_const && *scope == Scope::Common && internal == *name {
-                    let declaration = self.const_declarations.entry(name.clone()).or_insert(target.id);
+                    let declaration = self
+                        .const_declarations
+                        .entry(name.clone())
+                        .or_insert(target.id);
                     if *declaration != target.id {
                         self.error(target.line, format!("константа «{name}» уже определена"));
                     } else {
@@ -2181,6 +2315,35 @@ impl<'a> Infer<'a> {
         }
     }
 
+    pub(super) fn freshen_opt_inner(
+        &mut self,
+        scope: &Scope,
+        expr: &Expr,
+        inner: &Type,
+        line: u32,
+    ) {
+        if !matches!(self.table.resolve(inner), Type::Var(_)) {
+            return;
+        }
+        let known = self
+            .previous
+            .and_then(|p| p.expr_types.get(&expr.id))
+            .cloned()
+            .or_else(|| {
+                if let ExprKind::Name(n) = &expr.kind {
+                    self.previous_var(scope, n)
+                } else {
+                    None
+                }
+            });
+        if let Some(Type::Opt(known_inner)) = known
+            && !matches!(&*known_inner, Type::Var(_) | Type::Error | Type::Null)
+        {
+            let shape = self.freshen_shape(&known_inner);
+            self.unify(line, inner, &shape);
+        }
+    }
+
     fn unwrap_cond_let(&mut self, scope: &Scope, value: &Expr, state: &FlowState) -> Type {
         self.null_handled_uses.insert(value.id);
         let raw_ty = if let ExprKind::Name(n) = &value.kind
@@ -2207,7 +2370,10 @@ impl<'a> Infer<'a> {
             );
         }
         match self.table.resolve(&raw_ty) {
-            Type::Opt(x) => *x,
+            Type::Opt(x) => {
+                self.freshen_opt_inner(scope, value, &x, value.line);
+                *x
+            }
             Type::Null => {
                 let res = self.inner_type(&raw_ty, value.line);
                 if let ExprKind::Name(n) = &value.kind
@@ -2217,11 +2383,19 @@ impl<'a> Infer<'a> {
                 }
                 res
             }
+            Type::Never => Type::Never,
             Type::Error => Type::Error,
             Type::Var(_) => match self.resolved_preserving_opt(&raw_ty, Some(value)) {
-                Type::Opt(_) | Type::Null | Type::Var(_) | Type::Error => {
-                    self.inner_type(&raw_ty, value.line)
+                Type::Opt(known) => {
+                    let inner = self.inner_type(&raw_ty, value.line);
+                    if !matches!(&*known, Type::Var(_) | Type::Error | Type::Null) {
+                        let shape = self.freshen_shape(&known);
+                        self.unify(value.line, &inner, &shape);
+                    }
+                    inner
                 }
+                Type::Null | Type::Var(_) | Type::Error => self.inner_type(&raw_ty, value.line),
+                Type::Never => Type::Never,
                 other => {
                     let what = self.type_name(&other);
                     self.error(
@@ -2287,9 +2461,16 @@ impl<'a> Infer<'a> {
                     Type::Var(_) => {
                         let elem_tys: Vec<Type> =
                             (0..parts.len()).map(|_| self.table.fresh()).collect();
-                        self.unify(line, payload_ty, &Type::Tuple(elem_tys.clone()));
+                        if self.previous.is_some() {
+                            self.unify(line, payload_ty, &Type::Tuple(elem_tys.clone()));
+                        }
                         for (p, e_ty) in parts.iter().zip(&elem_tys) {
                             self.bind_cond_pattern(line, p, e_ty, leaves, bound);
+                        }
+                    }
+                    Type::Never => {
+                        for p in parts {
+                            self.bind_cond_pattern(line, p, &Type::Never, leaves, bound);
                         }
                     }
                     Type::Error => {
@@ -2512,10 +2693,19 @@ impl<'a> Infer<'a> {
                 };
                 let var = inherited.unwrap_or_else(|| self.table.fresh());
                 self.vars.insert(key.clone(), var.clone());
-                self.var_lines.insert(key, value_expr.line);
+                self.var_lines.insert(key.clone(), value_expr.line);
                 var
             }
         };
+        if is_pure_int_lit(value_expr)
+            || (matches!(scope, Scope::Part(_))
+                && internal == name
+                && self
+                    .int_lit_vars
+                    .contains(&(Scope::Common, name.to_string())))
+        {
+            self.int_lit_vars.insert(key);
+        }
         // присваивание имени другого имени направлено: подстраивается цель, а не источник.
         // Иначе `best = null; best = i` (или `p = q` с необязательным p) сделало бы необязательной
         // переменную i (q) и всё, что с ней связано
@@ -2574,6 +2764,7 @@ impl<'a> Infer<'a> {
                     Type::Error
                 } else {
                     match self.resolved_fresh(expr.line, &ty, Some(operand)) {
+                        Type::Never => Type::Never,
                         Type::Tuple(items) if items.len() == 2 || items.len() == 3 => {
                             let elem = self.table.fresh();
                             let mut ok = true;
@@ -2598,6 +2789,7 @@ impl<'a> Infer<'a> {
             ExprKind::Binary { op, lhs, rhs } => {
                 let left = self.expr(scope, lhs, state);
                 let right = self.expr(scope, rhs, state);
+                self.record_div_var_use(scope, *op, expr.line, expr.col, lhs, rhs);
                 self.binary_type(expr.line, *op, &left, lhs, &right, rhs)
             }
             ExprKind::Compare { first, rest } => self.compare(scope, expr, first, rest, state),
@@ -2666,8 +2858,20 @@ impl<'a> Infer<'a> {
                 };
                 match (left_null, right_null, left_opt, right_opt) {
                     (true, true, _, _) => Type::Null,
-                    (true, false, _, false) => Type::Opt(Box::new(right)),
-                    (false, true, false, _) => Type::Opt(Box::new(left)),
+                    (true, false, _, false) => {
+                        if self.resolved(&right, Some(otherwise)) == Type::Never {
+                            Type::Null
+                        } else {
+                            Type::Opt(Box::new(right))
+                        }
+                    }
+                    (false, true, false, _) => {
+                        if self.resolved(&left, Some(then)) == Type::Never {
+                            Type::Null
+                        } else {
+                            Type::Opt(Box::new(left))
+                        }
+                    }
                     (true, false, _, true) => {
                         if self.resolved(&right, Some(otherwise)) == Type::Null {
                             Type::Null
@@ -2754,9 +2958,10 @@ impl<'a> Infer<'a> {
             }
             ExprKind::Unwrap(inner) => self.unwrap_expr(scope, expr, inner, state),
             ExprKind::Coalesce { lhs, rhs } => self.coalesce_expr(scope, expr, lhs, rhs, state),
-            ExprKind::It => {
-                self.error_expr(expr, "«it» можно использовать только в правой части конвейера «|>»")
-            }
+            ExprKind::It => self.error_expr(
+                expr,
+                "«it» можно использовать только в правой части конвейера «|>»",
+            ),
             ExprKind::Pipe {
                 op,
                 lhs,
@@ -2818,7 +3023,10 @@ impl<'a> Infer<'a> {
             );
         }
         match self.table.resolve(&inner_ty) {
-            Type::Opt(x) => *x,
+            Type::Opt(x) => {
+                self.freshen_opt_inner(scope, inner, &x, expr.line);
+                *x
+            }
             Type::Null => {
                 let res = self.inner_type(&inner_ty, expr.line);
                 if let ExprKind::Name(n) = &inner.kind
@@ -2828,11 +3036,19 @@ impl<'a> Infer<'a> {
                 }
                 res
             }
+            Type::Never => Type::Never,
             Type::Error => Type::Error,
             Type::Var(_) => match self.resolved_preserving_opt(&inner_ty, Some(inner)) {
-                Type::Opt(_) | Type::Null | Type::Var(_) | Type::Error => {
-                    self.inner_type(&inner_ty, expr.line)
+                Type::Opt(known) => {
+                    let res = self.inner_type(&inner_ty, expr.line);
+                    if !matches!(&*known, Type::Var(_) | Type::Error | Type::Null) {
+                        let shape = self.freshen_shape(&known);
+                        self.unify(expr.line, &res, &shape);
+                    }
+                    res
                 }
+                Type::Null | Type::Var(_) | Type::Error => self.inner_type(&inner_ty, expr.line),
+                Type::Never => Type::Never,
                 _ => self.error(
                     expr.line,
                     "«!» применяется к значению, которое может быть null",
@@ -2879,7 +3095,10 @@ impl<'a> Infer<'a> {
         }
         let lhs_resolved = self.table.resolve(&lhs_ty);
         let lhs_inner = match lhs_resolved {
-            Type::Opt(x) => *x,
+            Type::Opt(x) => {
+                self.freshen_opt_inner(scope, lhs, &x, lhs.line);
+                *x
+            }
             Type::Null => {
                 let inner = self.inner_type(&lhs_ty, lhs.line);
                 if let ExprKind::Name(n) = &lhs.kind
@@ -2889,11 +3108,19 @@ impl<'a> Infer<'a> {
                 }
                 inner
             }
+            Type::Never => return Type::Never,
             Type::Error => return Type::Error,
             Type::Var(_) => match self.resolved_preserving_opt(&lhs_ty, Some(lhs)) {
-                Type::Opt(_) | Type::Null | Type::Var(_) | Type::Error => {
-                    self.inner_type(&lhs_ty, lhs.line)
+                Type::Opt(known) => {
+                    let inner = self.inner_type(&lhs_ty, lhs.line);
+                    if !matches!(&*known, Type::Var(_) | Type::Error | Type::Null) {
+                        let shape = self.freshen_shape(&known);
+                        self.unify(lhs.line, &inner, &shape);
+                    }
+                    inner
                 }
+                Type::Null | Type::Var(_) | Type::Error => self.inner_type(&lhs_ty, lhs.line),
+                Type::Never => return Type::Never,
                 _ => {
                     return self.error(
                         expr.line,
@@ -2964,15 +3191,18 @@ impl<'a> Infer<'a> {
             };
             return self.error_expr(expr, friendly(" или null"));
         }
+        // подвижный литерал показывается типом по умолчанию, пока не связан: `"a" * 3` — текст
+        let left_kind = self.resolved_fresh(line, left, Some(lhs));
+        let right_kind = self.resolved_fresh(line, right, Some(rhs));
+        if left_kind == Type::Never || right_kind == Type::Never {
+            return Type::Never;
+        }
         // битовые сдвиги: только целые числа
         if matches!(op, BinOp::Shl | BinOp::Shr) {
             self.unify_expr(lhs, &Type::Int, left);
             self.unify_expr(rhs, &Type::Int, right);
             return Type::Int;
         }
-        // подвижный литерал показывается типом по умолчанию, пока не связан: `"a" * 3` — текст
-        let left_kind = self.resolved_fresh(line, left, Some(lhs));
-        let right_kind = self.resolved_fresh(line, right, Some(rhs));
         let text = matches!(left_kind, Type::Str | Type::Char)
             || matches!(right_kind, Type::Str | Type::Char);
         if text {
@@ -3277,8 +3507,7 @@ impl<'a> Infer<'a> {
                     "маска — не логическое значение: сведите её через all(…), any(…) или sum(…)",
                 );
             }
-            Type::Opt(inner)
-                if matches!(&*inner, Type::List(item) if matches!(**item, Type::Bool)) =>
+            Type::Opt(inner) if matches!(&*inner, Type::List(item) if matches!(**item, Type::Bool)) =>
             {
                 self.error_expr(
                     cond,
@@ -3297,6 +3526,7 @@ impl<'a> Infer<'a> {
             | Type::AABox(_)
             | Type::Opt(_)
             | Type::Null
+            | Type::Never
             | Type::Var(_)
             | Type::Error => {}
             other => {
@@ -3434,7 +3664,7 @@ impl<'a> Infer<'a> {
         self.names.insert(expr.id, internal.clone());
         if !state.defined.contains(name) {
             let message = format!("переменная «{name}» может быть не задана в этом месте");
-            return self.error(expr.line, message);
+            return self.error_expr(expr, message);
         }
         let key = (owner, internal);
         if self.name_is_optional(scope, name, state) {
@@ -3450,7 +3680,16 @@ impl<'a> Infer<'a> {
             }
             let inner = self.table.fresh();
             match self.table.resolve(&ty) {
-                Type::Opt(x) => self.unify(expr.line, &inner, &x),
+                Type::Opt(x) => {
+                    if matches!(self.table.resolve(&x), Type::Var(_))
+                        && let Some(Type::Opt(known)) = self.previous_var(scope, name)
+                        && !matches!(&*known, Type::Var(_) | Type::Error | Type::Null)
+                    {
+                        let shape = self.freshen_shape(&known);
+                        self.unify(expr.line, &x, &shape);
+                    }
+                    self.unify(expr.line, &inner, &x);
+                }
                 // тип переменной ещё не известен или известен только как null: вспомним в конце прохода
                 Type::Var(_) | Type::Null => {
                     if self.table.resolve(&ty) == Type::Null {
@@ -3470,12 +3709,91 @@ impl<'a> Infer<'a> {
         ty
     }
 
+    fn record_div_var_use(
+        &mut self,
+        scope: &Scope,
+        op: BinOp,
+        line: u32,
+        col: u32,
+        lhs: &Expr,
+        rhs: &Expr,
+    ) {
+        if !matches!(op, BinOp::Div | BinOp::Mod) {
+            return;
+        }
+        if is_explicit_float_expr(lhs) || is_explicit_float_expr(rhs) {
+            return;
+        }
+        let col = (col > 0).then_some(col);
+        for side in [lhs, rhs] {
+            if let ExprKind::Name(vname) = &side.kind
+                && let Some((owner, internal, _)) = self.find_var(scope, vname)
+            {
+                self.div_var_uses.push(DivVarUse {
+                    key: (owner, internal),
+                    shown: vname.clone(),
+                    op,
+                    line,
+                    col: col.or_else(|| (side.col > 0).then_some(side.col)),
+                });
+            }
+        }
+    }
+
+    pub(super) fn unify_arg_to_param(&mut self, arg_expr: &Expr, param: &Type, arg_ty: &Type) {
+        if self.is_optional(arg_ty, Some(arg_expr)) {
+            let inner = self.inner_type(arg_ty, arg_expr.line);
+            self.unify_expr(arg_expr, param, &Type::Opt(Box::new(inner)));
+            return;
+        }
+        match self.table.resolve(param) {
+            Type::Opt(p_inner) => self.unify_expr(arg_expr, &p_inner, arg_ty),
+            Type::Null => {
+                let idx = self.table.fresh_index();
+                self.table.rebind_optional(param, idx);
+                self.unify_expr(arg_expr, &Type::Var(idx), arg_ty);
+            }
+            Type::Var(_)
+                if self.previous.is_none()
+                    || matches!(self.table.resolve(arg_ty), Type::Var(_)) =>
+            {
+                self.pending_args.push((
+                    param.clone(),
+                    arg_ty.clone(),
+                    arg_expr.line,
+                    (arg_expr.col > 0).then_some(arg_expr.col),
+                ));
+            }
+            _ => self.unify_expr(arg_expr, param, arg_ty),
+        }
+    }
+
     /// Имя не обозначает переменную: объясняем, почему.
     fn unknown_var(&mut self, scope: &Scope, expr: &Expr, name: &str) -> Type {
         if name == "_" {
             return self.error_expr(
                 expr,
                 "«_» нельзя использовать как значение: оно служит только для пропуска",
+            );
+        }
+        if self.function_key(scope, name).is_some()
+            && matches!(
+                name,
+                "DIRS4"
+                    | "DIRS8"
+                    | "NORTH"
+                    | "EAST"
+                    | "SOUTH"
+                    | "WEST"
+                    | "LEFT"
+                    | "RIGHT"
+                    | "FORWARD"
+                    | "BACK"
+            )
+        {
+            return self.error_expr(
+                expr,
+                format!("«{name}» — функция: для вызова нужны скобки, {name}(…)"),
             );
         }
         // встроенные константы-смещения
@@ -3491,16 +3809,39 @@ impl<'a> Infer<'a> {
             self.names.insert(expr.id, name.to_string());
             return Type::Int;
         }
-        // имя цикла или включения видно только внутри тела
-        let scoped = self.previous.is_some_and(|p| {
+        // имя ветви match, условия if/while, включения или цикла видно только внутри тела
+        let scoped = self.previous.and_then(|p| {
             p.vars
                 .keys()
-                .any(|(s, n)| s == scope && n.contains('#') && n.split('#').next() == Some(name))
+                .find(|(s, n)| s == scope && n.contains('#') && n.split('#').next() == Some(name))
+                .map(|(_, n)| (p, n.as_str()))
         });
-        if scoped {
-            let message = format!(
-                "имя «{name}» принадлежит циклу или списковому включению: снаружи оно не видно"
-            );
+        if let Some((p, internal)) = scoped {
+            let origin = if p
+                .match_stmt_vars
+                .values()
+                .any(|m| m.values().any(|v| v == internal))
+                || p.match_expr_vars
+                    .values()
+                    .any(|m| m.values().any(|v| v == internal))
+            {
+                "ветви match"
+            } else if p
+                .cond_vars
+                .values()
+                .any(|vs| vs.iter().any(|v| v == internal))
+            {
+                "условию if/while"
+            } else if p
+                .comp_clauses
+                .values()
+                .any(|cs| cs.iter().any(|(vs, _)| vs.iter().any(|v| v == internal)))
+            {
+                "включению"
+            } else {
+                "циклу for"
+            };
+            let message = format!("имя «{name}» принадлежит {origin}: снаружи оно не видно");
             return self.error_expr(expr, message);
         }
         let key = (scope.clone(), self.bind_key(scope, name));
@@ -3578,7 +3919,7 @@ impl<'a> Infer<'a> {
         let stored = match self.find_var(scope, fname) {
             Some((_, _, ty)) => {
                 if self.name_is_optional(scope, fname, state) && !state.nonnull.contains(fname) {
-                    return self.error(func.line, friendly(" или null"));
+                    return self.error_expr(func, friendly(" или null"));
                 }
                 let resolved = match self.table.resolve_default(&ty) {
                     Type::Opt(inner) if state.nonnull.contains(fname) => *inner,
@@ -3586,11 +3927,17 @@ impl<'a> Infer<'a> {
                 };
                 match resolved {
                     Type::Func(..) | Type::Var(_) => true,
+                    Type::Never => {
+                        for arg in args {
+                            self.expr(scope, &arg.value, state);
+                        }
+                        return Type::Never;
+                    }
                     Type::Error => return Type::Error,
                     other => {
                         let what = name(&other);
-                        return self.error(
-                            func.line,
+                        return self.error_expr(
+                            func,
                             format!("«{fname}» — это {what}, а не функция: вызвать его нельзя"),
                         );
                     }
@@ -3615,8 +3962,8 @@ impl<'a> Infer<'a> {
         }
         if let Some(key) = key {
             if self.building_const {
-                return self.error(
-                    expr.line,
+                return self.error_expr(
+                    expr,
                     format!("в секции const нельзя вызывать пользовательскую функцию «{fname}»"),
                 );
             }
@@ -3640,8 +3987,8 @@ impl<'a> Infer<'a> {
                     2..=4 => "аргумента",
                     _ => "аргументов",
                 };
-                return self.error(
-                    expr.line,
+                return self.error_expr(
+                    expr,
                     format!(
                         "функция «{fname}» принимает {} {word}, а передано {}",
                         info.params.len(),
@@ -3654,23 +4001,7 @@ impl<'a> Infer<'a> {
                 if let ExprKind::Name(arg_name) = &arg.value.kind {
                     self.check_stored_lambda_use(arg.value.line, scope, arg_name, state);
                 }
-                // непроверенное значение «может отсутствовать» передавать можно (раздел 6):
-                // параметр функции становится таким же, и проверить его — уже дело самой функции
-                if self.is_optional(&ty, Some(&arg.value)) {
-                    let inner = self.inner_type(&ty, arg.value.line);
-                    self.unify_expr(&arg.value, param, &Type::Opt(Box::new(inner)));
-                } else if self.previous.is_none() && matches!(arg.value.kind, ExprKind::Name(_)) {
-                    // первый проход ещё не знает, какие имена «могут отсутствовать»: прямая связь
-                    // параметра с переменной сделала бы её необязательной после `x = f(x)`
-                    self.pending_args.push((
-                        param.clone(),
-                        ty.clone(),
-                        arg.value.line,
-                        (arg.value.col > 0).then_some(arg.value.col),
-                    ));
-                } else {
-                    self.unify_expr(&arg.value, param, &ty);
-                }
+                self.unify_arg_to_param(&arg.value, param, &ty);
             }
             // тип результата мог стать известен только в первом проходе (функция определена позже);
             // процедура (без return со значением) возвращает отсутствие значения
@@ -3705,14 +4036,14 @@ impl<'a> Infer<'a> {
         let one = |this: &mut Self| -> Type {
             match args.len() {
                 1 => this.expr(scope, &args[0].value, state),
-                _ => this.error(expr.line, format!("«{fname}» принимает один аргумент")),
+                _ => this.error_expr(expr, format!("«{fname}» принимает один аргумент")),
             }
         };
         // аргумент, который превращается в текст
         let one_text = |this: &mut Self| -> Type {
             match args.len() {
                 1 => this.text_argument(scope, &args[0].value, state),
-                _ => this.error(expr.line, format!("«{fname}» принимает один аргумент")),
+                _ => this.error_expr(expr, format!("«{fname}» принимает один аргумент")),
             }
         };
         match fname.as_str() {
@@ -3728,10 +4059,8 @@ impl<'a> Infer<'a> {
                 }
                 let val_ty = self.text_argument(scope, &args[0].value, state);
                 if self.resolved(&val_ty, Some(&args[0].value)) == Type::Unit {
-                    return self.error_expr(
-                        &args[0].value,
-                        "нельзя передать отсутствие значения в dbg",
-                    );
+                    return self
+                        .error_expr(&args[0].value, "нельзя передать отсутствие значения в dbg");
                 }
                 if args.len() == 2 {
                     let (lbl_expr, lbl_ty) = self.arg(scope, args, 1, state);
@@ -3761,7 +4090,7 @@ impl<'a> Infer<'a> {
                                 match self.resolved_fresh(arg_expr.line, &arg_ty, Some(&arg_expr)) {
                                     Type::Int => self.expect_int(arg_expr.line, &arg_expr, &arg_ty),
                                     Type::Str => self.expect_str(arg_expr.line, &arg_expr, &arg_ty),
-                                    Type::Var(_) | Type::Error => {}
+                                    Type::Var(_) | Type::Never | Type::Error => {}
                                     other => {
                                         self.error(
                                             arg_expr.line,
@@ -3789,16 +4118,25 @@ impl<'a> Infer<'a> {
                 let ty = one(self);
                 match args.first() {
                     // список: модуль каждого элемента
-                    Some(arg) => match self.resolved(&ty, Some(&arg.value)) {
-                        Type::List(item) | Type::Set(item)
-                            if self.numeric_element(arg.value.line, &item) =>
-                        {
-                            self.need_element(expr.line, &item, fname);
-                            ty
+                    Some(arg) => {
+                        if self.unchecked(&arg.value, &ty) {
+                            Type::Error
+                        } else {
+                            match self.resolved_fresh(expr.line, &ty, Some(&arg.value)) {
+                                Type::Never => Type::Never,
+                                Type::List(item) | Type::Set(item) => {
+                                    if self.numeric_element(arg.value.line, &item) {
+                                        self.need_element(expr.line, &item, fname);
+                                        ty
+                                    } else {
+                                        Type::Error
+                                    }
+                                }
+                                _ if !self.numeric(&arg.value, &ty) => Type::Error,
+                                _ => ty,
+                            }
                         }
-                        _ if !self.numeric(&arg.value, &ty) => Type::Error,
-                        _ => ty,
-                    },
+                    }
                     None => ty,
                 }
             }
@@ -3813,8 +4151,7 @@ impl<'a> Infer<'a> {
                     );
                 }
                 // min(xs, key=f): элемент с наименьшим ключом
-                if let Some(key_arg) = args.iter().find(|arg| arg.name.as_deref() == Some("key"))
-                {
+                if let Some(key_arg) = args.iter().find(|arg| arg.name.as_deref() == Some("key")) {
                     if !self.arity(expr.line, fname, args, 1..=1, &["key"]) {
                         return Type::Error;
                     }
@@ -3834,32 +4171,33 @@ impl<'a> Infer<'a> {
                     }
                     return Type::Error;
                 }
-                // один аргумент — список или множество: минимум или максимум его элементов
-                if let [arg] = args {
-                    let ty = self.expr(scope, &arg.value, state);
-                    if !self.unchecked(&arg.value, &ty)
-                        && let Type::List(item) | Type::Set(item) =
-                            self.resolved(&ty, Some(&arg.value))
-                    {
-                        self.need_element(expr.line, &item, fname);
-                        self.cmp_sites.push((expr.line, (*item).clone()));
-                        return *item;
-                    }
-                    if matches!(
-                        self.resolved(&ty, Some(&arg.value)),
-                        Type::List(_) | Type::Set(_) | Type::Error
-                    ) {
-                        return Type::Error;
-                    }
-                }
-                // список/множество и число: минимум или максимум каждого элемента с числом
                 let kinds: Vec<Type> = args
                     .iter()
                     .map(|arg| self.expr(scope, &arg.value, state))
                     .collect();
+                // один аргумент — список или множество: минимум или максимум его элементов
+                if let ([arg], [ty]) = (args, kinds.as_slice()) {
+                    if self.unchecked(&arg.value, ty) {
+                        return Type::Error;
+                    }
+                    match self.resolved_fresh(expr.line, ty, Some(&arg.value)) {
+                        Type::Never => return Type::Never,
+                        Type::List(item) | Type::Set(item) => {
+                            self.need_element(expr.line, &item, fname);
+                            self.cmp_sites.push((expr.line, (*item).clone()));
+                            return *item;
+                        }
+                        Type::Error => return Type::Error,
+                        _ => {}
+                    }
+                }
+                // список/множество и число: минимум или максимум каждого элемента с числом
                 if let [left, right] = kinds.as_slice() {
                     let left_kind = self.resolved_fresh(expr.line, left, Some(&args[0].value));
                     let right_kind = self.resolved_fresh(expr.line, right, Some(&args[1].value));
+                    if left_kind == Type::Never || right_kind == Type::Never {
+                        return Type::Never;
+                    }
                     let numeric = |t: &Type| matches!(t, Type::Int | Type::Float | Type::Var(_));
                     let pair = match (&left_kind, &right_kind) {
                         (Type::List(item), other) if numeric(other) => {
@@ -3878,13 +4216,12 @@ impl<'a> Infer<'a> {
                         && (matches!(left_kind, Type::List(_) | Type::Set(_))
                             || matches!(right_kind, Type::List(_) | Type::Set(_)))
                     {
-                        let what = self.type_name(
-                            if matches!(left_kind, Type::List(_) | Type::Set(_)) {
+                        let what =
+                            self.type_name(if matches!(left_kind, Type::List(_) | Type::Set(_)) {
                                 right
                             } else {
                                 left
-                            },
-                        );
+                            });
                         return self.error(
                             expr.line,
                             format!(
@@ -3941,9 +4278,9 @@ impl<'a> Infer<'a> {
                     let (arg_expr, ty) = self.arg(scope, args, 0, state);
                     self.expect_str(arg_expr.line, &arg_expr, &ty);
                 }
-                self.table.fresh()
+                Type::Never
             }
-            "range" => self.error(expr.line, "range используется только в заголовке цикла for"),
+            "range" => self.error_expr(expr, "range используется только в заголовке цикла for"),
             other => {
                 if let Some(ty) = self.collection_builtin(scope, expr, other, args, state) {
                     return ty;
@@ -3963,13 +4300,13 @@ impl<'a> Infer<'a> {
                         "функция «{other}» определена в {} и не видна в {here}",
                         section_name(*where_)
                     );
-                    return self.error(func.line, message);
+                    return self.error_expr(func, message);
                 }
                 let hint = self
                     .closest_name(scope, other)
                     .map(|candidate| format!("; может, «{candidate}»?"))
                     .unwrap_or_default();
-                self.error(func.line, format!("неизвестная функция «{other}»{hint}"))
+                self.error_expr(func, format!("неизвестная функция «{other}»{hint}"))
             }
         }
     }
@@ -4105,8 +4442,7 @@ mod tests {
             messages("part1:\n    for i in range(3):\n        pass\n    print(i)\n"),
             vec![(
                 4,
-                "имя «i» принадлежит циклу или списковому включению: снаружи оно не видно"
-                    .to_string()
+                "имя «i» принадлежит циклу for: снаружи оно не видно".to_string()
             )]
         );
     }
@@ -4557,5 +4893,67 @@ mod tests {
             messages("part1:\n    q = null if false else \"ok\"\n    print(q + \"!\")\n"),
             vec![(3, MAYBE_NULL.to_string())]
         );
+    }
+
+    #[test]
+    fn b7_warns_when_int_lit_var_becomes_float_and_is_divided() {
+        // n из целого литерала становится Float из-за `n * 0.5`, поэтому `n / 2` выполняет дробное деление.
+        let src = "part1:\n    n = 7\n    print(n / 2)\n    print(n * 0.5)\n";
+        let analysis = analyze_src(src).expect("предупреждение Б7 нефатально");
+        assert_eq!(
+            analysis.warnings.len(),
+            1,
+            "warnings: {:?}",
+            analysis.warnings
+        );
+        assert_eq!(analysis.warnings[0].line, 3);
+        assert!(
+            analysis.warnings[0]
+                .message
+                .contains("переменная «n» выведена как Float во всей секции")
+                && analysis.warnings[0].message.contains("float(n)"),
+            "текст предупреждения: {}",
+            analysis.warnings[0].message
+        );
+
+        // С `%` тоже выдаётся предупреждение.
+        let mod_src = "part1:\n    n = 7\n    print(n % 2)\n    print(n * 0.5)\n";
+        let mod_analysis = analyze_src(mod_src).expect("нефатально");
+        assert_eq!(mod_analysis.warnings.len(), 1);
+        assert!(mod_analysis.warnings[0].message.contains("«%»"));
+
+        // Идиома `float(n) * 0.5` оставляет `n` целым — предупреждений нет.
+        let clean = "part1:\n    n = 7\n    print(n / 2)\n    print(float(n) * 0.5)\n";
+        assert!(analyze_src(clean).unwrap().warnings.is_empty());
+
+        // Явный дробный литерал или явный дробный делитель — предупреждений нет.
+        let explicit_var = "part1:\n    n = 7.0\n    print(n / 2)\n";
+        assert!(analyze_src(explicit_var).unwrap().warnings.is_empty());
+
+        let explicit_div = "part1:\n    n = 7\n    print(n / 2.0)\n    print(n * 0.5)\n";
+        assert!(analyze_src(explicit_div).unwrap().warnings.is_empty());
+
+        // Общая переменная из common также предупреждается.
+        let common_src = "common:\n    n = 7\npart1:\n    print(n / 2)\n    print(n * 0.5)\n";
+        let common_analysis = analyze_src(common_src).expect("нефатально");
+        assert_eq!(common_analysis.warnings.len(), 1);
+        assert_eq!(common_analysis.warnings[0].line, 4);
+    }
+
+    #[test]
+    fn p3_diagnostics_single_error_col_and_no_duplicate_unresolved() {
+        // NEW-C8: abs(["a"]) выдаёт ровно одну ошибку, а не дубль.
+        let abs_errs = analyze_src("part1:\n    print(abs([\"a\"]))\n").unwrap_err();
+        assert_eq!(abs_errs.len(), 1, "ошибки: {abs_errs:?}");
+
+        // P3: неизвестная функция сохраняет колонку вызова.
+        let unk_errs = analyze_src("part1:\n    print(sroted([1, 2]))\n").unwrap_err();
+        assert_eq!(unk_errs.len(), 1);
+        assert_eq!(unk_errs[0].line, 2);
+        assert_eq!(unk_errs[0].col, Some(11));
+
+        // P3: невыведенный параметр лямбды не дублируется.
+        let lam_errs = analyze_src("part1:\n    f = x => x\n").unwrap_err();
+        assert_eq!(lam_errs.len(), 1, "ошибки: {lam_errs:?}");
     }
 }

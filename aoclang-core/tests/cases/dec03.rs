@@ -161,12 +161,16 @@ pub const BROKEN: &[Broken] = &[
     Broken {
         name: "axis_const_assign_rejected",
         source: "part1:\n    X = 5\n",
-        messages: &["строка 2: слева от «=» может стоять только имя, элемент контейнера или кортеж имён"],
+        messages: &[
+            "строка 2: слева от «=» может стоять только имя, элемент контейнера или кортеж имён",
+        ],
     },
     Broken {
         name: "axis_const_const_section_rejected",
         source: "const:\n    Y = 1\npart1:\n    print(Y)\n",
-        messages: &["строка 2: слева от «=» может стоять только имя, элемент контейнера или кортеж имён"],
+        messages: &[
+            "строка 2: слева от «=» может стоять только имя, элемент контейнера или кортеж имён",
+        ],
     },
     Broken {
         name: "axis_const_for_var_rejected",

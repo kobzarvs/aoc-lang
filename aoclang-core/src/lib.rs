@@ -16,8 +16,7 @@ use proc_macro2::{Delimiter, Span, TokenStream, TokenTree};
 
 /// Сообщение об ошибке, когда `Span::source_text()` вернул `None` (например, внутри `macro_rules!`
 /// или в сервере процедурных макросов IDE).
-pub const SOURCE_TEXT_UNAVAILABLE: &str =
-    "не удалось получить исходный текст блока: вызов aoc! должен быть записан прямо в файле, \
+pub const SOURCE_TEXT_UNAVAILABLE: &str = "не удалось получить исходный текст блока: вызов aoc! должен быть записан прямо в файле, \
      а не развёрнут другим макросом";
 
 #[derive(Clone, Debug)]
@@ -28,6 +27,93 @@ struct TokenSpan {
     end_line: usize,
     end_col: usize,
     is_group: bool,
+}
+
+#[derive(Clone, Debug)]
+struct LiteralSource {
+    lit: proc_macro2::Literal,
+    prefix_bytes: usize,
+    body: String,
+}
+
+impl LiteralSource {
+    fn subspan_for(&self, line: u32, col: Option<u32>) -> Option<Span> {
+        let target_line = line.max(1) as usize;
+        let mut line_start = 0usize;
+        let mut found: Option<(usize, &str)> = None;
+        for (cur_line, raw_line) in (1usize..).zip(self.body.split('\n')) {
+            if cur_line == target_line {
+                let text = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+                found = Some((line_start, text));
+                break;
+            }
+            line_start += raw_line.len() + 1;
+        }
+        let (line_start, line_text) = found?;
+        let (rel_start, rel_end) = if let Some(c) = col {
+            let char_idx = c.saturating_sub(1) as usize;
+            let rel_start = line_text
+                .char_indices()
+                .nth(char_idx)
+                .map(|(b, _)| b)
+                .unwrap_or(line_text.len());
+            let rest = &line_text[rel_start..];
+            let token_len = if let Some(first) = rest.chars().next() {
+                if first.is_alphabetic() || first == '_' {
+                    let mut len = 0usize;
+                    for (b, ch) in rest.char_indices() {
+                        if ch.is_alphanumeric() || ch == '_' {
+                            len = b + ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    if rest[len..].starts_with('!') {
+                        len += 1;
+                    }
+                    len
+                } else if first.is_ascii_digit() {
+                    let mut len = 0usize;
+                    for (b, ch) in rest.char_indices() {
+                        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
+                            len = b + ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    len
+                } else {
+                    const MULTI: &[&str] = &[
+                        "|?>>", "|?>", "|>>", "|>", "..=", "..", "??", "<<", ">>", "=>", "++",
+                        "--", "**", "==", "!=", "<=", ">=", "+=", "-=", "*=", "/=", "%=",
+                    ];
+                    MULTI
+                        .iter()
+                        .find(|op| rest.starts_with(**op))
+                        .map_or(first.len_utf8(), |op| op.len())
+                }
+            } else {
+                0
+            };
+            (rel_start, (rel_start + token_len).min(line_text.len()))
+        } else {
+            let trimmed_start = line_text.len() - line_text.trim_start().len();
+            let trimmed_end = line_text.trim_end().len();
+            if trimmed_start < trimmed_end {
+                (trimmed_start, trimmed_end)
+            } else if !line_text.is_empty() {
+                (0, line_text.chars().next().map_or(0, char::len_utf8))
+            } else {
+                return None;
+            }
+        };
+        if rel_start >= rel_end {
+            return None;
+        }
+        let start = self.prefix_bytes + line_start + rel_start;
+        let end = self.prefix_bytes + line_start + rel_end;
+        self.lit.subspan(start..end)
+    }
 }
 
 /// Карта позиций токенов внутри блока `aoc!`: переводит `(строка, колонка)` ошибки компилятора
@@ -43,10 +129,11 @@ pub struct SourceMap {
     first_col_offset: usize,
     has_inner_spans: bool,
     tokens: Vec<TokenSpan>,
+    literal: Option<LiteralSource>,
 }
 
 impl SourceMap {
-    /// Есть ли точные спаны отдельных токенов (для `{ ... }` в `rustc` — да, для `r#"..."#` — нет).
+    /// Есть ли точные спаны отдельных токенов (для `{ ... }` и `r#"..."#` с поддержкой `subspan` — да).
     pub fn has_inner_spans(&self) -> bool {
         self.has_inner_spans
     }
@@ -56,8 +143,26 @@ impl SourceMap {
         self.body_span
     }
 
+    /// Смещение номера первой строки тела блока относительно начала исходного `.rs`-файла
+    /// (`file_line = line_offset() + body_line`).
+    pub fn line_offset(&self) -> u32 {
+        if self.first_line > 0 {
+            (self.first_line - 1) as u32
+        } else if self.open_line > 0 {
+            (self.open_line - 1) as u32
+        } else {
+            0
+        }
+    }
+
     /// Возвращает `Span` токена, соответствующего `(line, col)` внутри тела блока (оба с 1).
     pub fn span_for(&self, line: u32, col: Option<u32>) -> Span {
+        if let Some(literal) = &self.literal {
+            if let Some(span) = literal.subspan_for(line, col) {
+                return span;
+            }
+            return self.body_span;
+        }
         if !self.has_inner_spans || self.tokens.is_empty() || self.first_line == 0 {
             return self.body_span;
         }
@@ -173,7 +278,9 @@ pub fn extract_source(input: TokenStream) -> Result<(String, String), String> {
 
 /// То же, что [`extract_source`], но дополнительно возвращает [`SourceMap`] для точной привязки
 /// ошибок компилятора к строкам и токенам исходного файла.
-pub fn extract_source_with_spans(input: TokenStream) -> Result<(String, String, SourceMap), String> {
+pub fn extract_source_with_spans(
+    input: TokenStream,
+) -> Result<(String, String, SourceMap), String> {
     let mut trees = input.into_iter();
     let name = match trees.next() {
         Some(TokenTree::Ident(ident)) => ident.to_string(),
@@ -181,7 +288,11 @@ pub fn extract_source_with_spans(input: TokenStream) -> Result<(String, String, 
     };
     enum Body {
         Brace(proc_macro2::Group),
-        Literal(String, Span),
+        Literal {
+            text: String,
+            lit: proc_macro2::Literal,
+            direct_prefix_bytes: Option<usize>,
+        },
     }
     let expected_body = || {
         format!("после имени {name} ожидается блок в фигурных скобках: aoc! {{ {name} {{ … }} }}")
@@ -190,10 +301,17 @@ pub fn extract_source_with_spans(input: TokenStream) -> Result<(String, String, 
         Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Brace => {
             Body::Brace(group)
         }
-        Some(TokenTree::Literal(lit)) => match parse_string_literal(&lit.to_string()) {
-            Some(text) => Body::Literal(text, lit.span()),
-            None => return Err(expected_body()),
-        },
+        Some(TokenTree::Literal(lit)) => {
+            let raw = lit.to_string();
+            match parse_string_literal_with_prefix(&raw) {
+                Some((text, direct_prefix_bytes)) => Body::Literal {
+                    text,
+                    lit,
+                    direct_prefix_bytes,
+                },
+                None => return Err(expected_body()),
+            }
+        }
         _ => return Err(expected_body()),
     };
     if trees.next().is_some() {
@@ -234,22 +352,48 @@ pub fn extract_source_with_spans(input: TokenStream) -> Result<(String, String, 
                 first_col_offset,
                 has_inner_spans,
                 tokens,
+                literal: None,
             };
             Ok((name, body.to_string(), map))
         }
-        Body::Literal(text, span) => {
+        Body::Literal {
+            text,
+            lit,
+            direct_prefix_bytes,
+        } => {
+            let span = lit.span();
+            let stripped = strip_leading_newline(&text);
+            let leading_stripped = text.len() - stripped.len();
+            let line_delta = usize::from(leading_stripped > 0);
+            let open_line = span.start().line;
+            let first_line = if open_line > 0 {
+                open_line + line_delta
+            } else {
+                0
+            };
+            let body = stripped.to_string();
+            let literal = direct_prefix_bytes.map(|open_len| LiteralSource {
+                lit: lit.clone(),
+                prefix_bytes: open_len + leading_stripped,
+                body: body.clone(),
+            });
+            let has_inner_spans = open_line > 0
+                && literal
+                    .as_ref()
+                    .is_some_and(|src| src.lit.subspan(0..1).is_some());
             let map = SourceMap {
                 body_span: span,
                 open_span: span,
                 close_span: span,
-                open_line: span.start().line,
+                open_line,
                 close_line: span.end().line,
-                first_line: 0,
+                first_line,
                 first_col_offset: 0,
-                has_inner_spans: false,
+                has_inner_spans,
                 tokens: Vec::new(),
+                literal,
             };
-            Ok((name, strip_leading_newline(&text).to_string(), map))
+            Ok((name, body, map))
         }
     }
 }
@@ -288,8 +432,9 @@ fn strip_leading_newline(text: &str) -> &str {
     }
 }
 
-/// Разбирает строковый (`"..."`) или сырой строковый (`r"..."`, `r#"..."#`, …) литерал Rust.
-fn parse_string_literal(raw: &str) -> Option<String> {
+/// Разбирает строковый (`"..."`) или сырой строковый (`r"..."`, `r#"..."#`, …) литерал Rust,
+/// возвращая текст и (когда байты тела 1-к-1 совпадают с исходным литералом) длину открывающего префикса.
+fn parse_string_literal_with_prefix(raw: &str) -> Option<(String, Option<usize>)> {
     if let Some(rest) = raw.strip_prefix('r') {
         let hashes = rest.bytes().take_while(|&b| b == b'#').count();
         let after_open = rest[hashes..].strip_prefix('"')?;
@@ -298,10 +443,17 @@ fn parse_string_literal(raw: &str) -> Option<String> {
         if body.contains(&closing) {
             return None;
         }
-        return Some(body.to_string());
+        return Some((body.to_string(), Some(hashes + 2)));
     }
     let inner = raw.strip_prefix('"')?.strip_suffix('"')?;
-    parse_quoted_string(inner)
+    let parsed = parse_quoted_string(inner)?;
+    let direct_prefix = (!inner.contains('\\')).then_some(1);
+    Some((parsed, direct_prefix))
+}
+
+#[cfg(test)]
+fn parse_string_literal(raw: &str) -> Option<String> {
+    parse_string_literal_with_prefix(raw).map(|(text, _)| text)
 }
 
 fn parse_quoted_string(inner: &str) -> Option<String> {
@@ -479,7 +631,10 @@ mod tests {
             source("day04 r##\"\n    part1:\n        print(\"a\" + \"#\") // \"# ) —\n\"##")
                 .unwrap();
         assert_eq!(name, "day04");
-        assert_eq!(body, "    part1:\n        print(\"a\" + \"#\") // \"# ) —\n");
+        assert_eq!(
+            body,
+            "    part1:\n        print(\"a\" + \"#\") // \"# ) —\n"
+        );
         assert!(compile(&name, &body).is_ok());
     }
 
@@ -510,15 +665,38 @@ mod tests {
     }
 
     #[test]
-    fn raw_string_source_map_points_at_literal_without_inner_spans() {
+    fn raw_string_source_map_resolves_exact_subspan_and_line_offset() {
         let input: TokenStream = "day01 r#\"\n    part1:\n        print(best)\n\"#"
             .parse()
             .unwrap();
         let (name, body, map) = extract_source_with_spans(input).unwrap();
         assert_eq!(name, "day01");
         assert!(body.contains("print(best)"));
-        assert!(!map.has_inner_spans());
-        assert_eq!(map.span_for(2, Some(15)).start(), map.body_span().start());
+        assert!(map.has_inner_spans());
+        assert_eq!(map.line_offset(), 1);
+        let span = map.span_for(2, Some(15));
+        assert_eq!(span.start().line, 3);
+        assert_eq!(span.source_text().as_deref(), Some("best"));
+
+        // Обычный литерал с экранированием откатывается к body_span
+        let escaped: TokenStream = "day02 \"part1:\\n    print(best)\\n\"".parse().unwrap();
+        let (_, _, esc_map) = extract_source_with_spans(escaped).unwrap();
+        assert!(!esc_map.has_inner_spans());
+        assert_eq!(
+            esc_map.span_for(2, Some(11)).start(),
+            esc_map.body_span().start()
+        );
+    }
+
+    #[test]
+    fn line_offset_works_on_empty_and_comment_only_brace_blocks() {
+        let empty: TokenStream = "\n\nday01 {}".parse().unwrap();
+        let (_, _, map_empty) = extract_source_with_spans(empty).unwrap();
+        assert_eq!(map_empty.line_offset(), 2);
+
+        let comment_only: TokenStream = "\nday01 {\n    // comment\n}".parse().unwrap();
+        let (_, _, map_comment) = extract_source_with_spans(comment_only).unwrap();
+        assert_eq!(map_comment.line_offset(), 2);
     }
 
     #[test]

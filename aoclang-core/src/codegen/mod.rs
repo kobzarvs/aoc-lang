@@ -291,7 +291,7 @@ pub fn rust_type(ty: &Type) -> String {
         Type::Ball(d) => format!("aoclang::Ball<{d}>"),
         Type::Unit => "()".to_string(),
         Type::Null => "Option<()>".to_string(),
-        Type::Error | Type::Var(_) => "()".to_string(),
+        Type::Error | Type::Var(_) | Type::Never => "()".to_string(),
         Type::Func(params, ret) => {
             let mut parts: Vec<String> = params.iter().map(rust_type).collect();
             parts.push(rust_type(ret));
@@ -325,7 +325,8 @@ pub(crate) fn is_copy(ty: &Type) -> bool {
         | Type::Line(_)
         | Type::Ball(_)
         | Type::Unit
-        | Type::Null => true,
+        | Type::Null
+        | Type::Never => true,
         Type::Tuple(items) => items.iter().all(is_copy),
         Type::Opt(inner) => is_copy(inner),
         _ => false,
@@ -368,7 +369,7 @@ fn default_value(ty: &Type) -> String {
                 parts.join(", ")
             )
         }
-        Type::Unit | Type::Error | Type::Var(_) => "()".to_string(),
+        Type::Unit | Type::Error | Type::Var(_) | Type::Never => "()".to_string(),
     }
 }
 
@@ -601,11 +602,140 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// Результат выражения, вычисление которого заведомо завершилось расходящимся подвыражением (`fail`).
+    fn never_code(&mut self, mut pre: Vec<Line>, ty: Type) -> Code {
+        if ty == Type::Unit {
+            Code::unit(pre)
+        } else {
+            let temp = self.fresh();
+            pre.push(stmt_line(format!(
+                "let mut {temp}: {} = unreachable!();",
+                rust_type(&ty)
+            )));
+            Code {
+                pre,
+                val: Val::Owned(temp),
+                ty,
+                deferred_effect: false,
+            }
+        }
+    }
+
+    /// То же, что `never_code`, но сначала исполняет любые ленивые `Never`-значения (например `if c { fail(..) } else { fail(..) }`),
+    /// чьё расхождение лежит в `val`, а не в `pre`.
+    fn never_code_from(&mut self, mut pre: Vec<Line>, codes: &[Code], ty: Type) -> Code {
+        for c in codes {
+            if c.ty == Type::Never && !matches!(&c.val, Val::Owned(s) if is_temp_ident(s)) {
+                pre.push(stmt_line(format!("let _ = {};", c.value())));
+            }
+        }
+        self.never_code(pre, ty)
+    }
+
+    fn touches_common_place(&self, code: &Code) -> bool {
+        let place = code.place();
+        place.contains("c.c_")
+            || place.contains("__ctx.c_")
+            || place.contains("c.__const.c_")
+            || place.contains("__ctx.__const.c_")
+    }
+
+    fn expr_calls_ctx_mut(&self, expr: &Expr) -> bool {
+        let mut found = false;
+        crate::params::walk_expr(expr, &self.analysis.lowered, &mut |node| {
+            if found {
+                return;
+            }
+            if let ExprKind::Call { func, .. } = &node.kind
+                && let ExprKind::Name(name) = &func.kind
+                && !self.analysis.names.contains_key(&func.id)
+                && let Some(key) = self.function_key(name)
+                && self.ctx_mut.contains(&key)
+            {
+                found = true;
+            }
+        });
+        found
+    }
+
+    fn inline_args_need_mut_ctx(&self, args: &[Arg]) -> bool {
+        args.iter().any(|arg| {
+            let node = self
+                .analysis
+                .lowered
+                .get(&arg.value.id)
+                .unwrap_or(&arg.value);
+            matches!(node.kind, ExprKind::Lambda { .. })
+                && !self.analysis.stored_lambdas.contains(&node.id)
+                && self.expr_calls_ctx_mut(node)
+        })
+    }
+
+    fn inline_args_mutate_var(&self, args: &[Arg], target: &Expr) -> bool {
+        let Some(root) = crate::params::place_root(target, &self.analysis.lowered) else {
+            return false;
+        };
+        let mut found = false;
+        for arg in args {
+            let node = self
+                .analysis
+                .lowered
+                .get(&arg.value.id)
+                .unwrap_or(&arg.value);
+            if matches!(node.kind, ExprKind::Lambda { .. })
+                && !self.analysis.stored_lambdas.contains(&node.id)
+            {
+                crate::params::walk_expr(node, &self.analysis.lowered, &mut |n| {
+                    if found {
+                        return;
+                    }
+                    match &n.kind {
+                        ExprKind::Method { recv, name, .. }
+                            if data::MUTATING.contains(&name.as_str())
+                                && crate::params::place_root(recv, &self.analysis.lowered)
+                                    == Some(root) =>
+                        {
+                            found = true;
+                        }
+                        ExprKind::Call { func, args: cargs } => {
+                            if let ExprKind::Name(name) = &func.kind {
+                                if matches!(
+                                    name.as_str(),
+                                    "rotate!" | "roll!" | "rotate_to!" | "roll_to!" | "sorted!"
+                                ) && cargs.iter().find(|a| a.name.is_none()).and_then(|a| {
+                                    crate::params::place_root(&a.value, &self.analysis.lowered)
+                                }) == Some(root)
+                                {
+                                    found = true;
+                                } else if !self.analysis.names.contains_key(&func.id)
+                                    && let Some(key) = self.function_key(name)
+                                    && let Some(modes) = self.analysis.param_modes.get(&key)
+                                    && cargs.iter().zip(modes).any(|(a, m)| {
+                                        *m == ParamMode::Mutate
+                                            && crate::params::place_root(
+                                                &a.value,
+                                                &self.analysis.lowered,
+                                            ) == Some(root)
+                                    })
+                                {
+                                    found = true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                });
+            }
+        }
+        found
+    }
+
     /// Считывает значение до того, как вызов заимствует изменяемый аргумент.
     fn snapshot(&mut self, mut code: Code) -> Code {
         if !is_frozen(&code) {
             let value = self.fresh();
-            code.pre.push(stmt_line(format!("let mut {value} = {};", code.value())));
+            code.pre
+                .push(stmt_line(format!("let mut {value} = {};", code.value())));
             code.val = Val::Owned(value);
             code.deferred_effect = false;
         }
@@ -1098,6 +1228,12 @@ impl<'a> Gen<'a> {
             StmtKind::Expr(expr) => {
                 let code = self.expr(expr);
                 self.emit(&code);
+                if code.ty == Type::Never {
+                    if !matches!(&code.val, Val::Owned(s) if is_temp_ident(s)) {
+                        self.line(&format!("let _ = {};", code.value()));
+                    }
+                    return true;
+                }
                 if self.is_fail_call(expr) {
                     return true;
                 }
@@ -1143,9 +1279,15 @@ impl<'a> Gen<'a> {
                 });
                 return self.analysis.diverging_loops.contains(&stmt.id);
             }
-            StmtKind::For { pattern, iter, body } => {
+            StmtKind::For {
+                pattern,
+                iter,
+                body,
+            } => {
                 let names = self.analysis.loop_vars[&stmt.id].clone();
-                self.with_loop_strings(body, &[iter], names, |g| g.for_statement(stmt, pattern, iter, body));
+                self.with_loop_strings(body, &[iter], names, |g| {
+                    g.for_statement(stmt, pattern, iter, body)
+                });
             }
         }
         false
@@ -1166,8 +1308,7 @@ impl<'a> Gen<'a> {
     ) {
         let id = self.next_loop_id();
         let scope = self.scope();
-        let modified =
-            crate::params::loop_modified_vars(self.analysis, &scope, body, extra_exprs);
+        let modified = crate::params::loop_modified_vars(self.analysis, &scope, body, extra_exprs);
         self.loop_strings.push(LoopStrings {
             id,
             scope,
@@ -1202,6 +1343,13 @@ impl<'a> Gen<'a> {
     /// а значение типа `Type::Null` (в Rust оно может иметь тип `Option<()>` или другой `Option<U>`)
     /// приводится к целевому `Option<T>`.
     fn stored(&self, var_ty: &Type, code: &Code) -> String {
+        if code.ty == Type::Never && *var_ty != Type::Never {
+            return if matches!(&code.val, Val::Owned(s) if is_temp_ident(s)) {
+                "unreachable!()".to_string()
+            } else {
+                format!("{{ let _ = {}; unreachable!() }}", code.value())
+            };
+        }
         if code.ty == Type::Null && is_optional(var_ty) {
             let inner_rs = match var_ty {
                 Type::Opt(inner) => rust_type(inner),
@@ -1276,6 +1424,14 @@ impl<'a> Gen<'a> {
         for Line(rel, statement) in &pre {
             self.line_at(self.indent + rel, statement);
         }
+        if recv_code.ty == Type::Never || index_code.ty == Type::Never {
+            for c in [&recv_code, &index_code] {
+                if c.ty == Type::Never && !matches!(&c.val, Val::Owned(s) if is_temp_ident(s)) {
+                    self.line(&format!("let _ = {};", c.value()));
+                }
+            }
+            return;
+        }
         let key_temp = self.fresh();
         self.line(&format!("let mut {key_temp} = {};", index_code.value()));
         let recv_place = match &recv_code.val {
@@ -1294,6 +1450,12 @@ impl<'a> Gen<'a> {
         ));
         let rhs_code = self.expr(value);
         self.emit(&rhs_code);
+        if rhs_code.ty == Type::Never {
+            if !matches!(&rhs_code.val, Val::Owned(s) if is_temp_ident(s)) {
+                self.line(&format!("let _ = {};", rhs_code.value()));
+            }
+            return;
+        }
         let old_code = Code::owned(old_temp, elem_ty.clone());
         let new_expr = binary_text(
             op,
@@ -1311,16 +1473,39 @@ impl<'a> Gen<'a> {
         ));
     }
 
-    /// `xs[i] += v`, `m[k][j] += v`: корень и каждый индекс вычисляются строго один раз,
+    /// `xs[i] += v`, `m[k][j] += v`, `p![0] += v`: корень и каждый индекс вычисляются строго один раз,
     /// старое значение читается до вычисления правой части (освобождая заимствование контейнера).
     fn aug_assign_index(&mut self, target: &Expr, op: BinOp, value: &Expr) {
-        let mut chain: Vec<(&Expr, &Expr, u32)> = Vec::new();
-        let mut cur = target;
-        while let ExprKind::Index { recv, index } = &cur.kind {
-            chain.push((recv, index, cur.line));
-            cur = recv;
+        enum AugStep<'e> {
+            Index {
+                recv: &'e Expr,
+                index: &'e Expr,
+                line: u32,
+            },
+            Unwrap {
+                line: u32,
+            },
         }
-        chain.reverse();
+        let mut steps: Vec<AugStep<'_>> = Vec::new();
+        let mut cur = target;
+        loop {
+            match &cur.kind {
+                ExprKind::Index { recv, index } => {
+                    steps.push(AugStep::Index {
+                        recv,
+                        index,
+                        line: cur.line,
+                    });
+                    cur = recv;
+                }
+                ExprKind::Unwrap(inner) => {
+                    steps.push(AugStep::Unwrap { line: cur.line });
+                    cur = inner;
+                }
+                _ => break,
+            }
+        }
+        steps.reverse();
         let root_expr = cur;
         let is_name_root = matches!(root_expr.kind, ExprKind::Name(_));
         let non_name_root = if is_name_root {
@@ -1328,6 +1513,12 @@ impl<'a> Gen<'a> {
         } else {
             let root_code = self.expr(root_expr);
             self.emit(&root_code);
+            if root_code.ty == Type::Never {
+                if !matches!(&root_code.val, Val::Owned(s) if is_temp_ident(s)) {
+                    self.line(&format!("let _ = {};", root_code.value()));
+                }
+                return;
+            }
             let root_temp = self.fresh();
             self.line(&format!("let mut {root_temp} = {};", root_code.value()));
             Some(Code {
@@ -1339,10 +1530,24 @@ impl<'a> Gen<'a> {
         };
 
         // Вычисляем все индексы цепочки строго один раз слева направо.
-        let raw_indices: Vec<Code> = chain.iter().map(|(_, idx, _)| self.expr(idx)).collect();
+        let raw_indices: Vec<Code> = steps
+            .iter()
+            .filter_map(|step| match step {
+                AugStep::Index { index, .. } => Some(self.expr(index)),
+                AugStep::Unwrap { .. } => None,
+            })
+            .collect();
         let (idx_pre, idx_codes) = self.materialize(raw_indices);
         for Line(rel, statement) in &idx_pre {
             self.line_at(self.indent + rel, statement);
+        }
+        if idx_codes.iter().any(|c| c.ty == Type::Never) {
+            for c in &idx_codes {
+                if c.ty == Type::Never && !matches!(&c.val, Val::Owned(s) if is_temp_ident(s)) {
+                    self.line(&format!("let _ = {};", c.value()));
+                }
+            }
+            return;
         }
         let mut idx_vars: Vec<String> = Vec::with_capacity(idx_codes.len());
         for idx_code in idx_codes {
@@ -1363,14 +1568,31 @@ impl<'a> Gen<'a> {
             None => self.expr(root_expr),
         };
         let mut cur_ref = read_root.refer();
-        for ((recv_expr, _, step_line), idx_var) in chain.iter().zip(&idx_vars) {
-            cur_ref = match self.ty(recv_expr) {
-                Type::List(_) => format!("aoclang::rt::at({cur_ref}, {idx_var}, {step_line})"),
-                Type::Dict(..) => {
-                    format!("aoclang::rt::dict_at({cur_ref}, &{idx_var}, {step_line})")
+        let mut idx_pos = 0usize;
+        for step in &steps {
+            match step {
+                AugStep::Index {
+                    recv,
+                    line: step_line,
+                    ..
+                } => {
+                    let idx_var = &idx_vars[idx_pos];
+                    idx_pos += 1;
+                    cur_ref = match self.ty(recv) {
+                        Type::List(_) => {
+                            format!("aoclang::rt::at({cur_ref}, {idx_var}, {step_line})")
+                        }
+                        Type::Dict(..) => {
+                            format!("aoclang::rt::dict_at({cur_ref}, &{idx_var}, {step_line})")
+                        }
+                        _ => unreachable!("изменяемый элемент — в списке или словаре"),
+                    };
                 }
-                _ => unreachable!("изменяемый элемент — в списке или словаре"),
-            };
+                AugStep::Unwrap { line: step_line } => {
+                    cur_ref =
+                        format!("&(*aoclang::rt::unwrap_opt(({cur_ref}).as_ref(), {step_line}))");
+                }
+            }
         }
         let elem_ty = self.ty(target);
         let old_temp = self.fresh();
@@ -1384,6 +1606,12 @@ impl<'a> Gen<'a> {
         let rhs_ty = self.ty(value);
         let rhs = self.expr(value);
         self.emit(&rhs);
+        if rhs.ty == Type::Never {
+            if !matches!(&rhs.val, Val::Owned(s) if is_temp_ident(s)) {
+                self.line(&format!("let _ = {};", rhs.value()));
+            }
+            return;
+        }
         let old_code = Code::owned(old_temp, elem_ty.clone());
         let new_expr = binary_text(
             op,
@@ -1403,20 +1631,44 @@ impl<'a> Gen<'a> {
             None => self.expr_mut(root_expr),
         };
         let mut cur_mut = write_root.place();
-        let last = chain.len() - 1;
-        for ((recv_expr, _, step_line), idx_var) in chain[..last].iter().zip(&idx_vars[..last]) {
-            cur_mut = match self.ty(recv_expr) {
-                Type::List(_) => {
-                    format!("*aoclang::rt::at_mut(&mut {cur_mut}, {idx_var}, {step_line})")
+        let last = steps.len() - 1;
+        let mut write_idx_pos = 0usize;
+        for step in &steps[..last] {
+            match step {
+                AugStep::Index {
+                    recv,
+                    line: step_line,
+                    ..
+                } => {
+                    let idx_var = &idx_vars[write_idx_pos];
+                    write_idx_pos += 1;
+                    cur_mut = match self.ty(recv) {
+                        Type::List(_) => {
+                            format!("*aoclang::rt::at_mut(&mut {cur_mut}, {idx_var}, {step_line})")
+                        }
+                        Type::Dict(..) => {
+                            format!(
+                                "*aoclang::rt::dict_at_mut(&mut {cur_mut}, &{idx_var}, {step_line})"
+                            )
+                        }
+                        _ => unreachable!("изменяемый элемент — в списке или словаре"),
+                    };
                 }
-                Type::Dict(..) => {
-                    format!("*aoclang::rt::dict_at_mut(&mut {cur_mut}, &{idx_var}, {step_line})")
+                AugStep::Unwrap { line: step_line } => {
+                    cur_mut =
+                        format!("*aoclang::rt::unwrap_opt(({cur_mut}).as_mut(), {step_line})");
                 }
-                _ => unreachable!("изменяемый элемент — в списке или словаре"),
-            };
+            }
         }
-        let (last_recv, _, last_line) = chain[last];
-        let last_idx = &idx_vars[last];
+        let AugStep::Index {
+            recv: last_recv,
+            line: last_line,
+            ..
+        } = steps[last]
+        else {
+            unreachable!("запись по индексу заканчивается шагом индексации");
+        };
+        let last_idx = &idx_vars[write_idx_pos];
         match self.ty(last_recv) {
             Type::List(_) => {
                 self.line(&format!(
@@ -1448,8 +1700,12 @@ impl<'a> Gen<'a> {
                 let target_ty = self.value_hint(&owner, &key);
                 let stored = self.stored(&target_ty, &code);
                 let place = self.owned_place(&owner, &key);
-                let active: Vec<_> = self.loop_sources.iter()
-                    .filter(|(source, _, _)| source == &key).cloned().collect();
+                let active: Vec<_> = self
+                    .loop_sources
+                    .iter()
+                    .filter(|(source, _, _)| source == &key)
+                    .cloned()
+                    .collect();
                 if active.is_empty() {
                     self.line(&format!("{place} = {stored};"));
                 } else {
@@ -1457,7 +1713,9 @@ impl<'a> Gen<'a> {
                     let new = self.fresh();
                     self.line(&format!("let {new} = {stored};"));
                     for (_, original, saved) in active {
-                        self.line(&format!("{saved}.get_or_insert_with(|| ({original}).clone());"));
+                        self.line(&format!(
+                            "{saved}.get_or_insert_with(|| ({original}).clone());"
+                        ));
                     }
                     self.line(&format!("{place} = {new};"));
                 }
@@ -1486,6 +1744,14 @@ impl<'a> Gen<'a> {
         let code = parts.pop().expect("значение");
         for Line(rel, statement) in &pre {
             self.line_at(self.indent + rel, statement);
+        }
+        if code.ty == Type::Never || index_code.ty == Type::Never || recv_code.ty == Type::Never {
+            for c in [&code, &index_code, &recv_code] {
+                if c.ty == Type::Never && !matches!(&c.val, Val::Owned(s) if is_temp_ident(s)) {
+                    self.line(&format!("let _ = {};", c.value()));
+                }
+            }
+            return;
         }
         let line = index.line;
         // ключ и значение — во временные переменные: они могут читать тот же контейнер, который теперь меняется
@@ -1595,6 +1861,12 @@ impl<'a> Gen<'a> {
     }
 
     fn unpack_parts(&mut self, parts: &[Expr], code: Code, line: u32) {
+        if code.ty == Type::Never {
+            if !matches!(&code.val, Val::Owned(s) if is_temp_ident(s)) {
+                self.line(&format!("let _ = {};", code.value()));
+            }
+            return;
+        }
         let temp = self.fresh();
         self.line(&format!("let mut {temp} = {};", code.value()));
         if matches!(code.ty, Type::List(_)) {
@@ -1629,8 +1901,13 @@ impl<'a> Gen<'a> {
     fn opt_cond_code(&mut self, value: &Expr, payload_ty: &Type) -> (Vec<Line>, String) {
         let opt_hint = Type::Opt(Box::new(payload_ty.clone()));
         let inner_code = self.expr_as(value, Some(&opt_hint));
-        let pre = inner_code.pre.clone();
-        let opt_val = if inner_code.ty == Type::Null {
+        let mut pre = inner_code.pre.clone();
+        let opt_val = if inner_code.ty == Type::Never {
+            if !matches!(&inner_code.val, Val::Owned(s) if is_temp_ident(s)) {
+                pre.push(stmt_line(format!("let _ = {};", inner_code.value())));
+            }
+            format!("None::<{}>", rust_type(payload_ty))
+        } else if inner_code.ty == Type::Null {
             self.stored(&opt_hint, &inner_code)
         } else {
             inner_code.value()
@@ -1689,6 +1966,13 @@ impl<'a> Gen<'a> {
                             );
                         }
                     }
+                    Type::Never => {
+                        for _ in 0..parts.len() {
+                            if !vars.is_empty() {
+                                *vars = &vars[1..];
+                            }
+                        }
+                    }
                     _ => unreachable!("распаковка Cond::Let проверена выводом типов"),
                 }
             }
@@ -1703,6 +1987,71 @@ impl<'a> Gen<'a> {
         all_exit: &mut bool,
     ) {
         let base = self.indent;
+        if arms.len() > 32 {
+            // Длинные цепочки `elif`: плоские независимые `if !matched` без вложенных `else if`
+            // и без помеченных блоков, чтобы не мешать `break`/`continue` внешнего цикла.
+            let matched = self.fresh();
+            self.line(&format!("let mut {matched} = false;"));
+            for (index, (cond, body)) in arms.iter().enumerate() {
+                if index > 0 {
+                    self.indent = base;
+                    self.line(&format!("if !{matched} {{"));
+                    self.indent = base + 1;
+                } else {
+                    self.indent = base;
+                }
+                let inner = self.indent;
+                match cond {
+                    Cond::Expr(expr) => {
+                        let condition = self.truth(expr);
+                        self.emit(&condition);
+                        self.line(&format!("if {} {{", condition.place()));
+                        self.indent = inner + 1;
+                        self.line(&format!("{matched} = true;"));
+                        *all_exit &= self.stmts(body);
+                        self.indent = inner;
+                        self.line("}");
+                    }
+                    Cond::Let { pattern, value } => {
+                        let payload_ty = self.analysis.cond_payloads[&(stmt_id, index)].clone();
+                        let vars = self.analysis.cond_vars[&(stmt_id, index)].clone();
+                        let (pre, opt_val) = self.opt_cond_code(value, &payload_ty);
+                        let tmp = self.fresh();
+                        for Line(rel, statement) in pre {
+                            self.line_at(inner + rel, &statement);
+                        }
+                        self.line(&format!("if let Some({tmp}) = {opt_val} {{"));
+                        self.indent = inner + 1;
+                        self.line(&format!("{matched} = true;"));
+                        let mut slice = vars.as_slice();
+                        self.emit_cond_pattern_assign(
+                            pattern,
+                            &payload_ty,
+                            tmp,
+                            &mut slice,
+                            value.line,
+                        );
+                        *all_exit &= self.stmts(body);
+                        self.indent = inner;
+                        self.line("}");
+                    }
+                }
+                if index > 0 {
+                    self.indent = base;
+                    self.line("}");
+                }
+            }
+            if let Some(body) = otherwise {
+                self.indent = base;
+                self.line(&format!("if !{matched} {{"));
+                self.indent = base + 1;
+                *all_exit &= self.stmts(body);
+                self.indent = base;
+                self.line("}");
+            }
+            self.indent = base;
+            return;
+        }
         for (index, (cond, body)) in arms.iter().enumerate() {
             match cond {
                 Cond::Expr(expr) => {
@@ -1747,7 +2096,13 @@ impl<'a> Gen<'a> {
                     }
                     self.indent = base + 1;
                     let mut slice = vars.as_slice();
-                    self.emit_cond_pattern_assign(pattern, &payload_ty, tmp, &mut slice, value.line);
+                    self.emit_cond_pattern_assign(
+                        pattern,
+                        &payload_ty,
+                        tmp,
+                        &mut slice,
+                        value.line,
+                    );
                     *all_exit &= self.stmts(body);
                     self.indent = base;
                 }
@@ -1834,6 +2189,17 @@ impl<'a> Gen<'a> {
         };
         let code = self.expr_as(expr, Some(&hint));
         self.emit(&code);
+        if code.ty == Type::Never {
+            if !matches!(&code.val, Val::Owned(s) if is_temp_ident(s)) {
+                self.line(&format!("let _ = {};", code.value()));
+            }
+            if self.ret == Type::Unit && !self.may_return_null {
+                self.line("return;");
+            } else {
+                self.line("return unreachable!();");
+            }
+            return;
+        }
         let value = match (&code.ty, self.may_return_null) {
             (Type::Null, _) if !code.deferred_effect => "None".to_string(),
             (Type::Null, _) => format!("{{ let _ = {}; None }}", code.refer()),
@@ -1868,6 +2234,17 @@ impl<'a> Gen<'a> {
         let left = self.expr(first);
         let right = self.expr(rhs);
         let (mut pre, [left, right]) = self.materialize_pair(left, right);
+        if left.ty == Type::Never || right.ty == Type::Never {
+            for Line(rel, statement) in pre {
+                self.line_at(self.indent + rel, &statement);
+            }
+            for c in [&left, &right] {
+                if c.ty == Type::Never && !matches!(&c.val, Val::Owned(s) if is_temp_ident(s)) {
+                    self.line(&format!("let _ = {};", c.value()));
+                }
+            }
+            return;
+        }
         let copy = is_copy(&left.ty) && is_copy(&right.ty);
         let mut operand = |code: &Code| {
             if copy && (matches!(code.val, Val::Place(_)) || is_frozen(code)) {
@@ -1925,6 +2302,17 @@ impl<'a> Gen<'a> {
             let start = self.expr(start);
             let stop = self.expr(stop);
             let (mut pre, values) = self.materialize(vec![item, start, stop]);
+            if values.iter().any(|v| v.ty == Type::Never) {
+                for Line(level, text) in pre {
+                    self.line_at(self.indent + level, &text);
+                }
+                for v in &values {
+                    if v.ty == Type::Never && !matches!(&v.val, Val::Owned(s) if is_temp_ident(s)) {
+                        self.line(&format!("let _ = {};", v.value()));
+                    }
+                }
+                return;
+            }
             let mut names = Vec::new();
             for value in values {
                 let name = self.fresh();
@@ -1941,6 +2329,17 @@ impl<'a> Gen<'a> {
         } else {
             let container = self.expr(container);
             let (mut pre, [mut item, mut container]) = self.materialize_pair(item, container);
+            if item.ty == Type::Never || container.ty == Type::Never {
+                for Line(level, text) in pre {
+                    self.line_at(self.indent + level, &text);
+                }
+                for v in [&item, &container] {
+                    if v.ty == Type::Never && !matches!(&v.val, Val::Owned(s) if is_temp_ident(s)) {
+                        self.line(&format!("let _ = {};", v.value()));
+                    }
+                }
+                return;
+            }
             for code in [&mut item, &mut container] {
                 let name = self.fresh();
                 pre.push(stmt_line(format!("let {name} = {};", code.refer())));
@@ -2028,6 +2427,10 @@ impl<'a> Gen<'a> {
             ExprKind::Name(_) => self.name(expr, ty, mutate, true),
             ExprKind::Unary { operand, .. } => {
                 let inner = self.expr(operand);
+                if inner.ty == Type::Never || ty == Type::Never {
+                    let pre = inner.pre.clone();
+                    return self.never_code_from(pre, &[inner], ty);
+                }
                 let text = match &ty {
                     Type::Tuple(items) if items.len() == 2 => {
                         format!("{{ let __u = {}; (-__u.0, -__u.1) }}", inner.value())
@@ -2120,12 +2523,17 @@ impl<'a> Gen<'a> {
                 stop,
                 inclusive,
             } => self.range_expr(expr, start, stop, *inclusive),
-            ExprKind::Unwrap(inner) if mutate && self.ty(inner) != Type::Null => {
+            ExprKind::Unwrap(inner)
+                if mutate && !matches!(self.ty(inner), Type::Null | Type::Never) =>
+            {
                 let opt = self.expr_mut(inner);
                 let place = opt.place();
                 Code {
                     pre: opt.pre,
-                    val: Val::Ref(format!("aoclang::rt::unwrap_opt(({place}).as_mut(), {})", expr.line)),
+                    val: Val::Ref(format!(
+                        "aoclang::rt::unwrap_opt(({place}).as_mut(), {})",
+                        expr.line
+                    )),
                     ty,
                     deferred_effect: true,
                 }
@@ -2212,6 +2620,10 @@ impl<'a> Gen<'a> {
                 };
                 let lhs_opt_ty = Type::Opt(Box::new(bound_ty.clone()));
                 let left = self.expr_as(input, Some(&lhs_opt_ty));
+                if left.ty == Type::Never {
+                    let pre = left.pre.clone();
+                    return self.never_code_from(pre, &[left], ty);
+                }
                 let left_is_null = left.ty == Type::Null;
                 if ty == Type::Unit {
                     let saved_indent = self.indent;
@@ -2230,10 +2642,7 @@ impl<'a> Gen<'a> {
                     let tmp = self.fresh();
                     let stored_tmp = self.wrap_optional(internal, &bound_ty, tmp.clone());
                     pre.push(Line(0, format!("if let Some({tmp}) = {left_val} {{")));
-                    pre.push(Line(
-                        1,
-                        format!("{} = {stored_tmp};", rust_ident(internal)),
-                    ));
+                    pre.push(Line(1, format!("{} = {stored_tmp};", rust_ident(internal))));
                     for Line(rel, st) in right.pre {
                         pre.push(Line(1 + rel, st));
                     }
@@ -2372,6 +2781,9 @@ impl<'a> Gen<'a> {
         let left = self.expr(lhs);
         let right = self.expr(rhs);
         let (pre, [left, right]) = self.materialize_pair(left, right);
+        if left.ty == Type::Never || right.ty == Type::Never || result == Type::Never {
+            return self.never_code_from(pre, &[left, right], result);
+        }
         let deferred_effect = left.deferred_effect || right.deferred_effect;
         let text = binary_text(op, &left, &left_ty, &right, &right_ty, &result, line);
         Code {
@@ -2395,6 +2807,10 @@ impl<'a> Gen<'a> {
             }
             _ => self.expr(other),
         };
+        if code.ty == Type::Never {
+            let pre = code.pre.clone();
+            return Some(self.never_code_from(pre, &[code], Type::Never));
+        }
         let probe = code.place();
         let text = match (&code.ty, op) {
             (Type::Opt(_) | Type::Null, CmpOp::Eq) => format!("{probe}.is_none()"),
@@ -2414,6 +2830,12 @@ impl<'a> Gen<'a> {
             if matches!(op, CmpOp::In | CmpOp::NotIn) {
                 return self.contains(expr, first, rhs, *op == CmpOp::NotIn);
             }
+            if self.ty(first) == Type::Never || self.ty(rhs) == Type::Never {
+                let left = self.expr(first);
+                let right = self.expr(rhs);
+                let (pre, [left, right]) = self.materialize_pair(left, right);
+                return self.never_code_from(pre, &[left, right], self.ty(expr));
+            }
             let other = match (&first.kind, &rhs.kind) {
                 (ExprKind::Null, _) => Some(rhs),
                 (_, ExprKind::Null) => Some(first),
@@ -2424,36 +2846,17 @@ impl<'a> Gen<'a> {
                     .null_comparison(*op, other)
                     .unwrap_or_else(|| Code::owned("false", Type::Bool));
             }
-            // сравнение со списком даёт маску
-            if dataset::is_dataset(&self.ty(first)) || dataset::is_dataset(&self.ty(rhs)) {
+            // Сравнение с переменной типа `Type::Null` (`n = null; xs != n`) проверяем ДО
+            // `dataset::is_dataset`, иначе сравнение списка с `n` ошибочно пойдёт в маску.
+            if matches!(op, CmpOp::Eq | CmpOp::Ne)
+                && (self.ty(first) == Type::Null || self.ty(rhs) == Type::Null)
+            {
                 let left = self.expr(first);
                 let right = self.expr(rhs);
                 let (pre, [left, right]) = self.materialize_pair(left, right);
                 let deferred_effect = left.deferred_effect || right.deferred_effect;
-                let text = dataset::mask_text(
-                    *op,
-                    &left,
-                    &left.ty.clone(),
-                    &right,
-                    &right.ty.clone(),
-                    expr.line,
-                );
-                return Code {
-                    pre,
-                    val: Val::Owned(text),
-                    ty: Type::List(Box::new(Type::Bool)),
-                    deferred_effect,
-                };
-            }
-            let left = self.expr(first);
-            let right = self.expr(rhs);
-            let (pre, [left, right]) = self.materialize_pair(left, right);
-            let deferred_effect = left.deferred_effect || right.deferred_effect;
-            let text = if matches!(op, CmpOp::Eq | CmpOp::Ne)
-                && (left.ty == Type::Null || right.ty == Type::Null)
-            {
                 let eq = matches!(op, CmpOp::Eq);
-                match (&left.ty, &right.ty) {
+                let text = match (&left.ty, &right.ty) {
                     (Type::Null, Type::Null) => {
                         format!(
                             "{{ let _ = {}; let _ = {}; {eq} }}",
@@ -2487,10 +2890,40 @@ impl<'a> Gen<'a> {
                             !eq
                         )
                     }
-                }
-            } else {
-                format!("({} {} {})", left.place(), cmp_operator(*op), right.place())
-            };
+                };
+                return Code {
+                    pre,
+                    val: Val::Owned(text),
+                    ty: Type::Bool,
+                    deferred_effect,
+                };
+            }
+            // сравнение со списком даёт маску
+            if dataset::is_dataset(&self.ty(first)) || dataset::is_dataset(&self.ty(rhs)) {
+                let left = self.expr(first);
+                let right = self.expr(rhs);
+                let (pre, [left, right]) = self.materialize_pair(left, right);
+                let deferred_effect = left.deferred_effect || right.deferred_effect;
+                let text = dataset::mask_text(
+                    *op,
+                    &left,
+                    &left.ty.clone(),
+                    &right,
+                    &right.ty.clone(),
+                    expr.line,
+                );
+                return Code {
+                    pre,
+                    val: Val::Owned(text),
+                    ty: Type::List(Box::new(Type::Bool)),
+                    deferred_effect,
+                };
+            }
+            let left = self.expr(first);
+            let right = self.expr(rhs);
+            let (pre, [left, right]) = self.materialize_pair(left, right);
+            let deferred_effect = left.deferred_effect || right.deferred_effect;
+            let text = format!("({} {} {})", left.place(), cmp_operator(*op), right.place());
             return Code {
                 pre,
                 val: Val::Owned(text),
@@ -2498,71 +2931,69 @@ impl<'a> Gen<'a> {
                 deferred_effect,
             };
         }
-        // цепочка сравнений длины >= 2: короткое замыкание, каждый операнд вычисляется не более раза
+        // цепочка сравнений длины >= 2: плоский помеченный блок с коротким замыканием,
+        // каждый операнд вычисляется не более раза и без рекурсивного роста вложенности
+        self.temp += 1;
+        let label = format!("'__cmp{}", self.temp);
         let base_level = self.indent;
         let saved_indent = self.indent;
         let mut any_effect = false;
         self.indent = base_level + 1;
+        let pad = INDENT.repeat(base_level + 1);
+        let mut text = format!("{label}: {{\n");
         let e0 = self.expr(first);
         any_effect |= e0.has_effect();
-        let c0 = self.fresh();
-        let e1 = self.expr(&rest[0].1);
-        any_effect |= e1.has_effect();
-        let c1 = self.fresh();
-        let tail = self.chain_compare_tail(&c1, &rest[1..], base_level + 1, &mut any_effect);
-        self.indent = saved_indent;
-        let pad = INDENT.repeat(base_level + 1);
-        let mut text = String::from("{\n");
         for Line(rel, statement) in &e0.pre {
             let _ = writeln!(text, "{}{statement}", INDENT.repeat(base_level + 1 + rel));
         }
-        let _ = writeln!(text, "{pad}let {c0} = {};", e0.value());
-        for Line(rel, statement) in &e1.pre {
-            let _ = writeln!(text, "{}{statement}", INDENT.repeat(base_level + 1 + rel));
+        if e0.ty == Type::Never {
+            if !matches!(&e0.val, Val::Owned(s) if is_temp_ident(s)) {
+                let _ = writeln!(text, "{pad}let _ = {};", e0.value());
+            }
+            let _ = writeln!(text, "{pad}break {label} false;");
+        } else {
+            let mut prev_var = self.fresh();
+            let _ = writeln!(text, "{pad}let {prev_var} = {};", e0.value());
+            for (idx, (op, rhs)) in rest.iter().enumerate() {
+                let code = self.expr(rhs);
+                any_effect |= code.has_effect();
+                for Line(rel, statement) in &code.pre {
+                    let _ = writeln!(text, "{}{statement}", INDENT.repeat(base_level + 1 + rel));
+                }
+                if code.ty == Type::Never {
+                    if !matches!(&code.val, Val::Owned(s) if is_temp_ident(s)) {
+                        let _ = writeln!(text, "{pad}let _ = {};", code.value());
+                    }
+                    let _ = writeln!(text, "{pad}break {label} false;");
+                    break;
+                }
+                let next_var = self.fresh();
+                let _ = writeln!(text, "{pad}let {next_var} = {};", code.value());
+                let op_str = cmp_operator(*op);
+                if idx + 1 == rest.len() {
+                    let _ = writeln!(text, "{pad}((&{prev_var}) {op_str} (&{next_var}))");
+                } else {
+                    let _ = writeln!(
+                        text,
+                        "{pad}if !((&{prev_var}) {op_str} (&{next_var})) {{ break {label} false; }}"
+                    );
+                    prev_var = next_var;
+                }
+            }
         }
-        let _ = writeln!(text, "{pad}let {c1} = {};", e1.value());
-        let _ = writeln!(
-            text,
-            "{pad}((&{c0}) {} (&{c1})) && {tail}",
-            cmp_operator(rest[0].0)
-        );
+        self.indent = saved_indent;
         let _ = write!(text, "{}}}", INDENT.repeat(base_level));
+        let res_ty = if self.ty(expr) == Type::Never {
+            Type::Never
+        } else {
+            Type::Bool
+        };
         Code {
             pre: Vec::new(),
             val: Val::Owned(text),
-            ty: Type::Bool,
+            ty: res_ty,
             deferred_effect: any_effect,
         }
-    }
-
-    fn chain_compare_tail(
-        &mut self,
-        prev_var: &str,
-        rest: &[(CmpOp, Expr)],
-        block_level: usize,
-        any_effect: &mut bool,
-    ) -> String {
-        let (op, rhs) = &rest[0];
-        let inner_level = block_level + 1;
-        self.indent = inner_level;
-        let code = self.expr(rhs);
-        *any_effect |= code.has_effect();
-        let next_var = self.fresh();
-        let pad = INDENT.repeat(inner_level);
-        let mut text = String::from("{\n");
-        for Line(rel, statement) in &code.pre {
-            let _ = writeln!(text, "{}{statement}", INDENT.repeat(inner_level + rel));
-        }
-        let _ = writeln!(text, "{pad}let {next_var} = {};", code.value());
-        let cmp = format!("((&{prev_var}) {} (&{next_var}))", cmp_operator(*op));
-        if rest.len() == 1 {
-            let _ = writeln!(text, "{pad}{cmp}");
-        } else {
-            let more = self.chain_compare_tail(&next_var, &rest[1..], inner_level, any_effect);
-            let _ = writeln!(text, "{pad}{cmp} && {more}");
-        }
-        let _ = write!(text, "{}}}", INDENT.repeat(block_level));
-        text
     }
 
     /// `a and b` — правая часть вычисляется только при нужде: её подготовка уходит в блок.
@@ -2613,6 +3044,13 @@ impl<'a> Gen<'a> {
                 format!("(!{probe}.is_empty())")
             }
             Type::Null => format!("({probe}.is_some())"),
+            Type::Never => {
+                if matches!(&code.val, Val::Owned(s) if is_temp_ident(s)) {
+                    "false".to_string()
+                } else {
+                    format!("{{ let _ = {}; false }}", code.value())
+                }
+            }
             Type::Opt(inner) => match inner.as_ref() {
                 Type::Bool => format!("(({probe}) == Some(true))"),
                 Type::Int => format!("(({probe}).is_some_and(|__v| __v != 0))"),
@@ -2715,6 +3153,10 @@ impl<'a> Gen<'a> {
                 };
                 let v = self.expr_as(&args[0].value, Some(&effective_ty));
                 let cb_code = self.expr(&args[1].value);
+                if v.ty == Type::Never || cb_code.ty == Type::Never {
+                    let (pre, [v, cb_code]) = self.materialize_pair(v, cb_code);
+                    return self.never_code_from(pre, &[v, cb_code], effective_ty);
+                }
                 let val_param_ty = match &cb_code.ty {
                     Type::Func(ps, _) if ps.len() == 1 => ps[0].clone(),
                     _ => effective_ty.clone(),
@@ -2753,6 +3195,9 @@ impl<'a> Gen<'a> {
                 1 => {
                     let raw = vec![self.expr(&args[0].value)];
                     let (pre, codes) = self.materialize(raw);
+                    if codes.iter().any(|c| c.ty == Type::Never) {
+                        return self.never_code_from(pre, &codes, ty);
+                    }
                     let call = match &codes[0].ty {
                         Type::Int => format!(
                             "aoclang::input::read_year(AOC_NAME, env!(\"CARGO_MANIFEST_DIR\"), {}, {line})",
@@ -2768,6 +3213,9 @@ impl<'a> Gen<'a> {
                 2 => {
                     let raw: Vec<Code> = args.iter().map(|arg| self.expr(&arg.value)).collect();
                     let (pre, codes) = self.materialize(raw);
+                    if codes.iter().any(|c| c.ty == Type::Never) {
+                        return self.never_code_from(pre, &codes, ty);
+                    }
                     let call = format!(
                         "aoclang::input::read_year_file(env!(\"CARGO_MANIFEST_DIR\"), {}, {}, {line})",
                         codes[0].value(),
@@ -2783,34 +3231,19 @@ impl<'a> Gen<'a> {
                 };
                 let code = self.expr(&arg.value);
                 let mut pre = code.pre.clone();
-                if is_concrete_type(&ty) {
-                    let temp = self.fresh();
-                    pre.push(stmt_line(format!(
-                        "let mut {temp}: {} = aoclang::rt::fail({line}, {});",
-                        rust_type(&ty),
-                        code.refer()
-                    )));
-                    Code {
-                        pre,
-                        val: Val::Owned(temp),
-                        ty,
-                        deferred_effect: false,
-                    }
-                } else {
-                    pre.push(stmt_line(format!(
-                        "aoclang::rt::fail({line}, {});",
-                        code.refer()
-                    )));
-                    if ty == Type::Unit {
-                        Code::unit(pre)
-                    } else {
-                        Code {
-                            pre,
-                            val: Val::Owned("unreachable!()".to_string()),
-                            ty,
-                            deferred_effect: false,
-                        }
-                    }
+                if code.ty == Type::Never {
+                    return self.never_code_from(pre, &[code], Type::Never);
+                }
+                let temp = self.fresh();
+                pre.push(stmt_line(format!(
+                    "let mut {temp}: () = aoclang::rt::fail({line}, {});",
+                    code.refer()
+                )));
+                Code {
+                    pre,
+                    val: Val::Owned(temp),
+                    ty: Type::Never,
+                    deferred_effect: false,
                 }
             }
             "abs" | "str" | "int" | "float" => {
@@ -2820,6 +3253,9 @@ impl<'a> Gen<'a> {
                 let code = self.expr(&arg.value);
                 let arg_ty = code.ty.clone();
                 let pre = code.pre.clone();
+                if arg_ty == Type::Never && name == "abs" {
+                    return self.never_code_from(pre, &[code], ty);
+                }
                 let text = match name.as_str() {
                     "abs" => self.abs_text(&code, &arg_ty, line),
                     "str" => format!("aoclang::to_str({})", code.refer()),
@@ -2846,8 +3282,25 @@ impl<'a> Gen<'a> {
                 self.result(text, ty, pre)
             }
             "min" | "max" => {
-                let raw: Vec<Code> = args.iter().map(|arg| self.expr(&arg.value)).collect();
+                let cb_mut_ctx = self.inline_args_need_mut_ctx(args);
+                let raw: Vec<Code> = args
+                    .iter()
+                    .map(|arg| {
+                        let code = self.expr(&arg.value);
+                        if !matches!(code.ty, Type::Func(..))
+                            && ((cb_mut_ctx && self.touches_common_place(&code))
+                                || self.inline_args_mutate_var(args, &arg.value))
+                        {
+                            self.snapshot(code)
+                        } else {
+                            code
+                        }
+                    })
+                    .collect();
                 let (pre, codes) = self.materialize(raw);
+                if codes.iter().any(|c| c.ty == Type::Never) {
+                    return self.never_code_from(pre, &codes, ty);
+                }
                 let mut values = Vec::new();
                 let mut key: Option<Code> = None;
                 for (arg, code) in args.iter().zip(codes) {
@@ -2986,10 +3439,18 @@ impl<'a> Gen<'a> {
             // изменяемому параметру нужно изменяемое место (`ys[0]`, а не ссылка для чтения)
             let mutable = matches!(modes.get(position), Some(ParamMode::Mutate));
             let mut code = self.expr_with(&arg.value, Some(param), mutable);
-            // Скалярный аргумент может читать передаваемый контейнер: add(xs, xs[0]).
-            // Прочитаем его до выдачи изменяемых ссылок и перемещения контейнера в Some.
+            // Скалярный или не-именованный читаемый аргумент может обращаться к передаваемому
+            // изменяемому контейнеру: `add(xs, xs[0])`, `f(xs, ys[xs[0]])`.
+            // Замораживаем его до выдачи изменяемых ссылок и перемещения контейнера в `Some`.
+            let arg_expr = self
+                .analysis
+                .lowered
+                .get(&arg.value.id)
+                .unwrap_or(&arg.value);
             if modes.contains(&ParamMode::Mutate)
-                && modes.get(position) == Some(&ParamMode::Value)
+                && (modes.get(position) == Some(&ParamMode::Value)
+                    || (modes.get(position) == Some(&ParamMode::Read)
+                        && !matches!(arg_expr.kind, ExprKind::Name(_))))
             {
                 code = self.snapshot(code);
             }
@@ -2997,6 +3458,9 @@ impl<'a> Gen<'a> {
             keep_place.push(mutable);
         }
         let (mut pre, codes) = self.materialize_except(raw_codes, &keep_place);
+        if codes.iter().any(|c| c.ty == Type::Never) {
+            return self.never_code_from(pre, &codes, ty);
+        }
         let mut call_args = Vec::new();
         // общие поля, временно изъятые из структуры: поле и его временная копия
         let mut taken: Vec<(String, String)> = Vec::new();
@@ -3005,8 +3469,8 @@ impl<'a> Gen<'a> {
             let param_ty = &info.params[position];
             let needs_opt_coerce = matches!(param_ty, Type::Opt(_))
                 && (code.ty == Type::Null || !is_optional(&code.ty));
-            let touches_common = code.place().contains(common_prefix)
-                || code.place().contains(const_prefix);
+            let touches_common =
+                code.place().contains(common_prefix) || code.place().contains(const_prefix);
             let value = match modes.get(position) {
                 Some(ParamMode::Read) => {
                     if needs_opt_coerce {
@@ -3068,7 +3532,10 @@ impl<'a> Gen<'a> {
             let _ = writeln!(block, "{inner}{call};");
         }
         for (address, opt) in &optional_places {
-            let _ = writeln!(block, "{inner}*{address} = {opt}.unwrap();");
+            let _ = writeln!(
+                block,
+                "{inner}if let Some(__v) = {opt} {{ *{address} = __v; }}"
+            );
         }
         for (field, copy) in &taken {
             let _ = writeln!(block, "{inner}{field} = {copy};");
@@ -3114,7 +3581,17 @@ impl<'a> Gen<'a> {
     /// Вызов функции-значения: стрелочной функции или переменной, в которой она сохранена.
     fn call_value(&mut self, expr: &Expr, func: &Expr, args: &[Arg]) -> Code {
         let ty = self.ty(expr);
-        let Type::Func(params, _) = self.ty(func) else {
+        let func_ty = self.ty(func);
+        if func_ty == Type::Never {
+            let mut raw = Vec::with_capacity(args.len() + 1);
+            raw.push(self.expr(func));
+            for arg in args {
+                raw.push(self.expr(&arg.value));
+            }
+            let (pre, codes) = self.materialize(raw);
+            return self.never_code_from(pre, &codes, ty);
+        }
+        let Type::Func(params, _) = func_ty else {
             unreachable!("тип функции-значения выведен")
         };
         let direct_lambda = matches!(func.kind, ExprKind::Lambda { .. })
@@ -3125,10 +3602,14 @@ impl<'a> Gen<'a> {
             params.clone()
         };
         if direct_lambda {
+            let needs_mut_ctx = self.expr_calls_ctx_mut(func);
             let mut raw = Vec::with_capacity(args.len());
             for (arg, param) in args.iter().zip(&arg_hints) {
                 let c = self.expr_as(&arg.value, Some(param));
-                let c = if !matches!(c.val, Val::Place(_)) || is_copy(&c.ty) {
+                let c = if !matches!(c.val, Val::Place(_))
+                    || is_copy(&c.ty)
+                    || (needs_mut_ctx && self.touches_common_place(&c))
+                {
                     self.snapshot(c)
                 } else {
                     c
@@ -3136,6 +3617,9 @@ impl<'a> Gen<'a> {
                 raw.push(c);
             }
             let (pre, codes) = self.materialize(raw);
+            if codes.iter().any(|c| c.ty == Type::Never) {
+                return self.never_code_from(pre, &codes, ty);
+            }
             let func_code = self.expr(func);
             let call_args: Vec<String> = codes
                 .iter()
@@ -3161,6 +3645,9 @@ impl<'a> Gen<'a> {
         let mut keep_place = vec![false; raw.len()];
         keep_place[0] = matches!(func.kind, ExprKind::Name(_));
         let (pre, mut codes) = self.materialize_except(raw, &keep_place);
+        if codes.iter().any(|c| c.ty == Type::Never) {
+            return self.never_code_from(pre, &codes, ty);
+        }
         let func_code = codes.remove(0);
         // параметры стрелочной функции — всегда по ссылке
         let call_args: Vec<String> = codes
@@ -3187,11 +3674,15 @@ impl<'a> Gen<'a> {
         let s = self.expr(start);
         let e = self.expr(stop);
         let (pre, [s, e]) = self.materialize_pair(s, e);
+        if s.ty == Type::Never || e.ty == Type::Never {
+            return self.never_code_from(pre, &[s, e], ty);
+        }
         let deferred_effect = s.deferred_effect || e.deferred_effect;
+        let line = expr.line;
         Code {
             pre,
             val: Val::Owned(format!(
-                "aoclang::rt::range_vec({}, {}, {inclusive})",
+                "aoclang::rt::range_vec_at({}, {}, {inclusive}, {line})",
                 s.value(),
                 e.value()
             )),
@@ -3206,6 +3697,9 @@ impl<'a> Gen<'a> {
         let opt_hint = Type::Opt(Box::new(ty.clone()));
         let inner_code = self.expr_as(inner, Some(&opt_hint));
         let pre = inner_code.pre.clone();
+        if inner_code.ty == Type::Never {
+            return self.never_code_from(pre, &[inner_code], ty);
+        }
         let opt_val = if inner_code.ty == Type::Null {
             self.stored(&opt_hint, &inner_code)
         } else {
@@ -3229,6 +3723,10 @@ impl<'a> Gen<'a> {
             other => Some(Type::Opt(Box::new(other.clone()))),
         };
         let left = self.expr_as(lhs, lhs_hint.as_ref());
+        if left.ty == Type::Never {
+            let pre = left.pre.clone();
+            return self.never_code_from(pre, &[left], effective_ty);
+        }
         let left_is_null = left.ty == Type::Null;
         let right = self.expr_as(rhs, Some(&effective_ty));
         let deferred_effect = left.deferred_effect || right.has_effect();
@@ -3307,6 +3805,9 @@ impl<'a> Gen<'a> {
         for Line(level, text) in pre {
             self.line_at(self.indent + level, &text);
         }
+        if subj_ty == Type::Never {
+            return true;
+        }
         let matched = self.fresh();
         self.line(&format!("let mut {matched} = false;"));
         let mut all_exit = true;
@@ -3369,6 +3870,9 @@ impl<'a> Gen<'a> {
         let subj_ty = self.subject_type(subject);
         let (mut pre, target_ref) =
             self.match_target(subject, arms.iter().any(|arm| arm.guard.is_some()));
+        if subj_ty == Type::Never {
+            return self.never_code(pre, effective_ty);
+        }
         self.temp += 1;
         let label = format!("'__m{}", self.temp);
         let arm_hint = Some(&effective_ty);
@@ -3823,27 +4327,6 @@ impl<'a> Gen<'a> {
     }
 }
 
-fn is_concrete_type(ty: &Type) -> bool {
-    match ty {
-        Type::Int
-        | Type::Float
-        | Type::Bool
-        | Type::Char
-        | Type::Str
-        | Type::Grid
-        | Type::RectIndex
-        | Type::AABox(_)
-        | Type::Segment(_)
-        | Type::Ray(_)
-        | Type::Line(_)
-        | Type::Ball(_) => true,
-        Type::Unit | Type::Null | Type::Error | Type::Var(_) | Type::Func(..) => false,
-        Type::List(item) | Type::Set(item) | Type::Opt(item) => is_concrete_type(item),
-        Type::Dict(k, v) => is_concrete_type(k) && is_concrete_type(v),
-        Type::Tuple(items) => items.iter().all(is_concrete_type),
-    }
-}
-
 fn lines_from_buffer(buf: &str) -> Vec<Line> {
     buf.lines()
         .map(|l| {
@@ -3968,7 +4451,7 @@ fn binary_text(
                 } else {
                     text
                 };
-                format!("{repeated}.repeat(aoclang::rt::repeat_count({count}))")
+                format!("{repeated}.repeat(aoclang::rt::repeat_count_at({count}, {line}))")
             }
             _ => unreachable!("для строк вывод типов допускает только +, ++ и *"),
         };

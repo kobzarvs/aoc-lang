@@ -127,7 +127,10 @@ fn errors_of_a_program_are_reported_at_build_time() {
 fn named_arg_type_error_points_at_argument_token() {
     let program = "use aoclang::aoc;\n\naoc! { day02 {\n    part1:\n        colors = \"roygbv\".chars()\n        result = colors.sorted(reverse=true, first='r')\n        print(result)\n}}\n";
     let (ok, text) = check("named-arg-span", program);
-    assert!(!ok, "программа с ошибкой типа не должна собираться:\n{text}");
+    assert!(
+        !ok,
+        "программа с ошибкой типа не должна собираться:\n{text}"
+    );
     assert!(
         text.contains("aoc! day02, строка 3: строковый литерал не может быть целое число"),
         "вывод:\n{text}"
@@ -174,6 +177,17 @@ fn single_line_brace_and_raw_string_errors_report_correctly() {
     assert!(
         text.contains("print(best)"),
         "для сырой строки должен сохраняться фрагмент исходной строки:\n{text}"
+    );
+    let aligned_caret = text.lines().collect::<Vec<_>>().windows(2).any(|w| {
+        if let (Some(src_pos), Some(caret_pos)) = (w[0].find("best"), w[1].find('^')) {
+            src_pos == caret_pos
+        } else {
+            false
+        }
+    });
+    assert!(
+        text.contains("--> src/main.rs:5:15") || aligned_caret,
+        "для сырой строки r#\"...\"# ожидался точный subspan 5:15 или каретка точно под `best`:\n{text}"
     );
 }
 

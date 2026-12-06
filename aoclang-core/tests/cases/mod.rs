@@ -5,10 +5,11 @@
 
 use crate::support::{Broken, Program};
 
-mod ravel;
-mod review;
 pub mod dec03;
 pub mod pipelines;
+mod ravel;
+mod review;
+pub mod review_2026;
 pub mod revision_flow;
 pub mod revision_patterns;
 
@@ -229,9 +230,7 @@ pub const BROKEN: &[Broken] = &[
     Broken {
         name: "loop_name_outside",
         source: "part1:\n    xs = [[1]]\n    for i, x in xs:\n        pass\n    print(i)\n",
-        messages: &[
-            "строка 5: имя «i» принадлежит циклу или списковому включению: снаружи оно не видно",
-        ],
+        messages: &["строка 5: имя «i» принадлежит циклу for: снаружи оно не видно"],
     },
     Broken {
         name: "unknown_name",
@@ -268,9 +267,7 @@ pub const BROKEN: &[Broken] = &[
     Broken {
         name: "loop_name_outside_loop",
         source: "part1:\n    for i in range(3):\n        pass\n    print(i)\n",
-        messages: &[
-            "строка 4: имя «i» принадлежит циклу или списковому включению: снаружи оно не видно",
-        ],
+        messages: &["строка 4: имя «i» принадлежит циклу for: снаружи оно не видно"],
     },
     Broken {
         name: "wrong_argument_count",

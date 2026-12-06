@@ -1126,7 +1126,9 @@ pub const BROKEN: &[Broken] = &[
     Broken {
         name: "ravel_join_int_list",
         source: "part1:\n    print(\",\".join([1, 2]))\n",
-        messages: &["строка 2: в join(…) ожидается список строк или символов, а здесь список целое число"],
+        messages: &[
+            "строка 2: в join(…) ожидается список строк или символов, а здесь список целое число",
+        ],
     },
     Broken {
         name: "ravel_slice_bad_step_type",

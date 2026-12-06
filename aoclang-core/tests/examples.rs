@@ -31,7 +31,14 @@ fn examples_solve_the_samples_from_their_conditions() {
     let build = Command::new(env!("CARGO"))
         .current_dir(&lang)
         .env("CARGO_TERM_COLOR", "never")
-        .args(["build", "--offline", "--color", "never", "-p", "aoclang-examples"])
+        .args([
+            "build",
+            "--offline",
+            "--color",
+            "never",
+            "-p",
+            "aoclang-examples",
+        ])
         .output()
         .expect("cargo запущен");
     assert!(

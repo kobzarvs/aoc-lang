@@ -51,12 +51,14 @@ part2:
         "revision_unpack_long",
         "part1:\n    print([a+b+c for a,b,c in [[1,2,3,4]]])\n",
         "",
-    ).stops_with("строка 2: список нельзя разобрать на 3 части: в нём 4"),
+    )
+    .stops_with("строка 2: список нельзя разобрать на 3 части: в нём 4"),
     Program::new(
         "revision_unpack_short",
         "part1:\n    for _, _, _ in [[1,2]]:\n        pass\n",
         "",
-    ).stops_with("строка 2: список нельзя разобрать на 3 части: в нём 2"),
+    )
+    .stops_with("строка 2: список нельзя разобрать на 3 части: в нём 2"),
     // факты null: `or` передаёт правой части факты ветки «ложь»
     Program::new(
         "review_or_facts",

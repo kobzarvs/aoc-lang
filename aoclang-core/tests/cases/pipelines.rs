@@ -368,7 +368,9 @@ pub const BROKEN: &[Broken] = &[
     Broken {
         name: "it_assign_rejected",
         source: "part1:\n    it = 1\n",
-        messages: &["строка 2: «it» обозначает значение конвейера и не может стоять слева от присваивания"],
+        messages: &[
+            "строка 2: «it» обозначает значение конвейера и не может стоять слева от присваивания",
+        ],
     },
     Broken {
         name: "kotlin_style_filter_it_hint",
@@ -383,7 +385,9 @@ pub const BROKEN: &[Broken] = &[
     Broken {
         name: "map_pipe_on_str_hints_chars",
         source: "part1:\n    print(\"abc\" |>> code)\n",
-        messages: &["строка 2: оператор «|>>» применяется к списку, а получена строка (используйте chars или lines)"],
+        messages: &[
+            "строка 2: оператор «|>>» применяется к списку, а получена строка (используйте chars или lines)",
+        ],
     },
     Broken {
         name: "map_pipe_on_int",
@@ -393,7 +397,9 @@ pub const BROKEN: &[Broken] = &[
     Broken {
         name: "map_pipe_returning_opt_rejected",
         source: "part1:\n    print([\"1\", \"x\"] |>> parse(\"{int}\"))\n",
-        messages: &["строка 2: шаг «|>>» возвращает значение, которое может быть null, а список не хранит null: добавьте «!» или используйте «|?>>»"],
+        messages: &[
+            "строка 2: шаг «|>>» возвращает значение, которое может быть null, а список не хранит null: добавьте «!» или используйте «|?>>»",
+        ],
     },
     Broken {
         name: "map_pipe_returning_unit_rejected",
@@ -418,7 +424,9 @@ pub const BROKEN: &[Broken] = &[
     Broken {
         name: "aliasing_mutation_through_pipe",
         source: "part1:\n    fn push_from(dst, src):\n        dst.extend(src)\n    xs = [1, 2]\n    xs |> push_from(xs)\n",
-        messages: &["строка 5: один и тот же контейнер передан двум параметрам функции «push_from», и один из них она меняет"],
+        messages: &[
+            "строка 5: один и тот же контейнер передан двум параметрам функции «push_from», и один из них она меняет",
+        ],
     },
     Broken {
         name: "bare_builtin_outside_callback_still_error",
@@ -443,7 +451,9 @@ pub const BROKEN: &[Broken] = &[
     Broken {
         name: "bound_method_join_type_error",
         source: "part1:\n    print([1, 2] |> \"\".join)\n",
-        messages: &["строка 2: в join(…) ожидается список строк или символов, а здесь список целое число"],
+        messages: &[
+            "строка 2: в join(…) ожидается список строк или символов, а здесь список целое число",
+        ],
     },
     Broken {
         name: "bound_method_known_attr_not_treated_as_method",
@@ -453,7 +463,9 @@ pub const BROKEN: &[Broken] = &[
     Broken {
         name: "bound_method_it_outside_pipe_in_callback",
         source: "part1:\n    print([[\"a\"]].map(it.join))\n",
-        messages: &["строка 2: внутри функции элемента укажите стрелочную запись «x => …»; «it» используется только после конвейера «|>»"],
+        messages: &[
+            "строка 2: внутри функции элемента укажите стрелочную запись «x => …»; «it» используется только после конвейера «|>»",
+        ],
     },
     Broken {
         name: "list_join_func_element_rejected",

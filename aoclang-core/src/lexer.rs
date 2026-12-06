@@ -116,7 +116,13 @@ pub fn lex(source: &str) -> Result<Vec<Token>, CompileError> {
             );
             let leading_pipe = last_line > 0
                 && starts_with_pipe(&chars, start)
-                && !matches!(out.last(), Some(Token { tok: Tok::Punct(":"), .. }));
+                && !matches!(
+                    out.last(),
+                    Some(Token {
+                        tok: Tok::Punct(":"),
+                        ..
+                    })
+                );
             if trailing_pipe || leading_pipe {
                 if indent < top(&indents) {
                     return Err(CompileError::new(
@@ -715,10 +721,18 @@ mod tests {
         let pos_pipe = leading.iter().position(|t| *t == Tok::Punct("|>")).unwrap();
         assert_eq!(leading[pos_pipe - 1], Tok::Punct(")"));
 
-        let trailing = kinds("part1:\n    x = a |>\n\n        // комментарий\n        b |?>\n        c\n    print(x)\n");
-        let pos_b = trailing.iter().position(|t| *t == Tok::Ident("b".into())).unwrap();
+        let trailing = kinds(
+            "part1:\n    x = a |>\n\n        // комментарий\n        b |?>\n        c\n    print(x)\n",
+        );
+        let pos_b = trailing
+            .iter()
+            .position(|t| *t == Tok::Ident("b".into()))
+            .unwrap();
         assert_eq!(trailing[pos_b - 1], Tok::Punct("|>"));
-        let pos_c = trailing.iter().position(|t| *t == Tok::Ident("c".into())).unwrap();
+        let pos_c = trailing
+            .iter()
+            .position(|t| *t == Tok::Ident("c".into()))
+            .unwrap();
         assert_eq!(trailing[pos_c - 1], Tok::Punct("|?>"));
 
         // Отступ продолжения конвейера меньше текущего блока -> ошибка

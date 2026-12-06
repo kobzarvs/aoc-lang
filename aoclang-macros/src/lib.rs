@@ -15,7 +15,9 @@ pub fn aoc(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
                     // сгенерированный код не разбирается — дефект компилятора языка, а не программы
                     Err(error) => emit_errors([(
                         spans.body_span(),
-                        format!("внутренняя ошибка aoclang: сгенерированный код не разбирается: {error}"),
+                        format!(
+                            "внутренняя ошибка aoclang: сгенерированный код не разбирается: {error}"
+                        ),
                     )]),
                 }
             }
@@ -61,7 +63,10 @@ fn compile_error_at(span: proc_macro2::Span, message: &str) -> proc_macro2::Toke
     let mut lit = Literal::string(message);
     lit.set_span(span);
 
-    let mut args = Group::new(Delimiter::Parenthesis, TokenStream::from(TokenTree::Literal(lit)));
+    let mut args = Group::new(
+        Delimiter::Parenthesis,
+        TokenStream::from(TokenTree::Literal(lit)),
+    );
     args.set_span(span);
 
     let mut bang = Punct::new('!', Spacing::Alone);
@@ -81,7 +86,10 @@ fn compile_error_at(span: proc_macro2::Span, message: &str) -> proc_macro2::Toke
 fn in_rust_analyzer() -> bool {
     std::env::current_exe()
         .ok()
-        .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
+        .and_then(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
         .is_some_and(|name| name.to_ascii_lowercase().contains("rust-analyzer"))
 }
 

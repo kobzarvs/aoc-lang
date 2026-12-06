@@ -97,7 +97,6 @@ impl<'a> Infer<'a> {
                     return Type::Error;
                 }
                 // литерал подстраивается под тип элементов: [1.5] * 2
-                let _ = scalar;
                 self.unify(line, item, raw_scalar);
                 Type::List(Box::new(item.clone()))
             }

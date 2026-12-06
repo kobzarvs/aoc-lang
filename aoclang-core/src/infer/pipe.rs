@@ -6,7 +6,7 @@ use crate::infer::collections::plural;
 
 /// Внутреннее имя источника привязки `it` для `PipeBind` (без `#`, чтобы `common_reads`
 /// не принимал его за общую переменную `AocCommon`).
-pub(super) const PIPE_VAR_SOURCE: &str = "__pipe";
+pub(super) const PIPE_VAR_SOURCE: &str = "__pipe_λ";
 
 /// Максимальное число синтетических `Expr::id`, выделяемых на один узел исходного AST.
 pub(super) const SYNTH_STRIDE: usize = 16;
@@ -202,9 +202,15 @@ pub(super) fn replace_pipe_it(expr: &Expr, var_name: &str) -> Expr {
             step,
         } => ExprKind::Slice {
             recv: Box::new(replace_pipe_it(recv, var_name)),
-            start: start.as_ref().map(|e| Box::new(replace_pipe_it(e, var_name))),
-            stop: stop.as_ref().map(|e| Box::new(replace_pipe_it(e, var_name))),
-            step: step.as_ref().map(|e| Box::new(replace_pipe_it(e, var_name))),
+            start: start
+                .as_ref()
+                .map(|e| Box::new(replace_pipe_it(e, var_name))),
+            stop: stop
+                .as_ref()
+                .map(|e| Box::new(replace_pipe_it(e, var_name))),
+            step: step
+                .as_ref()
+                .map(|e| Box::new(replace_pipe_it(e, var_name))),
         },
         ExprKind::Tuple(items) => {
             ExprKind::Tuple(items.iter().map(|e| replace_pipe_it(e, var_name)).collect())
@@ -246,7 +252,10 @@ pub(super) fn replace_pipe_it(expr: &Expr, var_name: &str) -> Expr {
                 })
                 .collect(),
         },
-        ExprKind::Comprehension { expr: item, clauses } => ExprKind::Comprehension {
+        ExprKind::Comprehension {
+            expr: item,
+            clauses,
+        } => ExprKind::Comprehension {
             expr: Box::new(replace_pipe_it(item, var_name)),
             clauses: clauses
                 .iter()
@@ -257,7 +266,10 @@ pub(super) fn replace_pipe_it(expr: &Expr, var_name: &str) -> Expr {
                 })
                 .collect(),
         },
-        ExprKind::SetComp { expr: item, clauses } => ExprKind::SetComp {
+        ExprKind::SetComp {
+            expr: item,
+            clauses,
+        } => ExprKind::SetComp {
             expr: Box::new(replace_pipe_it(item, var_name)),
             clauses: clauses
                 .iter()
@@ -488,14 +500,7 @@ fn has_method_for_type(ty: &Type, name: &str, extra_args: usize) -> bool {
         }
         Type::Dict(_, _) => matches!(
             name,
-            "get"
-                | "keys"
-                | "values"
-                | "items"
-                | "pop"
-                | "update"
-                | "most_common"
-                | "least_common"
+            "get" | "keys" | "values" | "items" | "pop" | "update" | "most_common" | "least_common"
         ),
         Type::Set(item) => {
             if name == "nums" {
@@ -625,7 +630,7 @@ enum PostfixStep {
 }
 
 /// Разбирает выражение на корневой узел и стек постфиксных обёрток (в порядке от внешнего к внутреннему).
-fn peel_postfix<'a>(mut expr: &'a Expr) -> (&'a Expr, Vec<PostfixStep>) {
+fn peel_postfix(mut expr: &Expr) -> (&Expr, Vec<PostfixStep>) {
     let mut steps = Vec::new();
     loop {
         match &expr.kind {
@@ -825,7 +830,10 @@ impl<'a> Infer<'a> {
         };
         // Переменная-функция высшего порядка (`with_offset(3)`): обычный вызов, возвращающий функцию.
         if let Some((_, _, vty)) = self.find_var(scope, fname)
-            && matches!(self.table.resolve_default(&vty), Type::Func(..) | Type::Var(_))
+            && matches!(
+                self.table.resolve_default(&vty),
+                Type::Func(..) | Type::Var(_)
+            )
         {
             return false;
         }
@@ -848,9 +856,9 @@ impl<'a> Infer<'a> {
         recv_kind: Option<&Type>,
     ) -> Option<BoundMethodStep> {
         let (root, steps) = peel_postfix(rhs);
-        let bound_idx = steps.iter().rposition(|step| {
-            matches!(step, PostfixStep::Attr { name, .. } if !is_known_attr_name(name))
-        })?;
+        let bound_idx = steps.iter().rposition(
+            |step| matches!(step, PostfixStep::Attr { name, .. } if !is_known_attr_name(name)),
+        )?;
         let PostfixStep::Attr {
             line: attr_line,
             col: attr_col,
@@ -869,7 +877,10 @@ impl<'a> Infer<'a> {
         if let ExprKind::Name(head) = &root.kind {
             let is_value_root = self.find_var(scope, head).is_some()
                 || is_builtin_constant(head)
-                || (bound_idx + 1 == steps.len() && head == "Ray" && method_name == "through");
+                || (bound_idx + 1 == steps.len()
+                    && head == "Ray"
+                    && method_name == "through"
+                    && self.function_key(scope, "Ray").is_none());
             if !is_value_root {
                 let is_callable_or_ufcs = self.function_key(scope, head).is_some()
                     || BUILTINS.contains(&head.as_str())
@@ -915,8 +926,8 @@ impl<'a> Infer<'a> {
         if contains_pipe_it(rhs) {
             if let ExprKind::Name(vname) = &recv_expr.kind
                 && (vname == PIPE_VAR_SOURCE
-                    || vname.starts_with("__pipe_el_")
-                    || vname.starts_with("__ufcs_"))
+                    || vname.starts_with("__pipe_el_λ")
+                    || vname.starts_with("__ufcs_λ"))
             {
                 return replace_pipe_it(rhs, vname);
             }
@@ -962,8 +973,8 @@ impl<'a> Infer<'a> {
                 &recv_expr.kind,
                 ExprKind::Name(vname)
                     if vname == PIPE_VAR_SOURCE
-                        || vname.starts_with("__pipe_el_")
-                        || vname.starts_with("__ufcs_")
+                        || vname.starts_with("__pipe_el_λ")
+                        || vname.starts_with("__ufcs_λ")
             );
             let target_is_pure_literal = matches!(
                 bound.target.kind,
@@ -1062,7 +1073,6 @@ impl<'a> Infer<'a> {
                     };
                 }
                 // Если это голое имя переменной типа функции — вызываем её напрямую.
-                let mut non_func_var = false;
                 if steps.is_empty()
                     && let Some((_, _, vty)) = self.find_var(scope, head)
                 {
@@ -1084,7 +1094,6 @@ impl<'a> Infer<'a> {
                             },
                         };
                     }
-                    non_func_var = true;
                 }
 
                 // Пользовательская функция `fn head(...)`:
@@ -1139,8 +1148,7 @@ impl<'a> Infer<'a> {
                 }
 
                 // Встроенная функция (`sum`, `max`, `sorted`, `print`, `dbg`, `Grid` и др.) или
-                // неизвестное имя (если это не не-функциональная переменная или если есть `BUILTINS`):
-                let _ = non_func_var;
+                // неизвестное имя:
                 let call = Expr {
                     id: self.synth_id(owner_id, slot_base),
                     line: root.line,
@@ -1190,12 +1198,13 @@ impl<'a> Infer<'a> {
                         && args[0].name.is_none()
                     {
                         if self.is_callable_hint(scope, &args[0].value) {
-                            let mut new_args = Vec::with_capacity(2);
-                            new_args.push(Arg {
-                                name: None,
-                                value: recv_expr,
-                            });
-                            new_args.push(args[0].clone());
+                            let new_args = vec![
+                                Arg {
+                                    name: None,
+                                    value: recv_expr,
+                                },
+                                args[0].clone(),
+                            ];
                             let call = Expr {
                                 id: self.synth_id(owner_id, slot_base),
                                 line: root.line,
@@ -1324,8 +1333,14 @@ impl<'a> Infer<'a> {
         match op {
             PipeOp::Value => {
                 let lhs_ty = self.expr(scope, lhs, state);
-                if self.resolved(&lhs_ty, Some(lhs)) == Type::Unit {
-                    return self.error_expr(lhs, "левая часть конвейера «|>» не возвращает значения");
+                let lhs_resolved = self.resolved(&lhs_ty, Some(lhs));
+                if lhs_resolved == Type::Unit {
+                    return self
+                        .error_expr(lhs, "левая часть конвейера «|>» не возвращает значения");
+                }
+                if lhs_resolved == Type::Never {
+                    self.lowered.insert(expr.id, lhs.clone());
+                    return Type::Never;
                 }
                 let lowered = self.build_pipe_step(
                     scope,
@@ -1366,7 +1381,10 @@ impl<'a> Infer<'a> {
                     );
                 }
                 let inner_ty = match self.table.resolve(&lhs_ty) {
-                    Type::Opt(x) => *x,
+                    Type::Opt(x) => {
+                        self.freshen_opt_inner(scope, lhs, &x, expr.line);
+                        *x
+                    }
                     Type::Null => {
                         let inner = self.inner_type(&lhs_ty, expr.line);
                         if let ExprKind::Name(n) = &lhs.kind
@@ -1376,10 +1394,26 @@ impl<'a> Infer<'a> {
                         }
                         inner
                     }
+                    Type::Never => {
+                        self.lowered.insert(expr.id, lhs.clone());
+                        return Type::Never;
+                    }
                     Type::Error => return Type::Error,
                     Type::Var(_) => match self.resolved_preserving_opt(&lhs_ty, Some(lhs)) {
-                        Type::Opt(_) | Type::Null | Type::Var(_) | Type::Error => {
+                        Type::Opt(known) => {
+                            let inner = self.inner_type(&lhs_ty, expr.line);
+                            if !matches!(&*known, Type::Var(_) | Type::Error | Type::Null) {
+                                let shape = self.freshen_shape(&known);
+                                self.unify(expr.line, &inner, &shape);
+                            }
+                            inner
+                        }
+                        Type::Null | Type::Var(_) | Type::Error => {
                             self.inner_type(&lhs_ty, expr.line)
+                        }
+                        Type::Never => {
+                            self.lowered.insert(expr.id, lhs.clone());
+                            return Type::Never;
                         }
                         _ => {
                             return self.error_expr(
@@ -1404,14 +1438,7 @@ impl<'a> Infer<'a> {
                     kind: ExprKind::Name(PIPE_VAR_SOURCE.to_string()),
                 };
                 let step_body = self.build_pipe_step(
-                    scope,
-                    expr.id,
-                    1,
-                    recv_name,
-                    &inner_ty,
-                    rhs,
-                    rhs_paren,
-                    state,
+                    scope, expr.id, 1, recv_name, &inner_ty, rhs, rhs_paren, state,
                 );
                 let lowered = Expr {
                     id: self.synth_id(expr.id, 7),
@@ -1449,6 +1476,10 @@ impl<'a> Infer<'a> {
                 }
                 let elem_ty = match self.resolved_fresh(lhs.line, &lhs_ty, Some(lhs)) {
                     Type::List(item) | Type::Set(item) => *item,
+                    Type::Never => {
+                        self.lowered.insert(expr.id, lhs.clone());
+                        return Type::Never;
+                    }
                     Type::Var(_) => {
                         let item = self.table.fresh();
                         self.unify(lhs.line, &lhs_ty, &Type::List(Box::new(item.clone())));
@@ -1478,7 +1509,7 @@ impl<'a> Infer<'a> {
                 let lam = if matches!(rhs.kind, ExprKind::Lambda { .. }) && !contains_pipe_it(rhs) {
                     rhs.clone()
                 } else {
-                    let el_param = format!("__pipe_el_{}", expr.id);
+                    let el_param = format!("__pipe_el_λ{}", expr.id);
                     let recv_el = Expr {
                         id: self.synth_id(expr.id, 0),
                         line: rhs.line,
@@ -1486,14 +1517,7 @@ impl<'a> Infer<'a> {
                         kind: ExprKind::Name(el_param.clone()),
                     };
                     let step_body = self.build_pipe_step(
-                        scope,
-                        expr.id,
-                        1,
-                        recv_el,
-                        &elem_ty,
-                        rhs,
-                        rhs_paren,
-                        state,
+                        scope, expr.id, 1, recv_el, &elem_ty, rhs, rhs_paren, state,
                     );
                     Expr {
                         id: self.synth_id(expr.id, 6),
@@ -1533,11 +1557,13 @@ impl<'a> Infer<'a> {
 
                 if op == PipeOp::Map {
                     for err in &mut self.errors[err_mark..] {
-                        if err.message.contains("в коллекции не может храниться null") {
+                        if err.message.contains("в коллекции не может храниться null")
+                        {
                             err.message = "шаг «|>>» возвращает значение, которое может быть null, а список не хранит null: добавьте «!» или используйте «|?>>»".to_string();
                         }
                     }
-                    if matches!(self.resolved(&result_ty, None), Type::List(ref it) if **it == Type::Unit) {
+                    if matches!(self.resolved(&result_ty, None), Type::List(ref it) if **it == Type::Unit)
+                    {
                         self.error_expr(
                             rhs,
                             "шаг «|>>» не возвращает значения (для побочных эффектов используйте цикл for или tap)",
@@ -1545,7 +1571,10 @@ impl<'a> Infer<'a> {
                     }
                 } else {
                     for err in &mut self.errors[err_mark..] {
-                        if err.message.contains("функция в filter_map должна возвращать") {
+                        if err
+                            .message
+                            .contains("функция в filter_map должна возвращать")
+                        {
                             err.message = "шаг «|?>>» должен возвращать значение, которое может быть null (для обычного поэлементного шага используйте «|>>»)".to_string();
                         }
                     }
@@ -1666,7 +1695,7 @@ impl<'a> Infer<'a> {
             });
             if !is_func_var {
                 if params.len() == 1 {
-                    let p_name = format!("__ufcs_{}", arg_expr.id);
+                    let p_name = format!("__ufcs_λ{}", arg_expr.id);
                     let recv = Expr {
                         id: self.synth_id(arg_expr.id, 0),
                         line: arg_expr.line,
@@ -1706,7 +1735,7 @@ impl<'a> Infer<'a> {
                     let mut p_names = Vec::with_capacity(params.len());
                     let mut call_args = Vec::with_capacity(params.len());
                     for i in 0..params.len() {
-                        let p_name = format!("__ufcs_{}_{i}", arg_expr.id);
+                        let p_name = format!("__ufcs_λ{}_{i}", arg_expr.id);
                         call_args.push(Arg {
                             name: None,
                             value: Expr {
@@ -1758,7 +1787,7 @@ impl<'a> Infer<'a> {
                 );
                 return;
             }
-            let p_name = format!("__ufcs_{}", arg_expr.id);
+            let p_name = format!("__ufcs_λ{}", arg_expr.id);
             let recv = Expr {
                 id: self.synth_id(arg_expr.id, 0),
                 line: arg_expr.line,
@@ -1821,8 +1850,14 @@ impl<'a> Infer<'a> {
             } else {
                 None
             };
-            let ty =
-                self.lambda_with_expected(scope, arg_expr, lparams, body, expected.as_deref(), state);
+            let ty = self.lambda_with_expected(
+                scope,
+                arg_expr,
+                lparams,
+                body,
+                expected.as_deref(),
+                state,
+            );
             self.expr_types.insert(arg_expr.id, ty.clone());
             ty
         } else {
@@ -1833,13 +1868,7 @@ impl<'a> Infer<'a> {
     /// Проверяет `goal` в `path` / `dijkstra_path` / `dijkstra_best` / `astar`:
     /// узел `T`, предикат `T => Bool`, имя функции-предиката `fn is_goal(v):`
     /// или связанный метод-предикат (например, `box.contains`).
-    pub(super) fn goal_arg(
-        &mut self,
-        scope: &Scope,
-        goal: &Expr,
-        node: &Type,
-        state: &FlowState,
-    ) {
+    pub(super) fn goal_arg(&mut self, scope: &Scope, goal: &Expr, node: &Type, state: &FlowState) {
         if let ExprKind::Name(fname) = &goal.kind
             && self.find_var(scope, fname).is_none()
             && self.function_key(scope, fname).is_some()
@@ -1873,6 +1902,7 @@ impl<'a> Infer<'a> {
     }
 
     /// Автораспаковка кортежа в прямом вызове литеральной лямбды `((a, b) => a + b)(pair)`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn try_tuple_call_value(
         &mut self,
         expr: &Expr,
@@ -1899,11 +1929,7 @@ impl<'a> Infer<'a> {
                 Some(ret.clone())
             }
             Type::Var(_) => {
-                self.unify_expr(
-                    &args[0].value,
-                    &arg_ty,
-                    &Type::Tuple(params.to_vec()),
-                );
+                self.unify_expr(&args[0].value, &arg_ty, &Type::Tuple(params.to_vec()));
                 self.tuple_lambdas.insert(func.id);
                 Some(ret.clone())
             }

@@ -370,10 +370,7 @@ pub enum Pattern {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cond {
     Expr(Expr),
-    Let {
-        pattern: Pattern,
-        value: Expr,
-    },
+    Let { pattern: Pattern, value: Expr },
 }
 
 impl Cond {

@@ -27,10 +27,36 @@ const METHODS: &[(&str, &[&str])] = &[
     (
         "строки",
         &[
-            "lines", "nums", "blocks", "words", "split", "int", "float", "strip", "replace",
-            "upper", "lower", "starts", "ends", "find", "join", "chars", "parse", "scan",
-            "matches", "rotate", "roll", "rotate!", "roll!", "rotate_to", "roll_to",
-            "rotate_to!", "roll_to!", "repeat_to", "period", "period_len",
+            "lines",
+            "nums",
+            "blocks",
+            "words",
+            "split",
+            "int",
+            "float",
+            "strip",
+            "replace",
+            "upper",
+            "lower",
+            "starts",
+            "ends",
+            "find",
+            "join",
+            "chars",
+            "parse",
+            "scan",
+            "matches",
+            "rotate",
+            "roll",
+            "rotate!",
+            "roll!",
+            "rotate_to",
+            "roll_to",
+            "rotate_to!",
+            "roll_to!",
+            "repeat_to",
+            "period",
+            "period_len",
         ],
     ),
     (
@@ -242,7 +268,7 @@ pub(super) fn plural(n: usize, one: &str, few: &str, many: &str) -> String {
 /// Может ли тип быть ключом словаря или элементом множества.
 pub(super) fn is_key_type(ty: &Type) -> bool {
     match ty {
-        Type::Int | Type::Bool | Type::Str | Type::Char | Type::AABox(_) => true,
+        Type::Int | Type::Bool | Type::Str | Type::Char | Type::AABox(_) | Type::Never => true,
         Type::Tuple(items) => items.iter().all(is_key_type),
         _ => false,
     }
@@ -357,7 +383,8 @@ impl<'a> Infer<'a> {
             | Type::Ray(_)
             | Type::Line(_)
             | Type::Ball(_)
-            | Type::Unit => ty.clone(),
+            | Type::Unit
+            | Type::Never => ty.clone(),
             Type::Var(_) | Type::Error | Type::Null => self.table.fresh(),
         }
     }
@@ -376,7 +403,7 @@ impl<'a> Infer<'a> {
         Type::Error
     }
 
-    /// Элемент коллекции не может оказаться `null`.
+    /// Элемент коллекции не может оказаться `null` или отсутствием значения (`Unit`).
     fn check_collection_item(&mut self, line: u32, expr: &Expr, ty: &Type) -> bool {
         if self.is_optional(ty, Some(expr)) {
             let col = (line == expr.line && expr.col > 0).then_some(expr.col);
@@ -384,6 +411,15 @@ impl<'a> Infer<'a> {
                 line,
                 col,
                 "в коллекции не может храниться null: проверьте значение на null до использования",
+            );
+            return false;
+        }
+        if self.resolved(ty, Some(expr)) == Type::Unit {
+            let col = (line == expr.line && expr.col > 0).then_some(expr.col);
+            self.error_at(
+                line,
+                col,
+                "вызов не возвращает значения: его нельзя поместить в коллекцию",
             );
             return false;
         }
@@ -510,7 +546,13 @@ impl<'a> Infer<'a> {
     }
 
     /// Именованный аргумент `name` — строго логическое значение (`Bool`).
-    pub(super) fn bool_option(&mut self, scope: &Scope, args: &[Arg], name: &str, state: &FlowState) {
+    pub(super) fn bool_option(
+        &mut self,
+        scope: &Scope,
+        args: &[Arg],
+        name: &str,
+        state: &FlowState,
+    ) {
         if let Some(arg) = args.iter().find(|arg| arg.name.as_deref() == Some(name)) {
             let ty = self.expr(scope, &arg.value, state);
             if !self.unchecked(&arg.value, &ty) {
@@ -629,13 +671,7 @@ impl<'a> Infer<'a> {
     ) {
         if let Some(arg) = args.iter().find(|arg| arg.name.as_deref() == Some("key")) {
             let key = self.table.fresh();
-            self.func_arg(
-                scope,
-                &arg.value,
-                vec![item.clone()],
-                key.clone(),
-                state,
-            );
+            self.func_arg(scope, &arg.value, vec![item.clone()], key.clone(), state);
             self.cmp_sites.push((arg.value.line, key));
         } else {
             self.cmp_sites.push((line, item.clone()));
@@ -663,7 +699,9 @@ impl<'a> Infer<'a> {
                     if owner == Scope::Common && self.constants.contains(&internal) {
                         self.error(
                             expr.line,
-                            format!("константу «{name}» нельзя изменять — скопируйте её в переменную"),
+                            format!(
+                                "константу «{name}» нельзя изменять — скопируйте её в переменную"
+                            ),
                         );
                         return;
                     }
@@ -690,8 +728,22 @@ impl<'a> Infer<'a> {
             ExprKind::IndexDefault { .. } => {
                 self.error(expr.line, crate::params::DEFAULT_READ_ONLY);
             }
-            ExprKind::Unwrap(recv) | ExprKind::Index { recv, .. }
-            | ExprKind::Attr { recv, .. } => self.mark_mutated(scope, recv),
+            ExprKind::Index { recv, .. } => {
+                if let Some(recv_ty) = self.expr_types.get(&recv.id).cloned()
+                    && matches!(
+                        self.resolved_fresh(expr.line, &recv_ty, Some(recv)),
+                        Type::Tuple(_)
+                    )
+                {
+                    self.error_expr(
+                        expr,
+                        "кортеж неизменяем: нельзя изменять вложенный контейнер через индекс кортежа",
+                    );
+                    return;
+                }
+                self.mark_mutated(scope, recv);
+            }
+            ExprKind::Unwrap(recv) | ExprKind::Attr { recv, .. } => self.mark_mutated(scope, recv),
             _ => {}
         }
     }
@@ -712,7 +764,7 @@ impl<'a> Infer<'a> {
     /// Тип элемента списка должен быть числом: без подстановки типа всего выражения из прошлого прохода.
     pub(super) fn numeric_element(&mut self, line: u32, ty: &Type) -> bool {
         match self.table.resolve_default(ty) {
-            Type::Int | Type::Float | Type::Var(_) | Type::Error => true,
+            Type::Int | Type::Float | Type::Var(_) | Type::Never | Type::Error => true,
             other => {
                 let what = self.type_name(&other);
                 self.error(line, format!("ожидалось число, а получено {what}"));
@@ -746,6 +798,7 @@ impl<'a> Infer<'a> {
                 Some(*item)
             }
             Type::Var(_) => Some(self.table.fresh()),
+            Type::Never => Some(Type::Never),
             Type::Error => None,
             other => {
                 self.error(
@@ -773,6 +826,7 @@ impl<'a> Infer<'a> {
                 Some(*item)
             }
             Type::Var(_) => Some(self.table.fresh()),
+            Type::Never => Some(Type::Never),
             Type::Error => None,
             other => {
                 self.error(
@@ -802,8 +856,9 @@ impl<'a> Infer<'a> {
             if let ExprKind::Name(fname) = &element.kind {
                 self.check_stored_lambda_use(element.line, scope, fname, state);
             }
-            self.check_collection_item(expr.line, element, &ty);
-            self.unify_expr(element, &item, &ty);
+            if self.check_collection_item(expr.line, element, &ty) {
+                self.unify_expr(element, &item, &ty);
+            }
         }
         list(item)
     }
@@ -818,8 +873,9 @@ impl<'a> Infer<'a> {
         let item = self.table.fresh();
         for element in items {
             let ty = self.expr(scope, element, state);
-            self.check_collection_item(expr.line, element, &ty);
-            self.unify_expr(element, &item, &ty);
+            if self.check_collection_item(expr.line, element, &ty) {
+                self.unify_expr(element, &item, &ty);
+            }
         }
         self.key_sites.push((expr.line, item.clone()));
         Type::Set(Box::new(item))
@@ -836,14 +892,18 @@ impl<'a> Infer<'a> {
         let value = self.table.fresh();
         for (k, v) in pairs {
             let kt = self.expr(scope, k, state);
-            self.check_collection_item(expr.line, k, &kt);
+            let k_ok = self.check_collection_item(expr.line, k, &kt);
             let vt = self.expr(scope, v, state);
             if let ExprKind::Name(fname) = &v.kind {
                 self.check_stored_lambda_use(v.line, scope, fname, state);
             }
-            self.check_collection_item(expr.line, v, &vt);
-            self.unify_expr(k, &key, &kt);
-            self.unify_expr(v, &value, &vt);
+            let v_ok = self.check_collection_item(expr.line, v, &vt);
+            if k_ok {
+                self.unify_expr(k, &key, &kt);
+            }
+            if v_ok {
+                self.unify_expr(v, &value, &vt);
+            }
         }
         self.key_sites.push((expr.line, key.clone()));
         Type::Dict(Box::new(key), Box::new(value))
@@ -890,6 +950,11 @@ impl<'a> Infer<'a> {
         }
         let kind = self.resolved_fresh(expr.line, &recv_ty, Some(recv));
         let index_ty = self.expr(scope, index, state);
+        if kind == Type::Never
+            || self.resolved_fresh(index.line, &index_ty, Some(index)) == Type::Never
+        {
+            return Type::Never;
+        }
         let index_ok = !self.unchecked(index, &index_ty);
         match &kind {
             Type::List(item) => {
@@ -961,6 +1026,7 @@ impl<'a> Infer<'a> {
                 }
                 Type::Char
             }
+            Type::Never => Type::Never,
             _ => self.error(index.line, "у сетки индекс — пара координат: g[x, y]"),
         }
     }
@@ -983,6 +1049,11 @@ impl<'a> Infer<'a> {
         let index_ty = self.expr(scope, index, state);
         let index_ok = !self.unchecked(index, &index_ty);
         let default_ty = self.expr(scope, default, state);
+        if kind == Type::Never
+            || self.resolved_fresh(index.line, &index_ty, Some(index)) == Type::Never
+        {
+            return Type::Never;
+        }
         let default_ok = self.check_collection_item(expr.line, default, &default_ty);
         match &kind {
             Type::Dict(key, value) => {
@@ -1030,14 +1101,14 @@ impl<'a> Infer<'a> {
         match &kind {
             Type::List(item) => {
                 if index_ok && self.integer_index(index, &index_ty) && item_ok {
-                    self.unify(target.line, item, value);
+                    self.unify_expr(value_expr, item, value);
                     self.mark_mutated(scope, recv);
                 }
             }
             Type::Dict(key, item) => {
                 if index_ok && item_ok {
                     self.unify_expr(index, key, &index_ty);
-                    self.unify(target.line, item, value);
+                    self.unify_expr(value_expr, item, value);
                     self.mark_mutated(scope, recv);
                 }
             }
@@ -1055,7 +1126,7 @@ impl<'a> Infer<'a> {
             Type::Var(_) => {
                 self.mark_mutated(scope, recv);
             }
-            Type::Error => {}
+            Type::Error | Type::Never => {}
             other => {
                 self.error(
                     target.line,
@@ -1068,6 +1139,7 @@ impl<'a> Infer<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn slice_of(
         &mut self,
         scope: &Scope,
@@ -1082,11 +1154,19 @@ impl<'a> Infer<'a> {
         if self.unchecked(recv, &recv_ty) {
             return Type::Error;
         }
+        let mut any_never = self.resolved_fresh(expr.line, &recv_ty, Some(recv)) == Type::Never;
         for bound in start.into_iter().chain(stop).chain(step) {
             let ty = self.expr(scope, bound, state);
+            if self.resolved_fresh(bound.line, &ty, Some(bound)) == Type::Never {
+                any_never = true;
+                continue;
+            }
             if self.unchecked(bound, &ty) || !self.integer_index(bound, &ty) {
                 return Type::Error;
             }
+        }
+        if any_never {
+            return Type::Never;
         }
         match self.resolved_fresh(expr.line, &recv_ty, Some(recv)) {
             Type::List(item) => list(*item),
@@ -1114,6 +1194,11 @@ impl<'a> Infer<'a> {
     ) -> Type {
         let item_ty = self.expr(scope, item, state);
         let container_ty = self.expr(scope, container, state);
+        if self.resolved(&item_ty, Some(item)) == Type::Never
+            || self.resolved(&container_ty, Some(container)) == Type::Never
+        {
+            return Type::Never;
+        }
         if self.unchecked(container, &container_ty) {
             return Type::Error;
         }
@@ -1149,11 +1234,7 @@ impl<'a> Infer<'a> {
                     self.expect_point(item.line, item, &item_ty);
                 }
             }
-            Type::AABox(d)
-            | Type::Segment(d)
-            | Type::Ray(d)
-            | Type::Line(d)
-            | Type::Ball(d) => {
+            Type::AABox(d) | Type::Segment(d) | Type::Ray(d) | Type::Line(d) | Type::Ball(d) => {
                 self.expect_geom_point(item.line, item, &item_ty, d);
             }
             Type::Var(_) | Type::Error => {}
@@ -1179,72 +1260,97 @@ impl<'a> Infer<'a> {
         {
             return self.contains(scope, expr, first, rhs, state);
         }
-        if let [(op, rhs)] = rest
-            && !matches!(op, CmpOp::Eq | CmpOp::Ne)
-            && (matches!(first.kind, ExprKind::Null) || matches!(rhs.kind, ExprKind::Null))
-        {
-            return self.error(
-                expr.line,
-                "с null можно сравнивать только на равенство: == или !=",
-            );
-        }
         if rest
             .iter()
             .any(|(op, _)| matches!(op, CmpOp::In | CmpOp::NotIn))
         {
-            return self.error(
-                expr.line,
+            return self.error_expr(
+                expr,
                 "операция in не сочетается в цепочке с другими сравнениями",
             );
         }
         let mut left = self.expr(scope, first, state);
         let mut left_expr = first;
-        for (op, rhs) in rest {
-            // сравнение со списком даёт маску — список логических значений
+        let mut must_diverge = self.resolved(&left, Some(left_expr)) == Type::Never;
+        for (idx, (op, rhs)) in rest.iter().enumerate() {
             let right = self.expr(scope, rhs, state);
+            if self.resolved(&left, Some(left_expr)) == Type::Never
+                || self.resolved(&right, Some(rhs)) == Type::Never
+            {
+                if idx == 0 {
+                    must_diverge = true;
+                }
+                left = right;
+                left_expr = rhs;
+                continue;
+            }
+            let left_lit_null = matches!(left_expr.kind, ExprKind::Null);
+            let right_lit_null = matches!(rhs.kind, ExprKind::Null);
+            let left_is_null =
+                left_lit_null || self.resolved_preserving_opt(&left, Some(left_expr)) == Type::Null;
+            let right_is_null =
+                right_lit_null || self.resolved_preserving_opt(&right, Some(rhs)) == Type::Null;
+            if (left_lit_null || right_lit_null)
+                || ((left_is_null || right_is_null) && matches!(op, CmpOp::Eq | CmpOp::Ne))
+            {
+                if rest.len() >= 2 {
+                    return self.error_expr(
+                        expr,
+                        "сравнение с null не объединяется в цепочку; используйте скобки или and",
+                    );
+                }
+                if !matches!(op, CmpOp::Eq | CmpOp::Ne) {
+                    return self.error_expr(
+                        expr,
+                        "с null можно сравнивать только на равенство: == или !=",
+                    );
+                }
+                if left_is_null {
+                    self.null_handled_uses.insert(rhs.id);
+                }
+                if right_is_null {
+                    self.null_handled_uses.insert(left_expr.id);
+                }
+                left = right;
+                left_expr = rhs;
+                continue;
+            }
+            // сравнение с чем-либо, кроме null, требует проверенного значения
+            let unchecked =
+                self.is_optional(&left, Some(left_expr)) || self.is_optional(&right, Some(rhs));
+            if unchecked {
+                let bad = if self.is_optional(&left, Some(left_expr)) {
+                    left_expr
+                } else {
+                    rhs
+                };
+                self.error_expr(bad, friendly(" или null"));
+                left = right;
+                left_expr = rhs;
+                continue;
+            }
             // сравнение со списком даёт маску — список логических значений
             if rest.len() == 1
                 && let Some(mask) = self.dataset_compare(expr.line, &left, left_expr, &right, rhs)
             {
                 return mask;
             }
-            let with_null =
-                matches!(left_expr.kind, ExprKind::Null) || matches!(rhs.kind, ExprKind::Null);
-            if with_null && matches!(op, CmpOp::Eq | CmpOp::Ne) {
-                if matches!(left_expr.kind, ExprKind::Null) {
-                    self.null_handled_uses.insert(rhs.id);
-                }
-                if matches!(rhs.kind, ExprKind::Null) {
-                    self.null_handled_uses.insert(left_expr.id);
-                }
-            }
-            // сравнение с чем-либо, кроме null, требует проверенного значения
-            let unchecked = !with_null
-                && (self.is_optional(&left, Some(left_expr))
-                    || self.is_optional(&right, Some(rhs)));
-            if unchecked {
-                self.errors
-                    .push(CompileError::new(expr.line, friendly(" или null")));
-            }
             // у функции-значения нет сравнения: замыкания не сравниваются
             let func = super::contains_func(&self.resolved(&left, Some(left_expr)))
                 || super::contains_func(&self.resolved(&right, Some(rhs)));
-            match op {
-                CmpOp::Eq | CmpOp::Ne if with_null => {}
-                _ if unchecked => {}
-                _ if func => {
-                    self.errors.push(CompileError::new(
-                        expr.line,
-                        "функцию-значение нельзя сравнивать",
-                    ));
-                }
-                _ if self.defer_unknown(&left, &right) => {}
-                _ => self.unify(expr.line, &left, &right),
+            if func {
+                self.error_expr(expr, "функцию-значение нельзя сравнивать");
+            } else if !self.defer_unknown(&left, &right) {
+                self.unify(expr.line, &left, &right);
             }
             left = right;
             left_expr = rhs;
         }
-        Type::Bool
+        if must_diverge {
+            Type::Never
+        } else {
+            Type::Bool
+        }
     }
 
     // ---------------------------------------------------------------- цикл for
@@ -1254,6 +1360,7 @@ impl<'a> Infer<'a> {
             && let ExprKind::Name(n) = &func.kind
             && n == "range"
             && self.find_var(scope, "range").is_none()
+            && self.function_key(scope, "range").is_none()
         {
             if !self.arity(iter.line, "range", args, 1..=3, &[]) {
                 return Some(Iterable::Range);
@@ -1277,6 +1384,7 @@ impl<'a> Infer<'a> {
             Type::Set(item) => Some(Iterable::Set(*item)),
             Type::Grid => Some(Iterable::Grid),
             Type::AABox(2) => Some(Iterable::Box2),
+            Type::Never => Some(Iterable::List(Type::Never)),
             Type::Var(_) | Type::Error => None,
             other => {
                 let what = self.type_name(&other);
@@ -1446,6 +1554,8 @@ impl<'a> Infer<'a> {
                 self.pending_strip.len(),
                 self.element_uses.len(),
                 self.join_sites.len(),
+                self.div_var_uses.len(),
+                self.pending_args.len(),
             );
             let mut probe = current.clone();
             for (source, internal, ty) in &names {
@@ -1464,6 +1574,8 @@ impl<'a> Infer<'a> {
             self.pending_strip.truncate(marks.1);
             self.element_uses.truncate(marks.2);
             self.join_sites.truncate(marks.3);
+            self.div_var_uses.truncate(marks.4);
+            self.pending_args.truncate(marks.5);
             let iter_end = (!diverged)
                 .then_some(probe)
                 .into_iter()
@@ -1518,7 +1630,9 @@ impl<'a> Infer<'a> {
         match pat {
             Pattern::Wild => false,
             Pattern::Name(n) => n == target,
-            Pattern::Tuple { parts, .. } => parts.iter().any(|p| Self::pattern_binds_name(p, target)),
+            Pattern::Tuple { parts, .. } => {
+                parts.iter().any(|p| Self::pattern_binds_name(p, target))
+            }
         }
     }
 
@@ -1798,6 +1912,7 @@ impl<'a> Infer<'a> {
         let root_inner = if root_opt {
             self.null_handled_uses.insert(subject.id);
             let inner = self.inner_type(&subj_ty, subject.line);
+            self.freshen_opt_inner(scope, subject, &inner, subject.line);
             if self.table.resolve(&subj_ty) == Type::Null
                 && let ExprKind::Name(n) = &subject.kind
                 && let Some((owner, internal, _)) = self.find_var(scope, n)
@@ -1919,6 +2034,7 @@ impl<'a> Infer<'a> {
         let root_inner = if root_opt {
             self.null_handled_uses.insert(subject.id);
             let inner = self.inner_type(&subj_ty, subject.line);
+            self.freshen_opt_inner(scope, subject, &inner, subject.line);
             if self.table.resolve(&subj_ty) == Type::Null
                 && let ExprKind::Name(n) = &subject.kind
                 && let Some((owner, internal, _)) = self.find_var(scope, n)
@@ -1990,14 +2106,17 @@ impl<'a> Infer<'a> {
         }
         let all_null = arm_results.iter().all(|(b, t)| {
             matches!(b.kind, ExprKind::Null)
-                || self.resolved_preserving_opt(t, Some(b)) == Type::Null
+                || matches!(
+                    self.resolved_preserving_opt(t, Some(b)),
+                    Type::Null | Type::Never
+                )
         });
         if all_null {
             return Type::Null;
         }
         let inner = self.table.fresh();
         for (b, t) in &arm_results {
-            if matches!(b.kind, ExprKind::Null) {
+            if matches!(b.kind, ExprKind::Null) || self.resolved(t, Some(b)) == Type::Never {
                 continue;
             }
             if self.is_optional(t, Some(b)) {
@@ -2067,6 +2186,12 @@ impl<'a> Infer<'a> {
             inner.local_nonnull.clear();
         }
         for (position, param) in params.iter().enumerate() {
+            // параметр «может отсутствовать», только если так решил предыдущий проход
+            let optional = param != "_"
+                && matches!(
+                    self.previous_var(&lambda_scope, param),
+                    Some(Type::Opt(_) | Type::Null)
+                );
             let ty = self.table.fresh();
             if let Some(exp_ty) = expected.and_then(|es| es.get(position)) {
                 let exp_res = self.resolved_preserving_opt(exp_ty, None);
@@ -2087,11 +2212,6 @@ impl<'a> Infer<'a> {
             self.vars.insert(key.clone(), ty.clone());
             self.var_lines.insert(key, expr.line);
             inner.defined.insert(param.clone());
-            // параметр «может отсутствовать», только если так решил предыдущий проход
-            let optional = matches!(
-                self.previous_var(&lambda_scope, param),
-                Some(Type::Opt(_) | Type::Null)
-            );
             set_flag(&mut inner.nonnull, param, !optional);
             inner.local_nonnull.remove(param);
             types.push(ty);
@@ -2166,6 +2286,12 @@ impl<'a> Infer<'a> {
                 );
                 (params, ret)
             }
+            Type::Never => {
+                for arg in args {
+                    self.expr(scope, &arg.value, state);
+                }
+                return Type::Never;
+            }
             Type::Error => return Type::Error,
             _ => {
                 return self.error(expr.line, "это значение — не функция: вызвать его нельзя");
@@ -2188,12 +2314,7 @@ impl<'a> Infer<'a> {
         }
         for (arg, param) in args.iter().zip(&params) {
             let ty = self.expr(scope, &arg.value, state);
-            if self.is_optional(&ty, Some(&arg.value)) {
-                let inner = self.inner_type(&ty, arg.value.line);
-                self.unify_expr(&arg.value, param, &Type::Opt(Box::new(inner)));
-            } else {
-                self.unify_expr(&arg.value, param, &ty);
-            }
+            self.unify_arg_to_param(&arg.value, param, &ty);
         }
         ret
     }
@@ -2227,6 +2348,7 @@ impl<'a> Infer<'a> {
             | Type::Line(_)
             | Type::Ball(_)) => self.geom_attr(expr.line, &other, name),
             Type::Var(_) => self.silent(),
+            Type::Never => Type::Never,
             Type::Error => Type::Error,
             other => self.error(expr.line, format!("у {} нет полей", self.type_name(&other))),
         }
@@ -2256,6 +2378,11 @@ impl<'a> Infer<'a> {
                 }
             }
             Type::Var(_) => {}
+            Type::Never => {
+                for part in parts {
+                    self.bind_target(scope, part, &Type::Never, value_expr, state);
+                }
+            }
             Type::Error => {
                 for part in parts {
                     self.bind_target(scope, part, &Type::Error, value_expr, state);
@@ -2300,6 +2427,12 @@ impl<'a> Infer<'a> {
         let kind = self.resolved_fresh(expr.line, &recv_ty, Some(recv));
         let line = expr.line;
         match (&kind, name) {
+            (Type::Never, _) => {
+                for arg in args {
+                    self.expr(scope, &arg.value, state);
+                }
+                Type::Never
+            }
             // ---- строки
             (Type::Str, "lines" | "words") => {
                 self.arity(line, name, args, 0..=0, &[]);
@@ -2767,7 +2900,13 @@ impl<'a> Infer<'a> {
                 if self.arity(line, name, args, 1..=1, &[]) {
                     let arg_expr = self.pos_arg(args, 0);
                     let raw_ret = self.table.fresh();
-                    self.func_arg(scope, arg_expr, vec![(**item).clone()], raw_ret.clone(), state);
+                    self.func_arg(
+                        scope,
+                        arg_expr,
+                        vec![(**item).clone()],
+                        raw_ret.clone(),
+                        state,
+                    );
                     return match self.table.resolve(&raw_ret) {
                         Type::Opt(inner) => list(*inner),
                         Type::Null => list(self.table.fresh()),
@@ -3033,7 +3172,6 @@ impl<'a> Infer<'a> {
                 Type::Grid
             }
             (Type::Grid, "bfs" | "path") => {
-                let positional = args.iter().filter(|arg| arg.name.is_none()).count();
                 let wanted = if name == "bfs" { 1 } else { 2 };
                 if self.arity(line, name, args, wanted..=wanted, &["passable", "diag"]) {
                     for position in 0..wanted {
@@ -3043,7 +3181,6 @@ impl<'a> Infer<'a> {
                     self.passable_option(scope, args, state);
                     self.bool_option(scope, args, "diag", state);
                 }
-                let _ = positional;
                 if name == "bfs" {
                     Type::Dict(Box::new(point()), Box::new(Type::Int))
                 } else {
@@ -3073,11 +3210,7 @@ impl<'a> Infer<'a> {
                     }
                     self.bool_option(scope, args, "border", state);
                 }
-                if name == "any" {
-                    Type::Bool
-                } else {
-                    Type::Int
-                }
+                if name == "any" { Type::Bool } else { Type::Int }
             }
             (
                 other @ (Type::AABox(_)
@@ -3091,7 +3224,12 @@ impl<'a> Infer<'a> {
             (Type::Set(item), "add" | "discard" | "remove") => {
                 if self.arity(line, name, args, 1..=1, &[]) {
                     let (arg_expr, ty) = self.arg(scope, args, 0, state);
-                    if !self.unchecked(&arg_expr, &ty) {
+                    let ok = if name == "add" {
+                        self.check_collection_item(line, &arg_expr, &ty)
+                    } else {
+                        !self.unchecked(&arg_expr, &ty)
+                    };
+                    if ok {
                         self.unify(line, item, &ty);
                         if name == "add" {
                             self.key_sites.push((line, (**item).clone()));
@@ -3102,10 +3240,11 @@ impl<'a> Infer<'a> {
                 Type::Unit
             }
             (Type::Var(_), _) => self.silent(),
+            (Type::Error, _) => Type::Error,
             (other, method) => {
                 let hint = suggest_method(other, method);
-                self.error(
-                    line,
+                self.error_expr(
+                    expr,
                     format!("у {} нет метода «{method}»{hint}", owner_name(other)),
                 )
             }
@@ -3135,6 +3274,7 @@ impl<'a> Infer<'a> {
             return Type::Error;
         }
         match self.resolved_fresh(expr.line, &ty, Some(&arg_expr)) {
+            Type::Never => Type::Never,
             Type::Int | Type::Float | Type::Var(_) => scalar,
             Type::List(item) => {
                 if !self.numeric_element(expr.line, &item) {
@@ -3195,21 +3335,37 @@ impl<'a> Infer<'a> {
                         | Type::RectIndex
                         | Type::AABox(_) => Type::Int,
                         Type::Var(_) => self.silent(),
+                        Type::Never => Type::Never,
                         Type::Error => Type::Error,
                         other => self.error(line, format!("в len(…) ожидается список, строка, словарь, множество, сетка или RectIndex, а это {}", self.type_name(&other))),
                     }
                 }
             }
-            "sum" | "prod" => {
+            "sum" => {
                 let (_, item) = self.element_arg(line, name, args, state, scope);
                 match item {
                     None => Type::Error,
+                    Some(Type::Never) => Type::Never,
                     Some(item) => {
                         let result = self.table.fresh();
                         let kind = self.table.resolve(&item);
                         if matches!(kind, Type::Bool) {
                             self.unify(line, &result, &Type::Int);
                         } else if self.numeric_element(line, &item) {
+                            self.unify(line, &result, &item);
+                        }
+                        result
+                    }
+                }
+            }
+            "prod" => {
+                let (_, item) = self.element_arg(line, name, args, state, scope);
+                match item {
+                    None => Type::Error,
+                    Some(Type::Never) => Type::Never,
+                    Some(item) => {
+                        let result = self.table.fresh();
+                        if self.numeric_element(line, &item) {
                             self.unify(line, &result, &item);
                         }
                         result
@@ -3295,6 +3451,7 @@ impl<'a> Infer<'a> {
                         }
                         Type::Str => Type::Str,
                         Type::Var(_) => self.silent(),
+                        Type::Never => Type::Never,
                         Type::Error => Type::Error,
                         other => self.error(
                             line,
@@ -3323,6 +3480,7 @@ impl<'a> Infer<'a> {
                             }
                             Type::Str => Type::Str,
                             Type::Var(_) => self.silent(),
+                            Type::Never => Type::Never,
                             Type::Error => Type::Error,
                             other => self.error(
                                 line,
@@ -3362,6 +3520,7 @@ impl<'a> Infer<'a> {
                                 }
                                 Type::Int
                             }
+                            Type::Never => Type::Never,
                             Type::Error => Type::Error,
                             other => self.error(
                                 line,
@@ -3406,6 +3565,7 @@ impl<'a> Infer<'a> {
                                 }
                                 self.silent()
                             }
+                            Type::Never => Type::Never,
                             Type::Error => Type::Error,
                             other => self.error(
                                 line,
@@ -3450,6 +3610,7 @@ impl<'a> Infer<'a> {
                                 }
                             }
                             Type::Var(_) => self.silent(),
+                            Type::Never => Type::Never,
                             Type::Error => Type::Error,
                             other => self.error(
                                 line,
@@ -3497,6 +3658,7 @@ impl<'a> Infer<'a> {
                                 }
                             }
                             Type::Var(_) => self.silent(),
+                            Type::Never => Type::Never,
                             Type::Error => Type::Error,
                             other => self.error(
                                 line,
@@ -3657,6 +3819,7 @@ impl<'a> Infer<'a> {
                             }
                             Type::Str => list(Type::Char),
                             Type::Var(_) => self.silent(),
+                            Type::Never => Type::Never,
                             Type::Error => Type::Error,
                             other => self.error(
                                 line,
@@ -3675,21 +3838,26 @@ impl<'a> Infer<'a> {
                     Type::Error
                 } else {
                     let (arg_expr, ty) = self.arg(scope, args, 0, state);
-                    match self.resolved_fresh(line, &ty, Some(&arg_expr)) {
-                        Type::Str => Type::Grid,
-                        Type::List(item) => {
-                            self.unify(line, &item, &Type::Str);
-                            Type::Grid
-                        }
-                        Type::Var(_) => self.silent(),
-                        Type::Error => Type::Error,
-                        other => self.error(
-                            line,
-                            format!(
-                                "Grid(…) строится из списка строк или из целого текста, а это {}",
-                                self.type_name(&other)
+                    if self.unchecked(&arg_expr, &ty) {
+                        Type::Error
+                    } else {
+                        match self.resolved_fresh(line, &ty, Some(&arg_expr)) {
+                            Type::Str => Type::Grid,
+                            Type::List(item) => {
+                                self.unify(line, &item, &Type::Str);
+                                Type::Grid
+                            }
+                            Type::Var(_) => self.silent(),
+                            Type::Never => Type::Never,
+                            Type::Error => Type::Error,
+                            other => self.error(
+                                line,
+                                format!(
+                                    "Grid(…) строится из списка строк или из целого текста, а это {}",
+                                    self.type_name(&other)
+                                ),
                             ),
-                        ),
+                        }
                     }
                 }
             }
@@ -3707,6 +3875,7 @@ impl<'a> Infer<'a> {
                                 Type::RectIndex
                             }
                             Type::Var(_) => Type::RectIndex,
+                            Type::Never => Type::Never,
                             Type::Error => Type::Error,
                             other => self.error(
                                 line,
@@ -3755,6 +3924,7 @@ impl<'a> Infer<'a> {
                                 result
                             }
                             Type::RectIndex | Type::Var(_) => result,
+                            Type::Never => Type::Never,
                             Type::Error => Type::Error,
                             other => self.error(
                                 target.line,
@@ -4077,6 +4247,8 @@ impl<'a> Infer<'a> {
                                 self.unify(line, &a_ty, &b_ty);
                                 Type::Int
                             }
+                            (Type::Never, _) | (_, Type::Never) => Type::Never,
+                            (Type::Error, _) | (_, Type::Error) => Type::Error,
                             _ => self.error(
                                 line,
                                 "«manhattan» принимает две пары или две тройки целых чисел",
@@ -4337,6 +4509,7 @@ impl<'a> Infer<'a> {
                                 list(Type::Tuple(vec![*key, Type::Int]))
                             }
                             Type::Var(_) => self.silent(),
+                            Type::Never => Type::Never,
                             Type::Error => Type::Error,
                             other => self.error(
                                 line,
@@ -4420,11 +4593,11 @@ impl<'a> Infer<'a> {
                 } else {
                     let (ys, ys_ty) = self.arg(scope, args, 0, state);
                     let (x, x_ty) = self.arg(scope, args, 1, state);
-                    let _ = &x;
                     let item = self.table.fresh();
                     self.unify(ys.line, &ys_ty, &list(item.clone()));
                     self.need_element(line, &item, name);
-                    let ok = self.numeric_element(line, &item) & self.numeric_element(line, &x_ty);
+                    let ok =
+                        self.numeric_element(line, &item) & self.numeric_element(x.line, &x_ty);
                     if ok { Type::Float } else { Type::Error }
                 }
             }

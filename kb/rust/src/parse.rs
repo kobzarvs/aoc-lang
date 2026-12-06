@@ -45,18 +45,32 @@ pub fn lines(text: &str) -> Vec<String> {
 
 /// Абзацы, разделённые пустой строкой: каждый абзац — список строк.
 pub fn blocks(text: &str) -> Vec<Vec<String>> {
-    text.replace("\r\n", "\n")
-        .trim()
-        .split("\n\n")
-        .map(|b| b.lines().map(str::to_string).collect())
-        .collect()
+    let mut out: Vec<Vec<String>> = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            if !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(line.to_string());
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
 }
 
 /// Матрица цифр из строк вида `30373`/`25512`.
 pub fn digit_matrix(lines: &[&str]) -> Vec<Vec<u32>> {
     lines
         .iter()
-        .map(|l| l.chars().map(|c| c.to_digit(10).expect("не цифра")).collect())
+        .map(|l| {
+            l.chars()
+                .map(|c| c.to_digit(10).expect("не цифра"))
+                .collect()
+        })
         .collect()
 }
 
@@ -116,7 +130,10 @@ pub fn eval_math(src: &str) -> i64 {
                 while *pos < b.len() && b[*pos].is_ascii_digit() {
                     *pos += 1;
                 }
-                std::str::from_utf8(&b[start..*pos]).unwrap().parse().unwrap()
+                std::str::from_utf8(&b[start..*pos])
+                    .unwrap()
+                    .parse()
+                    .unwrap()
             }
         }
     }
@@ -171,7 +188,10 @@ mod tests {
 
     #[test]
     fn nums_handles_signs_and_ranges() {
-        assert_eq!(nums("Sensor at x=2, y=18: closest beacon is at x=-2, y=15"), vec![2, 18, -2, 15]);
+        assert_eq!(
+            nums("Sensor at x=2, y=18: closest beacon is at x=-2, y=15"),
+            vec![2, 18, -2, 15]
+        );
         assert_eq!(nums("2-4,6-8"), vec![2, 4, 6, 8]);
         assert_eq!(nums("ab-12"), vec![12]); // дефис внутри кода — не знак числа
         assert_eq!(nums("(-3, 4)"), vec![-3, 4]);
@@ -186,6 +206,10 @@ mod tests {
         assert_eq!(lines("a\r\nb"), vec!["a", "b"]);
         assert_eq!(blocks("a\nb\n\nc\n"), vec![vec!["a", "b"], vec!["c"]]);
         assert_eq!(blocks("single"), vec![vec!["single"]]);
+        assert_eq!(blocks(""), Vec::<Vec<String>>::new());
+        assert_eq!(blocks("   \n\t\r\n"), Vec::<Vec<String>>::new());
+        assert_eq!(blocks("a\r\n\r\nb\r\n"), vec![vec!["a"], vec!["b"]]);
+        assert_eq!(blocks("a\n   \n\nb\n"), vec![vec!["a"], vec!["b"]]);
     }
 
     #[test]

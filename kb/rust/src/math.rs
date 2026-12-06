@@ -12,10 +12,16 @@ pub fn gcd(a: i64, b: i64) -> i64 {
 /// Наименьшее общее кратное (следите за переполнением при больших числах).
 pub fn lcm(a: i64, b: i64) -> i64 {
     if a == 0 || b == 0 {
-        0
-    } else {
-        (a / gcd(a, b) * b).abs()
+        return 0;
     }
+    let ua = a.unsigned_abs();
+    let ub = b.unsigned_abs();
+    let (mut x, mut y) = (ua, ub);
+    while y != 0 {
+        (x, y) = (y, x % y);
+    }
+    let res = u128::from(ua / x) * u128::from(ub);
+    i64::try_from(res).expect("lcm: результат не помещается в i64")
 }
 
 /// НОК всех чисел списка.
@@ -40,6 +46,9 @@ pub fn mod_pow(a: i64, mut e: u64, m: i64) -> i64 {
 
 /// Обратный элемент по модулю: `a * x ≡ 1 (mod m)`. `None`, если НОД(a, m) ≠ 1.
 pub fn mod_inverse(a: i64, m: i64) -> Option<i64> {
+    if m <= 0 {
+        return None;
+    }
     let m128 = m as i128;
     let (mut old_r, mut r) = ((a as i128).rem_euclid(m128), m128);
     let (mut old_s, mut s) = (1i128, 0i128);
@@ -51,22 +60,72 @@ pub fn mod_inverse(a: i64, m: i64) -> Option<i64> {
     (old_r == 1).then(|| (old_s.rem_euclid(m128)) as i64)
 }
 
+fn mul_mod_u128(mut a: u128, mut b: u128, m: u128) -> u128 {
+    if m <= 1 {
+        return 0;
+    }
+    a %= m;
+    b %= m;
+    if let Some(prod) = a.checked_mul(b) {
+        return prod % m;
+    }
+    let mut res = 0u128;
+    while b > 0 {
+        if b & 1 == 1 {
+            res = if res >= m - a { res - (m - a) } else { res + a };
+        }
+        b >>= 1;
+        if b > 0 {
+            a = if a >= m - a { a - (m - a) } else { a + a };
+        }
+    }
+    res
+}
+
+fn gcd128(mut a: i128, mut b: i128) -> i128 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a.abs()
+}
+
+fn mod_inverse128(a: i128, m: i128) -> Option<i128> {
+    if m <= 0 {
+        return None;
+    }
+    let (mut old_r, mut r) = (a.rem_euclid(m), m);
+    let (mut old_s, mut s) = (1i128, 0i128);
+    while r != 0 {
+        let q = old_r / r;
+        (old_r, r) = (r, old_r - q * r);
+        (old_s, s) = (s, old_s - q * s);
+    }
+    (old_r == 1).then(|| old_s.rem_euclid(m))
+}
+
 /// Китайская теорема об остатках для двух сравнений `x ≡ r1 (mod m1)` и `x ≡ r2 (mod m2)`.
 /// Возвращает `(r, m)`: все решения имеют вид `x ≡ r (mod m)`; минимальное неотрицательное — `r`.
 /// `None`, если решения нет (модули не взаимно простые, а остатки несовместны).
 /// Результаты можно соединять последовательно: `crt(crt(r1, m1, r2, m2)?, m, r3, m3)?`.
 pub fn crt(r1: i64, m1: i64, r2: i64, m2: i64) -> Option<(i64, i64)> {
-    let (m1, m2) = (m1 as i128, m2 as i128);
-    let (r1, r2) = ((r1 as i128).rem_euclid(m1), (r2 as i128).rem_euclid(m2));
-    let g = gcd(m1 as i64, m2 as i64) as i128;
-    if (r2 - r1) % g != 0 {
+    let (m1, m2) = (i128::from(m1).abs(), i128::from(m2).abs());
+    if m1 == 0 || m2 == 0 {
         return None;
     }
+    let (r1, r2) = (i128::from(r1).rem_euclid(m1), i128::from(r2).rem_euclid(m2));
+    let g = gcd128(m1, m2);
+    if (r2 - r1).rem_euclid(g) != 0 {
+        return None;
+    }
+    let lcm = (m1 / g).checked_mul(m2)?;
+    let lcm_i64 = i64::try_from(lcm).ok()?;
     let (m1g, m2g) = (m1 / g, m2 / g);
-    let inv = mod_inverse(m1g as i64, m2g as i64)? as i128;
-    let t = ((r2 - r1) / g).rem_euclid(m2g) * inv % m2g;
-    let m = m1 / g * m2;
-    Some((((r1 + m1 * t) % m) as i64, m as i64))
+    let inv = mod_inverse128(m1g, m2g)?;
+    let diff = (r2 - r1).div_euclid(g).rem_euclid(m2g);
+    let t = mul_mod_u128(diff as u128, inv as u128, m2g as u128);
+    let step = mul_mod_u128(m1 as u128, t, lcm as u128) as i128;
+    let x = (r1 + step).rem_euclid(lcm);
+    Some((x as i64, lcm_i64))
 }
 
 /// Экстраполяция последовательности многочленом минимальной степени (метод конечных разностей).
@@ -141,11 +200,11 @@ pub fn integer_sqrt(n: i64) -> i64 {
 
 /// Десятичные цифры числа (для 0 — `[0]`).
 pub fn digits(n: i64) -> Vec<i64> {
-    let mut n = n.abs();
-    let mut out = vec![n % 10];
+    let mut n = n.unsigned_abs();
+    let mut out = vec![(n % 10) as i64];
     while n >= 10 {
         n /= 10;
-        out.push(n % 10);
+        out.push((n % 10) as i64);
     }
     out.reverse();
     out
@@ -175,7 +234,8 @@ pub fn shoelace_area2(points: &[(i64, i64)]) -> i128 {
         low = sum;
     }
     assert_eq!(high, 0, "удвоенная площадь не помещается в i128");
-    low.checked_abs().expect("удвоенная площадь не помещается в i128")
+    low.checked_abs()
+        .expect("удвоенная площадь не помещается в i128")
 }
 
 /// Точная площадь решётчатого многоугольника в целых и половинных единицах.
@@ -193,7 +253,10 @@ impl From<i128> for LatticeArea {
 
 pub fn shoelace_area(points: &[(i64, i64)]) -> LatticeArea {
     let twice = shoelace_area2(points);
-    LatticeArea { whole: twice / 2, half: twice % 2 == 1 }
+    LatticeArea {
+        whole: twice / 2,
+        half: twice % 2 == 1,
+    }
 }
 
 /// Принимает результат `shoelace_area` или известную целую площадь.
@@ -209,12 +272,15 @@ pub fn pick_interior_from_area2(area2: i128, boundary: i64) -> i128 {
 }
 
 /// Цифры числа в системе счисления `base`, от старших к младшим (для 0 — `[0]`).
-pub fn to_digits(mut n: i64, base: i64) -> Vec<i64> {
-    let mut out = vec![n % base];
-    n /= base;
+pub fn to_digits(n: i64, base: i64) -> Vec<i64> {
+    assert!(base >= 2, "to_digits: основание должно быть >= 2");
+    let b = base as u64;
+    let mut n = n.unsigned_abs();
+    let mut out = vec![(n % b) as i64];
+    n /= b;
     while n != 0 {
-        out.push(n % base);
-        n /= base;
+        out.push((n % b) as i64);
+        n /= b;
     }
     out.reverse();
     out
@@ -268,6 +334,11 @@ mod extra_tests {
         assert_eq!(to_digits(255, 2), vec![1; 8]);
         assert_eq!(to_digits(255, 16), vec![15, 15]);
         assert_eq!(to_digits(0, 10), vec![0]);
+        assert_eq!(to_digits(-255, 16), vec![15, 15]);
+        assert_eq!(
+            to_digits(i64::MIN, 16),
+            vec![8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
         assert_eq!(from_digits(&to_digits(12345, 7), 7), 12345);
     }
 
@@ -295,6 +366,8 @@ mod tests {
         assert_eq!(lcm(4, 6), 12);
         assert_eq!(lcm_all(&[2, 3, 4]), 12);
         assert_eq!(lcm_all(&[]), 1);
+        assert_eq!(lcm(-4, 6), 12);
+        assert!(std::panic::catch_unwind(|| lcm(i64::MIN, 1)).is_err());
     }
 
     #[test]
@@ -315,6 +388,12 @@ mod tests {
         // соединяем три сравнения: x ≡ 2 (mod 3), x ≡ 3 (mod 5), x ≡ 2 (mod 7) → x ≡ 23 (mod 105)
         let (r, m) = crt(crt(2, 3, 3, 5).unwrap().0, 15, 2, 7).unwrap();
         assert_eq!((r, m), (23, 105));
+        assert_eq!(crt(1, 0, 2, 3), None);
+        assert_eq!(crt(1, i64::MAX, 2, i64::MAX - 1), None);
+        let (r, m) = crt(1_000_000_000, 1_000_000_007, 999_999_999, 1_000_000_009).unwrap();
+        assert_eq!(m, 1_000_000_007i64 * 1_000_000_009i64);
+        assert_eq!(r.rem_euclid(1_000_000_007), 1_000_000_000);
+        assert_eq!(r.rem_euclid(1_000_000_009), 999_999_999);
     }
 
     #[test]
@@ -344,6 +423,10 @@ mod tests {
         assert_eq!(digits(120), vec![1, 2, 0]);
         assert_eq!(digits(0), vec![0]);
         assert_eq!(digit_sum(-1234), 10);
+        assert_eq!(
+            digits(i64::MIN),
+            vec![9, 2, 2, 3, 3, 7, 2, 0, 3, 6, 8, 5, 4, 7, 7, 5, 8, 0, 8]
+        );
         assert_eq!(median(&mut [16, 1, 2, 14]), 14);
     }
 
@@ -361,7 +444,13 @@ mod tests {
         let triangle = [(0, 0), (1, 0), (0, 1)];
         let area2 = shoelace_area2(&triangle);
         let half = shoelace_area(&triangle);
-        assert_eq!(half, LatticeArea { whole: 0, half: true });
+        assert_eq!(
+            half,
+            LatticeArea {
+                whole: 0,
+                half: true
+            }
+        );
         assert_eq!(pick_interior(half, 3), 0);
         assert_eq!(pick_interior(4, 8), 1);
         assert_eq!(area2, 1);

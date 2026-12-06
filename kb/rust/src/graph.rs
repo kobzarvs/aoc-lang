@@ -101,8 +101,11 @@ where
             continue; // устаревшая запись в куче
         }
         for (n, w) in neighbors(&v) {
-            let nd = d + w;
-            if nd < *dist.get(&n).unwrap_or(&i64::MAX) {
+            assert!(w >= 0, "dijkstra: отрицательный вес ребра ({w})");
+            let nd = d
+                .checked_add(w)
+                .expect("dijkstra: переполнение расстояния i64");
+            if dist.get(&n).is_none_or(|&cur| nd < cur) {
                 dist.insert(n, nd);
                 heap.push(Reverse((nd, n)));
             }
@@ -121,7 +124,9 @@ where
     let mut indeg: HashMap<T, usize> = nodes.iter().map(|&n| (n, 0)).collect();
     for &v in nodes {
         for u in edges(&v) {
-            *indeg.entry(u).or_default() += 1;
+            if let Some(d) = indeg.get_mut(&u) {
+                *d += 1;
+            }
         }
     }
     let mut queue: VecDeque<T> = nodes.iter().filter(|&&n| indeg[&n] == 0).copied().collect();
@@ -129,10 +134,11 @@ where
     while let Some(v) = queue.pop_front() {
         order.push(v);
         for u in edges(&v) {
-            let d = indeg.get_mut(&u).expect("ребро в вершину вне списка nodes");
-            *d -= 1;
-            if *d == 0 {
-                queue.push_back(u);
+            if let Some(d) = indeg.get_mut(&u) {
+                *d -= 1;
+                if *d == 0 {
+                    queue.push_back(u);
+                }
             }
         }
     }
@@ -260,6 +266,43 @@ mod tests {
         assert_eq!(order[3], 3);
         let cycle = |v: &usize| if *v == 0 { vec![1] } else { vec![0] };
         assert!(toposort(&[0usize, 1], cycle).is_none());
+    }
+
+    #[test]
+    fn dijkstra_handles_i64_max_and_validates_weights() {
+        let max_edge = |v: &usize| if *v == 0 { vec![(1, i64::MAX)] } else { vec![] };
+        let dist = dijkstra(0usize, max_edge);
+        assert_eq!(dist.get(&1), Some(&i64::MAX));
+
+        assert!(
+            std::panic::catch_unwind(|| {
+                let neg = |v: &usize| if *v == 0 { vec![(1, -1)] } else { vec![] };
+                let _ = dijkstra(0usize, neg);
+            })
+            .is_err()
+        );
+
+        assert!(
+            std::panic::catch_unwind(|| {
+                let ovf = |v: &usize| match v {
+                    0 => vec![(1, i64::MAX)],
+                    1 => vec![(2, 1)],
+                    _ => vec![],
+                };
+                let _ = dijkstra(0usize, ovf);
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn toposort_ignores_external_neighbors() {
+        let dag = |v: &usize| match v {
+            0 => vec![1, 99],
+            1 => vec![99, 100],
+            _ => vec![],
+        };
+        assert_eq!(toposort(&[1usize, 0], dag), Some(vec![0, 1]));
     }
 
     #[test]

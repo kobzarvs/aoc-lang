@@ -155,7 +155,12 @@ impl IndexList {
         }
         next.push(if n == 0 { d } else { 0 });
         prev.push(if n == 0 { d } else { n - 1 });
-        Self { next, prev, linked: vec![true; n], len: n }
+        Self {
+            next,
+            prev,
+            linked: vec![true; n],
+            len: n,
+        }
     }
 
     /// Кольцо из элементов `0..n`: после последнего идёт первый.
@@ -343,7 +348,10 @@ mod tests {
 
     #[test]
     fn sliding_window() {
-        assert_eq!(sliding_max(&[1, 3, -1, -3, 5, 3, 6, 7], 3), vec![3, 3, 5, 5, 6, 7]);
+        assert_eq!(
+            sliding_max(&[1, 3, -1, -3, 5, 3, 6, 7], 3),
+            vec![3, 3, 5, 5, 6, 7]
+        );
         assert_eq!(sliding_max(&[4], 1), vec![4]);
         assert_eq!(longest_unique_len(b"abcabcbb"), 3);
         assert_eq!(longest_unique_len(b"bbbbb"), 1);

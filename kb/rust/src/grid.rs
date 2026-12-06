@@ -42,7 +42,8 @@ impl Grid {
     }
 
     pub fn in_bounds(&self, x: i64, y: i64) -> bool {
-        x >= 0 && y >= 0 && (x as usize) < self.w && (y as usize) < self.h
+        usize::try_from(x).is_ok_and(|ux| ux < self.w)
+            && usize::try_from(y).is_ok_and(|uy| uy < self.h)
     }
 
     fn index(&self, x: i64, y: i64) -> usize {
@@ -85,7 +86,11 @@ impl Grid {
     /// Текстовое представление для отладки.
     pub fn show(&self) -> String {
         (0..self.h)
-            .map(|y| self.cells[y * self.w..(y + 1) * self.w].iter().collect::<String>())
+            .map(|y| {
+                self.cells[y * self.w..(y + 1) * self.w]
+                    .iter()
+                    .collect::<String>()
+            })
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -95,7 +100,7 @@ impl Grid {
 pub fn neighbors4(g: &Grid, p: (i64, i64)) -> impl Iterator<Item = (i64, i64)> {
     DIRS4
         .iter()
-        .map(move |&(dx, dy)| (p.0 + dx, p.1 + dy))
+        .filter_map(move |&(dx, dy)| Some((p.0.checked_add(dx)?, p.1.checked_add(dy)?)))
         .filter(|&(x, y)| g.in_bounds(x, y))
 }
 
@@ -103,17 +108,13 @@ pub fn neighbors4(g: &Grid, p: (i64, i64)) -> impl Iterator<Item = (i64, i64)> {
 pub fn neighbors8(g: &Grid, p: (i64, i64)) -> impl Iterator<Item = (i64, i64)> {
     DIRS8
         .iter()
-        .map(move |&(dx, dy)| (p.0 + dx, p.1 + dy))
+        .filter_map(move |&(dx, dy)| Some((p.0.checked_add(dx)?, p.1.checked_add(dy)?)))
         .filter(|&(x, y)| g.in_bounds(x, y))
 }
 
 /// Поворот направления на 90°. `right = true` — по часовой стрелке на экране (y растёт вниз).
 pub fn turn(d: (i64, i64), right: bool) -> (i64, i64) {
-    if right {
-        (-d.1, d.0)
-    } else {
-        (d.1, -d.0)
-    }
+    if right { (-d.1, d.0) } else { (d.1, -d.0) }
 }
 
 /// Клетки по лучу из `(x, y)` в направлении `d` до края сетки.
@@ -195,7 +196,9 @@ pub fn rotate_cw<T: Clone>(m: &[Vec<T>]) -> Vec<Vec<T>> {
 pub fn transpose<T: Clone>(m: &[Vec<T>]) -> Vec<Vec<T>> {
     let h = m.len();
     let w = m.first().map_or(0, Vec::len);
-    (0..w).map(|x| (0..h).map(|y| m[y][x].clone()).collect()).collect()
+    (0..w)
+        .map(|x| (0..h).map(|y| m[y][x].clone()).collect())
+        .collect()
 }
 
 /// Транспонирование текстовых строк: удобно обрабатывать ввод по столбцам.
@@ -216,27 +219,29 @@ pub fn flip_h<T: Clone>(m: &[Vec<T>]) -> Vec<Vec<T>> {
 
 /// Расстояние городских кварталов: `|dx| + |dy|`.
 pub fn manhattan(a: (i64, i64), b: (i64, i64)) -> i64 {
-    (a.0 - b.0).abs() + (a.1 - b.1).abs()
+    let dist = u128::from(a.0.abs_diff(b.0)) + u128::from(a.1.abs_diff(b.1));
+    i64::try_from(dist).expect("manhattan: расстояние не помещается в i64")
 }
 
-/// Клетки прямой от `a` до `b` включительно. Для горизонтали, вертикали и диагонали 45°
-/// линия точная; для произвольной прямой получается «ступенька» из `max(|dx|, |dy|)` клеток.
+/// Клетки прямой от `a` до `b` включительно (горизонталь, вертикаль или диагональ 45°).
 pub fn line_cells(a: (i64, i64), b: (i64, i64)) -> Vec<(i64, i64)> {
-    let dx = (b.0 - a.0).signum();
-    let dy = (b.1 - a.1).signum();
-    let steps = (b.0 - a.0).abs().max((b.1 - a.1).abs());
+    let adx = a.0.abs_diff(b.0);
+    let ady = a.1.abs_diff(b.1);
+    assert!(
+        adx == 0 || ady == 0 || adx == ady,
+        "line_cells поддерживает только горизонтали, вертикали и диагонали 45°: {a:?} -> {b:?}"
+    );
+    let dx = (i128::from(b.0) - i128::from(a.0)).signum() as i64;
+    let dy = (i128::from(b.1) - i128::from(a.1)).signum() as i64;
+    let steps = i64::try_from(adx.max(ady)).expect("line_cells: отрезок слишком длинный");
     (0..=steps).map(|i| (a.0 + dx * i, a.1 + dy * i)).collect()
 }
 
 /// Точка пересечения отрезков `ab` и `cd` или `None` (параллельны или не пересекаются).
-pub fn intersect(
-    a: (i64, i64),
-    b: (i64, i64),
-    c: (i64, i64),
-    d: (i64, i64),
-) -> Option<(f64, f64)> {
+pub fn intersect(a: (i64, i64), b: (i64, i64), c: (i64, i64), d: (i64, i64)) -> Option<(f64, f64)> {
     let (r, s) = ((b.0 - a.0, b.1 - a.1), (d.0 - c.0, d.1 - c.1));
-    let cross = |p: (i64, i64), q: (i64, i64)| p.0 as i128 * q.1 as i128 - p.1 as i128 * q.0 as i128;
+    let cross =
+        |p: (i64, i64), q: (i64, i64)| p.0 as i128 * q.1 as i128 - p.1 as i128 * q.0 as i128;
     let denom = cross(r, s);
     if denom == 0 {
         return None;
@@ -258,10 +263,21 @@ mod extra_tests {
     #[test]
     fn distances_and_lines() {
         assert_eq!(manhattan((0, 0), (3, 4)), 7);
-        assert_eq!(line_cells((1, 1), (4, 1)), vec![(1, 1), (2, 1), (3, 1), (4, 1)]);
+        assert_eq!(
+            line_cells((1, 1), (4, 1)),
+            vec![(1, 1), (2, 1), (3, 1), (4, 1)]
+        );
         assert_eq!(line_cells((0, 0), (2, 2)), vec![(0, 0), (1, 1), (2, 2)]);
         assert_eq!(line_cells((3, 1), (1, 3)), vec![(3, 1), (2, 2), (1, 3)]);
         assert_eq!(line_cells((2, 2), (2, 2)), vec![(2, 2)]);
+        assert!(std::panic::catch_unwind(|| line_cells((0, 0), (4, 1))).is_err());
+        assert!(
+            std::panic::catch_unwind(|| manhattan(
+                (-6_000_000_000_000_000_000, 0),
+                (6_000_000_000_000_000_000, 0)
+            ))
+            .is_err()
+        );
     }
 
     #[test]
@@ -289,6 +305,10 @@ mod tests {
         assert_eq!(g.get(0, 0, '?'), 'S');
         assert_eq!(g.get(-1, 0, '?'), '?');
         assert_eq!(g.get(5, 5, '?'), '?');
+        assert!(!g.in_bounds(1i64 << 32, 0));
+        assert!(!g.in_bounds(0, 1i64 << 32));
+        assert_eq!(neighbors4(&g, (i64::MAX, 0)).count(), 0);
+        assert_eq!(neighbors8(&g, (i64::MIN, i64::MAX)).count(), 0);
         assert_eq!(g.find('E'), Some((2, 2)));
         assert_eq!(g.find_all('#'), vec![(2, 0), (0, 2)]);
         assert_eq!(g.count('.'), 5);

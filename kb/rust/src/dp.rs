@@ -36,7 +36,9 @@ pub fn count_paths_dag(edges: &[Vec<usize>], goal: usize) -> Vec<i64> {
         if v == goal {
             continue;
         }
-        ways[v] = edges.get(v).map_or(0, |ns| ns.iter().map(|&n| ways[n]).sum());
+        ways[v] = edges
+            .get(v)
+            .map_or(0, |ns| ns.iter().map(|&n| ways[n]).sum());
     }
     ways
 }
@@ -48,13 +50,12 @@ pub fn min_path_sum(grid: &[Vec<i64>]) -> i64 {
     let mut d = vec![i64::MAX; w];
     for (y, row) in grid.iter().enumerate() {
         for (x, &c) in row.iter().enumerate() {
-            d[x] = c
-                + match (x, y) {
-                    (0, 0) => 0,
-                    (0, _) => d[x],         // прийти можно только сверху
-                    (_, 0) => d[x - 1],     // прийти можно только слева
-                    _ => d[x - 1].min(d[x]), // до обновления d[x] — это клетка сверху
-                };
+            d[x] = c + match (x, y) {
+                (0, 0) => 0,
+                (0, _) => d[x],          // прийти можно только сверху
+                (_, 0) => d[x - 1],      // прийти можно только слева
+                _ => d[x - 1].min(d[x]), // до обновления d[x] — это клетка сверху
+            };
         }
     }
     d[w - 1]

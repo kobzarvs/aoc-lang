@@ -5,7 +5,7 @@
 pub fn first_true(lo: i64, hi: i64, mut pred: impl FnMut(i64) -> bool) -> i64 {
     let (mut lo, mut hi) = (lo, hi);
     while lo < hi {
-        let mid = lo + (hi - lo) / 2;
+        let mid = (i128::from(lo) + i128::from(hi)).div_euclid(2) as i64;
         if pred(mid) {
             hi = mid;
         } else {
@@ -144,6 +144,10 @@ mod tests {
         assert_eq!(first_true(0, 100, |i| i * i >= 50), 8);
         assert_eq!(first_true(0, 10, |_| false), 10);
         assert_eq!(first_true(0, 10, |_| true), 0);
+        assert_eq!(first_true(i64::MIN, i64::MAX, |i| i >= 0), 0);
+        assert_eq!(first_true(i64::MIN, i64::MAX, |i| i >= -7), -7);
+        assert_eq!(first_true(i64::MIN, i64::MAX, |_| true), i64::MIN);
+        assert_eq!(first_true(i64::MIN, i64::MAX, |_| false), i64::MAX);
     }
 
     #[test]
@@ -154,14 +158,20 @@ mod tests {
         assert_eq!(combinations(&[1, 2, 3, 4, 5], 2).len(), 10);
         assert_eq!(combinations(&[1, 2, 3], 0), vec![vec![]]);
         assert!(combinations(&[1], 5).is_empty());
-        assert_eq!(combinations(&[1, 2, 3], 2), vec![vec![1, 2], vec![1, 3], vec![2, 3]]);
+        assert_eq!(
+            combinations(&[1, 2, 3], 2),
+            vec![vec![1, 2], vec![1, 3], vec![2, 3]]
+        );
     }
 
     #[test]
     fn subsets_enumerate_all() {
         assert_eq!(subsets_of(0b101).collect::<Vec<_>>(), vec![5, 4, 1, 0]);
         assert_eq!(subsets_of(0).count(), 1);
-        assert_eq!(subsets_of(0xFFFF_FFFF).take(3).collect::<Vec<_>>(), vec![u32::MAX, u32::MAX - 1, u32::MAX - 2]);
+        assert_eq!(
+            subsets_of(0xFFFF_FFFF).take(3).collect::<Vec<_>>(),
+            vec![u32::MAX, u32::MAX - 1, u32::MAX - 2]
+        );
     }
 
     #[test]
@@ -173,8 +183,7 @@ mod tests {
                 n,
                 |p| {
                     (0..p.len()).all(|i| {
-                        (i + 1..p.len())
-                            .all(|j| p[i] != p[j] && j - i != p[i].abs_diff(p[j]))
+                        (i + 1..p.len()).all(|j| p[i] != p[j] && j - i != p[i].abs_diff(p[j]))
                     })
                 },
                 |_| count += 1,

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, useTemplateRef, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref, useTemplateRef, watch } from 'vue';
 import {
   DEFAULT_EXAMPLE_OUTPUT_SPLIT_PCT,
   MAX_EXAMPLE_OUTPUT_SPLIT_PCT,
@@ -7,6 +7,8 @@ import {
 } from '@/composables/useStudioState';
 import type {
   CaseExecutionResult,
+  CompileProfile,
+  ProjectFilesMap,
   TestCase,
   WasmDiagnostic,
   WasmSymbolInfo,
@@ -19,6 +21,9 @@ const props = withDefaults(
     code: string;
     generatedRust: string;
     blockName: string;
+    profile?: CompileProfile;
+    projectFiles?: ProjectFilesMap;
+    activeFile?: string | null;
     theme: 'dark' | 'light';
     diagnostics: WasmDiagnostic[];
     warnings?: WasmDiagnostic[];
@@ -34,6 +39,9 @@ const props = withDefaults(
     outputSplitPct?: number;
   }>(),
   {
+    profile: 'aoc',
+    projectFiles: () => ({}),
+    activeFile: null,
     warnings: () => [],
     expanded: false,
     inspectedTestCase: null,
@@ -46,6 +54,11 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   'update:code': [value: string];
+  'update:profile': [profile: CompileProfile];
+  'update:activeFile': [file: string | null];
+  addProjectFile: [filename: string];
+  updateProjectFile: [filename: string, content: string];
+  removeProjectFile: [filename: string];
   runExamples: [];
   runPersonal: [];
   killRun: [];
@@ -61,9 +74,75 @@ const SASH_HEIGHT_PX = 7;
 const MIN_PANE_PX = 96;
 
 const activeTab = ref<'aoc' | 'rust'>('aoc');
+const creatingModule = ref(false);
+const newModuleName = ref('');
 const editorRef = useTemplateRef<InstanceType<typeof CodeEditor>>('editor');
 const splitHostRef = useTemplateRef<HTMLDivElement>('splitHost');
 const draggingOutput = ref(false);
+
+const sortedProjectFileNames = computed(() => Object.keys(props.projectFiles ?? {}).sort());
+const editorDocumentCode = computed(() => {
+  if (props.activeFile && props.projectFiles && props.activeFile in props.projectFiles) {
+    return props.projectFiles[props.activeFile] ?? '';
+  }
+  return props.code;
+});
+
+function normalizeDiagFilePath(file: string | undefined): string {
+  return (file ?? '').trim().replace(/^\.\//, '');
+}
+
+function diagnosticBelongsToActiveFile(diag: WasmDiagnostic): boolean {
+  const normDiagFile = normalizeDiagFilePath(diag.file);
+  if (props.activeFile && props.projectFiles && props.activeFile in props.projectFiles) {
+    return normDiagFile === normalizeDiagFilePath(props.activeFile);
+  }
+  if (!normDiagFile) return true;
+  return (
+    normDiagFile === 'main.aoc' ||
+    normDiagFile === 'solution.aoc' ||
+    normDiagFile === `${props.blockName}.aoc`
+  );
+}
+
+const activeFileDiagnostics = computed(() =>
+  props.diagnostics.filter((d) => diagnosticBelongsToActiveFile(d)),
+);
+const activeFileWarnings = computed(() =>
+  (props.warnings ?? []).filter((w) => diagnosticBelongsToActiveFile(w)),
+);
+
+function onEditorCodeUpdate(nextVal: string): void {
+  if (props.activeFile && props.projectFiles && props.activeFile in props.projectFiles) {
+    emit('updateProjectFile', props.activeFile, nextVal);
+  } else {
+    emit('update:code', nextVal);
+  }
+}
+
+function selectMainAocTab(): void {
+  activeTab.value = 'aoc';
+  emit('update:activeFile', null);
+}
+
+function selectVfsModuleTab(fileName: string): void {
+  activeTab.value = 'aoc';
+  emit('update:activeFile', fileName);
+}
+
+function submitNewModule(): void {
+  const name = newModuleName.value.trim();
+  if (!name) return;
+  emit('addProjectFile', name);
+  newModuleName.value = '';
+  creatingModule.value = false;
+  activeTab.value = 'aoc';
+}
+
+function cancelNewModule(): void {
+  newModuleName.value = '';
+  creatingModule.value = false;
+}
 
 let dragStartY = 0;
 let dragStartPct = DEFAULT_EXAMPLE_OUTPUT_SPLIT_PCT;
@@ -185,8 +264,24 @@ function resetOutputSplit(): void {
   emit('updateOutputSplitPct', DEFAULT_EXAMPLE_OUTPUT_SPLIT_PCT, true);
 }
 
-function jumpToDiagnostic(line: number): void {
+async function jumpToDiagnostic(line: number, file?: string): Promise<void> {
   activeTab.value = 'aoc';
+  if (file && props.projectFiles) {
+    const normTarget = normalizeDiagFilePath(file);
+    const matchedKey = Object.keys(props.projectFiles).find(
+      (k) => normalizeDiagFilePath(k) === normTarget,
+    );
+    if (matchedKey) {
+      emit('update:activeFile', matchedKey);
+    } else if (
+      normTarget === 'main.aoc' ||
+      normTarget === 'solution.aoc' ||
+      normTarget === `${props.blockName}.aoc`
+    ) {
+      emit('update:activeFile', null);
+    }
+  }
+  await nextTick();
   editorRef.value?.jumpToLine(line);
 }
 
@@ -228,14 +323,80 @@ defineExpose({ jumpToDiagnostic });
           type="button"
           role="tab"
           class="tab-btn"
-          :class="{ active: activeTab === 'aoc' }"
-          :aria-selected="activeTab === 'aoc'"
-          :tabindex="activeTab === 'aoc' ? 0 : -1"
+          :class="{ active: activeTab === 'aoc' && !activeFile }"
+          :aria-selected="activeTab === 'aoc' && !activeFile"
+          :tabindex="activeTab === 'aoc' && !activeFile ? 0 : -1"
           data-testid="tab-aoc"
-          @click="activeTab = 'aoc'"
+          @click="selectMainAocTab"
           @keydown="onEditorTabKeyDown"
         >
           {{ blockName }}.aoc
+        </button>
+        <div
+          v-for="fname in sortedProjectFileNames"
+          :key="fname"
+          class="tab-vfs-wrap"
+        >
+          <button
+            type="button"
+            role="tab"
+            class="tab-btn tab-vfs-btn"
+            :class="{ active: activeTab === 'aoc' && activeFile === fname }"
+            :aria-selected="activeTab === 'aoc' && activeFile === fname"
+            :tabindex="activeTab === 'aoc' && activeFile === fname ? 0 : -1"
+            :data-testid="`tab-vfs-${fname}`"
+            @click="selectVfsModuleTab(fname)"
+          >
+            {{ fname }}
+          </button>
+          <button
+            type="button"
+            class="tab-close-btn"
+            :data-testid="`close-vfs-${fname}`"
+            :aria-label="`Удалить модуль ${fname}`"
+            title="Удалить модуль"
+            @click.stop="emit('removeProjectFile', fname)"
+          >
+            ×
+          </button>
+        </div>
+        <div v-if="creatingModule" class="new-module-form">
+          <input
+            v-model="newModuleName"
+            type="text"
+            class="new-module-input"
+            placeholder="helper.aoc"
+            aria-label="Имя нового модуля"
+            data-testid="new-vfs-filename-input"
+            @keydown.enter.prevent="submitNewModule"
+            @keydown.escape.prevent="cancelNewModule"
+          />
+          <button
+            type="button"
+            class="tab-add-btn"
+            data-testid="confirm-vfs-file-btn"
+            @click="submitNewModule"
+          >
+            ОК
+          </button>
+          <button
+            type="button"
+            class="tab-close-btn"
+            aria-label="Отменить создание модуля"
+            @click="cancelNewModule"
+          >
+            ×
+          </button>
+        </div>
+        <button
+          v-else
+          type="button"
+          class="tab-add-btn"
+          data-testid="add-vfs-file-btn"
+          title="Добавить локальный модуль для import ./имя"
+          @click="creatingModule = true"
+        >
+          + Модуль
         </button>
         <button
           type="button"
@@ -253,6 +414,16 @@ defineExpose({ jumpToDiagnostic });
       </div>
 
       <div class="run-controls">
+        <select
+          class="profile-select"
+          data-testid="profile-select"
+          aria-label="Профиль компиляции"
+          :value="profile"
+          @change="emit('update:profile', ($event.target as HTMLSelectElement).value as CompileProfile)"
+        >
+          <option value="aoc">Профиль: AoC</option>
+          <option value="core">Профиль: Core</option>
+        </select>
         <span
           class="lint-pill"
           :class="lintOk ? 'lint-ok' : 'lint-err'"
@@ -372,13 +543,14 @@ defineExpose({ jumpToDiagnostic });
           <CodeEditor
             v-show="activeTab === 'aoc'"
             ref="editor"
-            :model-value="code"
+            :model-value="editorDocumentCode"
             :theme="theme"
-            :diagnostics="diagnostics"
-            :warnings="warnings"
+            :diagnostics="activeFileDiagnostics"
+            :warnings="activeFileWarnings"
             :symbols="symbols"
+            :profile="profile"
             aria-label="Редактор решения на языке aoc-lang"
-            @update:model-value="emit('update:code', $event)"
+            @update:model-value="onEditorCodeUpdate($event)"
             @run-examples="emit('runExamples')"
             @run-personal="emit('runPersonal')"
           />
@@ -398,10 +570,10 @@ defineExpose({ jumpToDiagnostic });
             :key="`err-${idx}`"
             type="button"
             class="diag-row"
-            @click="jumpToDiagnostic(diag.line)"
+            @click="jumpToDiagnostic(diag.line, diag.file)"
           >
             <span class="diag-loc">
-              Строка {{ diag.line }}<template v-if="diag.col">:{{ diag.col }}</template>
+              <template v-if="diag.file">{{ diag.file }} · </template>Строка {{ diag.line }}<template v-if="diag.col">:{{ diag.col }}</template>
             </span>
             <span class="diag-msg">{{ diag.message }}</span>
           </button>
@@ -411,10 +583,10 @@ defineExpose({ jumpToDiagnostic });
             type="button"
             class="diag-row diag-row-warn"
             data-testid="warning-row"
-            @click="jumpToDiagnostic(warn.line)"
+            @click="jumpToDiagnostic(warn.line, warn.file)"
           >
             <span class="diag-loc diag-loc-warn">
-              ⚠ Строка {{ warn.line }}<template v-if="warn.col">:{{ warn.col }}</template>
+              ⚠ <template v-if="warn.file">{{ warn.file }} · </template>Строка {{ warn.line }}<template v-if="warn.col">:{{ warn.col }}</template>
             </span>
             <span class="diag-msg">{{ warn.message }}</span>
           </button>
@@ -481,6 +653,8 @@ defineExpose({ jumpToDiagnostic });
 
 .tabs {
   display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
   gap: 0.25rem;
 }
 
@@ -500,6 +674,64 @@ defineExpose({ jumpToDiagnostic });
   background: var(--bg-elevated);
   border-color: var(--border-strong);
   color: var(--text-primary);
+}
+
+.tab-vfs-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.1rem;
+}
+
+.tab-vfs-btn {
+  padding-right: 0.35rem;
+}
+
+.tab-close-btn,
+.tab-add-btn {
+  padding: 0.22rem 0.45rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: max(0.75rem, var(--fs-meta));
+  font-weight: 600;
+  cursor: pointer;
+  line-height: 1.1;
+}
+
+.tab-close-btn:hover,
+.tab-add-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+
+.new-module-form {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.new-module-input {
+  width: 8.5rem;
+  padding: 0.2rem 0.45rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: max(0.75rem, var(--fs-meta));
+}
+
+.profile-select {
+  padding: 0.24rem 0.55rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: max(0.75rem, var(--fs-meta));
+  font-weight: 600;
+  cursor: pointer;
 }
 
 .run-controls {

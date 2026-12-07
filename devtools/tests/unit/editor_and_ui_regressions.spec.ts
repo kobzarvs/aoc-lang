@@ -43,11 +43,11 @@ function labelsOf(res: ReturnType<typeof completeAt>): string[] {
 }
 
 describe('TypeResolver & CodeMirror Language Regressions (Dedup, Match, Parity, Strings, Floats)', () => {
-  it('deduplicates unknown-receiver dot completion from 242 to exactly 123 unique names and merges findMemberDocForType', () => {
+  it('deduplicates unknown-receiver dot completion to exactly 146 unique names and merges findMemberDocForType', () => {
     const unknown = getMembersForType({ kind: 'Unknown' });
     const names = unknown.members.map((m) => m.doc.name);
-    expect(names).toHaveLength(123);
-    expect(new Set(names).size).toBe(123);
+    expect(names).toHaveLength(146);
+    expect(new Set(names).size).toBe(146);
 
     // Multi-receiver methods preserve overload details and are found via findMemberDocForType
     const findDoc = findMemberDocForType({ kind: 'Unknown' }, 'find');
@@ -56,10 +56,10 @@ describe('TypeResolver & CodeMirror Language Regressions (Dedup, Match, Parity, 
     expect(findDoc!.doc.summaryRu).toContain('Str');
     expect(findDoc!.doc.summaryRu).toContain('Grid');
 
-    // Uncalled fn param `fn foo(x): x.` produces 123 unique completion items
+    // Uncalled fn param `fn foo(x): x.` produces 146 unique completion items
     const res = completeAt('common:\n    fn foo(x):\n        x.¦');
-    expect(res?.options).toHaveLength(123);
-    expect(new Set(labelsOf(res)).size).toBe(123);
+    expect(res?.options).toHaveLength(146);
+    expect(new Set(labelsOf(res)).size).toBe(146);
   });
 
   it('infers pattern bindings in indented match, assigned match, piped match, parse(), list rest, and brace match', () => {
@@ -166,6 +166,85 @@ describe('TypeResolver & CodeMirror Language Regressions (Dedup, Match, Parity, 
     const noneNode = tree.resolveInner(line6.from + 10, 1);
     expect(useNode.type.name.toLowerCase()).not.toContain('keyword');
     expect(noneNode.type.name.toLowerCase()).not.toContain('atom');
+  });
+
+  it('tokenizes Core keywords, excludes deferred target/own/ref/cfg, highlights ?/macros/sized types and contextual AoC headers', () => {
+    const src = [
+      'import ./helper',
+      'pub struct Packet { v: i32, data: Bytes }',
+      'pub enum Msg { Data(u8), End }',
+      'impl Packet:',
+      '    pub async unsafe extern "C" fn read(&mut self) -> Result<usize, str>:',
+      '        let mut x: isize = 42 as isize',
+      '        type ByteBuf = Bytes',
+      '        when x > 0:',
+      '            await step()?',
+      '        Ok(x)',
+      'test "smoke":',
+      '    program! { module! { tests! { common = 1 } } }',
+      '    target = own + ref + cfg',
+      'common:',
+      '    part1 = 10',
+      'part2:',
+      '    Err("nope")',
+    ].join('\n');
+
+    const tree = aoclangLanguage.parser.parse(src);
+    const tokenNameAt = (needle: string, occ = 0): string => {
+      let idx = -1;
+      for (let i = 0; i <= occ; i += 1) {
+        idx = src.indexOf(needle, idx + 1);
+      }
+      expect(idx).toBeGreaterThanOrEqual(0);
+      return tree.resolveInner(idx + 1, 1).type.name.toLowerCase();
+    };
+
+    for (const kw of [
+      'import',
+      'pub',
+      'struct',
+      'enum',
+      'impl',
+      'async',
+      'unsafe',
+      'extern',
+      'let',
+      'mut',
+      'as',
+      'type',
+      'when',
+      'await',
+      'test',
+    ]) {
+      expect(tokenNameAt(kw)).toContain('keyword');
+    }
+
+    // Deferred keywords must NOT be tokenized as keywords
+    for (const nonKw of ['target', 'own', 'ref', 'cfg']) {
+      expect(tokenNameAt(nonKw)).not.toContain('keyword');
+    }
+
+    // Sized types & Core constructors/atoms
+    for (const ty of ['i32', 'Bytes', 'u8', 'usize', 'str>', 'Result', 'isize']) {
+      expect(tokenNameAt(ty)).toContain('type');
+    }
+    expect(tokenNameAt('Ok(').toLowerCase()).toContain('atom');
+    expect(tokenNameAt('Err(').toLowerCase()).toContain('atom');
+
+    // `?` operator
+    const qIdx = src.indexOf('?');
+    expect(tree.resolveInner(qIdx, 1).type.name.toLowerCase()).toContain('operator');
+
+    // Macro calls (`program!`, `module!`, `tests!`) — StreamLanguage maps `macroName` -> Lezer `meta`
+    for (const mac of ['program!', 'module!', 'tests!']) {
+      expect(tokenNameAt(mac)).toBe('meta');
+    }
+
+    // Contextual AoC section headers (`common:` / `part2:`) vs identifier uses (`common = 1`, `part1 = 10`)
+    expect(tokenNameAt('common:\n')).toContain('keyword');
+    expect(tokenNameAt('part2:\n')).toContain('keyword');
+    expect(tokenNameAt('common = 1')).not.toContain('keyword');
+    expect(tokenNameAt('part1 = 10')).not.toContain('keyword');
   });
 });
 

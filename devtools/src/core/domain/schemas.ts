@@ -246,9 +246,16 @@ export interface TemplateEntry {
   expectedPart2?: string;
 }
 
+export type CompileProfile = 'aoc' | 'core';
+export type BuiltinProfile = 'core' | 'std' | 'aoc';
+export type ProjectFilesMap = Record<string, string>;
+
 export type ReceiverKind =
   | 'List'
   | 'Str'
+  | 'str'
+  | 'Bytes'
+  | 'Result'
   | 'Dict'
   | 'Set'
   | 'Grid'
@@ -264,7 +271,19 @@ export type ReceiverKind =
   | 'Circle'
   | 'Sphere'
   | 'Char'
-  | 'Int';
+  | 'Int'
+  | 'i8'
+  | 'i16'
+  | 'i32'
+  | 'i128'
+  | 'isize'
+  | 'u8'
+  | 'u16'
+  | 'u32'
+  | 'u64'
+  | 'u128'
+  | 'usize'
+  | 'f32';
 
 export interface MemberDoc {
   name: string;
@@ -277,6 +296,7 @@ export interface MemberDoc {
   itemConstraint?: 'Str' | 'Int';
   mutates?: boolean;
   boost?: number;
+  profile?: BuiltinProfile;
 }
 
 export interface BuiltinDoc {
@@ -285,12 +305,14 @@ export interface BuiltinDoc {
   signature: string;
   summaryRu: string;
   snippet?: string;
+  profile?: BuiltinProfile;
 }
 
 export const DiagnosticSchema = z.object({
   line: z.number().int().nonnegative(),
   col: z.number().int().nonnegative().optional(),
   stage: z.string().optional(),
+  file: z.string().optional(),
   message: z.string(),
 });
 export type WasmDiagnostic = z.infer<typeof DiagnosticSchema>;
@@ -301,6 +323,8 @@ export const SymbolInfoSchema = z.object({
   kind: z.string(),
   detail: z.string(),
   ru_type: z.string(),
+  file: z.string().optional(),
+  line: z.number().int().nonnegative().optional(),
 });
 export type WasmSymbolInfo = z.infer<typeof SymbolInfoSchema>;
 
@@ -335,6 +359,9 @@ export const RunResultSchema = z.object({
   generated_rust: z.string(),
   setup_ms: z.number().default(0),
   setup_output: z.string().nullable().optional(),
+  main_output: z.string().nullable().optional(),
+  stdout: z.string().nullable().optional(),
+  output: z.string().nullable().optional(),
   part1: PartResultSchema.nullable(),
   part2: PartResultSchema.nullable(),
   runtime_error: z.string().nullable(),
@@ -397,10 +424,14 @@ export interface VaultSchema {
   dayTitlesByKey: Record<string, string>;
   submittedAnswersByKey: Record<string, SubmittedAnswerRecord[]>;
   leftSidebarSections: { brief: boolean; advisor: boolean };
+  profileByDay?: Record<string, CompileProfile>;
+  projectFilesByDay?: Record<string, ProjectFilesMap>;
 }
 
 export interface RecordVaultSchema {
   code: string;
+  profile: CompileProfile;
+  projectFiles: ProjectFilesMap;
   customTests: TestCase[];
   extractedOverrides: Record<string, ExtractedTestOverride>;
   personalInput: string;

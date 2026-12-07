@@ -2,11 +2,15 @@
 
 export const VALID_BLOCK_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 
+export type ShareProfile = 'aoc' | 'core';
+
 export interface SharePayload {
   code: string;
   input?: string;
   name?: string;
   title?: string;
+  profile?: ShareProfile;
+  files?: Record<string, string>;
 }
 
 export type ParsedShareUrl =
@@ -16,6 +20,8 @@ export type ParsedShareUrl =
       input: string | null;
       blockName: string;
       title: string;
+      profile: ShareProfile;
+      files: Record<string, string>;
     }
   | {
       kind: 'preset';
@@ -65,6 +71,12 @@ export function buildShareUrl(
   if (payload.title) {
     params.set('title', payload.title);
   }
+  if (payload.profile && payload.profile !== 'aoc') {
+    params.set('profile', payload.profile);
+  }
+  if (payload.files && Object.keys(payload.files).length > 0) {
+    params.set('files', encodeBase64Url(JSON.stringify(payload.files)));
+  }
   url.hash = params.toString();
   return url.toString();
 }
@@ -91,12 +103,35 @@ export function parseShareUrl(
           .replace(/[\u0000-\u001f\u007f]/g, '')
           .trim()
           .slice(0, 120);
+        const rawProfile = hp.get('profile');
+        const profile: ShareProfile = rawProfile === 'core' ? 'core' : 'aoc';
+        let files: Record<string, string> = {};
+        const encFiles = hp.get('files');
+        if (encFiles) {
+          const decodedFiles = decodeBase64Url(encFiles);
+          if (decodedFiles) {
+            try {
+              const parsedFiles = JSON.parse(decodedFiles) as unknown;
+              if (parsedFiles && typeof parsedFiles === 'object' && !Array.isArray(parsedFiles)) {
+                for (const [k, v] of Object.entries(parsedFiles)) {
+                  if (typeof v === 'string' && k.trim()) {
+                    files[k] = v;
+                  }
+                }
+              }
+            } catch {
+              files = {};
+            }
+          }
+        }
         return {
           kind: 'hash',
           code: decodedCode,
           input: decodedInput,
           blockName,
           title,
+          profile,
+          files,
         };
       }
     }

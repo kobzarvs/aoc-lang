@@ -1,10 +1,12 @@
 import type {
   CaseExecutionResult,
+  CompileProfile,
+  ProjectFilesMap,
   SuiteTestCaseInput,
   WasmCheckResult,
   WasmLintResult,
 } from '../core/domain/schemas';
-import type { IWasmRunner, SuiteRunHandlers } from '../core/ports';
+import type { IWasmRunner, SuiteRunHandlers, WasmProjectOptions } from '../core/ports';
 import type { WorkerRequest, WorkerResponse } from './workers/wasm.worker';
 import WasmWorker from './workers/wasm.worker?worker';
 
@@ -40,6 +42,8 @@ interface PendingRequest {
   suiteTimeoutMs?: number;
   suiteBlockName?: string;
   suiteSource?: string;
+  suiteProfile?: CompileProfile;
+  suiteFiles?: ProjectFilesMap;
   suiteCases?: SuiteTestCaseInput[];
   suiteCheck?: WasmCheckResult;
   suiteResults?: CaseExecutionResult[];
@@ -291,6 +295,8 @@ export class WasmWorkerRunner implements IWasmRunner {
             source: entry.suiteSource!,
             cases: remainingCases,
             skipCompiledEvent: Boolean(entry.suiteCheck),
+            profile: entry.suiteProfile,
+            files: entry.suiteFiles,
           } satisfies WorkerRequest);
         },
         (respawnErr) => {
@@ -408,7 +414,11 @@ export class WasmWorkerRunner implements IWasmRunner {
     }
   }
 
-  async lint(blockName: string, source: string): Promise<WasmLintResult> {
+  async lint(
+    blockName: string,
+    source: string,
+    options?: WasmProjectOptions,
+  ): Promise<WasmLintResult> {
     if (this.hasActiveSuiteRun()) {
       throw new Error('Проверка типов отложена на время выполнения запуска');
     }
@@ -418,6 +428,7 @@ export class WasmWorkerRunner implements IWasmRunner {
     }
     if (!this.worker) await this.spawnFreshWorker();
     const reqId = this.nextReqId++;
+    const filesCopy = options?.files ? { ...options.files } : undefined;
     return new Promise<WasmLintResult>((resolve, reject) => {
       const entry: PendingRequest = {
         kind: 'LINT',
@@ -431,14 +442,21 @@ export class WasmWorkerRunner implements IWasmRunner {
         reqId,
         blockName,
         source,
+        profile: options?.profile,
+        files: filesCopy,
       } satisfies WorkerRequest);
     });
   }
 
-  async check(blockName: string, source: string): Promise<WasmCheckResult> {
+  async check(
+    blockName: string,
+    source: string,
+    options?: WasmProjectOptions,
+  ): Promise<WasmCheckResult> {
     await this.init();
     if (!this.worker) await this.spawnFreshWorker();
     const reqId = this.nextReqId++;
+    const filesCopy = options?.files ? { ...options.files } : undefined;
     return new Promise<WasmCheckResult>((resolve, reject) => {
       const entry: PendingRequest = {
         kind: 'CHECK',
@@ -452,6 +470,8 @@ export class WasmWorkerRunner implements IWasmRunner {
         reqId,
         blockName,
         source,
+        profile: options?.profile,
+        files: filesCopy,
       } satisfies WorkerRequest);
     });
   }
@@ -469,6 +489,7 @@ export class WasmWorkerRunner implements IWasmRunner {
     await this.init();
     if (!this.worker) await this.spawnFreshWorker();
     const reqId = this.nextReqId++;
+    const filesCopy = handlers?.files ? { ...handlers.files } : undefined;
     return new Promise((resolve, reject) => {
       const entry: PendingRequest = {
         kind: 'RUN_SUITE',
@@ -485,6 +506,8 @@ export class WasmWorkerRunner implements IWasmRunner {
         suiteTimeoutMs: handlers?.caseTimeoutMs,
         suiteBlockName: blockName,
         suiteSource: source,
+        suiteProfile: handlers?.profile,
+        suiteFiles: filesCopy,
         suiteCases: cases.slice(),
         suiteResults: [],
       };
@@ -501,6 +524,8 @@ export class WasmWorkerRunner implements IWasmRunner {
         blockName,
         source,
         cases,
+        profile: handlers?.profile,
+        files: filesCopy,
       } satisfies WorkerRequest);
     });
   }

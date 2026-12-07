@@ -1,4 +1,42 @@
-import type { BuiltinDoc, MemberDoc, ReceiverKind } from '../domain/schemas';
+import type { BuiltinDoc, BuiltinProfile, MemberDoc, ReceiverKind } from '../domain/schemas';
+
+const SIZED_INT_RECEIVERS: readonly { kind: ReceiverKind; signed: boolean }[] = [
+  { kind: 'i8', signed: true },
+  { kind: 'i16', signed: true },
+  { kind: 'i32', signed: true },
+  { kind: 'i128', signed: true },
+  { kind: 'isize', signed: true },
+  { kind: 'u8', signed: false },
+  { kind: 'u16', signed: false },
+  { kind: 'u32', signed: false },
+  { kind: 'u64', signed: false },
+  { kind: 'u128', signed: false },
+  { kind: 'usize', signed: false },
+];
+
+function buildSizedIntMembers(): MemberDoc[] {
+  const out: MemberDoc[] = [];
+  for (const { kind, signed } of SIZED_INT_RECEIVERS) {
+    out.push(
+      { name: 'checked_add', receiver: kind, kind: 'method', params: '(other)', returnType: `${kind}?`, takesArgs: 'required', boost: 18, profile: 'core', summaryRu: `Проверяемое сложение ${kind} (возвращает null при переполнении).` },
+      { name: 'checked_sub', receiver: kind, kind: 'method', params: '(other)', returnType: `${kind}?`, takesArgs: 'required', boost: 17, profile: 'core', summaryRu: `Проверяемое вычитание ${kind} (возвращает null при переполнении).` },
+      { name: 'checked_mul', receiver: kind, kind: 'method', params: '(other)', returnType: `${kind}?`, takesArgs: 'required', boost: 16, profile: 'core', summaryRu: `Проверяемое умножение ${kind} (возвращает null при переполнении).` },
+      { name: 'wrapping_add', receiver: kind, kind: 'method', params: '(other)', returnType: kind, takesArgs: 'required', boost: 15, profile: 'core', summaryRu: `Циклическое сложение ${kind} по модулю 2^N.` },
+      { name: 'wrapping_sub', receiver: kind, kind: 'method', params: '(other)', returnType: kind, takesArgs: 'required', boost: 14, profile: 'core', summaryRu: `Циклическое вычитание ${kind} по модулю 2^N.` },
+      { name: 'wrapping_mul', receiver: kind, kind: 'method', params: '(other)', returnType: kind, takesArgs: 'required', boost: 13, profile: 'core', summaryRu: `Циклическое умножение ${kind} по модулю 2^N.` },
+      { name: 'saturating_add', receiver: kind, kind: 'method', params: '(other)', returnType: kind, takesArgs: 'required', boost: 12, profile: 'core', summaryRu: `Сложение ${kind} с насыщением на границах диапазона.` },
+      { name: 'saturating_sub', receiver: kind, kind: 'method', params: '(other)', returnType: kind, takesArgs: 'required', boost: 11, profile: 'core', summaryRu: `Вычитание ${kind} с насыщением на границах диапазона.` },
+      { name: 'saturating_mul', receiver: kind, kind: 'method', params: '(other)', returnType: kind, takesArgs: 'required', boost: 10, profile: 'core', summaryRu: `Умножение ${kind} с насыщением на границах диапазона.` },
+    );
+    if (signed) {
+      out.push(
+        { name: 'div_trunc', receiver: kind, kind: 'method', params: '(other)', returnType: kind, takesArgs: 'required', boost: 14, profile: 'core', summaryRu: `Усекающее к нулю деление ${kind} (как в Rust /).` },
+        { name: 'rem_trunc', receiver: kind, kind: 'method', params: '(other)', returnType: kind, takesArgs: 'required', boost: 13, profile: 'core', summaryRu: `Остаток от усекающего деления ${kind} (как в Rust %).` },
+      );
+    }
+  }
+  return out;
+}
 
 /**
  * Compiler-verified dot-members (methods and properties) grouped by receiver type.
@@ -278,6 +316,31 @@ export const AOCLANG_MEMBERS: readonly MemberDoc[] = [
 
   // ---- Int
   { name: 'chr', receiver: 'Int', kind: 'method', params: '()', returnType: 'Char', takesArgs: 'none', boost: 20, summaryRu: 'Символ Char по его целочисленному Unicode-коду.' },
+
+  // ---- Result<T, E>
+  { name: 'unwrap', receiver: 'Result', kind: 'method', params: '()', returnType: 'T', takesArgs: 'none', boost: 20, profile: 'core', summaryRu: 'Извлекает значение из Ok(v) или останавливает выполнение при Err(e).' },
+  { name: 'unwrap_or', receiver: 'Result', kind: 'method', params: '(default)', returnType: 'T', takesArgs: 'required', boost: 19, profile: 'core', summaryRu: 'Возвращает значение из Ok(v) либо default при Err(e).' },
+  { name: 'is_ok', receiver: 'Result', kind: 'method', params: '()', returnType: 'Bool', takesArgs: 'none', boost: 18, profile: 'core', summaryRu: 'Истинно, если результат является вариантом Ok(v).' },
+  { name: 'is_err', receiver: 'Result', kind: 'method', params: '()', returnType: 'Bool', takesArgs: 'none', boost: 17, profile: 'core', summaryRu: 'Истинно, если результат является вариантом Err(e).' },
+  { name: 'map', receiver: 'Result', kind: 'method', params: '(f)', returnType: 'Result<U, E>', takesArgs: 'required', boost: 16, profile: 'core', summaryRu: 'Преобразует значение Ok(v) функцией f, оставляя Err(e) без изменений.' },
+  { name: 'map_err', receiver: 'Result', kind: 'method', params: '(f)', returnType: 'Result<T, F>', takesArgs: 'required', boost: 15, profile: 'core', summaryRu: 'Преобразует ошибку Err(e) функцией f, оставляя Ok(v) без изменений.' },
+  { name: 'ok', receiver: 'Result', kind: 'method', params: '()', returnType: 'T?', takesArgs: 'none', boost: 14, profile: 'core', summaryRu: 'Преобразует Result<T, E> в опциональное значение T? (null при Err).' },
+  { name: 'err', receiver: 'Result', kind: 'method', params: '()', returnType: 'E?', takesArgs: 'none', boost: 13, profile: 'core', summaryRu: 'Извлекает ошибку E? (null при Ok).' },
+
+  // ---- Bytes
+  { name: 'len', receiver: 'Bytes', kind: 'method', params: '()', returnType: 'usize', takesArgs: 'none', boost: 20, profile: 'core', summaryRu: 'Количество байтов в буфере Bytes.' },
+  { name: 'is_empty', receiver: 'Bytes', kind: 'method', params: '()', returnType: 'Bool', takesArgs: 'none', boost: 19, profile: 'core', summaryRu: 'Истинно, если буфер Bytes пуст (len() == 0).' },
+  { name: 'get', receiver: 'Bytes', kind: 'method', params: '(idx)', returnType: 'u8?', takesArgs: 'required', boost: 18, profile: 'core', summaryRu: 'Безопасно возвращает байт u8? по индексу idx или null.' },
+  { name: 'push', receiver: 'Bytes', kind: 'method', params: '(byte)', returnType: 'Unit', takesArgs: 'required', mutates: true, boost: 17, profile: 'core', summaryRu: 'Добавляет байт u8 в конец буфера Bytes на месте.' },
+  { name: 'as_slice', receiver: 'Bytes', kind: 'method', params: '()', returnType: '[u8]', takesArgs: 'none', boost: 15, profile: 'core', summaryRu: 'Возвращает неизменяемый срез байтов [u8].' },
+  { name: 'as_bytes', receiver: 'Bytes', kind: 'method', params: '()', returnType: '[u8]', takesArgs: 'none', boost: 14, profile: 'core', summaryRu: 'Возвращает срез байтов [u8] без копирования.' },
+
+  // ---- str (borrowed string slice)
+  { name: 'as_bytes', receiver: 'str', kind: 'method', params: '()', returnType: '[u8]', takesArgs: 'none', boost: 18, profile: 'core', summaryRu: 'Возвращает UTF-8 байты среза строки как [u8].' },
+  { name: 'as_str', receiver: 'str', kind: 'method', params: '()', returnType: 'str', takesArgs: 'none', boost: 15, profile: 'core', summaryRu: 'Возвращает строковый срез str.' },
+
+  // ---- Sized integers (i8..u128, isize, usize)
+  ...buildSizedIntMembers(),
 ];
 
 export const MEMBERS_BY_RECEIVER: ReadonlyMap<ReceiverKind, readonly MemberDoc[]> = (() => {
@@ -492,10 +555,47 @@ export const AOCLANG_BUILTINS: BuiltinDoc[] = [
   { name: 'Y', kind: 'const', signature: 'Int = 1', summaryRu: 'Ключевое слово-константа оси Y (= 1); подходит для индексации кортежей p[Y], списков, диапазонов и шаблонов match.' },
   { name: 'Z', kind: 'const', signature: 'Int = 2', summaryRu: 'Ключевое слово-константа оси Z (= 2); подходит для индексации кортежей p[Z], списков, диапазонов и шаблонов match.' },
 
+  // Result & Sized Types (Core)
+  { name: 'Ok', kind: 'fn', profile: 'core', signature: 'Ok(val) -> Result<T, E>', summaryRu: 'Создаёт успешный результат Result<T, E>.' },
+  { name: 'Err', kind: 'fn', profile: 'core', signature: 'Err(err) -> Result<T, E>', summaryRu: 'Создаёт результат с ошибкой Result<T, E>.' },
+  { name: 'Bytes', kind: 'fn', profile: 'core', signature: 'Bytes([data]) -> Bytes', summaryRu: 'Создаёт байтовый буфер Bytes (или Bytes::new(), Bytes::from(...)).' },
+  { name: 'i8', kind: 'fn', profile: 'core', signature: 'i8(x) -> i8', summaryRu: 'Приводит число или символ к 8-битному знаковому целому i8.' },
+  { name: 'i16', kind: 'fn', profile: 'core', signature: 'i16(x) -> i16', summaryRu: 'Приводит число к 16-битному знаковому целому i16.' },
+  { name: 'i32', kind: 'fn', profile: 'core', signature: 'i32(x) -> i32', summaryRu: 'Приводит число к 32-битному знаковому целому i32.' },
+  { name: 'i64', kind: 'fn', profile: 'core', signature: 'i64(x) -> Int', summaryRu: 'Приводит число к 64-битному знаковому целому Int (i64).' },
+  { name: 'i128', kind: 'fn', profile: 'core', signature: 'i128(x) -> i128', summaryRu: 'Приводит число к 128-битному знаковому целому i128.' },
+  { name: 'isize', kind: 'fn', profile: 'core', signature: 'isize(x) -> isize', summaryRu: 'Приводит число к знаковому целому размера указателя isize.' },
+  { name: 'u8', kind: 'fn', profile: 'core', signature: 'u8(x) -> u8', summaryRu: 'Приводит число к 8-битному беззнаковому целому u8.' },
+  { name: 'u16', kind: 'fn', profile: 'core', signature: 'u16(x) -> u16', summaryRu: 'Приводит число к 16-битному беззнаковому целому u16.' },
+  { name: 'u32', kind: 'fn', profile: 'core', signature: 'u32(x) -> u32', summaryRu: 'Приводит число к 32-битному беззнаковому целому u32.' },
+  { name: 'u64', kind: 'fn', profile: 'core', signature: 'u64(x) -> u64', summaryRu: 'Приводит число к 64-битному беззнаковому целому u64.' },
+  { name: 'u128', kind: 'fn', profile: 'core', signature: 'u128(x) -> u128', summaryRu: 'Приводит число к 128-битному беззнаковому целому u128.' },
+  { name: 'usize', kind: 'fn', profile: 'core', signature: 'usize(x) -> usize', summaryRu: 'Приводит число к беззнаковому индексу/размеру usize.' },
+  { name: 'f32', kind: 'fn', profile: 'core', signature: 'f32(x) -> f32', summaryRu: 'Приводит число к 32-битному дробному f32.' },
+  { name: 'f64', kind: 'fn', profile: 'core', signature: 'f64(x) -> Float', summaryRu: 'Приводит число к 64-битному дробному Float (f64).' },
+
+  // Core Module & Type Keywords
+  { name: 'import', kind: 'keyword', profile: 'core', signature: 'import ./helper | import std::aoc::*', summaryRu: 'Импортирует локальный модуль (./helper.aoc) или модуль стандартной библиотеки.' },
+  { name: 'pub', kind: 'keyword', profile: 'core', signature: 'pub fn | pub struct | pub enum | pub const', summaryRu: 'Делает функцию, тип, константу или поле структуры доступным вне модуля.' },
+  { name: 'struct', kind: 'keyword', profile: 'core', signature: 'struct Name:', summaryRu: 'Объявляет номинальную структуру с именованными полями.' },
+  { name: 'enum', kind: 'keyword', profile: 'core', signature: 'enum Name:', summaryRu: 'Объявляет номинальное перечисление (алгебраический тип данных).' },
+  { name: 'impl', kind: 'keyword', profile: 'core', signature: 'impl Name:', summaryRu: 'Определяет методы для структуры или перечисления.' },
+  { name: 'let', kind: 'keyword', profile: 'core', signature: 'let [mut] x [: T] = expr', summaryRu: 'Объявляет локальную переменную (неизменяемую по умолчанию, mut — изменяемую).' },
+  { name: 'mut', kind: 'keyword', profile: 'core', signature: 'let mut x | mut param: T', summaryRu: 'Помечает переменную или параметр функции как изменяемый.' },
+  { name: 'type', kind: 'keyword', profile: 'core', signature: 'type Alias = Target', summaryRu: 'Объявляет псевдоним типа.' },
+  { name: 'as', kind: 'keyword', profile: 'core', signature: 'expr as Type | import mod as alias', summaryRu: 'Явное преобразование примитивного типа или псевдоним импорта.' },
+  { name: 'when', kind: 'keyword', profile: 'core', signature: 'when target(...) / when cfg(...):', summaryRu: 'Условная компиляция по целевой платформе или конфигурации.' },
+  { name: 'test', kind: 'keyword', profile: 'core', signature: 'test "описание":', summaryRu: 'Объявляет модульный тест (#[test]) в профиле Core.' },
+  { name: 'async', kind: 'keyword', profile: 'core', signature: 'async fn name(...) -> T:', summaryRu: 'Асинхронная функция или блок async { ... }.' },
+  { name: 'await', kind: 'keyword', profile: 'core', signature: 'expr.await', summaryRu: 'Ожидает завершения Future внутри async-функции.' },
+  { name: 'unsafe', kind: 'keyword', profile: 'core', signature: 'unsafe fn | unsafe { ... }', summaryRu: 'Низкоуровневый небезопасный блок/функция (для нативного FFI и указателей).' },
+  { name: 'extern', kind: 'keyword', profile: 'core', signature: 'extern "C": ...', summaryRu: 'Объявление внешних FFI-функций (только для нативной компиляции aoclangc).' },
+
   // Productivity Snippets
   {
     name: 'match-parse',
     kind: 'snippet',
+    profile: 'aoc',
     signature: 'Сниппет разбора строк match + parse',
     summaryRu: 'Вставляет цикл разбора входных строк по шаблонам {int}/{word}.',
     snippet: `for line in input().lines():\n    match line:\n        case parse("{word} {int}", (op, val)):\n            pass\n        case "" => pass`,
@@ -503,6 +603,7 @@ export const AOCLANG_BUILTINS: BuiltinDoc[] = [
   {
     name: 'grid-bfs',
     kind: 'snippet',
+    profile: 'aoc',
     signature: 'Сниппет BFS по Grid',
     summaryRu: 'Создаёт сетку Grid и запускает поиск кратчайшего пути.',
     snippet: `g = Grid(input())\nstart = g.only("S")\ngoal = g.only("E")\nroute = g.path(start, goal, passable=(_, b) => b != "#")\nprint(len(route!) - 1 if route != null else -1)`,
@@ -510,11 +611,40 @@ export const AOCLANG_BUILTINS: BuiltinDoc[] = [
   {
     name: 'memo-dp',
     kind: 'snippet',
+    profile: 'aoc',
     signature: 'Сниппет рекурсивного ДП с memo = {}',
     summaryRu: 'Шаблон функции с мемоизацией через переданный словарь memo.',
     snippet: `fn dp(state, memo):\n    if state in memo:\n        return memo[state]\n    ans = 0\n    memo[state] = ans\n    return ans`,
   },
 ];
+
+const CORE_BUILTIN_NAMES = new Set([
+  'int', 'float', 'abs', 'min', 'max', 'sign', 'isqrt', 'divmod', 'gcd', 'lcm', 'clamp', 'len',
+  'fail', 'sqrt', 'floor', 'ceil', 'round', 'str', 'list', 'set', 'range', 'repeat',
+  'Ok', 'Err', 'Bytes', 'i8', 'i16', 'i32', 'i64', 'i128', 'isize', 'u8', 'u16', 'u32', 'u64',
+  'u128', 'usize', 'f32', 'f64',
+  'const', 'if', 'elif', 'else', 'match', 'case', 'while', 'for', 'in', 'fn', 'return',
+  'break', 'continue', 'pass', 'assert', 'and', 'or', 'not', 'true', 'false', 'null',
+  'import', 'pub', 'struct', 'enum', 'impl', 'unsafe', 'extern', 'when', 'type', 'as', 'let',
+  'mut', 'async', 'await', 'test',
+]);
+
+const STD_BUILTIN_NAMES = new Set([
+  'print', 'dbg', 'tap', 'sum', 'prod', 'sorted', 'sorted!', 'reversed', 'zip', 'pairs',
+  'triples', 'count_by', 'group_by', 'unique', 'transpose', 'flatten', 'find', 'all', 'any',
+  'mean', 'median', 'cumsum', 'diff', 'bsearch', 'windows', 'chunks', 'take', 'drop',
+  'enumerate', 'rle', 'count', 'most_common', 'least_common',
+]);
+
+for (const doc of AOCLANG_BUILTINS) {
+  if (doc.profile) continue;
+  const profile: BuiltinProfile = CORE_BUILTIN_NAMES.has(doc.name)
+    ? 'core'
+    : STD_BUILTIN_NAMES.has(doc.name)
+      ? 'std'
+      : 'aoc';
+  doc.profile = profile;
+}
 
 export const BUILTIN_BY_NAME: ReadonlyMap<string, BuiltinDoc> = new Map(
   AOCLANG_BUILTINS.map((doc) => [doc.name, doc]),

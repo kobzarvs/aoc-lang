@@ -9,9 +9,11 @@ interface Props {
   input?: string;
   name?: string;
   label?: string;
+  profile?: 'aoc' | 'core';
+  files?: Record<string, string>;
 }
 
-const { preset, title, code, input, name, label } = Astro.props;
+const { preset, title, code, input, name, label, profile, files } = Astro.props;
 
 function toBase64Url(value: string): string {
   return Buffer.from(value, 'utf-8').toString('base64url');
@@ -21,6 +23,8 @@ const presetObj = preset ? getPreset(preset) : undefined;
 const resolvedCode = code ?? presetObj?.code ?? '';
 const resolvedInput = input ?? presetObj?.input ?? '';
 const resolvedName = name || presetObj?.blockName || 'demo';
+const resolvedProfile = profile ?? presetObj?.profile ?? 'aoc';
+const resolvedFiles = files ?? presetObj?.files ?? {};
 const displayTitle =
   title || presetObj?.title || (name ? `Пример: ${name}` : 'Пример на aoclang');
 
@@ -36,6 +40,10 @@ if (code) {
   if (input !== undefined) params.set('input', toBase64Url(input));
   if (name) params.set('name', name);
   if (title) params.set('title', title);
+  if (resolvedProfile !== 'aoc') params.set('profile', resolvedProfile);
+  if (Object.keys(resolvedFiles).length > 0) {
+    params.set('files', toBase64Url(JSON.stringify(resolvedFiles)));
+  }
   defaultHref = `${playgroundBaseUrl}#${params.toString()}`;
 } else if (preset) {
   defaultHref = `${playgroundBaseUrl}?preset=${encodeURIComponent(preset)}`;
@@ -49,6 +57,8 @@ const serializedPayload = JSON.stringify({
   title: displayTitle,
   code: resolvedCode,
   input: resolvedInput,
+  profile: resolvedProfile,
+  files: resolvedFiles,
   defaultHref,
 })
   .replace(/</g, '\\u003c')
@@ -206,6 +216,8 @@ const serializedPayload = JSON.stringify({
     title: string;
     code: string;
     input: string;
+    profile?: 'aoc' | 'core';
+    files?: Record<string, string>;
     defaultHref: string;
   }
 
@@ -274,6 +286,8 @@ const serializedPayload = JSON.stringify({
           input: currentInput,
           name: payload.name,
           title: payload.title,
+          profile: payload.profile,
+          files: payload.files,
         });
       } else {
         openLink!.href = payload.defaultHref;
@@ -305,6 +319,8 @@ const serializedPayload = JSON.stringify({
             source: payload.code,
             input: inlineInput.value,
             maxSteps: 5000000,
+            profile: payload.profile || 'aoc',
+            filesJson: JSON.stringify(payload.files || {}),
           },
           controller.signal
         );
@@ -346,7 +362,8 @@ const serializedPayload = JSON.stringify({
             part2Ms,
             timingBadge,
           },
-          res
+          res,
+          payload.profile || 'aoc'
         );
 
         if (res.runtime_error) {

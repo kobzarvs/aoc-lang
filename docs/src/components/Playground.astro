@@ -13,8 +13,9 @@ const wasmUrl = withBase('/wasm/aoclang_wasm.js');
 const wasmBgUrl = withBase('/wasm/aoclang_wasm_bg.wasm');
 const wasmWorkerUrl = withBase('/wasm-worker.js');
 const playgroundBaseUrl = withBase('/playground/');
-const categories = ['Тур', 'Алгоритмы', 'Примеры AoC'] as const;
+const categories = ['Тур', 'Язык Core', 'Алгоритмы', 'Примеры AoC'] as const;
 const instanceId = `aoc-pg-${mode}-${Math.random().toString(36).slice(2, 8)}`;
+const defaultProfile = defaultPreset.profile || 'aoc';
 
 const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
   .replace(/</g, '\\u003c')
@@ -75,6 +76,29 @@ const initialPart2Text =
           </optgroup>
         ))}
       </select>
+
+      <div class="aoc-pg-profile-switch" role="group" aria-label="Профиль компиляции">
+        <button
+          type="button"
+          class={`aoc-pg-profile-btn${defaultProfile === 'aoc' ? ' is-active' : ''}`}
+          data-role="profile-btn"
+          data-profile="aoc"
+          aria-pressed={defaultProfile === 'aoc' ? 'true' : 'false'}
+          title="Профиль Advent of Code (const / common / part1 / part2)"
+        >
+          AoC
+        </button>
+        <button
+          type="button"
+          class={`aoc-pg-profile-btn${defaultProfile === 'core' ? ' is-active' : ''}`}
+          data-role="profile-btn"
+          data-profile="core"
+          aria-pressed={defaultProfile === 'core' ? 'true' : 'false'}
+          title="Язык общего назначения Core (fn main(), struct/enum, Result, import)"
+        >
+          Core
+        </button>
+      </div>
     </div>
 
     <div class="aoc-pg-toolbar-right">
@@ -145,7 +169,17 @@ const initialPart2Text =
         data-role="tab-btn"
         data-tab="code"
       >
-        solution.aoc
+        <span data-role="entry-tab-label">{defaultProfile === 'core' ? 'main.aoc' : 'solution.aoc'}</span>
+      </button>
+      <span class="aoc-pg-mod-tabs" data-role="mod-tabs"></span>
+      <button
+        type="button"
+        class="aoc-pg-add-mod-btn"
+        data-role="add-mod-btn"
+        title="Добавить виртуальный модуль (.aoc) для локального import"
+        hidden={mode === 'hero'}
+      >
+        + Модуль
       </button>
       <button
         id={`${instanceId}-tab-input`}
@@ -178,7 +212,7 @@ const initialPart2Text =
 
     <div class="aoc-pg-tab-meta">
       <span class="aoc-pg-block-name" data-role="block-name-label">
-        aoc! &#123; {defaultPreset.blockName} &#125;
+        {defaultProfile === 'core' ? `Core · ${defaultPreset.blockName}` : `aoc! { ${defaultPreset.blockName} }`}
       </span>
       <span class="aoc-pg-shortcut-hint">Ctrl/⌘ + Enter</span>
     </div>
@@ -324,6 +358,7 @@ const initialPart2Text =
     isWorkerFailure,
     type CheckResult,
     type DiagnosticItem,
+    type ProgramProfile,
     type RunResult,
   } from '../lib/wasmRunner';
   import { buildPresetHref, buildShareUrl, parseShareUrl } from '../lib/shareCodec';
@@ -338,6 +373,8 @@ const initialPart2Text =
     title: string;
     category: string;
     blockName: string;
+    profile?: ProgramProfile;
+    files?: Record<string, string>;
     description: string;
     hint: string;
     code: string;
@@ -369,6 +406,7 @@ const initialPart2Text =
     const presets: PresetItem[] = presetsEl ? JSON.parse(presetsEl.textContent || '[]') : [];
 
     const presetSelect = root.querySelector<HTMLSelectElement>('[data-role="preset-select"]')!;
+    const profileBtns = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-role="profile-btn"]'));
     const maxStepsSelect = root.querySelector<HTMLSelectElement>('[data-role="max-steps-select"]')!;
     const runBtn = root.querySelector<HTMLButtonElement>('[data-role="run-btn"]')!;
     const stopBtn = root.querySelector<HTMLButtonElement>('[data-role="stop-btn"]')!;
@@ -379,6 +417,9 @@ const initialPart2Text =
     const timingBadge = root.querySelector<HTMLElement>('[data-role="timing-badge"]')!;
     const blockNameLabel = root.querySelector<HTMLElement>('[data-role="block-name-label"]')!;
     const inputLinesBadge = root.querySelector<HTMLElement>('[data-role="input-lines-badge"]')!;
+    const entryTabLabel = root.querySelector<HTMLElement>('[data-role="entry-tab-label"]')!;
+    const modTabsHost = root.querySelector<HTMLElement>('[data-role="mod-tabs"]')!;
+    const addModBtn = root.querySelector<HTMLButtonElement>('[data-role="add-mod-btn"]')!;
 
     const tabBtns = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-role="tab-btn"]'));
     const panes = Array.from(root.querySelectorAll<HTMLElement>('[data-role="pane"]'));
@@ -411,7 +452,12 @@ const initialPart2Text =
     let activePreset: PresetItem | undefined =
       presets.find((p) => p.id === presetSelect.value) || presets[0];
     let currentBlockName = activePreset?.blockName || 'day01';
+    let currentProfile: ProgramProfile = activePreset?.profile || 'aoc';
+    let entryCode: string = activePreset?.code ?? codeInput.value;
+    let virtualFiles: Record<string, string> = { ...(activePreset?.files || {}) };
+    let activeCodeFile = '__entry__';
     let errorLines = new Set<number>();
+    let lastDiagnostics: DiagnosticItem[] = [];
     let checkTimer: number | null = null;
     let isRunning = false;
     let codeEditedDuringRun = false;
@@ -422,19 +468,147 @@ const initialPart2Text =
     let activeRunAbort: AbortController | null = null;
     let activeCheckAbort: AbortController | null = null;
 
+    function syncActiveBufferToState() {
+      if (activeCodeFile === '__entry__') {
+        entryCode = codeInput.value;
+      } else {
+        virtualFiles[activeCodeFile] = codeInput.value;
+      }
+    }
+
+    function updateProfileUi() {
+      profileBtns.forEach((btn) => {
+        const active = btn.dataset.profile === currentProfile;
+        btn.classList.toggle('is-active', active);
+        btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      });
+      entryTabLabel.textContent = currentProfile === 'core' ? 'main.aoc' : 'solution.aoc';
+      blockNameLabel.textContent =
+        currentProfile === 'core' ? `Core · ${currentBlockName}` : `aoc! { ${currentBlockName} }`;
+      part1Label.textContent = currentProfile === 'core' ? 'main() · stdout' : 'part1';
+    }
+
+    function renderModuleTabs() {
+      modTabsHost.innerHTML = '';
+      const modPaths = Object.keys(virtualFiles);
+      const isCodePaneActive = panes.some((p) => p.dataset.pane === 'code' && p.classList.contains('is-active'));
+
+      modPaths.forEach((modPath) => {
+        const wrap = document.createElement('span');
+        wrap.className = 'aoc-pg-mod-tab-wrap';
+
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `aoc-pg-tab aoc-pg-mod-tab${
+          isCodePaneActive && activeCodeFile === modPath ? ' is-active' : ''
+        }`;
+        btn.textContent = modPath.replace(/^\.\//, '');
+        btn.title = `Открыть файл модуля ${modPath}`;
+        btn.addEventListener('click', () => {
+          selectCodeFile(modPath);
+        });
+
+        const del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'aoc-pg-mod-close';
+        del.textContent = '×';
+        del.title = `Удалить модуль ${modPath}`;
+        del.setAttribute('aria-label', `Удалить модуль ${modPath}`);
+        del.addEventListener('click', (e) => {
+          e.stopPropagation();
+          delete virtualFiles[modPath];
+          if (activeCodeFile === modPath) {
+            activeCodeFile = '__entry__';
+            codeInput.value = entryCode;
+          }
+          renderModuleTabs();
+          switchTab('code');
+          onCodeMutated();
+        });
+
+        wrap.appendChild(btn);
+        wrap.appendChild(del);
+        modTabsHost.appendChild(wrap);
+      });
+    }
+
+    function normalizeDiagFile(f?: string): string {
+      return (f || '').trim().replace(/^\.\//, '');
+    }
+
+    function diagBelongsToActiveFile(d: DiagnosticItem): boolean {
+      const df = normalizeDiagFile(d.file);
+      if (activeCodeFile !== '__entry__') {
+        return df === normalizeDiagFile(activeCodeFile);
+      }
+      return !df || df === 'main.aoc' || df === 'solution.aoc' || df === `${currentBlockName}.aoc`;
+    }
+
+    function syncErrorLinesFromDiagnostics() {
+      errorLines = new Set(
+        lastDiagnostics.filter(diagBelongsToActiveFile).map((d) => d.line).filter((n) => n > 0)
+      );
+    }
+
+    function switchToDiagnosticFile(file?: string) {
+      if (!file) return;
+      const normTarget = normalizeDiagFile(file);
+      const matchedKey = Object.keys(virtualFiles).find(
+        (k) => normalizeDiagFile(k) === normTarget
+      );
+      if (matchedKey && activeCodeFile !== matchedKey) {
+        selectCodeFile(matchedKey);
+      } else if (
+        !matchedKey &&
+        (normTarget === 'main.aoc' ||
+          normTarget === 'solution.aoc' ||
+          normTarget === `${currentBlockName}.aoc`) &&
+        activeCodeFile !== '__entry__'
+      ) {
+        selectCodeFile('__entry__');
+      }
+    }
+
+    function selectCodeFile(targetFile: string) {
+      syncActiveBufferToState();
+      activeCodeFile = targetFile;
+      codeInput.value =
+        targetFile === '__entry__' ? entryCode : (virtualFiles[targetFile] ?? '');
+      syncErrorLinesFromDiagnostics();
+      switchTab('code');
+      renderEditor();
+      renderModuleTabs();
+    }
+
+    function areFilesEqual(
+      a: Record<string, string>,
+      b: Record<string, string> | undefined
+    ): boolean {
+      const bObj = b || {};
+      const ka = Object.keys(a);
+      const kb = Object.keys(bObj);
+      if (ka.length !== kb.length) return false;
+      return ka.every((k) => a[k] === bObj[k]);
+    }
+
     function syncExpandLink() {
       if (!expandLink) return;
+      syncActiveBufferToState();
       if (
         activePreset &&
-        codeInput.value === activePreset.code &&
-        puzzleInput.value === activePreset.input
+        entryCode === activePreset.code &&
+        puzzleInput.value === activePreset.input &&
+        currentProfile === (activePreset.profile || 'aoc') &&
+        areFilesEqual(virtualFiles, activePreset.files)
       ) {
         expandLink.href = buildPresetHref(playgroundUrl, activePreset.id);
       } else {
         expandLink.href = buildShareUrl(playgroundUrl, {
-          code: codeInput.value,
+          code: entryCode,
           input: puzzleInput.value,
           name: currentBlockName,
+          profile: currentProfile,
+          files: virtualFiles,
         });
       }
     }
@@ -489,11 +663,12 @@ const initialPart2Text =
 
     function switchTab(target: string, focusTab = false) {
       tabBtns.forEach((b) => {
-        const active = b.dataset.tab === target;
+        const isTarget = b.dataset.tab === target;
+        const active = isTarget && (target !== 'code' || activeCodeFile === '__entry__');
         b.classList.toggle('is-active', active);
-        b.setAttribute('aria-selected', active ? 'true' : 'false');
-        b.tabIndex = active ? 0 : -1;
-        if (active && focusTab) {
+        b.setAttribute('aria-selected', isTarget ? 'true' : 'false');
+        b.tabIndex = isTarget ? 0 : -1;
+        if (isTarget && focusTab) {
           b.focus();
         }
       });
@@ -502,6 +677,7 @@ const initialPart2Text =
         p.classList.toggle('is-active', active);
         p.hidden = !active;
       });
+      renderModuleTabs();
       if (target === 'rust') {
         void runCheckOnly();
       }
@@ -567,7 +743,8 @@ const initialPart2Text =
     }
 
     function renderDiagnostics(diags: DiagnosticItem[]) {
-      errorLines = new Set(diags.map((d) => d.line).filter((n) => n > 0));
+      lastDiagnostics = diags;
+      syncErrorLinesFromDiagnostics();
       renderEditor();
 
       if (diags.length === 0) {
@@ -584,8 +761,10 @@ const initialPart2Text =
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'aoc-pg-diag-line-btn';
-        btn.textContent = d.line > 0 ? `Строка ${d.line}` : 'Ошибка';
+        const filePrefix = d.file ? `${normalizeDiagFile(d.file)} · ` : '';
+        btn.textContent = d.line > 0 ? `${filePrefix}Строка ${d.line}` : `${filePrefix}Ошибка`;
         btn.addEventListener('click', () => {
+          switchToDiagnosticFile(d.file);
           if (d.line > 0) jumpToLine(d.line);
         });
         const msg = document.createElement('span');
@@ -613,8 +792,10 @@ const initialPart2Text =
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'aoc-pg-warn-line-btn';
-        btn.textContent = w.line > 0 ? `Предупреждение · стр. ${w.line}` : 'Предупреждение';
+        const filePrefix = w.file ? `${normalizeDiagFile(w.file)} · ` : '';
+        btn.textContent = w.line > 0 ? `${filePrefix}Предупреждение · стр. ${w.line}` : `${filePrefix}Предупреждение`;
         btn.addEventListener('click', () => {
+          switchToDiagnosticFile(w.file);
           if (w.line > 0) jumpToLine(w.line);
         });
         const msg = document.createElement('span');
@@ -636,13 +817,14 @@ const initialPart2Text =
 
       part1Box.classList.remove('is-interrupted');
       part2Box.classList.remove('is-interrupted');
-      part1Label.textContent = 'part1';
+      const isCore = preset.profile === 'core';
+      part1Label.textContent = isCore ? 'main() · stdout' : 'part1';
       part2Label.textContent = 'part2';
       part1Ms.textContent = '';
       part2Ms.textContent = '';
 
       part1Box.hidden = false;
-      part2Box.hidden = false;
+      part2Box.hidden = isCore && !preset.initialPart2;
       part1Out.textContent = preset.initialPart1 ? preset.initialPart1.trimEnd() : '—';
       part2Out.textContent = preset.initialPart2 ? preset.initialPart2.trimEnd() : '—';
       partsGrid.hidden = false;
@@ -652,14 +834,19 @@ const initialPart2Text =
     function applyPreset(preset: PresetItem, updateHistory = false) {
       activePreset = preset;
       currentBlockName = preset.blockName;
-      blockNameLabel.textContent = `aoc! { ${preset.blockName} }`;
-      codeInput.value = preset.code;
+      currentProfile = preset.profile || 'aoc';
+      entryCode = preset.code;
+      virtualFiles = { ...(preset.files || {}) };
+      activeCodeFile = '__entry__';
+      codeInput.value = entryCode;
       puzzleInput.value = preset.input;
       hintText.textContent = preset.hint;
       presetSelect.value = preset.id;
       errorLines.clear();
+      updateProfileUi();
       renderWarnings([]);
       updateGeneratedRust('', PLACEHOLDER_RUST_INITIAL);
+      switchTab('code');
       renderEditor();
       updateInputBadge();
       syncExpandLink();
@@ -680,6 +867,7 @@ const initialPart2Text =
     }
 
     function onCodeMutated() {
+      syncActiveBufferToState();
       renderEditor();
       syncExpandLink();
       if (isRunning) {
@@ -699,6 +887,7 @@ const initialPart2Text =
         pendingCheckAfterRun = true;
         return;
       }
+      syncActiveBufferToState();
       activeCheckAbort?.abort();
       const controller = new AbortController();
       activeCheckAbort = controller;
@@ -708,7 +897,9 @@ const initialPart2Text =
           {
             kind: 'check',
             name: currentBlockName,
-            source: codeInput.value,
+            source: entryCode,
+            profile: currentProfile,
+            filesJson: JSON.stringify(virtualFiles),
           },
           controller.signal
         );
@@ -758,6 +949,7 @@ const initialPart2Text =
       activeRunAbort = controller;
 
       // Clear stale gutter error highlights before starting a new run (NEW-W5)
+      lastDiagnostics = [];
       errorLines.clear();
       renderEditor();
       renderWarnings([]);
@@ -768,15 +960,18 @@ const initialPart2Text =
       setStatus('loading', 'Компиляция aoclang-core и выполнение…');
 
       const maxSteps = Number(maxStepsSelect.value) || 5000000;
+      syncActiveBufferToState();
 
       try {
         const raw = await runner.call(
           {
             kind: 'run',
             name: currentBlockName,
-            source: codeInput.value,
+            source: entryCode,
             input: puzzleInput.value,
             maxSteps,
+            profile: currentProfile,
+            filesJson: JSON.stringify(virtualFiles),
           },
           controller.signal
         );
@@ -811,7 +1006,8 @@ const initialPart2Text =
             part2Ms,
             timingBadge,
           },
-          res
+          res,
+          currentProfile
         );
 
         if (res.runtime_error) {
@@ -848,17 +1044,22 @@ const initialPart2Text =
 
       if (parsed.kind === 'hash') {
         activePreset = undefined;
-        codeInput.value = parsed.code;
+        currentProfile = parsed.profile || 'aoc';
+        entryCode = parsed.code;
+        virtualFiles = { ...(parsed.files || {}) };
+        activeCodeFile = '__entry__';
+        codeInput.value = entryCode;
         if (parsed.input !== null) {
           puzzleInput.value = parsed.input;
         }
         currentBlockName = parsed.blockName;
-        blockNameLabel.textContent = `aoc! { ${currentBlockName} }`;
         presetSelect.value = '__custom__';
         hintText.textContent = parsed.title
           ? `Загружен пример «${parsed.title}». Редактируйте код или input.txt и нажмите Ctrl/⌘+Enter.`
           : 'Загружен код по ссылке. Вы можете редактировать решение и входные данные прямо здесь.';
         errorLines.clear();
+        updateProfileUi();
+        renderModuleTabs();
         renderWarnings([]);
         updateGeneratedRust('', PLACEHOLDER_RUST_INITIAL);
         renderEditor();
@@ -877,7 +1078,48 @@ const initialPart2Text =
 
     // Event bindings: Tabs + WAI-ARIA ArrowLeft/ArrowRight/Home/End navigation
     bindRovingTablist(tabBtns, (btn, focusTab) => {
-      if (btn.dataset.tab) switchTab(btn.dataset.tab, focusTab);
+      if (btn.dataset.tab === 'code') {
+        selectCodeFile('__entry__');
+        if (focusTab) btn.focus();
+      } else if (btn.dataset.tab) {
+        switchTab(btn.dataset.tab, focusTab);
+      }
+    });
+
+    profileBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextProfile: ProgramProfile = btn.dataset.profile === 'core' ? 'core' : 'aoc';
+        if (nextProfile === currentProfile) return;
+        currentProfile = nextProfile;
+        updateProfileUi();
+        syncExpandLink();
+        if (mode === 'hero' && !hasExecutedOnce) {
+          void runCheckOnly();
+        } else {
+          void runCode();
+        }
+      });
+    });
+
+    addModBtn.addEventListener('click', () => {
+      let idx = Object.keys(virtualFiles).length + 1;
+      let suggested = `./mod${idx}.aoc`;
+      while (virtualFiles[suggested] !== undefined) {
+        idx += 1;
+        suggested = `./mod${idx}.aoc`;
+      }
+      const rawName = window.prompt('Имя нового виртуального модуля (.aoc):', suggested);
+      if (!rawName) return;
+      let norm = rawName.trim().replace(/^\/+/, '');
+      if (!norm) return;
+      if (!norm.startsWith('./') && !norm.startsWith('../')) norm = `./${norm}`;
+      if (!norm.endsWith('.aoc')) norm = `${norm}.aoc`;
+      if (virtualFiles[norm] === undefined) {
+        virtualFiles[norm] = 'pub fn helper(x: int) -> int:\n    return x + 1\n';
+      }
+      selectCodeFile(norm);
+      syncExpandLink();
+      onCodeMutated();
     });
 
     presetSelect.addEventListener('change', () => {
@@ -915,10 +1157,13 @@ const initialPart2Text =
     });
 
     shareBtn.addEventListener('click', async () => {
+      syncActiveBufferToState();
       const shareUrl = buildShareUrl(playgroundUrl, {
-        code: codeInput.value,
+        code: entryCode,
         input: puzzleInput.value,
         name: currentBlockName,
+        profile: currentProfile,
+        files: virtualFiles,
       });
       if (mode === 'full') {
         try {
@@ -994,6 +1239,8 @@ const initialPart2Text =
 
     // Initial render + hydrate
     hydrateFromUrl();
+    updateProfileUi();
+    renderModuleTabs();
     renderEditor();
     updateInputBadge();
     syncExpandLink();
@@ -1106,6 +1353,38 @@ const initialPart2Text =
     cursor: pointer;
   }
 
+  .aoc-pg-profile-switch {
+    display: inline-flex;
+    align-items: center;
+    background: #1a221a;
+    border: 1px solid #394839;
+    border-radius: 4px;
+    padding: 2px;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+
+  .aoc-pg-profile-btn {
+    padding: 0.24rem 0.55rem;
+    background: transparent;
+    color: #b7c6b0;
+    border: none;
+    border-radius: 3px;
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .aoc-pg-profile-btn:hover {
+    color: #eef1e6;
+  }
+
+  .aoc-pg-profile-btn.is-active {
+    background: var(--aoc-chartreuse);
+    color: #141b13;
+  }
+
   .aoc-pg-steps-select {
     background: #1d251d;
     color: #cfd9c7;
@@ -1192,8 +1471,64 @@ const initialPart2Text =
 
   .aoc-pg-tab-group {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 0.15rem;
+  }
+
+  .aoc-pg-mod-tabs {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.1rem;
+  }
+
+  .aoc-pg-mod-tabs :global(.aoc-pg-mod-tab-wrap) {
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .aoc-pg-mod-tabs :global(.aoc-pg-mod-tab) {
+    padding-right: 0.35rem;
+  }
+
+  .aoc-pg-mod-tabs :global(.aoc-pg-mod-close) {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0.1rem 0.35rem;
+    margin-right: 0.25rem;
+    background: transparent;
+    border: none;
+    border-radius: 3px;
+    color: var(--aoc-terminal-muted);
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    cursor: pointer;
+  }
+
+  .aoc-pg-mod-tabs :global(.aoc-pg-mod-close:hover) {
+    background: rgba(248, 113, 113, 0.2);
+    color: #fecaca;
+  }
+
+  .aoc-pg-add-mod-btn {
+    padding: 0.2rem 0.5rem;
+    margin-inline: 0.25rem;
+    background: #222d22;
+    color: #cfe0c6;
+    border: 1px dashed #3d503d;
+    border-radius: 3px;
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .aoc-pg-add-mod-btn:hover {
+    background: #2c3a2c;
+    border-color: var(--aoc-chartreuse);
+    color: var(--aoc-chartreuse);
   }
 
   .aoc-pg-tab {

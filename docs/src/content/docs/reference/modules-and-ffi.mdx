@@ -1,0 +1,215 @@
+---
+title: Модули, профили и FFI
+description: Манифест aoclang.toml, локальный import, границы pub и .aocmeta, разделение стандартной библиотеки (22 + 33 + 91), Rust/C/C++ FFI, no_std и 5 прикладных профилей.
+sidebar:
+  order: 2
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+Эта страница — практический справочник по модульной системе `aoclang`, настройке проекта в `aoclang.toml`, подключению кода на Rust / C / C++ и специализированным профилям компиляции (`4A-sys`, `4B`, `4D`, `4A-drv`, `4C`).
+
+---
+
+## Манифест `aoclang.toml` и CLI (`aoclangc` / `aoc`)
+
+Оба бинарника — `aoc` и `aoclangc` — входят в пакет `aoclang-cli`:
+- **Без `aoclang.toml`** вызов `aoc solution.aoc` работает в режиме **AoC по умолчанию** (обратная совместимость с однофайловыми задачами).
+- **С `aoclang.toml`** `aoclangc` читает профиль проекта, собирает граф локальных модулей, подготавливает `.aocbuild/` (всегда с Rust `edition = "2024"` и `build.rs` с `cargo:rerun-if-changed=...`) и отображает ошибки `rustc` обратно на `.aoc`-координаты через `.aocmap`.
+
+### Основные команды CLI
+
+| Команда | Назначение |
+|---|---|
+| `aoclangc init [--profile core\|aoc\|no_std]` | Создаёт `aoclang.toml` и стартовый исходник |
+| `aoclangc check [--json] [--stdin]` | Быстрая проверка типов, границ модулей и доменных правил |
+| `aoclangc build [--release]` | Генерация `.aocbuild/` и сборка нативного бинарника / библиотеки |
+| `aoclangc run` | Сборка и запуск приложения (или обеих частей в профиле `AoC`) |
+| `aoclangc test` | Запуск встроенных блоков `test "имя":` |
+| `aoclangc emit` | Вывод сгенерированного Rust-кода без сборки |
+| `aoclangc bundle` | Синтез пакетов для десктопа/мобильных (`.app`/`.msi`/`.AppImage`, `.xcframework`/JNI) |
+| `aoclangc dev --fullstack` | Оркестратор сервера (`axum`) и клиента (`wasm-bindgen`) для профиля `4D` |
+
+### Структура `aoclang.toml`
+
+```toml
+lang_edition = "1"
+profile = "core"                # "core" | "aoc" | "no_std"
+entry = "src/main.aoc"          # или lib = "src/lib.aoc", или [[bin]]
+alloc = true                    # false отключает кучу в no_std
+panic = "unwind"                # "unwind" | "abort" | "trap"
+
+[codegen]
+overflow = "checked"            # Core: "checked", AoC: "cargo-default", NoStd: "wrapping"
+forbid_implicit_panics = false
+fpu = "enabled"                 # в драйверах: "forbid"
+forbid_unsafe_in_app = false
+max_single_alloc_bytes = "unlimited"
+
+[rust-dependencies]
+serde_json = "1"
+
+[c-dependencies]
+# zlib = { headers = ["zlib.h"], links = ["z"] }
+
+[cpp-dependencies]
+# mylib = { headers = ["mylib.hpp"], bridge = "cxx", crt = "static" }
+```
+
+---
+
+## Локальные модули `import`, `.aocmeta` и изоляция
+
+### Формы импорта
+
+```aoclang snippet
+import ./math                      // доступ как math::foo(...)
+import ./math as m                 // доступ через псевдоним m::foo(...)
+import ./math.{add, SCALE}         // прямой импорт символов
+pub import ./types.{Point}         // реэкспорт из текущего модуля
+import std::aoc::*                 // подключение AoC-библиотеки внутри Core
+```
+
+### Ключевые правила модульной системы
+
+1. **Ацикличность файлов:** резолвер строит граф зависимостей `.aoc` (`./mod.aoc` или `./mod/mod.aoc`). Межфайловые циклы (`a.aoc -> b.aoc -> a.aoc`) отклоняются с полной цепочкой цикла в сообщении об ошибке. Взаимная рекурсия функций внутри одного файла остаётся разрешённой.
+2. **Изоляция `AocCommon`:** если AoC-программа импортирует `./helper.aoc`, этот модуль **не видит** её секции `const:` и `common:` и не получает скрытый параметр `__ctx`.
+3. **Строгая граница `pub` и файл `.aocmeta`:**
+   - Внутри файла приватные `fn` используют полный вывод типов без аннотаций.
+   - Публичные `pub fn`, `pub struct`, `pub enum` и `extern` требуют явных типов параметров и результата (`-> T`, `-> T?`, `-> Result<T, E>`, без `->` — `Unit`) и явного режима владения: `mut` (изменяемая ссылка), `own` (перемещение владения), по умолчанию — чтение по ссылке `&T` (для `Copy`-типов — по значению).
+   - Поддерживаются обобщённые функции в стиле Rust: `pub fn pick_max<T: Ord + Clone>(a: T, b: T) -> T:`.
+   - При компиляции каждого модуля сохраняется паспорт **`.aocmeta`** (JSON с таблицей `pub`-символов, эффектами `is_no_std` / `uses_alloc` / `uses_float` / `can_panic` / `is_unsafe` / `is_async` / `server_only` и размерами типов).
+
+---
+
+## Разделение стандартной библиотеки (`22 + 33 + 91 = 146`)
+
+Все 146 встроенных функций чётко разделены на три уровня в зависимости от профиля:
+
+| Уровень | Кол-во | Где доступен | Примеры и ограничения |
+|---|---:|---|---|
+| **`core::prelude`** | 22 | Все профили (`NoStd`, `Core`, `AoC`) | `int`, `abs`, `min`, `max`, `sign`, `isqrt`, `divmod`, `gcd`, `lcm`, `clamp`, `len`, `fail` *(запрещён при `forbid_implicit_panics`)*; float-математика (`float`, `sqrt`, `floor`, `ceil`, `round` — скрыты при `fpu = "forbid"`); аллоцирующие (`str`, `list`, `set`, `range`, `repeat` — скрыты при `alloc = false`) |
+| **`std::prelude`** | 33 | `Core` и `AoC` | `print`, `dbg`, `tap`, агрегаты и последовательности (`sum`, `prod`, `sorted`, `sorted!`, `reversed`, `zip`, `pairs`, `triples`, `count_by`, `group_by`, `unique`, `transpose`, `flatten`, `find`, `all`, `any`, `mean`, `median`, `cumsum`, `diff`, `bsearch`, `windows`, `chunks`, `take`, `drop`, `enumerate`, `rle`, `count`, `most_common`, `least_common`) |
+| **`aoc::prelude`** | 91 | Автоматически в `AoC` (или `import std::aoc::*` в `Core`) | `input`, геометрия (`Grid`, `Rectangle`, `Segment`, `Ray`, `Line`, `Circle`, `manhattan`, `shoelace2`, ...), направления (`DIRS4`, `DIRS8`, `NORTH..WEST`, `turn_left`, ...), графы и комбинаторика (`bfs`, `dijkstra`, `astar`, `toposort`, `count_paths`, `max_clique`, `crt`, `solve`, `cycle`, `fixpoint`, `permutations`, `combinations`, ...) |
+
+---
+
+## Взаимодействие с Rust, C и C++ (FFI)
+
+### 1. Rust-крейты: `import rust::...`
+
+Крейт `aoclang-rustmeta` извлекает публичные типы, функции, структуры, `async fn` и макросы Rust-зависимости с помощью `syn` и кэширует их в `.aocbuild/rustmeta/<crate>-<hash>.json`.
+
+```aoclang snippet
+import rust::serde_json
+
+fn main():
+    payload = serde_json::to_string([1, 2, 3])
+    match payload:
+        Ok(txt) => print(txt)
+        Err(_) => print("ошибка сериализации")
+```
+
+Поддерживаются `@derive(...)`, `async fn` / `expr.await`, `move`-замыкания, переадресация Rust-макросов (`println!`, `json!`) и явный импорт трейтов.
+
+### 2. C и C++: `import c::...`, `import cpp::...`, `extern "C"` и `unsafe`
+
+- **Вызов внешнего C/C++ кода и `unsafe`:** в `Core` чтение поля `union`, разыменование сырых указателей (`*const T`, `*mut T`) и вызов `extern "C"` функций требуют явного блока `unsafe:` / `unsafe { ... }` или `unsafe fn` (иначе компилятор отклонит код с ошибкой `E_UNSAFE_REQUIRED`).
+- **Экспорт функций из `aoclang` в C (`CTrampoline`):** функции с `@no_mangle pub extern "C" fn ...` в `std`-профиле автоматически оборачиваются в `std::panic::catch_unwind`, чтобы паника Rust не пересекала границу ABI C; также можно использовать `extern "C-unwind"`. Из `.aocmeta` автоматически генерируются заголовки `include/<pkg>.h` (и `.hpp` при использовании `cxx`).
+- **Низкоуровневая раскладка памяти:** поддерживаются `@repr(C)`, `@repr(transparent)`, `@repr(C, packed)` (чтение и запись невыровненных полей автоматически понижаются через `addr_of!` + `read_unaligned` / `write_unaligned`), `@repr(C, align(N))`, `union` и `bitfield`.
+- **Защита заимствований и C++ RAII:**
+  - `ScopedBorrow` запрещает возвращать заимствованные срезы `&[u8]`, `&str`, `CStr` или `MutexGuard` из функции без входного источника или сохранять их в структуре (`E_SCOPED_BORROW_ESCAPE`).
+  - Атрибут `@pinned` запрещает перемещение RAII-объектов C++ по значению (`E_PINNED_MOVE`).
+
+```aoclang snippet
+@repr(C, packed)
+pub struct PktHeader:
+    pub tag: u8
+    pub len: u32
+
+@repr(C)
+pub bitfield CtrlReg(u32):
+    enable: bool : 1
+    mode: u8 : 3
+
+extern "C":
+    fn c_crc32(ptr: *const u8, len: usize) -> u32
+
+@no_mangle
+pub extern "C" fn aoc_callback(x: i32) -> i32:
+    return x * 2 + 1
+```
+
+### 3. Условная компиляция `when target(...)` и `when cfg(...)`
+
+Обе ветви разбираются синтаксически, а **неактивная ветвь отсекается в HIR до кодогенерации и до загрузки зависимостей**:
+
+```aoclang profile="core"
+when target(os = "linux"):
+    pub fn platform_tag() -> str:
+        return "linux"
+else:
+    pub fn platform_tag() -> str:
+        return "other"
+
+fn main():
+    print(platform_tag())
+```
+
+В предикатах доступны комбинаторы `all(...)`, `any(...)`, `not(...)` и ключи `os`, `arch`, `family`, `env`, `endian`, `pointer_width`, `feature`, `profile`, `debug_assertions`. (Имена `target` и `cfg` остаются контекстными и не мешают переменным с такими именами.)
+
+---
+
+## 5 прикладных профилей доменной компиляции
+
+<Tabs>
+  <TabItem label="4A-sys · Системные утилиты">
+    - **Нулевое копирование:** `&[u8]`, срезы `buf[1:3]`, `s.as_bytes()`, `Bytes::from_static(...)`.
+    - **Асинхронность:** `async fn main()` с `@tokio::main` и `helper().await`.
+    - **Безопасность и сборка:** `forbid_unsafe_in_app = true` (`#![forbid(unsafe_code)]`), неограниченный `max_single_alloc_bytes = "unlimited"`, статическая линковка `musl`/`crt` и настройки `[profile.release]` (`lto`, `strip`, `opt-level`).
+  </TabItem>
+
+  <TabItem label="4B · Десктоп-приложения">
+    - **Оконная подсистема:** `[targets.<win>] subsystem = "windows"` добавляет `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`.
+    - **Реентерабельные коллбэки (MVU):** замыкания `LocalFuncN` в `Core` не используют `RefCell`, поэтому обработчики событий UI безопасно вызывают друг друга повторно.
+    - **Упаковка:** `aoclangc bundle` формирует метаданные и пакеты `.app`/`.dmg` (`Info.plist`), `.msi`/`.rc` и `.AppImage`/`.desktop`.
+  </TabItem>
+
+  <TabItem label="4D · Full-Stack Веб">
+    - **Единая кодовая база с изоляцией секретов:** ветви `when target(feature = "server")` и `when target(feature = "frontend")` отсекаются до кодогенерации.
+    - **Анализ утечек (`E_CROSS_BOUNDARY_LEAK`):** компилятор не позволит вызвать `@server_only`-функцию или серверный крейт из клиентского кода под `wasm32`.
+    - **JSON и DOM:** `json_i64 = "string"` / `JsInt` (безопасный диапазон `i53` в JS) и RAII-обёртки DOM `EventListenerGuard` в `aoclang-rt-std` (`web` feature). `aoclangc dev --fullstack` запускает сервер `axum` и клиент `wasm-bindgen`.
+  </TabItem>
+
+  <TabItem label="4A-drv · Драйверы (no_std)">
+    Верификатор `DriverVerifier` проверяет жёсткие инварианты ядра ещё на этапе HIR:
+    - **`alloc = false` (`E_NO_ALLOC_TYPE`, `E_NO_ALLOC_COMPREHENSION`):** запрещены `Str`, `List`, `Dict`, `Set`, `Grid`, включения `[...]`, `|>>`, `++`/`--` и захватывающие замыкания (разрешены только `FnPtr` и неаллоцирующие циклы `for i in 0..N:`).
+    - **`fpu = "forbid"` (`E_KERNEL_FPU_FORBIDDEN`):** запрещены `Float`/`f32` и float-математика; при необходимости изоляции FPU выносится в отдельный подкрейт с границами `extern "C"` и `kernel_fpu_begin()`/`kernel_fpu_end()`.
+    - **`@isr` и `@irql(...)` (`E_ISR_FORBIDDEN`):** запрещают вызов функций с более низким IRQL, блокирующие операции, аллокации и FPU в обработчиках прерываний.
+    - **`forbid_implicit_panics = true` (`E_PANIC_FREE_UNWRAP`):** запрещает `arr[i]`, unchecked `/` и `!` — безопасный доступ идёт через `slice.get(...)`, с проверкой отсутствия `core::panicking::panic`.
+    - **`forbid_recursion = true` (`E_DRIVER_RECURSION`):** статически запрещает циклы в графе вызовов.
+    - **Регистры оборудования:** `core::mmio::MmioReg<T>` (`ReadOnly`, `WriteOnly`, `ReadWrite`) с `read_volatile`/`write_volatile` и барьерами `fence`.
+
+    Пример допустимого `no_std`-кода без аллокаций и с явной обёрткой переполнения (`wrapping`):
+
+    ```aoclang profile="no_std"
+    @repr(C)
+    pub struct RegSnapshot:
+        pub status: u32
+        pub flags: u8
+
+    pub fn next_seq(cur: u16) -> u16:
+        return cur + 1
+
+    fn main():
+        snap = RegSnapshot { status: 0, flags: 1 }
+        _n = next_seq(65535)
+        _f = snap.flags
+    ```
+  </TabItem>
+
+  <TabItem label="4C · Мобильные (iOS / Android)">
+    - **iOS:** сборка `staticlib`, генерация `module.modulemap`, `xcframework`, Swift `throws`-обёрток и вывод логов в `os_log`.
+    - **Android:** сборка `cdylib` с выравниванием страниц ELF 16 КБ (`-Wl,-z,max-page-size=16384`), упаковкой `libc++_shared.so`, шаблонами JNI (`OnceLock<JavaVM>`, `GlobalRef`, `with_local_frame`) и логгером `__android_log_write`, а также безопасной 32-битной конвертацией индексов `usize::try_from`.
+  </TabItem>
+</Tabs>

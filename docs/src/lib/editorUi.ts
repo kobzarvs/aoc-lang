@@ -246,12 +246,23 @@ export interface PartOutputElements {
 
 export function renderPartOutputs(
   els: PartOutputElements,
-  res: Pick<RunResult, 'setup_output' | 'part1' | 'part2'>
+  res: Pick<RunResult, 'setup_output' | 'main_output' | 'stdout' | 'output' | 'part1' | 'part2'>,
+  profile: 'aoc' | 'core' = 'aoc'
 ): void {
   const timings: string[] = [];
+  const commonLabelEl = els.commonBox.querySelector<HTMLElement>('[data-role="common-label"]');
+  const coreDirectOutput = res.main_output ?? res.stdout ?? res.output ?? null;
 
-  if (res.setup_output && res.setup_output.length > 0) {
+  if (profile === 'core' && !res.part1 && !res.part2) {
+    const text = coreDirectOutput ?? res.setup_output ?? '';
     els.commonBox.hidden = false;
+    els.commonBox.classList.remove('is-interrupted');
+    if (commonLabelEl) commonLabelEl.textContent = 'main() · stdout';
+    els.commonOut.textContent = text.trimEnd() || '(нет вывода)';
+  } else if (res.setup_output && res.setup_output.length > 0) {
+    els.commonBox.hidden = false;
+    els.commonBox.classList.add('is-interrupted');
+    if (commonLabelEl) commonLabelEl.textContent = 'const / common · до ошибки';
     els.commonOut.textContent = res.setup_output.trimEnd() || res.setup_output;
   } else {
     els.commonBox.hidden = true;
@@ -262,16 +273,17 @@ export function renderPartOutputs(
     els.part1Box.hidden = false;
     const interrupted = Boolean(res.part1.interrupted);
     els.part1Box.classList.toggle('is-interrupted', interrupted);
-    els.part1Label.textContent = interrupted ? 'part1 · прервано' : 'part1';
+    const p1Base = profile === 'core' ? 'main() · stdout' : 'part1';
+    els.part1Label.textContent = interrupted ? `${p1Base} · прервано` : p1Base;
     els.part1Out.textContent = interrupted
       ? res.part1.output.trimEnd() || res.part1.output
       : res.part1.output.trimEnd() || '(нет вывода)';
     els.part1Ms.textContent = formatMs(res.part1.ms);
-    timings.push(`part1: ${formatMs(res.part1.ms)}`);
+    timings.push(`${profile === 'core' ? 'main' : 'part1'}: ${formatMs(res.part1.ms)}`);
   } else {
     els.part1Box.hidden = true;
     els.part1Box.classList.remove('is-interrupted');
-    els.part1Label.textContent = 'part1';
+    els.part1Label.textContent = profile === 'core' ? 'main() · stdout' : 'part1';
     els.part1Ms.textContent = '';
   }
 

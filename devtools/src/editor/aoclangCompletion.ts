@@ -7,9 +7,15 @@ import {
 } from '@codemirror/autocomplete';
 import type { EditorView } from '@codemirror/view';
 import { AOCLANG_BUILTINS } from '../core/advisor/builtinsCatalog';
-import type { MemberDoc, WasmSymbolInfo } from '../core/domain/schemas';
+import type {
+  BuiltinDoc,
+  CompileProfile,
+  MemberDoc,
+  WasmSymbolInfo,
+} from '../core/domain/schemas';
 import {
   buildTypeEnvironment,
+  collectNominalMembers,
   detectCursorScope,
   extractDotContext,
   extractPipeContext,
@@ -21,29 +27,71 @@ import {
   resolveReceiverType,
   symbolScopePriority,
   unwrapOpt,
+  type ResolvedMember,
 } from './typeResolver';
 
-const STATIC_COMPLETIONS: Completion[] = AOCLANG_BUILTINS.filter((doc) => doc.kind !== 'method').map(
-  (doc) => {
-    if (doc.kind === 'snippet' && doc.snippet) {
-      return snippetCompletion(doc.snippet, {
+interface StaticCompletionEntry {
+  doc: BuiltinDoc;
+  option: Completion;
+}
+
+const STATIC_COMPLETION_ENTRIES: StaticCompletionEntry[] = AOCLANG_BUILTINS.filter(
+  (doc) => doc.kind !== 'method',
+).map((doc) => {
+  if (doc.kind === 'snippet' && doc.snippet) {
+    return {
+      doc,
+      option: snippetCompletion(doc.snippet, {
         label: doc.name,
         type: 'keyword',
         detail: doc.signature,
         info: doc.summaryRu,
         boost: 5,
-      });
-    }
-    const cmType =
-      doc.kind === 'fn' ? 'function' : doc.kind === 'const' ? 'constant' : 'keyword';
-    return {
+      }),
+    };
+  }
+  const cmType =
+    doc.kind === 'fn' ? 'function' : doc.kind === 'const' ? 'constant' : 'keyword';
+  return {
+    doc,
+    option: {
       label: doc.name,
       type: cmType,
       detail: doc.signature,
       info: doc.summaryRu,
-    };
-  },
-);
+    },
+  };
+});
+
+const AOC_PROLOGUE_ONLY_DECLS = new Set([
+  'import',
+  'pub',
+  'struct',
+  'enum',
+  'impl',
+  'extern',
+  'program!',
+  'module!',
+  'tests!',
+]);
+
+function isBuiltinVisibleInProfile(
+  doc: BuiltinDoc,
+  profile: CompileProfile,
+  hasStdAocImport: boolean,
+  inAocSection: boolean,
+): boolean {
+  const docProfile = doc.profile ?? 'std';
+  if (profile === 'core') {
+    if (docProfile === 'aoc' && !hasStdAocImport) return false;
+    return true;
+  }
+  // Default 'aoc' profile
+  if (inAocSection && docProfile === 'core' && AOC_PROLOGUE_ONLY_DECLS.has(doc.name)) {
+    return false;
+  }
+  return true;
+}
 
 function createMemberApply(
   doc: MemberDoc,
@@ -82,6 +130,7 @@ function createPipeMemberApply(
 export function aoclangCompletionSource(
   context: CompletionContext,
   getSymbols: () => WasmSymbolInfo[],
+  profile: CompileProfile = 'aoc',
 ): CompletionResult | null {
   const docText = context.state.doc.toString();
   const pos = context.pos;
@@ -90,6 +139,11 @@ export function aoclangCompletionSource(
 
   const scope = detectCursorScope(docText, pos);
   const wasmSymbols = getSymbols();
+  const hasStdAocImport = /\bimport\s+std::aoc\b/.test(docText);
+  const inAocSection = scope.section !== null;
+  const visibleStaticCompletions = STATIC_COMPLETION_ENTRIES.filter((entry) =>
+    isBuiltinVisibleInProfile(entry.doc, profile, hasStdAocImport, inAocSection),
+  ).map((entry) => entry.option);
 
   // 1. Context-aware member completion after `.`
   const dot = extractDotContext(docText, pos);
@@ -126,13 +180,24 @@ export function aoclangCompletionSource(
         validFor: /^[A-Za-z0-9_!]*$/,
       };
     }
+    const { type: unwrappedReceiverType } = unwrapOpt(receiverType);
     const { resolvedReceiver, wasOpt, members } = getMembersForType(receiverType);
-    if (members.length === 0) return null;
+    const nominalMembers: ResolvedMember[] =
+      unwrappedReceiverType.kind === 'Struct' || unwrappedReceiverType.kind === 'Enum'
+        ? collectNominalMembers(docText, unwrappedReceiverType.name)
+        : [];
+    const allMembers = [...nominalMembers, ...members];
+    if (allMembers.length === 0) return null;
 
-    const baseHeader = receiverSectionLabel(resolvedReceiver);
+    const baseHeader =
+      unwrappedReceiverType.kind === 'Struct'
+        ? `Поля и методы · ${unwrappedReceiverType.name}`
+        : unwrappedReceiverType.kind === 'Enum'
+          ? `Методы · ${unwrappedReceiverType.name}`
+          : receiverSectionLabel(resolvedReceiver);
     const sectionHeader = wasOpt ? `${baseHeader} (нужна проверка null или !)` : baseHeader;
 
-    const options: Completion[] = members.map((m) => ({
+    const options: Completion[] = allMembers.map((m) => ({
       label: m.doc.name,
       type: m.doc.kind === 'property' ? 'property' : 'method',
       detail: m.detail,
@@ -200,7 +265,7 @@ export function aoclangCompletionSource(
       boost: 28,
     };
 
-    const staticPipeOptions = STATIC_COMPLETIONS.filter(
+    const staticPipeOptions = visibleStaticCompletions.filter(
       (opt) =>
         opt.label !== 'it' &&
         !memberNames.has(opt.label) &&
@@ -215,6 +280,72 @@ export function aoclangCompletionSource(
     };
   }
 
+  // 2.5 Static path completion (`Bytes::new`, `Bytes::from`, `Enum::Variant`)
+  const pathMatch = context.matchBefore(/([A-Za-z_][A-Za-z0-9_]*)::([A-Za-z0-9_]*)$/);
+  if (pathMatch) {
+    const [, typePath, memberPrefix] = pathMatch.text.match(/^([A-Za-z_][A-Za-z0-9_]*)::([A-Za-z0-9_]*)$/) ?? [];
+    if (typePath === 'Bytes') {
+      const fromPos = pathMatch.to - (memberPrefix?.length ?? 0);
+      return {
+        from: fromPos,
+        options: [
+          {
+            label: 'new',
+            type: 'method',
+            detail: '() -> Bytes',
+            info: 'Создаёт пустой байтовый буфер Bytes.',
+            section: 'Байтовый буфер · Bytes',
+            boost: 20,
+            apply: createMemberApply({
+              name: 'new',
+              receiver: 'Bytes',
+              kind: 'method',
+              params: '()',
+              returnType: 'Bytes',
+              takesArgs: 'none',
+              summaryRu: 'Создаёт пустой байтовый буфер Bytes.',
+            }),
+          },
+          {
+            label: 'from',
+            type: 'method',
+            detail: '(s_or_bytes) -> Bytes',
+            info: 'Создаёт Bytes из строки или последовательности байтов.',
+            section: 'Байтовый буфер · Bytes',
+            boost: 19,
+            apply: createMemberApply({
+              name: 'from',
+              receiver: 'Bytes',
+              kind: 'method',
+              params: '(src)',
+              returnType: 'Bytes',
+              takesArgs: 'required',
+              summaryRu: 'Создаёт Bytes из строки или последовательности байтов.',
+            }),
+          },
+          {
+            label: 'from_static',
+            type: 'method',
+            detail: '(s: str) -> Bytes',
+            info: 'Создаёт Bytes из статического строкового литерала (zero-copy в Core/no_std).',
+            section: 'Байтовый буфер · Bytes',
+            boost: 18,
+            apply: createMemberApply({
+              name: 'from_static',
+              receiver: 'Bytes',
+              kind: 'method',
+              params: '(s)',
+              returnType: 'Bytes',
+              takesArgs: 'required',
+              summaryRu: 'Создаёт Bytes из статического строкового литерала.',
+            }),
+          },
+        ],
+        validFor: /^[A-Za-z0-9_]*$/,
+      };
+    }
+  }
+
   // 3. Scope-aware standalone completion (variables, functions, builtins, keywords, snippets)
   const word = context.matchBefore(/[A-Za-z_][A-Za-z0-9_]*!?/);
   if (!word) return null;
@@ -226,11 +357,21 @@ export function aoclangCompletionSource(
     const priority = symbolScopePriority(sym, scope);
     const prev = bestDynamic.get(sym.name);
     if (prev && prev.priority > priority) continue;
+    const symType =
+      sym.kind === 'fn'
+        ? 'function'
+        : sym.kind === 'const'
+          ? 'constant'
+          : sym.kind === 'struct' || sym.kind === 'enum'
+            ? 'type'
+            : sym.kind === 'module'
+              ? 'namespace'
+              : 'variable';
     bestDynamic.set(sym.name, {
       priority,
       option: {
         label: sym.name,
-        type: sym.kind === 'fn' ? 'function' : sym.kind === 'const' ? 'constant' : 'variable',
+        type: symType,
         detail: `${sym.detail} (${sym.scope})`,
         info: sym.ru_type,
         boost: 10 + priority,
@@ -257,8 +398,8 @@ export function aoclangCompletionSource(
 
   const dynamicOptions = Array.from(bestDynamic.values()).map((entry) => entry.option);
   const filteredStatic = bestDynamic.has('it')
-    ? STATIC_COMPLETIONS.filter((opt) => opt.label !== 'it')
-    : STATIC_COMPLETIONS;
+    ? visibleStaticCompletions.filter((opt) => opt.label !== 'it')
+    : visibleStaticCompletions;
 
   return {
     from: word.from,
@@ -267,11 +408,14 @@ export function aoclangCompletionSource(
   };
 }
 
-export function createAoclangCompletion(getSymbols: () => WasmSymbolInfo[]) {
+export function createAoclangCompletion(
+  getSymbols: () => WasmSymbolInfo[],
+  getProfile: () => CompileProfile = () => 'aoc',
+) {
   return autocompletion({
     activateOnTyping: true,
     activateOnTypingDelay: 25,
     interactionDelay: 0,
-    override: [(context) => aoclangCompletionSource(context, getSymbols)],
+    override: [(context) => aoclangCompletionSource(context, getSymbols, getProfile())],
   });
 }

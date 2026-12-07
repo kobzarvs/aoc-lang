@@ -5,8 +5,10 @@ import type {
   AvailableDay,
   AvailableYear,
   CaseExecutionResult,
+  CompileProfile,
   ExtractedTestOverride,
   InputShape,
+  ProjectFilesMap,
   PurifiedBrief,
   RawPuzzleSnapshot,
   SubmittedAnswerRecord,
@@ -38,6 +40,19 @@ export interface PuzzleContext {
   readonly day: number | null;
   readonly dayKey: string;
   readonly blockName: string;
+}
+
+export function normalizeModuleFilename(raw: string): string | null {
+  let trimmed = raw.trim().replace(/^\.\//, '').replace(/^\/+/, '');
+  if (!trimmed) return null;
+  if (trimmed.includes('..') || trimmed.includes('\\') || /[\u0000-\u001f]/.test(trimmed)) {
+    return null;
+  }
+  if (!trimmed.endsWith('.aoc')) {
+    trimmed = `${trimmed}.aoc`;
+  }
+  if (trimmed === 'main.aoc' || trimmed === '.aoc') return null;
+  return trimmed;
 }
 
 export function buildDefaultStarterCode(year: number | null, day: number | null): string {
@@ -391,6 +406,9 @@ export function useStudioState() {
 
   // Playground & WASM state
   const code = ref<string>('');
+  const profile = ref<CompileProfile>('aoc');
+  const projectFiles = ref<ProjectFilesMap>({});
+  const activeFile = ref<string | null>(null);
   const generatedRust = ref<string>('');
   const diagnostics = ref<WasmDiagnostic[]>([]);
   const warnings = ref<WasmDiagnostic[]>([]);
@@ -410,6 +428,8 @@ export function useStudioState() {
 
   let lintTimer: number | undefined;
   let saveTimer: number | undefined;
+  let projectSaveTimer: number | undefined;
+  let hasDirtyProjectFiles = false;
   let toastTimer: number | undefined;
   let navResetTimer: number | undefined;
   let snapshotSeq = 0;
@@ -813,6 +833,10 @@ export function useStudioState() {
       ++runSeq;
     }
 
+    if (hasDirtyProjectFiles) {
+      window.clearTimeout(projectSaveTimer);
+      await persistProjectFiles(dayKey.value);
+    }
     await flushPendingCodeSave();
     if (seq !== snapshotSeq) return;
 
@@ -864,6 +888,27 @@ export function useStudioState() {
     suppressCodeWatch = true;
     code.value = savedCode ?? buildDefaultStarterCode(snap.year, snap.day);
     suppressCodeWatch = false;
+
+    // Load per-day compile profile and virtual project module files (VFS)
+    activeFile.value = null;
+    try {
+      const savedProfile = await vault.getRecord('profile', key);
+      if (seq !== snapshotSeq) return;
+      profile.value = savedProfile === 'core' ? 'core' : 'aoc';
+    } catch {
+      if (seq !== snapshotSeq) return;
+      profile.value = 'aoc';
+    }
+
+    try {
+      const savedFiles = await vault.getRecord('projectFiles', key);
+      if (seq !== snapshotSeq) return;
+      projectFiles.value =
+        savedFiles && typeof savedFiles === 'object' ? { ...savedFiles } : {};
+    } catch {
+      if (seq !== snapshotSeq) return;
+      projectFiles.value = {};
+    }
 
     // Load per-day extracted test overrides and custom tests
     try {
@@ -1035,6 +1080,90 @@ export function useStudioState() {
     }
   }
 
+  function currentProjectOptions(): { profile: CompileProfile; files: ProjectFilesMap } | undefined {
+    const hasFiles = Object.keys(projectFiles.value).length > 0;
+    if (profile.value === 'aoc' && !hasFiles) return undefined;
+    return {
+      profile: profile.value,
+      files: { ...projectFiles.value },
+    };
+  }
+
+  function scheduleLint(): void {
+    window.clearTimeout(lintTimer);
+    lintTimer = window.setTimeout(() => {
+      void triggerLintNow();
+    }, 120);
+  }
+
+  async function persistProjectFiles(targetKey = dayKey.value): Promise<void> {
+    hasDirtyProjectFiles = false;
+    try {
+      await vault.setRecord('projectFiles', targetKey, { ...projectFiles.value });
+    } catch {
+      // Ignore storage write errors for virtual files
+    }
+  }
+
+  function setProfile(next: CompileProfile): void {
+    if (profile.value === next) return;
+    profile.value = next;
+    const targetKey = dayKey.value;
+    void vault.setRecord('profile', targetKey, next).catch(() => undefined);
+    void triggerLintNow();
+  }
+
+  function setActiveFile(name: string | null): void {
+    if (name !== null && !(name in projectFiles.value)) {
+      activeFile.value = null;
+      return;
+    }
+    activeFile.value = name;
+  }
+
+  function addProjectFile(rawName: string, initialContent?: string): string | null {
+    const normalized = normalizeModuleFilename(rawName);
+    if (!normalized) {
+      showToast('Некорректное имя модуля (пример: helper.aoc)');
+      return null;
+    }
+    if (normalized in projectFiles.value) {
+      activeFile.value = normalized;
+      return normalized;
+    }
+    const starter =
+      initialContent ?? `// Модуль ${normalized}\npub fn helper(x: int) -> int:\n    return x + 1\n`;
+    projectFiles.value = { ...projectFiles.value, [normalized]: starter };
+    activeFile.value = normalized;
+    void persistProjectFiles();
+    scheduleLint();
+    return normalized;
+  }
+
+  function updateProjectFile(name: string, nextContent: string): void {
+    if (!(name in projectFiles.value)) return;
+    projectFiles.value = { ...projectFiles.value, [name]: nextContent };
+    hasDirtyProjectFiles = true;
+    scheduleLint();
+    const targetKey = dayKey.value;
+    window.clearTimeout(projectSaveTimer);
+    projectSaveTimer = window.setTimeout(() => {
+      void persistProjectFiles(targetKey);
+    }, 300);
+  }
+
+  function removeProjectFile(name: string): void {
+    if (!(name in projectFiles.value)) return;
+    const next = { ...projectFiles.value };
+    delete next[name];
+    projectFiles.value = next;
+    if (activeFile.value === name) {
+      activeFile.value = null;
+    }
+    void persistProjectFiles();
+    scheduleLint();
+  }
+
   async function triggerLintNow(): Promise<void> {
     if (!wasmReady.value) return;
     // Н-01: do not queue LINT behind an active RUN_SUITE in the single-threaded WASM worker
@@ -1046,8 +1175,11 @@ export function useStudioState() {
     const myLintSeq = ++lintSeq;
     const capturedBlock = ctx?.blockName ?? blockName.value;
     const capturedCode = code.value;
+    const projectOpts = currentProjectOptions();
     try {
-      const res = await wasmRunner.lint(capturedBlock, capturedCode);
+      const res = projectOpts
+        ? await wasmRunner.lint(capturedBlock, capturedCode, projectOpts)
+        : await wasmRunner.lint(capturedBlock, capturedCode);
       if (myLintSeq !== lintSeq || (ctx && !isActiveContext(ctx))) return;
       lintOk.value = res.ok;
       diagnostics.value = res.diagnostics;
@@ -1066,8 +1198,11 @@ export function useStudioState() {
     const myCheckSeq = ++checkSeq;
     const capturedBlock = ctx?.blockName ?? blockName.value;
     const capturedCode = code.value;
+    const projectOpts = currentProjectOptions();
     try {
-      const res = await wasmRunner.check(capturedBlock, capturedCode);
+      const res = projectOpts
+        ? await wasmRunner.check(capturedBlock, capturedCode, projectOpts)
+        : await wasmRunner.check(capturedBlock, capturedCode);
       if (myCheckSeq !== checkSeq || (ctx && !isActiveContext(ctx))) return;
       lintOk.value = res.ok;
       diagnostics.value = res.diagnostics;
@@ -1267,6 +1402,7 @@ export function useStudioState() {
 
     const capturedBlock = ctx?.blockName ?? blockName.value;
     const capturedCode = code.value;
+    const projectOpts = currentProjectOptions();
     const myRunId = ++runSeq;
     const isStillCurrent = () => myRunId === runSeq && (!ctx || isActiveContext(ctx));
 
@@ -1280,6 +1416,7 @@ export function useStudioState() {
         capturedCode,
         suiteInputs,
         {
+          ...(projectOpts ?? {}),
           onCompiled: (chk) => {
             if (!isStillCurrent()) return;
             lintOk.value = chk.ok;
@@ -1414,11 +1551,13 @@ export function useStudioState() {
         },
       ];
 
+      const projectOpts = currentProjectOptions();
       const { check, results, cancelled } = await wasmRunner.runSuite(
         ctx.blockName,
         capturedCode,
         suiteInputs,
         {
+          ...(projectOpts ?? {}),
           caseTimeoutMs: PERSONAL_CASE_TIMEOUT_MS,
           onCompiled: (chk) => {
             if (!isStillCurrent()) return;
@@ -1785,6 +1924,7 @@ export function useStudioState() {
     window.removeEventListener('pagehide', onPageHide);
     window.clearTimeout(lintTimer);
     window.clearTimeout(saveTimer);
+    window.clearTimeout(projectSaveTimer);
     window.clearTimeout(toastTimer);
     window.clearTimeout(navResetTimer);
     void flushPendingCodeSave();
@@ -1823,6 +1963,9 @@ export function useStudioState() {
     submittingPart,
     lastSubmitNotice,
     code,
+    profile,
+    projectFiles,
+    activeFile,
     generatedRust,
     diagnostics,
     warnings,
@@ -1844,6 +1987,11 @@ export function useStudioState() {
     blockName,
     testSummary,
     setBriefViewMode,
+    setProfile,
+    setActiveFile,
+    addProjectFile,
+    updateProjectFile,
+    removeProjectFile,
     activateBuiltInTranslator,
     refreshSnapshot,
     retryCodeSave,

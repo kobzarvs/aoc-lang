@@ -21,7 +21,8 @@ const wasmBgUrl = withBase('/wasm/aoclang_wasm_bg.wasm');
 const wasmWorkerUrl = withBase('/wasm-worker.js');
 const playgroundBaseUrl = withBase('/playground/');
 
-const categories = ['Тур', 'Алгоритмы', 'Примеры AoC'] as const;
+const categories = ['Тур', 'Язык Core', 'Алгоритмы', 'Примеры AoC'] as const;
+const defaultProfile = defaultPreset.profile || 'aoc';
 
 const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
   .replace(/</g, '\\u003c')
@@ -92,6 +93,29 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
           </optgroup>
         ))}
       </select>
+
+      <div class="aoc-ide-profile-switch" role="group" aria-label="Профиль компиляции">
+        <button
+          type="button"
+          class={`aoc-ide-profile-btn${defaultProfile === 'aoc' ? ' is-active' : ''}`}
+          data-role="profile-btn"
+          data-profile="aoc"
+          aria-pressed={defaultProfile === 'aoc' ? 'true' : 'false'}
+          title="Профиль Advent of Code (const / common / part1 / part2)"
+        >
+          AoC
+        </button>
+        <button
+          type="button"
+          class={`aoc-ide-profile-btn${defaultProfile === 'core' ? ' is-active' : ''}`}
+          data-role="profile-btn"
+          data-profile="core"
+          aria-pressed={defaultProfile === 'core' ? 'true' : 'false'}
+          title="Язык общего назначения Core (fn main(), struct/enum, Result, import)"
+        >
+          Core
+        </button>
+      </div>
     </div>
 
     <div class="aoc-ide-header-right">
@@ -268,12 +292,26 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
     >
       <div class="aoc-ide-pane-bar">
         <div class="aoc-ide-pane-tabs">
-          <span class="aoc-ide-file-tab is-active">
+          <button
+            type="button"
+            class="aoc-ide-file-tab is-active"
+            data-role="entry-file-btn"
+            title="Переключиться на основной файл программы"
+          >
             <span class="aoc-ide-file-icon" aria-hidden="true">&lt;/&gt;</span>
-            <span>solution.aoc</span>
-          </span>
+            <span data-role="entry-tab-label">{defaultProfile === 'core' ? 'main.aoc' : 'solution.aoc'}</span>
+          </button>
+          <span class="aoc-ide-mod-tabs" data-role="mod-tabs"></span>
+          <button
+            type="button"
+            class="aoc-ide-add-mod-btn"
+            data-role="add-mod-btn"
+            title="Добавить виртуальный модуль (.aoc) для import"
+          >
+            + Модуль
+          </button>
           <span class="aoc-ide-block-pill" data-role="block-name-label">
-            aoc! &#123; {defaultPreset.blockName} &#125;
+            {defaultProfile === 'core' ? `Core · ${defaultPreset.blockName}` : `aoc! { ${defaultPreset.blockName} }`}
           </span>
         </div>
 
@@ -511,6 +549,7 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
     isWorkerFailure,
     type CheckResult,
     type DiagnosticItem,
+    type ProgramProfile,
     type RunResult,
   } from '../lib/wasmRunner';
   import { buildPresetHref, buildShareUrl, parseShareUrl } from '../lib/shareCodec';
@@ -526,6 +565,8 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
     title: string;
     category: string;
     blockName: string;
+    profile?: ProgramProfile;
+    files?: Record<string, string>;
     description: string;
     hint: string;
     code: string;
@@ -562,10 +603,15 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
     const splitterH = root.querySelector<HTMLElement>('[data-role="splitter-h"]')!;
 
     const presetSelect = root.querySelector<HTMLSelectElement>('[data-role="preset-select"]')!;
+    const profileBtns = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-role="profile-btn"]'));
     const treePresetBtns = Array.from(
       root.querySelectorAll<HTMLButtonElement>('[data-role="tree-preset-btn"]')
     );
     const customTreeItem = root.querySelector<HTMLButtonElement>('[data-role="custom-tree-item"]')!;
+    const entryFileBtn = root.querySelector<HTMLButtonElement>('[data-role="entry-file-btn"]')!;
+    const entryTabLabel = root.querySelector<HTMLElement>('[data-role="entry-tab-label"]')!;
+    const modTabsHost = root.querySelector<HTMLElement>('[data-role="mod-tabs"]')!;
+    const addModBtn = root.querySelector<HTMLButtonElement>('[data-role="add-mod-btn"]')!;
 
     const maxStepsSelect = root.querySelector<HTMLSelectElement>('[data-role="max-steps-select"]')!;
     const runBtn = root.querySelector<HTMLButtonElement>('[data-role="run-btn"]')!;
@@ -610,8 +656,14 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
     const part2Ms = root.querySelector<HTMLElement>('[data-role="part2-ms"]')!;
     const hintText = root.querySelector<HTMLElement>('[data-role="hint-text"]')!;
 
-    let currentBlockName = presets.find((p) => p.id === presetSelect.value)?.blockName || 'day01';
+    const initialPresetObj = presets.find((p) => p.id === presetSelect.value) || presets[0];
+    let currentBlockName = initialPresetObj?.blockName || 'day01';
+    let currentProfile: ProgramProfile = initialPresetObj?.profile || 'aoc';
+    let entryCode: string = initialPresetObj?.code ?? codeInput.value;
+    let virtualFiles: Record<string, string> = { ...(initialPresetObj?.files || {}) };
+    let activeCodeFile = '__entry__';
     let errorLines = new Set<number>();
+    let lastDiagnostics: DiagnosticItem[] = [];
     let checkTimer: number | null = null;
     let isRunning = false;
     let codeEditedDuringRun = false;
@@ -620,6 +672,123 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
     let runSeq = 0;
     let activeRunAbort: AbortController | null = null;
     let activeCheckAbort: AbortController | null = null;
+
+    function syncActiveBufferToState() {
+      if (activeCodeFile === '__entry__') {
+        entryCode = codeInput.value;
+      } else {
+        virtualFiles[activeCodeFile] = codeInput.value;
+      }
+    }
+
+    function updateProfileUi() {
+      profileBtns.forEach((btn) => {
+        const active = btn.dataset.profile === currentProfile;
+        btn.classList.toggle('is-active', active);
+        btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      });
+      const entryName = currentProfile === 'core' ? 'main.aoc' : 'solution.aoc';
+      entryTabLabel.textContent = entryName;
+      const mobEntryTab = root.querySelector<HTMLElement>('#aoc-ide-mob-tab-editor');
+      if (mobEntryTab) mobEntryTab.textContent = entryName;
+      blockNameLabel.textContent =
+        currentProfile === 'core' ? `Core · ${currentBlockName}` : `aoc! { ${currentBlockName} }`;
+      part1Label.textContent = currentProfile === 'core' ? 'main() · stdout' : 'part1';
+    }
+
+    function renderModuleTabs() {
+      entryFileBtn.classList.toggle('is-active', activeCodeFile === '__entry__');
+      modTabsHost.innerHTML = '';
+      Object.keys(virtualFiles).forEach((modPath) => {
+        const wrap = document.createElement('span');
+        wrap.className = 'aoc-ide-mod-tab-wrap';
+
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `aoc-ide-file-tab aoc-ide-mod-tab${
+          activeCodeFile === modPath ? ' is-active' : ''
+        }`;
+        btn.textContent = modPath.replace(/^\.\//, '');
+        btn.title = `Открыть файл модуля ${modPath}`;
+        btn.addEventListener('click', () => {
+          selectCodeFile(modPath);
+        });
+
+        const del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'aoc-ide-mod-close';
+        del.textContent = '×';
+        del.title = `Удалить модуль ${modPath}`;
+        del.setAttribute('aria-label', `Удалить модуль ${modPath}`);
+        del.addEventListener('click', (e) => {
+          e.stopPropagation();
+          delete virtualFiles[modPath];
+          if (activeCodeFile === modPath) {
+            activeCodeFile = '__entry__';
+            codeInput.value = entryCode;
+          }
+          renderModuleTabs();
+          renderEditor();
+          updateCursorPos();
+          onCodeMutated();
+        });
+
+        wrap.appendChild(btn);
+        wrap.appendChild(del);
+        modTabsHost.appendChild(wrap);
+      });
+    }
+
+    function normalizeDiagFile(f?: string): string {
+      return (f || '').trim().replace(/^\.\//, '');
+    }
+
+    function diagBelongsToActiveFile(d: DiagnosticItem): boolean {
+      const df = normalizeDiagFile(d.file);
+      if (activeCodeFile !== '__entry__') {
+        return df === normalizeDiagFile(activeCodeFile);
+      }
+      return !df || df === 'main.aoc' || df === 'solution.aoc' || df === `${currentBlockName}.aoc`;
+    }
+
+    function syncErrorLinesFromDiagnostics() {
+      errorLines = new Set(
+        lastDiagnostics.filter(diagBelongsToActiveFile).map((d) => d.line).filter((n) => n > 0)
+      );
+    }
+
+    function switchToDiagnosticFile(file?: string) {
+      if (!file) return;
+      const normTarget = normalizeDiagFile(file);
+      const matchedKey = Object.keys(virtualFiles).find(
+        (k) => normalizeDiagFile(k) === normTarget
+      );
+      if (matchedKey && activeCodeFile !== matchedKey) {
+        selectCodeFile(matchedKey);
+      } else if (
+        !matchedKey &&
+        (normTarget === 'main.aoc' ||
+          normTarget === 'solution.aoc' ||
+          normTarget === `${currentBlockName}.aoc`) &&
+        activeCodeFile !== '__entry__'
+      ) {
+        selectCodeFile('__entry__');
+      }
+    }
+
+    function selectCodeFile(targetFile: string) {
+      syncActiveBufferToState();
+      activeCodeFile = targetFile;
+      codeInput.value =
+        targetFile === '__entry__' ? entryCode : (virtualFiles[targetFile] ?? '');
+      syncErrorLinesFromDiagnostics();
+      renderModuleTabs();
+      renderEditor();
+      updateCursorPos();
+      if (window.innerWidth <= 960) {
+        switchMobileView('editor');
+      }
+    }
 
     function syncPresetTreeSelection(activeId: string) {
       const isCustom = activeId === '__custom__';
@@ -772,7 +941,8 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
     }
 
     function renderDiagnostics(diags: DiagnosticItem[]) {
-      errorLines = new Set(diags.map((d) => d.line).filter((n) => n > 0));
+      lastDiagnostics = diags;
+      syncErrorLinesFromDiagnostics();
       renderEditor();
 
       if (diags.length === 0) {
@@ -789,8 +959,10 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'aoc-ide-diag-line-btn';
-        btn.textContent = d.line > 0 ? `Строка ${d.line}` : 'Ошибка';
+        const filePrefix = d.file ? `${normalizeDiagFile(d.file)} · ` : '';
+        btn.textContent = d.line > 0 ? `${filePrefix}Строка ${d.line}` : `${filePrefix}Ошибка`;
         btn.addEventListener('click', () => {
+          switchToDiagnosticFile(d.file);
           if (d.line > 0) jumpToLine(d.line);
         });
         const msg = document.createElement('span');
@@ -818,8 +990,10 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'aoc-ide-warn-line-btn';
-        btn.textContent = w.line > 0 ? `Предупреждение · стр. ${w.line}` : 'Предупреждение';
+        const filePrefix = w.file ? `${normalizeDiagFile(w.file)} · ` : '';
+        btn.textContent = w.line > 0 ? `${filePrefix}Предупреждение · стр. ${w.line}` : `${filePrefix}Предупреждение`;
         btn.addEventListener('click', () => {
+          switchToDiagnosticFile(w.file);
           if (w.line > 0) jumpToLine(w.line);
         });
         const msg = document.createElement('span');
@@ -833,13 +1007,18 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
 
     function applyPreset(preset: PresetItem, updateHistory = false) {
       currentBlockName = preset.blockName;
-      blockNameLabel.textContent = `aoc! { ${preset.blockName} }`;
-      codeInput.value = preset.code;
+      currentProfile = preset.profile || 'aoc';
+      entryCode = preset.code;
+      virtualFiles = { ...(preset.files || {}) };
+      activeCodeFile = '__entry__';
+      codeInput.value = entryCode;
       puzzleInput.value = preset.input;
       hintText.textContent = preset.hint;
       presetSelect.value = preset.id;
       syncPresetTreeSelection(preset.id);
       errorLines.clear();
+      updateProfileUi();
+      renderModuleTabs();
       renderWarnings([]);
       updateGeneratedRust('', PLACEHOLDER_RUST_INITIAL);
       renderEditor();
@@ -862,6 +1041,7 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
     }
 
     function onCodeMutated() {
+      syncActiveBufferToState();
       renderEditor();
       updateCursorPos();
       if (isRunning) {
@@ -881,6 +1061,7 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
         pendingCheckAfterRun = true;
         return;
       }
+      syncActiveBufferToState();
       activeCheckAbort?.abort();
       const controller = new AbortController();
       activeCheckAbort = controller;
@@ -890,7 +1071,9 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
           {
             kind: 'check',
             name: currentBlockName,
-            source: codeInput.value,
+            source: entryCode,
+            profile: currentProfile,
+            filesJson: JSON.stringify(virtualFiles),
           },
           controller.signal
         );
@@ -939,6 +1122,7 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
       activeRunAbort = controller;
 
       // Clear stale gutter error marks before executing
+      lastDiagnostics = [];
       errorLines.clear();
       renderEditor();
       renderWarnings([]);
@@ -953,15 +1137,18 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
       }
 
       const maxSteps = Number(maxStepsSelect.value) || 5000000;
+      syncActiveBufferToState();
 
       try {
         const raw = await runner.call(
           {
             kind: 'run',
             name: currentBlockName,
-            source: codeInput.value,
+            source: entryCode,
             input: puzzleInput.value,
             maxSteps,
+            profile: currentProfile,
+            filesJson: JSON.stringify(virtualFiles),
           },
           controller.signal
         );
@@ -996,7 +1183,8 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
             part2Ms,
             timingBadge,
           },
-          res
+          res,
+          currentProfile
         );
 
         if (res.runtime_error) {
@@ -1030,18 +1218,23 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
       if (!parsed) return false;
 
       if (parsed.kind === 'hash') {
-        codeInput.value = parsed.code;
+        currentProfile = parsed.profile || 'aoc';
+        entryCode = parsed.code;
+        virtualFiles = { ...(parsed.files || {}) };
+        activeCodeFile = '__entry__';
+        codeInput.value = entryCode;
         if (parsed.input !== null) {
           puzzleInput.value = parsed.input;
         }
         currentBlockName = parsed.blockName;
-        blockNameLabel.textContent = `aoc! { ${currentBlockName} }`;
         presetSelect.value = '__custom__';
         syncPresetTreeSelection('__custom__');
         hintText.textContent = parsed.title
           ? `Загружен пример «${parsed.title}». Редактируйте код или input.txt и нажмите Ctrl/⌘+Enter.`
           : 'Загружен код по ссылке. Вы можете редактировать решение и входные данные прямо здесь.';
         errorLines.clear();
+        updateProfileUi();
+        renderModuleTabs();
         renderWarnings([]);
         updateGeneratedRust('', PLACEHOLDER_RUST_INITIAL);
         renderEditor();
@@ -1154,11 +1347,48 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
       reportWorkerFailure(createCancelledFailure());
     });
 
+    profileBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextProfile: ProgramProfile = btn.dataset.profile === 'core' ? 'core' : 'aoc';
+        if (nextProfile === currentProfile) return;
+        currentProfile = nextProfile;
+        updateProfileUi();
+        void runCode();
+      });
+    });
+
+    entryFileBtn.addEventListener('click', () => {
+      selectCodeFile('__entry__');
+    });
+
+    addModBtn.addEventListener('click', () => {
+      let idx = Object.keys(virtualFiles).length + 1;
+      let suggested = `./mod${idx}.aoc`;
+      while (virtualFiles[suggested] !== undefined) {
+        idx += 1;
+        suggested = `./mod${idx}.aoc`;
+      }
+      const rawName = window.prompt('Имя нового виртуального модуля (.aoc):', suggested);
+      if (!rawName) return;
+      let norm = rawName.trim().replace(/^\/+/, '');
+      if (!norm) return;
+      if (!norm.startsWith('./') && !norm.startsWith('../')) norm = `./${norm}`;
+      if (!norm.endsWith('.aoc')) norm = `${norm}.aoc`;
+      if (virtualFiles[norm] === undefined) {
+        virtualFiles[norm] = 'pub fn helper(x: int) -> int:\n    return x + 1\n';
+      }
+      selectCodeFile(norm);
+      onCodeMutated();
+    });
+
     shareBtn.addEventListener('click', async () => {
+      syncActiveBufferToState();
       const shareUrl = buildShareUrl(playgroundUrl, {
-        code: codeInput.value,
+        code: entryCode,
         input: puzzleInput.value,
         name: currentBlockName,
+        profile: currentProfile,
+        files: virtualFiles,
       });
       try {
         window.history.replaceState(null, '', shareUrl);
@@ -1232,6 +1462,8 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
     });
 
     hydrateFromUrl();
+    updateProfileUi();
+    renderModuleTabs();
     renderEditor();
     updateInputBadge();
     updateCursorPos();
@@ -1435,6 +1667,38 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .aoc-ide-profile-switch {
+    display: inline-flex;
+    align-items: center;
+    background: #141a14;
+    border: 1px solid #364536;
+    border-radius: 4px;
+    padding: 2px;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+
+  .aoc-ide-profile-btn {
+    padding: 0.22rem 0.55rem;
+    background: transparent;
+    color: #b7c4b0;
+    border: none;
+    border-radius: 3px;
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .aoc-ide-profile-btn:hover {
+    color: #eef1e6;
+  }
+
+  .aoc-ide-profile-btn.is-active {
+    background: #dafa7b;
+    color: #131a12;
   }
 
   .aoc-ide-steps-select {
@@ -1697,11 +1961,13 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
   .aoc-ide-pane-tabs {
     display: flex;
     align-items: center;
-    gap: 0.35rem;
+    gap: 0.25rem;
     height: 100%;
     flex: 1 1 auto;
     min-width: 0;
-    overflow: hidden;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: thin;
   }
 
   .aoc-ide-file-tab {
@@ -1711,13 +1977,84 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
     align-items: center;
     gap: 0.4rem;
     padding: 0 0.65rem;
-    border-bottom: 2px solid #dafa7b;
-    color: #dafa7b;
+    border: none;
+    border-bottom: 2px solid transparent;
+    color: #9ba995;
     font-family: var(--sl-font-mono);
     font-size: 0.8125rem;
+    font-weight: 500;
+    background: transparent;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .aoc-ide-file-tab:hover {
+    color: #eef1e6;
+  }
+
+  .aoc-ide-file-tab.is-active {
+    border-bottom-color: #dafa7b;
+    color: #dafa7b;
     font-weight: 600;
     background: rgba(218, 250, 123, 0.06);
+  }
+
+  .aoc-ide-mod-tabs {
+    display: inline-flex;
+    align-items: center;
+    height: 100%;
+    gap: 0.1rem;
+  }
+
+  .aoc-ide-mod-tabs :global(.aoc-ide-mod-tab-wrap) {
+    display: inline-flex;
+    align-items: center;
+    height: 100%;
+  }
+
+  .aoc-ide-mod-tabs :global(.aoc-ide-mod-tab) {
+    padding-right: 0.35rem;
+  }
+
+  .aoc-ide-mod-tabs :global(.aoc-ide-mod-close) {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0.1rem 0.35rem;
+    margin-right: 0.2rem;
+    background: transparent;
+    border: none;
+    border-radius: 3px;
+    color: #9ba995;
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    cursor: pointer;
+  }
+
+  .aoc-ide-mod-tabs :global(.aoc-ide-mod-close:hover) {
+    background: rgba(248, 113, 113, 0.2);
+    color: #fecaca;
+  }
+
+  .aoc-ide-add-mod-btn {
+    flex-shrink: 0;
+    padding: 0.18rem 0.5rem;
+    margin-inline: 0.2rem;
+    background: #212b21;
+    color: #cfe0c6;
+    border: 1px dashed #3d503d;
+    border-radius: 3px;
+    font-family: var(--sl-font-mono);
+    font-size: 0.75rem;
+    font-weight: 500;
+    cursor: pointer;
     white-space: nowrap;
+  }
+
+  .aoc-ide-add-mod-btn:hover {
+    background: #2b382b;
+    border-color: #dafa7b;
+    color: #dafa7b;
   }
 
   .aoc-ide-file-icon {

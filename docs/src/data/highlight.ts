@@ -22,11 +22,27 @@ const AOC_KW_FLOW = new Set([
   'pass',
   'assert',
   'fn',
+  'const',
   'in',
   'and',
   'or',
   'not',
   'it',
+  'import',
+  'pub',
+  'struct',
+  'enum',
+  'impl',
+  'unsafe',
+  'extern',
+  'when',
+  'type',
+  'as',
+  'let',
+  'mut',
+  'async',
+  'await',
+  'test',
 ]);
 
 const AOC_KW_SECTIONS = new Set(['const', 'common', 'part1', 'part2']);
@@ -35,6 +51,8 @@ const AOC_KW_CONST = new Set([
   'true',
   'false',
   'null',
+  'Ok',
+  'Err',
   'NORTH',
   'EAST',
   'SOUTH',
@@ -51,6 +69,34 @@ const AOC_KW_CONST = new Set([
 ]);
 
 const AOC_MUT_FNS = new Set(['sorted', 'rotate', 'roll', 'rotate_to', 'roll_to']);
+
+const AOC_TYPES = new Set([
+  'int',
+  'float',
+  'bool',
+  'char',
+  'str',
+  'i8',
+  'i16',
+  'i32',
+  'i64',
+  'i128',
+  'isize',
+  'u8',
+  'u16',
+  'u32',
+  'u64',
+  'u128',
+  'usize',
+  'f32',
+  'f64',
+  'Bytes',
+  'Result',
+  'List',
+  'Dict',
+  'Set',
+  'Opt',
+]);
 
 const RUST_KEYWORDS = new Set([
   'as',
@@ -161,6 +207,15 @@ function highlightAocLineRaw(line: string): string {
       continue;
     }
 
+    // Attributes like @repr(C), @derive(Clone)
+    if (line[i] === '@') {
+      let j = i + 1;
+      while (j < n && /[A-Za-z0-9_]/.test(line[j])) j += 1;
+      out += `<span class="tok-sec">${escapeHtml(line.slice(i, j))}</span>`;
+      i = j;
+      continue;
+    }
+
     // Numeric literals (stop before `..` range operator or method call like `10.chr()`)
     if (/[0-9]/.test(line[i])) {
       let j = i;
@@ -186,6 +241,9 @@ function highlightAocLineRaw(line: string): string {
         j < n &&
         line[j] === '!' &&
         (baseWord === 'aoc' ||
+          baseWord === 'program' ||
+          baseWord === 'module' ||
+          baseWord === 'tests' ||
           line[j + 1] === '(' ||
           (AOC_MUT_FNS.has(baseWord) && !/[A-Za-z0-9_=]/.test(line[j + 1] || '')))
       ) {
@@ -198,14 +256,16 @@ function highlightAocLineRaw(line: string): string {
       const afterPipe = /(?:\|\?>>|\|\?>|\|>>|\|>)\s*$/.test(line.slice(0, i));
       const isMutatorStep = word.endsWith('!') && AOC_MUT_FNS.has(baseWord);
 
-      if (word === 'aoc!') {
+      if (word === 'aoc!' || word === 'program!' || word === 'module!' || word === 'tests!') {
         out += `<span class="tok-sec">${escapeHtml(word)}</span>`;
-      } else if (!afterDot && AOC_KW_SECTIONS.has(word) && beforeTrim === '' && /^\s*:/.test(restAfter)) {
+      } else if (!afterDot && AOC_KW_SECTIONS.has(word) && beforeTrim === '' && /^\s*:(?!:)/.test(restAfter)) {
         out += `<span class="tok-sec">${escapeHtml(word)}</span>`;
       } else if (!afterDot && (AOC_KW_FLOW.has(word) || (word === 'do' && /^\s*\{/.test(restAfter)))) {
         out += `<span class="tok-kw">${escapeHtml(word)}</span>`;
       } else if (!afterDot && AOC_KW_CONST.has(word)) {
         out += `<span class="tok-const">${escapeHtml(word)}</span>`;
+      } else if (!afterDot && AOC_TYPES.has(word)) {
+        out += `<span class="tok-type">${escapeHtml(word)}</span>`;
       } else if (
         /^[a-z_]/.test(word) &&
         (/^\s*\(/.test(restAfter) || isMutatorStep || (afterPipe && !/^\s*=>/.test(restAfter)))
@@ -252,14 +312,16 @@ function highlightAocLineRaw(line: string): string {
       two === '/=' ||
       two === '%=' ||
       two === '<<' ||
-      two === '>>'
+      two === '>>' ||
+      two === '::' ||
+      two === '->'
     ) {
       out += `<span class="tok-op">${escapeHtml(two)}</span>`;
       i += 2;
       continue;
     }
 
-    if (/[+\-*/%<>=&|^!:]/.test(line[i])) {
+    if (/[+\-*/%<>=&|^!?:]/.test(line[i])) {
       out += `<span class="tok-op">${escapeHtml(line[i])}</span>`;
       i += 1;
       continue;
@@ -458,7 +520,8 @@ export function highlightRustCode(code: string): string {
       two === '/=' ||
       two === '%=' ||
       two === '<<' ||
-      two === '>>'
+      two === '>>' ||
+      two === '::'
     ) {
       out += `<span class="tok-op">${escapeHtml(two)}</span>`;
       i += 2;

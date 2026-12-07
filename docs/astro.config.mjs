@@ -87,19 +87,42 @@ export default defineConfig({
       },
       sidebar: [
         {
-          label: 'Тур и основы',
-          autogenerate: { directory: 'guide' },
+          label: '1. Начало и два трека',
+          items: [
+            { label: 'Быстрый старт', slug: 'guide/getting-started' },
+            {
+              label: 'Язык общего назначения (Core)',
+              slug: 'guide/core-tour',
+              badge: { text: 'Core', variant: 'note' },
+            },
+            {
+              label: 'Тур по Advent of Code',
+              slug: 'guide/tour',
+              badge: { text: 'AoC', variant: 'tip' },
+            },
+            { label: 'Секции и структура AoC', slug: 'guide/program-structure' },
+            { label: 'Типы, замыкания и null', slug: 'guide/types-and-null' },
+          ],
         },
         {
-          label: 'Справочник языка',
-          autogenerate: { directory: 'reference' },
+          label: '2. Справочник языка и архитектуры',
+          items: [
+            { label: 'Синтаксис и выражения', slug: 'reference/syntax' },
+            { label: 'Модули, профили и FFI', slug: 'reference/modules-and-ffi' },
+            { label: 'Коллекции и сетки', slug: 'reference/collections' },
+            { label: 'Векторные маски (Octave)', slug: 'reference/datasets-octave' },
+            { label: 'Ввод и разбор текста', slug: 'reference/io-and-parsing' },
+            { label: 'Ошибки и диагностика', slug: 'reference/errors' },
+            { label: 'Под капотом компилятора', slug: 'reference/under-the-hood' },
+            { label: 'Глоссарий терминов', slug: 'reference/glossary' },
+          ],
         },
         {
-          label: 'Алгоритмы и приёмы',
+          label: '3. Алгоритмы (Advent of Code)',
           autogenerate: { directory: 'algorithms' },
         },
         {
-          label: 'Практика и среда',
+          label: '4. Практика и среда',
           items: [
             { label: 'Галерея задач AoC', slug: 'examples' },
             {
@@ -107,7 +130,7 @@ export default defineConfig({
               slug: 'playground',
               badge: { text: 'WASM', variant: 'tip' },
             },
-            { label: 'IDE и Dev Container', slug: 'ide' },
+            { label: 'IDE, CLI и Dev Container', slug: 'ide' },
             { label: 'Расширение документации', slug: 'contributing' },
           ],
         },

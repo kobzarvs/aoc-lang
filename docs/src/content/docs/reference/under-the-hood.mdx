@@ -1,0 +1,145 @@
+---
+title: Как устроен компилятор (Под капотом)
+description: Понятное устройство aoclang изнутри — лексер с отступами, 3-проходный вывод типов Хиндли–Милнера, HIR, кодогенерация в Rust, Copy-on-Write, замыкания 4 уровней и отличие нативного rustc от браузерного WASM.
+sidebar:
+  order: 6
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Внутри `aoclang` нет собственной виртуальной машины или сборщика мусора: в нативной сборке язык полностью компилируется в обычный Rust и отдаётся `rustc` (LLVM или Cranelift), а в браузере проверяется **тем же самым компилятором** и выполняется безопасным интерпретатором в WebAssembly.
+
+---
+
+## Конвейер компиляции шаг за шагом
+
+<figure style="margin: 1.5rem 0;">
+  <svg viewBox="0 0 820 265" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Схема конвейера компиляции aoclang: от исходного текста .aoc до нативного бинарника rustc и браузерного WASM" style="width: 100%; height: auto; display: block; border-radius: 8px; border: 1px solid #cfd0c0; background: #fbf9f3;">
+    <defs>
+      <marker id="uh-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#2f5a2e" />
+      </marker>
+      <marker id="uh-arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#c96f08" />
+      </marker>
+    </defs>
+
+    {/* Stage 1 */}
+    <rect x="18" y="30" width="132" height="72" rx="6" fill="#eef2e6" stroke="#2f5a2e" stroke-width="2" />
+    <text x="84" y="56" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="13" font-weight="700" fill="#2f5a2e">1. Lexer/Parser</text>
+    <text x="84" y="75" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="12" fill="#1f241c">Отступы → AST</text>
+    <text x="84" y="92" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="12" fill="#53584b">AoC / Core / NoStd</text>
+
+    <line x1="150" y1="66" x2="178" y2="66" stroke="#2f5a2e" stroke-width="2" marker-end="url(#uh-arrow)" />
+
+    {/* Stage 2 */}
+    <rect x="184" y="30" width="160" height="72" rx="6" fill="#eef2e6" stroke="#2f5a2e" stroke-width="2" />
+    <text x="264" y="56" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="13" font-weight="700" fill="#2f5a2e">2. 3-pass HM Infer</text>
+    <text x="264" y="75" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="12" fill="#1f241c">Типы + FlowState null</text>
+    <text x="264" y="92" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="12" fill="#53584b">+ ParamMode (Read/Mut)</text>
+
+    <line x1="344" y1="66" x2="372" y2="66" stroke="#2f5a2e" stroke-width="2" marker-end="url(#uh-arrow)" />
+
+    {/* Stage 3 */}
+    <rect x="378" y="30" width="166" height="72" rx="6" fill="#fff7e8" stroke="#c96f08" stroke-width="2" />
+    <text x="461" y="56" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="13" font-weight="700" fill="#c96f08">3. HIR Lowering</text>
+    <text x="461" y="75" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="12" fill="#1f241c">when-pruning + 4-tier fn</text>
+    <text x="461" y="92" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="12" fill="#53584b">Driver / Web Taint checks</text>
+
+    <line x1="544" y1="66" x2="578" y2="54" stroke="#2f5a2e" stroke-width="2" marker-end="url(#uh-arrow)" />
+    <line x1="544" y1="74" x2="578" y2="174" stroke="#c96f08" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#uh-arrow-amber)" />
+
+    {/* Native path */}
+    <rect x="584" y="20" width="218" height="92" rx="6" fill="#ffffff" stroke="#1f241c" stroke-width="2" />
+    <text x="693" y="45" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="13" font-weight="700" fill="#1f241c">4A. Rust Codegen + rustc</text>
+    <text x="693" y="65" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="12" fill="#1f241c">Чистый Rust + .aocmap / .aocmeta</text>
+    <text x="693" y="83" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="12" fill="#53584b">Полный FFI: rust:: / c:: / cpp::</text>
+    <text x="693" y="100" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="12" fill="#2f5a2e">Нативный бинарник (LLVM)</text>
+
+    {/* WASM path */}
+    <rect x="584" y="146" width="218" height="92" rx="6" fill="#ffffff" stroke="#c96f08" stroke-width="2" />
+    <text x="693" y="171" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="13" font-weight="700" fill="#c96f08">4B. aoclang-wasm (Worker)</text>
+    <text x="693" y="191" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="12" fill="#1f241c">AST-вычислитель в браузере</text>
+    <text x="693" y="209" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="12" fill="#53584b">VFS-модули + лимит шагов</text>
+    <text x="693" y="226" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="12" fill="#b42318">Tier 3: FFI запрещён (E_WASM_NATIVE_FFI)</text>
+
+    {/* Runtime crates note */}
+    <rect x="18" y="146" width="526" height="92" rx="6" fill="#f5f2e9" stroke="#adb09c" stroke-width="1.5" />
+    <text x="281" y="170" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="13" font-weight="700" fill="#1f241c">Модульный рантайм (4 крейта)</text>
+    <text x="281" y="192" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="12" fill="#2f5a2e">aoclang-rt-core (#![no_std]) → aoclang-rt-alloc → aoclang-rt-std → aoclang-aoc</text>
+    <text x="281" y="213" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="12" fill="#53584b">Один фасад aoclang для AoC; прямая линковка нужных слоёв в Core и NoStd</text>
+  </svg>
+  <figcaption style="margin-top: 0.5rem; font-size: 0.875rem; color: var(--sl-color-gray-3);">
+    Оба пути — нативный и браузерный — проходят одни и те же стадии лексера, парсера, 3-проходного вывода типов и HIR.
+  </figcaption>
+</figure>
+
+### 1. Лексер и профильный парсер (`lexer.rs`, `parser.rs`)
+
+- **Отступы вместо фигурных скобок:** лексер переводит начальные пробелы в синтетические токены `Indent` и `Dedent`, поэтому парсер работает с отступами так же просто, как со скобками. Внутри `do { ... }` переключается в скобочный режим, а внутри многострочных конвейеров (`|>`, `|?>`, `|>>`, `|?>>`, `??`) разрешает переносы без скобок.
+- **Профильная лексика:** в языке 21 общее ключевое слово и 15 ключевых слов модулей/ядра (`import`, `pub`, `struct`, `enum`, `impl`, `unsafe`, `extern`, `when`, `type`, `as`, `let`, `mut`, `async`, `await`, `test`), которые активны **только** в `Core` и `NoStd`. В секциях `AoC` они остаются обычными идентификаторами, чтобы не ломать существующие решения. Слова `own`, `ref`, `target`, `cfg` вообще нигде не являются жёсткими ключевыми словами — они распознаются контекстно.
+
+### 2. Трёхпроходный вывод типов (HM + Flow + Params)
+
+Чтобы код обходился без аннотаций типов и при этом не падал с непонятными ошибками `rustc`, анализатор делает **три последовательных прохода**:
+
+1. **Проход 1 — Вывод типов Хиндли–Милнера (`infer/`):**
+   - Каждому выражению и переменной назначается переменная типа (`Type::Var`), а затем решаются ограничения унификации.
+   - Целые литералы (`Flex::IntLit { neg, mag }`) хранят знак и 128-битную величину — это позволяет сразу поймать `x: u8 = -1` и разрешить `u128::MAX` / `i128::MIN`, а при отсутствии явного типа по умолчанию выбрать `i64`.
+   - Односимвольная строка `"a"` полиморфно подстраивается под `Char`, если сравнивается с символом или элементом сетки `Grid`.
+   - Вычисляются эффекты функций (`may_return_null`), а также проверяются границы `pub` по паспортам `.aocmeta` зависимостей.
+2. **Проход 2 — Анализ потока `null` (`FlowState`):**
+   - Отслеживает, какие переменные `Opt<T>` гарантированно не `null` в текущей ветке (`if x != null:`, `if x = opt:`, `x != null and ...`, `match`), и сбрасывает проверку при повторном присваивании в цикле `while` или внутри отложенных лямбд.
+3. **Проход 3 — Режимы параметров (`params.rs`):**
+   - Автоматически определяет для каждой приватной функции, как передавать контейнерный параметр: только для чтения (`Read` → `&T`), с мутацией на месте (`Mut` → `&mut T`) или локальной заменой (`Clone`).
+   - Отклоняет двойное изменяемое заимствование до того, как сгенерируется Rust-код.
+
+### 3. Понижение в HIR (`hir.rs`)
+
+Между анализом типов и генерацией Rust стоит типизированное промежуточное представление **HIR** (`HirProgram`):
+- Каждая вершина HIR несёт точные исходные координаты `SpanInfo { file_id, line, col }`.
+- На этапе HIR отсекаются неактивные ветки `when target(...)` / `when cfg(...)`.
+- Работают специализированные верификаторы:
+  - `DriverVerifier` проверяет отсутствие аллокаций, FPU, паник и рекурсии в драйверах `4A-drv`;
+  - `web_taint` запрещает утечку `@server_only`-символов в клиентский бандл `4D`.
+
+### 4. Кодогенерация Rust, `.aocmap` и `.aocmeta`
+
+- **Читаемый Rust:** `codegen` генерирует идиоматичный Rust, который можно выгрузить через `AOCLANG_DUMP=dump/ cargo build` или посмотреть на вкладке `generated.rs` в Playground.
+- **Карта ошибок `.aocmap`:** `aoclangc` перехватывает JSON-диагностики `rustc` и строго по диапазону байтов в `.aocmap` переводит имена внутренних временных переменных и номера строк обратно в оригинальный `.aoc`-файл (например, различая затенённые переменные: `«x» (объявлена в строке 5)`).
+
+---
+
+## Память, Copy-on-Write (CoW) и 4 уровня замыканий
+
+### Почему «присваивание копирует» работает быстро (`Rc` / `Arc` CoW)
+
+В документации говорится простое правило: `b = a` делает независимую копию. На самом деле коллекции (`List`, `Dict`, `Set`, `Grid`) и значения в `aoclang` устроены по модели **Copy-on-Write (CoW)**:
+- Присваивание `b = a` просто копирует указатель с подсчётом ссылок (`Rc::clone` за $O(1)$).
+- Пока вы только читаете `a` или `b`, оба имени делят одни и те же данные в памяти.
+- Настоящее клонирование (`Rc::make_mut`) срабатывает **только в момент мутации**, если на буфер есть другая живая ссылка.
+
+### 4 уровня замыканий (`FuncTier`)
+
+Чтобы не тащить `Rc<RefCell<...>>` в многопоточный или `no_std`-код, компилятор выбирает самый лёгкий тип замыкания из четырёх:
+
+| Уровень | Представление в Rust | Когда используется | Свойства |
+|---|---|---|---|
+| **Tier 1 (`FnPtr`)** | `fn(...) -> R` / `extern "C" fn` | Функции и лямбды без захвата переменных | Ноль аллокаций, `no_std`, `Send + Sync` |
+| **Tier 2 (`LocalFuncN`)** | `Rc<dyn Fn(...) -> R>` | Неизменяемый захват локальных переменных | Без `RefCell` в `Core`/`NoStd` (безопасна реентерабельность) |
+| **Tier 3 (`SyncFuncN`)** | `Arc<dyn Fn(...) -> R + Send + Sync>` | Многопоточность (`thread::spawn`, `tokio::spawn`) | HIR заранее запретит передавать `LocalFuncN` в `Send` |
+| **Tier 4 (`CTrampoline`)** | `extern "C" fn` + `catch_unwind` | Коллбэки в C/C++ | Защита границы ABI от паник в `std`-сборках |
+
+*(Только в профиле `AoC` для сохранённых лямбд, мутирующих `common`-состояние, используется `Rc<RefCell<...>>` с `try_borrow_mut()` и явной ошибкой `ReentrantBorrow` с номером строки.)*
+
+---
+
+## Нативный `rustc` против браузерного WASM (Tier 1–3)
+
+В браузерном Playground и расширении DevTools Studio используется `aoclang-wasm`, который запускается внутри изолированного **Web Worker** (поэтому зависший бесконечный цикл можно остановить кнопкой «Стоп» мгновенно):
+
+| Уровень (Tier) | Что поддерживается в WASM | Отличие от нативного `aoclangc` |
+|---|---|---|
+| **Tier 1 (Исполнение в памяти)** | Весь `AoC` (146 встроенных функций, `Grid`, графы, Octave, `do {}`, `dbg`) и чистый `Core` (`fn main()`, `struct`, `enum`, `impl`, точные целые, `Bytes`, `Result<T, E>`, `?`) | Выполняется AST-интерпретатором с лимитом глубины рекурсии (`500` кадров) и бюджетом шагов (`2M`/`5M`/`25M`), вместо машинного кода LLVM |
+| **Tier 2 (Виртуальная ФС)** | Многофайловые проекты с `import ./mod` через `files_json` (`*_project_json`) | Файлы передаются в память как JSON-словарь; отсутствующий модуль выдаёт диагностику Tier 2 |
+| **Tier 3 (Нативный FFI)** | — *(заблокировано в песочнице браузера)* | `import rust::...`, `import c::...`, `import cpp::...`, `extern "C"`, `unsafe`, `union` и сырые указатели возвращают понятную ошибку **`E_WASM_NATIVE_FFI`** с подсказкой использовать `aoclangc` |

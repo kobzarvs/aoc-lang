@@ -1,0 +1,14 @@
+[package]
+name = "aoclang-rt-std"
+version = "0.1.0"
+edition = "2024"
+description = "Стандартный std-рантайм aoclang: RuntimeSink, RuntimePolicy::Panic, SyncMutFunc, DesktopSink, Web"
+
+[features]
+default = []
+web = ["dep:wasm-bindgen"]
+
+[dependencies]
+aoclang-rt-alloc = { path = "../aoclang-rt-alloc" }
+aoclang-rt-core = { path = "../aoclang-rt-core" }
+wasm-bindgen = { version = "0.2", optional = true }

@@ -10,7 +10,7 @@ import TryInPlayground from '../../../components/TryInPlayground.astro';
 import IdeLauncher from '../../../components/IdeLauncher.astro';
 import { withBase } from '../../../data/paths';
 
-`aoclang` — предметно-ориентированный язык для олимпиадных задач типа **Advent of Code**. Код читается как лаконичный псевдокод на отступах, типы выводит компилятор, а итоговая программа разворачивается процедурным макросом в нативный Rust и собирается обычным `cargo build`.
+`aoclang` — язык с двумя режимами работы: для **Advent of Code** (чистый псевдокод с секциями `const:`/`common:`/`part1:`/`part2:` и встроенными графами/сетками) и **общеязыковой профиль Core** (самостоятельные `.aoc`-проекты с `fn main()`, `aoclang.toml`, `struct`/`enum`, `Result<T, E>`, `import ./mod` и FFI). Оба режима компилируются в нативный Rust и собираются обычным `rustc` / `cargo`.
 
 ## Выберите способ запуска
 
@@ -172,23 +172,23 @@ common:
 
 <CardGrid>
   <LinkCard
-    title="Тур по языку"
+    title="Язык общего назначения (Core)"
+    description="Самостоятельные программы с fn main(), aoclang.toml, struct/enum, Result, модулями и FFI."
+    href={withBase('/guide/core-tour/')}
+  />
+  <LinkCard
+    title="Тур по Advent of Code"
     description="Четыре короткие программы, показывающие окна, разбор строк, маски Octave и лабиринт на сетке."
     href={withBase('/guide/tour/')}
   />
   <LinkCard
-    title="Структура программы"
+    title="Структура программы AoC"
     description="Как устроены секции const, common, part1 и part2 и почему части изолированы друг от друга."
     href={withBase('/guide/program-structure/')}
   />
   <LinkCard
-    title="Среда разработки и IDE"
-    description="Настройка Antigravity, VS Code, Dev Container и просмотр сгенерированного Rust."
-    href={withBase('/ide/')}
-  />
-  <LinkCard
-    title="Справочник алгоритмов"
-    description="Готовые обходы графов и сеток, интервалы, циклы на миллиард шагов и теория чисел."
-    href={withBase('/algorithms/')}
+    title="Модули, профили и FFI"
+    description="Настройка aoclang.toml, .aocmeta, rust::/c::/cpp:: и домены 4A-sys..4C."
+    href={withBase('/reference/modules-and-ffi/')}
   />
 </CardGrid>

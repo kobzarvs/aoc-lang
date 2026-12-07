@@ -2,6 +2,23 @@
 //! Строки нумеруются с единицы; строка 1 — первая строка тела блока (если после открывающей
 //! скобки или кавычки сразу стоит перевод строки, отсчёт начинается со следующей физической строки).
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RuntimeErrorKind {
+    DivByZero,
+    Overflow,
+    IndexOutOfBounds,
+    MissingKey,
+    UnwrapNull,
+    MatchFailed,
+    UnpackLen,
+    AssertFailed,
+    NoReturn,
+    AllocLimit,
+    InputError,
+    UserFail,
+    ReentrantBorrow,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompileError {
     pub line: u32,

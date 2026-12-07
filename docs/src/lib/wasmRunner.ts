@@ -6,6 +6,7 @@ export interface DiagnosticItem {
   line: number;
   col?: number;
   stage?: string;
+  file?: string;
   message: string;
 }
 
@@ -22,6 +23,8 @@ export interface CheckResult {
   generated_rust: string;
 }
 
+export type ProgramProfile = 'aoc' | 'core';
+
 export interface RunResult {
   ok: boolean;
   diagnostics: DiagnosticItem[];
@@ -29,6 +32,9 @@ export interface RunResult {
   generated_rust: string;
   setup_ms?: number;
   setup_output?: string | null;
+  main_output?: string | null;
+  stdout?: string | null;
+  output?: string | null;
   part1: PartResult | null;
   part2: PartResult | null;
   runtime_error: string | null;
@@ -42,8 +48,22 @@ export interface WorkerFailure {
 }
 
 export type WorkerRequestPayload =
-  | { kind: 'check'; name: string; source: string }
-  | { kind: 'run'; name: string; source: string; input: string; maxSteps: number };
+  | {
+      kind: 'check';
+      name: string;
+      source: string;
+      profile?: ProgramProfile;
+      filesJson?: string;
+    }
+  | {
+      kind: 'run';
+      name: string;
+      source: string;
+      input: string;
+      maxSteps: number;
+      profile?: ProgramProfile;
+      filesJson?: string;
+    };
 
 interface WorkerResponseMessage {
   id: number;

@@ -30,7 +30,7 @@
     "rust-wrapper": {
       "patterns": [
         {
-          "match": "\\b(use)\\s+(aoclang::aoc)\\s*;",
+          "match": "\\b(use)\\s+(aoclang::(?:aoc|program|module|tests))\\s*;",
           "captures": {
             "1": { "name": "keyword.other.use.rust" },
             "2": { "name": "entity.name.namespace.rust" }
@@ -38,7 +38,7 @@
         },
         {
           "name": "meta.embedded.block.aoclang.raw",
-          "begin": "\\b(aoc!)\\s*(\\{)\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*(r(#*)\")",
+          "begin": "\\b((?:aoc|program|module|tests)!)\\s*(\\{)\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*(r(#*)\")",
           "beginCaptures": {
             "1": { "name": "entity.name.function.macro.rust" },
             "2": { "name": "punctuation.brackets.curly.aoclang" },
@@ -54,7 +54,7 @@
           ]
         },
         {
-          "match": "\\b(aoc!)\\s*(\\{)\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*(\\{)",
+          "match": "\\b((?:aoc|program|module|tests)!)\\s*(\\{)\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*(\\{)",
           "captures": {
             "1": { "name": "entity.name.function.macro.rust" },
             "2": { "name": "punctuation.brackets.curly.aoclang" },
@@ -63,7 +63,7 @@
           }
         },
         {
-          "match": "\\b(aoc!)\\b",
+          "match": "\\b((?:aoc|program|module|tests)!)",
           "captures": {
             "1": { "name": "entity.name.function.macro.rust" }
           }
@@ -114,7 +114,7 @@
       }
     },
     "sections": {
-      "match": "^\\s*(const|common|part1|part2)(?=\\s*:)",
+      "match": "^\\s*(const|common|part1|part2)(?=\\s*:(?!:))",
       "captures": {
         "1": { "name": "keyword.other.section.aoclang storage.type.aoclang" }
       }
@@ -139,7 +139,11 @@
         },
         {
           "name": "keyword.other.section.aoclang",
-          "match": "(?<!\\.)\\b(const|common|part1|part2)\\b"
+          "match": "(?<!\\.)\\bconst\\b"
+        },
+        {
+          "name": "keyword.declaration.aoclang",
+          "match": "(?<!\\.)\\b(import|pub|struct|enum|impl|unsafe|extern|when|type|as|let|mut|async|await|test)\\b"
         },
         {
           "name": "keyword.other.fn.aoclang storage.type.function.aoclang",
@@ -156,6 +160,10 @@
         {
           "name": "constant.language.boolean.aoclang",
           "match": "(?<!\\.)\\b(true|false)\\b"
+        },
+        {
+          "name": "constant.language.result.aoclang",
+          "match": "(?<!\\.)\\b(Ok|Err)\\b"
         },
         {
           "name": "constant.language.direction.aoclang",
@@ -197,12 +205,16 @@
           "match": "=>"
         },
         {
+          "name": "keyword.operator.arrow.thin.aoclang",
+          "match": "->"
+        },
+        {
           "name": "keyword.operator.range.aoclang",
           "match": "\\.\\.=?"
         },
         {
           "name": "keyword.operator.aoclang",
-          "match": "(\\?\\?|\\+\\+|--|\\*\\*|==|!=|<=|>=|\\+=|-=|\\*=|/=|%=|<<|>>|[+\\-*/%<>=&|^!:])"
+          "match": "(::|\\?\\?|\\+\\+|--|\\*\\*|==|!=|<=|>=|\\+=|-=|\\*=|/=|%=|<<|>>|[+\\-*/%<>=&|^!?:@])"
         },
         {
           "name": "punctuation.accessor.aoclang",
@@ -218,6 +230,14 @@
     },
     "types": {
       "patterns": [
+        {
+          "name": "storage.modifier.attribute.aoclang",
+          "match": "@[A-Za-z_][A-Za-z0-9_]*"
+        },
+        {
+          "name": "support.type.primitive.aoclang entity.name.type.aoclang",
+          "match": "(?<!\\.)\\b(int|float|bool|char|str|i8|i16|i32|i64|i128|isize|u8|u16|u32|u64|u128|usize|f32|f64|Bytes|Result|List|Dict|Set|Opt)\\b"
+        },
         {
           "name": "support.class.builtin.aoclang entity.name.type.aoclang",
           "match": "\\b(Grid|RectIndex|Rectangle|Rect|Box|Segment|Ray|Line|Circle|Sphere)\\b"

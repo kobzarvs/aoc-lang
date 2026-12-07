@@ -888,6 +888,49 @@ html:not([data-has-sidebar]) {
   padding: 0.5rem 0 2.5rem;
 }
 
+/* Two-track cards on homepage (Core vs AoC) */
+.aoc-tracks-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.25rem;
+}
+
+@media (max-width: 820px) {
+  .aoc-tracks-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.aoc-track-card {
+  background: var(--aoc-card);
+  border: 1px solid var(--aoc-border-strong);
+  border-top: 4px solid var(--aoc-emerald);
+  border-radius: 5px;
+  padding: 1.35rem 1.4rem;
+  box-shadow: var(--aoc-shadow-card);
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.aoc-track-card--core {
+  border-top-color: var(--aoc-gold);
+}
+
+.aoc-track-card h3 {
+  font-family: var(--aoc-font-serif) !important;
+  font-size: 1.25rem !important;
+  margin: 0 !important;
+  color: var(--aoc-ink);
+}
+
+.aoc-track-card p {
+  margin: 0;
+  font-size: 0.9375rem;
+  color: var(--aoc-muted);
+  line-height: 1.6;
+}
+
 /* Shared botanical dark-terminal syntax highlighting tokens
    (used by CellularAutomatonVisualizer, GraphVisualizer, Playground, IdeWorkbench) */
 .aoc-syntax-host {

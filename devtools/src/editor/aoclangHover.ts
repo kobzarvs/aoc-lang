@@ -1,8 +1,9 @@
 import { hoverTooltip, type Tooltip } from '@codemirror/view';
 import { BUILTIN_BY_NAME } from '../core/advisor/builtinsCatalog';
-import type { WasmSymbolInfo } from '../core/domain/schemas';
+import type { BuiltinDoc, CompileProfile, WasmSymbolInfo } from '../core/domain/schemas';
 import {
   buildTypeEnvironment,
+  collectNominalMembers,
   detectCursorScope,
   extractPipeContext,
   extractReceiverBeforeDot,
@@ -22,10 +23,22 @@ export interface HoverInfo {
   description: string;
 }
 
+function describeBuiltinWithProfileHint(
+  builtin: BuiltinDoc,
+  profile: CompileProfile,
+  hasStdAocImport: boolean,
+): string {
+  if (profile === 'core' && builtin.profile === 'aoc' && !hasStdAocImport) {
+    return `${builtin.summaryRu} (профиль AoC · в Core подключите import std::aoc::*)`;
+  }
+  return builtin.summaryRu;
+}
+
 export function resolveHoverInfo(
   docText: string,
   pos: number,
   symbols: readonly WasmSymbolInfo[],
+  profile: CompileProfile = 'aoc',
 ): HoverInfo | null {
   if (isInsideCommentOrString(docText, pos)) return null;
 
@@ -43,6 +56,39 @@ export function resolveHoverInfo(
 
   const token = text.slice(start, end);
   const scope = detectCursorScope(docText, lineStart + start);
+  const hasStdAocImport = /\bimport\s+std::aoc\b/.test(docText);
+
+  // 0. Static associated item hover (`Bytes::new`, `Bytes::from`)
+  if (start >= 2 && text.slice(start - 2, start) === '::') {
+    const beforePath = text.slice(0, start - 2);
+    const typeMatch = beforePath.match(/([A-Za-z_][A-Za-z0-9_]*)$/);
+    if (typeMatch?.[1] === 'Bytes') {
+      if (token === 'new') {
+        return {
+          from: lineStart + start,
+          to: lineStart + end,
+          signature: 'Bytes::new() -> Bytes',
+          description: 'Создаёт пустой байтовый буфер Bytes.',
+        };
+      }
+      if (token === 'from') {
+        return {
+          from: lineStart + start,
+          to: lineStart + end,
+          signature: 'Bytes::from(src) -> Bytes',
+          description: 'Создаёт Bytes из строки или последовательности байтов.',
+        };
+      }
+      if (token === 'from_static') {
+        return {
+          from: lineStart + start,
+          to: lineStart + end,
+          signature: 'Bytes::from_static(s: str) -> Bytes',
+          description: 'Создаёт Bytes из статического строкового литерала (zero-copy в Core/no_std).',
+        };
+      }
+    }
+  }
 
   // 1. Member hover: `<receiver>.<token>`
   if (start > 0 && text[start - 1] === '.' && (start < 2 || text[start - 2] !== '.')) {
@@ -62,6 +108,20 @@ export function resolveHoverInfo(
           signature: 'Ray.through(a, b) -> Ray | Ray3',
           description: 'Создаёт луч из точки a, проходящий через точку b (dir = b - a).',
         };
+      }
+      const { type: unwrappedReceiver } = unwrapOpt(receiverType);
+      if (unwrappedReceiver.kind === 'Struct' || unwrappedReceiver.kind === 'Enum') {
+        const nominal = collectNominalMembers(docText, unwrappedReceiver.name).find(
+          (m) => m.doc.name === token,
+        );
+        if (nominal) {
+          return {
+            from: lineStart + start,
+            to: lineStart + end,
+            signature: nominal.signature,
+            description: nominal.doc.summaryRu,
+          };
+        }
       }
       const exactMember = findMemberDocForType(receiverType, token);
       const unwrappedMember =
@@ -171,7 +231,9 @@ export function resolveHoverInfo(
       from: lineStart + start,
       to: lineStart + end,
       signature: `${bestSym.name}: ${bestSym.detail}`,
-      description: `${bestSym.ru_type} · секция ${bestSym.scope}`,
+      description: bestSym.file
+        ? `${bestSym.ru_type} · секция ${bestSym.scope} (${bestSym.file})`
+        : `${bestSym.ru_type} · секция ${bestSym.scope}`,
     };
   }
 
@@ -197,16 +259,19 @@ export function resolveHoverInfo(
       from: lineStart + start,
       to: lineStart + end,
       signature: builtin.signature,
-      description: builtin.summaryRu,
+      description: describeBuiltinWithProfileHint(builtin, profile, hasStdAocImport),
     };
   }
 
   return null;
 }
 
-export function createAoclangHover(getSymbols: () => WasmSymbolInfo[]) {
+export function createAoclangHover(
+  getSymbols: () => WasmSymbolInfo[],
+  getProfile: () => CompileProfile = () => 'aoc',
+) {
   return hoverTooltip((view, pos): Tooltip | null => {
-    const info = resolveHoverInfo(view.state.doc.toString(), pos, getSymbols());
+    const info = resolveHoverInfo(view.state.doc.toString(), pos, getSymbols(), getProfile());
     if (!info) return null;
 
     return {

@@ -1,5 +1,9 @@
 //! Синтаксическое дерево языка.
 
+use std::collections::{BTreeMap, HashSet};
+
+use crate::types::FuncTier;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PipeBind {
     pub input: Expr,
@@ -7,6 +11,30 @@ pub struct PipeBind {
     pub var: String,
     pub internal: String,
     pub body: Expr,
+}
+
+pub fn int_lit_to_i64(neg: bool, mag: u128) -> Option<i64> {
+    if neg {
+        if mag == (i64::MAX as u128) + 1 {
+            Some(i64::MIN)
+        } else {
+            i64::try_from(mag).ok().map(|v| -v)
+        }
+    } else {
+        i64::try_from(mag).ok()
+    }
+}
+
+pub fn int_lit_to_i128(neg: bool, mag: u128) -> Option<i128> {
+    if neg {
+        if mag == (1u128 << 127) {
+            Some(i128::MIN)
+        } else {
+            i128::try_from(mag).ok().map(|v| -v)
+        }
+    } else {
+        i128::try_from(mag).ok()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -20,12 +48,22 @@ pub struct Expr {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExprKind {
-    Int(i64),
+    Int {
+        neg: bool,
+        mag: u128,
+    },
     Float(f64),
     Str(String),
     Bool(bool),
     Null,
     Name(String),
+    /// Квалифицированный путь к элементу модуля: `math::add`, `std::aoc::Grid`.
+    Path(Vec<String>),
+    /// Литерал структуры: `Point { x: 1, y: 2 }` или `m::Point { x: 1, y: 2 }`.
+    StructLit {
+        path: Vec<String>,
+        fields: Vec<(String, Expr)>,
+    },
     /// Обращение к полю без скобок: `g.w`, `g.rows`.
     Attr {
         recv: Box<Expr>,
@@ -88,6 +126,8 @@ pub enum ExprKind {
     },
     /// Постфиксный `!`: извлечение значения из `Option`.
     Unwrap(Box<Expr>),
+    /// Постфиксный `?`: распространение ошибки/null из `Result<T, E>` или `Opt<T>`.
+    Try(Box<Expr>),
     /// Значение по умолчанию для `Option`: `a ?? b`.
     Coalesce {
         lhs: Box<Expr>,
@@ -139,6 +179,29 @@ pub enum ExprKind {
         stmts: Vec<Stmt>,
         result: Option<Box<Expr>>,
     },
+    /// Небезопасный блок-выражение: `unsafe { ... }` / `unsafe: ...`.
+    UnsafeBlock {
+        stmts: Vec<Stmt>,
+        result: Option<Box<Expr>>,
+    },
+    /// Асинхронный блок: `async { ... }` / `async move { ... }`.
+    AsyncBlock {
+        is_move: bool,
+        stmts: Vec<Stmt>,
+        result: Option<Box<Expr>>,
+    },
+    /// Ожидание Future: `expr.await`.
+    Await(Box<Expr>),
+    /// Явное приведение типа: `expr as Type`.
+    Cast {
+        expr: Box<Expr>,
+        ty: TypeExpr,
+    },
+    /// Вызов Rust-макроса: `println!(...)`, `serde_json::json!(...)`.
+    MacroCall {
+        path: Vec<String>,
+        raw_args: String,
+    },
 }
 
 impl ExprKind {
@@ -146,7 +209,10 @@ impl ExprKind {
         match self {
             ExprKind::Unary { operand, .. }
             | ExprKind::Not(operand)
-            | ExprKind::Unwrap(operand) => visit(operand),
+            | ExprKind::Unwrap(operand)
+            | ExprKind::Try(operand)
+            | ExprKind::Await(operand)
+            | ExprKind::Cast { expr: operand, .. } => visit(operand),
             ExprKind::Binary { lhs, rhs, .. }
             | ExprKind::Coalesce { lhs, rhs }
             | ExprKind::Pipe { lhs, rhs, .. } => {
@@ -242,7 +308,9 @@ impl ExprKind {
                     visit(&arm.body);
                 }
             }
-            ExprKind::DoBlock { stmts, result } => {
+            ExprKind::DoBlock { stmts, result }
+            | ExprKind::UnsafeBlock { stmts, result }
+            | ExprKind::AsyncBlock { stmts, result, .. } => {
                 for stmt in stmts {
                     stmt.for_each_expr(&mut *visit);
                 }
@@ -250,13 +318,20 @@ impl ExprKind {
                     visit(res);
                 }
             }
-            ExprKind::Int(_)
+            ExprKind::StructLit { fields, .. } => {
+                for (_, val) in fields {
+                    visit(val);
+                }
+            }
+            ExprKind::Int { .. }
             | ExprKind::Float(_)
             | ExprKind::Str(_)
             | ExprKind::Bool(_)
             | ExprKind::Null
             | ExprKind::It
-            | ExprKind::Name(_) => {}
+            | ExprKind::Name(_)
+            | ExprKind::Path(_)
+            | ExprKind::MacroCall { .. } => {}
         }
     }
 }
@@ -292,6 +367,14 @@ pub enum MatchPat {
         template: String,
         parts: Vec<crate::template::TemplatePart>,
         inner: Option<Box<MatchPat>>,
+    },
+    Variant {
+        path: Vec<String>,
+        args: Vec<MatchPat>,
+    },
+    Struct {
+        path: Vec<String>,
+        fields: Vec<(String, MatchPat)>,
     },
 }
 
@@ -409,6 +492,7 @@ impl Stmt {
                 targets.iter().for_each(&mut *visit);
                 visit(value);
             }
+            StmtKind::TypedAssign { value, .. } => visit(value),
             StmtKind::AugAssign { target, value, .. } => {
                 visit(target);
                 visit(value);
@@ -455,9 +539,21 @@ impl Stmt {
                     s.for_each_expr(&mut *visit);
                 }
             }
-            StmtKind::FnDef { body, .. } => {
+            StmtKind::FnDef { body, .. } | StmtKind::Unsafe { body } => {
                 for s in body {
                     s.for_each_expr(&mut *visit);
+                }
+            }
+            StmtKind::When {
+                body, otherwise, ..
+            } => {
+                for s in body {
+                    s.for_each_expr(&mut *visit);
+                }
+                if let Some(alt) = otherwise {
+                    for s in alt {
+                        s.for_each_expr(&mut *visit);
+                    }
                 }
             }
             StmtKind::Break | StmtKind::Continue | StmtKind::Pass => {}
@@ -470,6 +566,13 @@ pub enum StmtKind {
     /// `targets` — несколько имён для `x, y = …`; вложенный кортеж остаётся одним элементом.
     Assign {
         targets: Vec<Expr>,
+        value: Expr,
+    },
+    /// Явное связывание с опциональной аннотацией типа: `let x = 1`, `x: u8 = 1`, `let x: u8 = -1`.
+    TypedAssign {
+        name: String,
+        is_let: bool,
+        ty: Option<TypeExpr>,
         value: Expr,
     },
     AugAssign {
@@ -505,6 +608,15 @@ pub enum StmtKind {
     Continue,
     Pass,
     Assert(Expr),
+    Unsafe {
+        body: Vec<Stmt>,
+    },
+    When {
+        is_cfg: bool,
+        cond: WhenCond,
+        body: Vec<Stmt>,
+        otherwise: Option<Vec<Stmt>>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -521,13 +633,485 @@ pub struct Section {
     pub body: Vec<Stmt>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImportRoot {
+    /// Локальный путь `./...` или `../...`.
+    Local(String),
+    /// Имя пакета: `std`, `rust`, `c`, `cpp` или зависимость из `aoclang.toml`.
+    Package(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImportSpec {
+    /// `import ./math` или `import ./math as m` или `import std::aoc::Grid`.
+    Module { alias: Option<String> },
+    /// `import std::aoc::*`.
+    Glob,
+    /// `import ./graph.{bfs_grid, shortest_path as sp}`.
+    Items(Vec<ImportItem>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportItem {
+    pub path: Vec<String>,
+    pub alias: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportDecl {
+    pub line: u32,
+    pub col: u32,
+    pub is_pub: bool,
+    pub root: ImportRoot,
+    pub sub_path: Vec<String>,
+    pub spec: ImportSpec,
+}
+
+/// Атрибут `@repr(C)`, `@derive(Clone, Debug)`, `@sync`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Attr {
+    pub line: u32,
+    pub name: String,
+    pub args: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum OwnershipMode {
+    #[default]
+    Default,
+    Mut,
+    Own,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GenericParam {
+    pub name: String,
+    pub bounds: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TypeExpr {
+    Named {
+        path: Vec<String>,
+        args: Vec<TypeExpr>,
+    },
+    Opt(Box<TypeExpr>),
+    Tuple(Vec<TypeExpr>),
+    Slice {
+        elem: Box<TypeExpr>,
+        mutable: bool,
+    },
+    StrSlice,
+    Array {
+        elem: Box<TypeExpr>,
+        len: usize,
+    },
+    FnPtr {
+        tier: FuncTier,
+        params: Vec<TypeExpr>,
+        ret: Option<Box<TypeExpr>>,
+    },
+    Ptr {
+        mutable: bool,
+        inner: Box<TypeExpr>,
+    },
+    Unit,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParamAnnot {
+    pub name: String,
+    pub ownership: OwnershipMode,
+    pub ty: Option<TypeExpr>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct FnSig {
+    pub attrs: Vec<Attr>,
+    pub generics: Vec<GenericParam>,
+    pub params: Vec<ParamAnnot>,
+    pub ret: Option<TypeExpr>,
+    pub tier: Option<FuncTier>,
+    pub is_unsafe: bool,
+    pub is_async: bool,
+    pub extern_abi: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldDecl {
+    pub line: u32,
+    pub is_pub: bool,
+    pub name: String,
+    pub ty: TypeExpr,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructDecl {
+    pub id: usize,
+    pub line: u32,
+    pub attrs: Vec<Attr>,
+    pub is_pub: bool,
+    pub name: String,
+    pub generics: Vec<GenericParam>,
+    pub fields: Vec<FieldDecl>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EnumVariantKind {
+    Unit,
+    Tuple(Vec<TypeExpr>),
+    Struct(Vec<FieldDecl>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnumVariant {
+    pub line: u32,
+    pub name: String,
+    pub kind: EnumVariantKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnumDecl {
+    pub id: usize,
+    pub line: u32,
+    pub attrs: Vec<Attr>,
+    pub is_pub: bool,
+    pub name: String,
+    pub generics: Vec<GenericParam>,
+    pub variants: Vec<EnumVariant>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImplBlock {
+    pub id: usize,
+    pub line: u32,
+    pub generics: Vec<GenericParam>,
+    pub target: String,
+    pub type_args: Vec<TypeExpr>,
+    pub methods: Vec<(bool, Stmt)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypeAliasDecl {
+    pub id: usize,
+    pub line: u32,
+    pub is_pub: bool,
+    pub name: String,
+    pub generics: Vec<GenericParam>,
+    pub target: TypeExpr,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConstDecl {
+    pub id: usize,
+    pub line: u32,
+    pub is_pub: bool,
+    pub name: String,
+    pub ty_hint: Option<String>,
+    pub ty_expr: Option<TypeExpr>,
+    pub value: Expr,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TestDecl {
+    pub id: usize,
+    pub line: u32,
+    pub desc: String,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WhenCond {
+    KeyVal { key: String, value: String },
+    Flag(String),
+    All(Vec<WhenCond>),
+    Any(Vec<WhenCond>),
+    Not(Box<WhenCond>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WhenItem {
+    pub id: usize,
+    pub line: u32,
+    pub is_cfg: bool,
+    pub cond: WhenCond,
+    pub then_imports: Vec<ImportDecl>,
+    pub then_items: Vec<TopItem>,
+    pub else_imports: Vec<ImportDecl>,
+    pub else_items: Vec<TopItem>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExternFnDecl {
+    pub id: usize,
+    pub line: u32,
+    pub name: String,
+    pub sig: FnSig,
+    pub is_variadic: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExternItem {
+    Fn(ExternFnDecl),
+    Static {
+        line: u32,
+        name: String,
+        mutable: bool,
+        ty: TypeExpr,
+    },
+    Type {
+        line: u32,
+        name: String,
+        is_opaque: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExternBlock {
+    pub id: usize,
+    pub line: u32,
+    pub abi: String,
+    pub items: Vec<ExternItem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnionDecl {
+    pub id: usize,
+    pub line: u32,
+    pub attrs: Vec<Attr>,
+    pub is_pub: bool,
+    pub name: String,
+    pub generics: Vec<GenericParam>,
+    pub fields: Vec<FieldDecl>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BitfieldField {
+    pub line: u32,
+    pub name: String,
+    pub bits: u8,
+    pub ty: TypeExpr,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BitfieldDecl {
+    pub id: usize,
+    pub line: u32,
+    pub attrs: Vec<Attr>,
+    pub is_pub: bool,
+    pub name: String,
+    pub backing: TypeExpr,
+    pub fields: Vec<BitfieldField>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TopItem {
+    Const(ConstDecl),
+    Fn { is_pub: bool, stmt: Stmt },
+    Struct(StructDecl),
+    Enum(EnumDecl),
+    Impl(ImplBlock),
+    TypeAlias(TypeAliasDecl),
+    Test(TestDecl),
+    Union(UnionDecl),
+    Bitfield(BitfieldDecl),
+    Extern(ExternBlock),
+    When(WhenItem),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Program {
+    pub imports: Vec<ImportDecl>,
     pub sections: Vec<Section>,
+    pub items: Vec<TopItem>,
+    /// Явные сигнатуры функций (`pub fn`, методы `impl`, аннотированные `fn`) по `Stmt::id`.
+    pub fn_sigs: BTreeMap<usize, FnSig>,
+    /// `Stmt::id` и `Expr::id`, находящиеся внутри активной ветки `when target(pointer_width = "64")`.
+    pub ptr64_ids: HashSet<usize>,
 }
 
 impl Program {
     pub fn section(&self, kind: SectionKind) -> Option<&Section> {
         self.sections.iter().find(|s| s.kind == kind)
+    }
+
+    /// Возвращает `(next_expr_id, next_stmt_id)` строго больше всех `id` в этом AST.
+    pub fn next_free_ids(&self) -> (usize, usize) {
+        fn visit_expr(e: &Expr, next_expr: &mut usize, next_stmt: &mut usize) {
+            *next_expr = (*next_expr).max(e.id + 1);
+            if let ExprKind::DoBlock { stmts, result }
+            | ExprKind::UnsafeBlock { stmts, result }
+            | ExprKind::AsyncBlock { stmts, result, .. } = &e.kind
+            {
+                for s in stmts {
+                    visit_stmt(s, next_expr, next_stmt);
+                }
+                if let Some(res) = result {
+                    visit_expr(res, next_expr, next_stmt);
+                }
+                return;
+            }
+            e.kind
+                .for_each_child(&mut |child| visit_expr(child, next_expr, next_stmt));
+        }
+
+        fn visit_stmt(s: &Stmt, next_expr: &mut usize, next_stmt: &mut usize) {
+            *next_stmt = (*next_stmt).max(s.id + 1);
+            s.for_each_expr(&mut |e| visit_expr(e, next_expr, next_stmt));
+            match &s.kind {
+                StmtKind::If { arms, otherwise } => {
+                    for (_, body) in arms {
+                        for inner in body {
+                            visit_stmt(inner, next_expr, next_stmt);
+                        }
+                    }
+                    if let Some(body) = otherwise {
+                        for inner in body {
+                            visit_stmt(inner, next_expr, next_stmt);
+                        }
+                    }
+                }
+                StmtKind::Match { arms, .. } => {
+                    for arm in arms {
+                        for inner in &arm.body {
+                            visit_stmt(inner, next_expr, next_stmt);
+                        }
+                    }
+                }
+                StmtKind::While { body, .. }
+                | StmtKind::For { body, .. }
+                | StmtKind::FnDef { body, .. }
+                | StmtKind::Unsafe { body } => {
+                    for inner in body {
+                        visit_stmt(inner, next_expr, next_stmt);
+                    }
+                }
+                StmtKind::When {
+                    body, otherwise, ..
+                } => {
+                    for inner in body {
+                        visit_stmt(inner, next_expr, next_stmt);
+                    }
+                    if let Some(alt) = otherwise {
+                        for inner in alt {
+                            visit_stmt(inner, next_expr, next_stmt);
+                        }
+                    }
+                }
+                StmtKind::Assign { .. }
+                | StmtKind::TypedAssign { .. }
+                | StmtKind::AugAssign { .. }
+                | StmtKind::Expr(_)
+                | StmtKind::Assert(_)
+                | StmtKind::Return(_)
+                | StmtKind::Break
+                | StmtKind::Continue
+                | StmtKind::Pass => {}
+            }
+        }
+
+        let (mut next_expr, mut next_stmt) = (0usize, 0usize);
+        for section in &self.sections {
+            for stmt in &section.body {
+                visit_stmt(stmt, &mut next_expr, &mut next_stmt);
+            }
+        }
+        for item in &self.items {
+            match item {
+                TopItem::Const(c) => {
+                    next_stmt = next_stmt.max(c.id + 1);
+                    visit_expr(&c.value, &mut next_expr, &mut next_stmt);
+                }
+                TopItem::Fn { stmt, .. } => {
+                    visit_stmt(stmt, &mut next_expr, &mut next_stmt);
+                }
+                TopItem::Struct(s) => {
+                    next_stmt = next_stmt.max(s.id + 1);
+                }
+                TopItem::Enum(e) => {
+                    next_stmt = next_stmt.max(e.id + 1);
+                }
+                TopItem::Impl(imp) => {
+                    next_stmt = next_stmt.max(imp.id + 1);
+                    for (_, stmt) in &imp.methods {
+                        visit_stmt(stmt, &mut next_expr, &mut next_stmt);
+                    }
+                }
+                TopItem::TypeAlias(a) => {
+                    next_stmt = next_stmt.max(a.id + 1);
+                }
+                TopItem::Test(t) => {
+                    next_stmt = next_stmt.max(t.id + 1);
+                    for stmt in &t.body {
+                        visit_stmt(stmt, &mut next_expr, &mut next_stmt);
+                    }
+                }
+                TopItem::Union(u) => {
+                    next_stmt = next_stmt.max(u.id + 1);
+                }
+                TopItem::Bitfield(b) => {
+                    next_stmt = next_stmt.max(b.id + 1);
+                }
+                TopItem::Extern(eb) => {
+                    next_stmt = next_stmt.max(eb.id + 1);
+                    for it in &eb.items {
+                        if let ExternItem::Fn(ef) = it {
+                            next_stmt = next_stmt.max(ef.id + 1);
+                        }
+                    }
+                }
+                TopItem::When(w) => {
+                    next_stmt = next_stmt.max(w.id + 1);
+                    fn visit_top_vec(
+                        items: &[TopItem],
+                        next_expr: &mut usize,
+                        next_stmt: &mut usize,
+                    ) {
+                        for it in items {
+                            match it {
+                                TopItem::Const(c) => {
+                                    *next_stmt = (*next_stmt).max(c.id + 1);
+                                    visit_expr(&c.value, next_expr, next_stmt);
+                                }
+                                TopItem::Fn { stmt, .. } => visit_stmt(stmt, next_expr, next_stmt),
+                                TopItem::Struct(s) => *next_stmt = (*next_stmt).max(s.id + 1),
+                                TopItem::Enum(e) => *next_stmt = (*next_stmt).max(e.id + 1),
+                                TopItem::Impl(imp) => {
+                                    *next_stmt = (*next_stmt).max(imp.id + 1);
+                                    for (_, stmt) in &imp.methods {
+                                        visit_stmt(stmt, next_expr, next_stmt);
+                                    }
+                                }
+                                TopItem::TypeAlias(a) => *next_stmt = (*next_stmt).max(a.id + 1),
+                                TopItem::Test(t) => {
+                                    *next_stmt = (*next_stmt).max(t.id + 1);
+                                    for stmt in &t.body {
+                                        visit_stmt(stmt, next_expr, next_stmt);
+                                    }
+                                }
+                                TopItem::Union(u) => *next_stmt = (*next_stmt).max(u.id + 1),
+                                TopItem::Bitfield(b) => *next_stmt = (*next_stmt).max(b.id + 1),
+                                TopItem::Extern(eb) => {
+                                    *next_stmt = (*next_stmt).max(eb.id + 1);
+                                    for it in &eb.items {
+                                        if let ExternItem::Fn(ef) = it {
+                                            *next_stmt = (*next_stmt).max(ef.id + 1);
+                                        }
+                                    }
+                                }
+                                TopItem::When(w2) => {
+                                    *next_stmt = (*next_stmt).max(w2.id + 1);
+                                    visit_top_vec(&w2.then_items, next_expr, next_stmt);
+                                    visit_top_vec(&w2.else_items, next_expr, next_stmt);
+                                }
+                            }
+                        }
+                    }
+                    visit_top_vec(&w.then_items, &mut next_expr, &mut next_stmt);
+                    visit_top_vec(&w.else_items, &mut next_expr, &mut next_stmt);
+                }
+            }
+        }
+        (next_expr, next_stmt)
     }
 }

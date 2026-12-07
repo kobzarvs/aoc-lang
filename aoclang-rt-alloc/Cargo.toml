@@ -1,0 +1,8 @@
+[package]
+name = "aoclang-rt-alloc"
+version = "0.1.0"
+edition = "2024"
+description = "Поддержка кучи, CoW-контейнеров, 4-уровневых замыканий и Show в #![no_std] + alloc"
+
+[dependencies]
+aoclang-rt-core = { path = "../aoclang-rt-core" }

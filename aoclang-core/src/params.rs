@@ -11,48 +11,141 @@ use crate::diag::CompileError;
 use crate::infer::{Analysis, FnInfo, ParamMode, Scope, assigned_names};
 use crate::types::Type;
 
+pub type ParamAnalysis = HashMap<(Scope, String), Vec<ParamMode>>;
+
 pub fn analyze(
     program: &Program,
     functions: &HashMap<(Scope, String), FnInfo>,
     mutated: &HashSet<(Scope, String)>,
     names: &HashMap<usize, String>,
     lowered: &HashMap<usize, Expr>,
-) -> HashMap<(Scope, String), Vec<ParamMode>> {
-    // ключ функции — её параметры
-    let mut signatures: Vec<(Scope, Scope, Vec<String>)> = Vec::new();
+) -> ParamAnalysis {
+    analyze_with_modules(
+        program,
+        &[],
+        None,
+        functions,
+        mutated,
+        names,
+        lowered,
+        &HashMap::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_with_modules(
+    program: &Program,
+    modules: &[crate::module_graph::LoadedModule],
+    root_module_id: Option<usize>,
+    functions: &HashMap<(Scope, String), FnInfo>,
+    mutated: &HashSet<(Scope, String)>,
+    names: &HashMap<usize, String>,
+    lowered: &HashMap<usize, Expr>,
+    resolved_call_targets: &HashMap<usize, (Scope, String)>,
+) -> ParamAnalysis {
+    analyze_with_modules_and_impls(
+        program,
+        modules,
+        root_module_id,
+        functions,
+        mutated,
+        names,
+        lowered,
+        resolved_call_targets,
+        &HashMap::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_with_modules_and_impls(
+    program: &Program,
+    modules: &[crate::module_graph::LoadedModule],
+    root_module_id: Option<usize>,
+    functions: &HashMap<(Scope, String), FnInfo>,
+    mutated: &HashSet<(Scope, String)>,
+    names: &HashMap<usize, String>,
+    lowered: &HashMap<usize, Expr>,
+    resolved_call_targets: &HashMap<usize, (Scope, String)>,
+    impl_targets: &HashMap<usize, crate::types::TypeId>,
+) -> ParamAnalysis {
+    // ключ функции — её параметры и тело
+    let mut signatures: Vec<(Scope, Scope, Vec<String>, &[Stmt])> = Vec::new();
     for section in &program.sections {
         let owner = match section.kind {
             SectionKind::Const | SectionKind::Common => Scope::Common,
             other => Scope::Part(other),
         };
         for stmt in &section.body {
-            if let StmtKind::FnDef { name, params, .. } = &stmt.kind {
+            if let StmtKind::FnDef { name, params, body } = &stmt.kind {
                 let scope = Scope::Fn {
                     section: section.kind,
                     name: name.clone(),
                 };
-                signatures.push((owner.clone(), scope, params.clone()));
+                signatures.push((owner.clone(), scope, params.clone(), body.as_slice()));
             }
         }
+    }
+    fn collect_items<'a>(
+        mod_id: usize,
+        items: &'a [TopItem],
+        impl_targets: &HashMap<usize, crate::types::TypeId>,
+        out: &mut Vec<(Scope, Scope, Vec<String>, &'a [Stmt])>,
+    ) {
+        let owner = Scope::Module(mod_id);
+        for item in items {
+            match item {
+                TopItem::Fn { stmt, .. } => {
+                    if let StmtKind::FnDef { name, params, body } = &stmt.kind {
+                        let scope = Scope::ModFn {
+                            module_id: mod_id,
+                            name: name.clone(),
+                        };
+                        out.push((owner.clone(), scope, params.clone(), body.as_slice()));
+                    }
+                }
+                TopItem::Impl(imp) => {
+                    if let Some(&tid) = impl_targets.get(&imp.id) {
+                        for (_, m_stmt) in &imp.methods {
+                            if let StmtKind::FnDef { name, params, body } = &m_stmt.kind {
+                                let scope = Scope::ModFn {
+                                    module_id: mod_id,
+                                    name: format!("__impl_{tid}_{name}"),
+                                };
+                                out.push((owner.clone(), scope, params.clone(), body.as_slice()));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(root_id) = root_module_id {
+        collect_items(root_id, &program.items, impl_targets, &mut signatures);
+    }
+    for m in modules {
+        collect_items(m.id, &m.program.items, impl_targets, &mut signatures);
     }
 
     // прямые изменения: параметр меняется на месте в теле своей функции
     let mut changing: HashMap<(Scope, String), HashSet<usize>> = HashMap::new();
     let mut reassigned: HashMap<(Scope, String), HashSet<usize>> = HashMap::new();
-    for (_, scope, params) in &signatures {
+    for (_, scope, params, body) in &signatures {
         let key = fn_key(scope);
-        let body = body_of(program, scope);
         let mut assigned = assigned_names(body);
         // Присваивания параметрам внутри выражений `do { ... }` также требуют `ParamMode::Value`.
         let mut bound = Vec::new();
-        walk_statements_scoped(body, lowered, &mut bound, &mut |sub, _| {
-            if let ExprKind::DoBlock { stmts, .. } = &sub.kind {
+        walk_statements_scoped(body, lowered, &mut bound, &mut |sub, _| match &sub.kind {
+            ExprKind::DoBlock { stmts, .. }
+            | ExprKind::UnsafeBlock { stmts, .. }
+            | ExprKind::AsyncBlock { stmts, .. } => {
                 for n in assigned_names(stmts) {
                     if params.contains(&n) {
                         assigned.insert(n);
                     }
                 }
             }
+            _ => {}
         });
         for (index, param) in params.iter().enumerate() {
             if mutated.contains(&(scope.clone(), param.clone())) {
@@ -66,32 +159,51 @@ pub fn analyze(
 
     // вызовы, передающие параметр вызывающего функции в параметр вызываемой
     let mut edges: Vec<Edge> = Vec::new();
-    for (owner, scope, params) in &signatures {
-        let body = body_of(program, scope);
+    for (owner, scope, params, body) in &signatures {
         let caller = fn_key(scope);
         let mut bound = Vec::new();
         walk_statements_scoped(body, lowered, &mut bound, &mut |expr, bound| {
-            let ExprKind::Call { func, args } = &expr.kind else {
+            let (target, arg_exprs): ((Scope, String), Vec<&Expr>) = match &expr.kind {
+                ExprKind::Call { func, args } => {
+                    let target = if let Some(t) = resolved_call_targets.get(&func.id) {
+                        t.clone()
+                    } else if let ExprKind::Name(callee) = &func.kind {
+                        if functions.contains_key(&(owner.clone(), callee.clone())) {
+                            (owner.clone(), callee.clone())
+                        } else if !matches!(owner, Scope::Common | Scope::Module(_))
+                            && functions.contains_key(&(Scope::Common, callee.clone()))
+                        {
+                            (Scope::Common, callee.clone())
+                        } else {
+                            return;
+                        }
+                    } else {
+                        return;
+                    };
+                    (target, args.iter().map(|a| &a.value).collect())
+                }
+                ExprKind::Method { recv, args, .. } => {
+                    let Some(target) = resolved_call_targets.get(&expr.id).cloned() else {
+                        return;
+                    };
+                    let arity = functions.get(&target).map_or(0, |f| f.params.len());
+                    let mut all = Vec::with_capacity(args.len() + 1);
+                    if arity == args.len() + 1 {
+                        all.push(recv.as_ref());
+                    }
+                    all.extend(args.iter().map(|a| &a.value));
+                    (target, all)
+                }
+                _ => return,
+            };
+            let Some(arity) = functions.get(&target).map(|f| f.params.len()) else {
                 return;
             };
-            let ExprKind::Name(callee) = &func.kind else {
-                return;
-            };
-            let target = if functions.contains_key(&(owner.clone(), callee.clone())) {
-                (owner.clone(), callee.clone())
-            } else if owner != &Scope::Common
-                && functions.contains_key(&(Scope::Common, callee.clone()))
-            {
-                (Scope::Common, callee.clone())
-            } else {
-                return;
-            };
-            let arity = functions[&target].params.len();
-            if args.len() != arity {
+            if arg_exprs.len() != arity {
                 return;
             }
-            for (position, arg) in args.iter().enumerate() {
-                if let Some((root_expr, name)) = place_root_expr(&arg.value, lowered)
+            for (position, arg_expr) in arg_exprs.iter().enumerate() {
+                if let Some((root_expr, name)) = place_root_expr(arg_expr, lowered)
                     && !names.get(&root_expr.id).is_some_and(|n| n.contains('#'))
                     && !bound.iter().any(|ps| ps.iter().any(|p| p == name))
                     && let Some(index) = params.iter().position(|p| p == name)
@@ -123,9 +235,11 @@ pub fn analyze(
     }
 
     let mut modes = HashMap::new();
-    for (_, scope, params) in &signatures {
+    for (_, scope, params, _) in &signatures {
         let key = fn_key(scope);
-        let info = &functions[&key];
+        let Some(info) = functions.get(&key) else {
+            continue;
+        };
         let none = HashSet::new();
         let changed = changing.get(&key).unwrap_or(&none);
         let rebound = reassigned.get(&key).unwrap_or(&none);
@@ -136,7 +250,7 @@ pub fn analyze(
                 .enumerate()
                 .map(|(index, _)| {
                     let ty = info.params.get(index).cloned().unwrap_or(Type::Error);
-                    if is_copy(&ty) || matches!(ty, Type::Func(..)) || rebound.contains(&index) {
+                    if is_copy(&ty) || matches!(ty, Type::Func { .. }) || rebound.contains(&index) {
                         ParamMode::Value
                     } else if changed.contains(&index) {
                         ParamMode::Mutate
@@ -159,23 +273,48 @@ fn fn_key(scope: &Scope) -> (Scope, String) {
             },
             name.clone(),
         ),
+        Scope::ModFn { module_id, name } => (Scope::Module(*module_id), name.clone()),
         _ => unreachable!("способ передачи считается для функции пользователя"),
     }
 }
 
-fn body_of<'p>(program: &'p Program, scope: &Scope) -> &'p [Stmt] {
-    let Scope::Fn { section, name, .. } = scope else {
-        unreachable!()
-    };
-    program
-        .section(*section)
-        .and_then(|s| {
-            s.body.iter().find_map(|stmt| match &stmt.kind {
-                StmtKind::FnDef { name: n, body, .. } if n == name => Some(body.as_slice()),
-                _ => None,
+fn body_of<'p>(
+    program: &'p Program,
+    modules: &'p [crate::module_graph::LoadedModule],
+    root_module_id: Option<usize>,
+    scope: &Scope,
+) -> &'p [Stmt] {
+    match scope {
+        Scope::Fn { section, name } => program
+            .section(*section)
+            .and_then(|s| {
+                s.body.iter().find_map(|stmt| match &stmt.kind {
+                    StmtKind::FnDef { name: n, body, .. } if n == name => Some(body.as_slice()),
+                    _ => None,
+                })
             })
-        })
-        .unwrap_or(&[])
+            .unwrap_or(&[]),
+        Scope::ModFn { module_id, name } => {
+            let items = if root_module_id == Some(*module_id) {
+                &program.items
+            } else if let Some(m) = modules.get(*module_id) {
+                &m.program.items
+            } else {
+                return &[];
+            };
+            items
+                .iter()
+                .find_map(|item| match item {
+                    TopItem::Fn { stmt, .. } => match &stmt.kind {
+                        StmtKind::FnDef { name: n, body, .. } if n == name => Some(body.as_slice()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .unwrap_or(&[])
+        }
+        _ => unreachable!(),
+    }
 }
 
 /// Вызов, передающий параметр вызывающей функции в параметр вызываемой:
@@ -192,6 +331,9 @@ fn walk_statements(stmts: &[Stmt], lowered: &HashMap<usize, Expr>, visit: &mut i
         match &stmt.kind {
             StmtKind::Assign { targets, value } => {
                 targets.iter().for_each(|t| walk_expr(t, lowered, visit));
+                walk_expr(value, lowered, visit);
+            }
+            StmtKind::TypedAssign { value, .. } => {
                 walk_expr(value, lowered, visit);
             }
             StmtKind::AugAssign { target, value, .. } => {
@@ -224,6 +366,15 @@ fn walk_statements(stmts: &[Stmt], lowered: &HashMap<usize, Expr>, visit: &mut i
                 walk_statements(body, lowered, visit);
             }
             StmtKind::Return(value) => value.iter().for_each(|e| walk_expr(e, lowered, visit)),
+            StmtKind::Unsafe { body } => walk_statements(body, lowered, visit),
+            StmtKind::When {
+                body, otherwise, ..
+            } => {
+                walk_statements(body, lowered, visit);
+                otherwise
+                    .iter()
+                    .for_each(|b| walk_statements(b, lowered, visit));
+            }
             StmtKind::FnDef { .. } | StmtKind::Break | StmtKind::Continue | StmtKind::Pass => {}
         }
     }
@@ -291,6 +442,7 @@ fn place_root_expr<'a>(
     }
     match &expr.kind {
         ExprKind::Name(name) => Some((expr, name)),
+        ExprKind::It => Some((expr, "it")),
         ExprKind::Index { recv, .. } | ExprKind::Unwrap(recv) | ExprKind::Attr { recv, .. } => {
             place_root_expr(recv, lowered)
         }
@@ -309,6 +461,30 @@ fn section_scope(kind: SectionKind) -> Scope {
     }
 }
 
+fn resolve_callee_expr(
+    owner: &Scope,
+    func: &Expr,
+    functions: &HashMap<(Scope, String), FnInfo>,
+    resolved_call_targets: &HashMap<usize, (Scope, String)>,
+) -> Option<(Scope, String)> {
+    if let Some(target) = resolved_call_targets.get(&func.id) {
+        return Some(target.clone());
+    }
+    if let ExprKind::Name(callee) = &func.kind {
+        resolve_callee(owner, callee, functions)
+    } else {
+        None
+    }
+}
+
+fn callee_display_name(func: &Expr) -> String {
+    match &func.kind {
+        ExprKind::Name(n) => n.clone(),
+        ExprKind::Path(segs) => segs.join("::"),
+        _ => "<fn>".to_string(),
+    }
+}
+
 fn resolve_callee(
     owner: &Scope,
     callee: &str,
@@ -316,7 +492,7 @@ fn resolve_callee(
 ) -> Option<(Scope, String)> {
     if functions.contains_key(&(owner.clone(), callee.to_string())) {
         Some((owner.clone(), callee.to_string()))
-    } else if *owner != Scope::Common
+    } else if !matches!(owner, Scope::Common | Scope::Module(_))
         && functions.contains_key(&(Scope::Common, callee.to_string()))
     {
         Some((Scope::Common, callee.to_string()))
@@ -337,6 +513,9 @@ fn walk_statements_scoped<'a>(
                 targets
                     .iter()
                     .for_each(|t| walk_expr_scoped(t, lowered, bound_lambdas, visit));
+                walk_expr_scoped(value, lowered, bound_lambdas, visit);
+            }
+            StmtKind::TypedAssign { value, .. } => {
                 walk_expr_scoped(value, lowered, bound_lambdas, visit);
             }
             StmtKind::AugAssign { target, value, .. } => {
@@ -375,6 +554,17 @@ fn walk_statements_scoped<'a>(
             StmtKind::Return(value) => value
                 .iter()
                 .for_each(|e| walk_expr_scoped(e, lowered, bound_lambdas, visit)),
+            StmtKind::Unsafe { body } => {
+                walk_statements_scoped(body, lowered, bound_lambdas, visit)
+            }
+            StmtKind::When {
+                body, otherwise, ..
+            } => {
+                walk_statements_scoped(body, lowered, bound_lambdas, visit);
+                otherwise
+                    .iter()
+                    .for_each(|b| walk_statements_scoped(b, lowered, bound_lambdas, visit));
+            }
             StmtKind::FnDef { .. } | StmtKind::Break | StmtKind::Continue | StmtKind::Pass => {}
         }
     }
@@ -515,18 +705,30 @@ pub(crate) fn walk_expr_scoped<'a>(
                 walk_expr_scoped(&arm.body, lowered, bound_lambdas, visit);
             }
         }
-        ExprKind::DoBlock { stmts, result } => {
+        ExprKind::DoBlock { stmts, result }
+        | ExprKind::UnsafeBlock { stmts, result }
+        | ExprKind::AsyncBlock { stmts, result, .. } => {
             walk_statements_scoped(stmts, lowered, bound_lambdas, visit);
             if let Some(res) = result {
                 walk_expr_scoped(res, lowered, bound_lambdas, visit);
             }
         }
-        ExprKind::Int(_)
+        ExprKind::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                walk_expr_scoped(v, lowered, bound_lambdas, visit);
+            }
+        }
+        ExprKind::Try(inner) | ExprKind::Await(inner) | ExprKind::Cast { expr: inner, .. } => {
+            walk_expr_scoped(inner, lowered, bound_lambdas, visit)
+        }
+        ExprKind::MacroCall { .. }
+        | ExprKind::Int { .. }
         | ExprKind::Float(_)
         | ExprKind::Str(_)
         | ExprKind::Bool(_)
         | ExprKind::Null
         | ExprKind::It
+        | ExprKind::Path(_)
         | ExprKind::Name(_) => {}
     }
 }
@@ -564,15 +766,17 @@ fn is_common_root(
     Some(x.to_string())
 }
 
-/// Дополняет `mutated_where` общими переменными, которые функция меняет косвенно —
-/// передавая общую переменную параметром с режимом `ParamMode::Mutate`.
-pub(crate) fn record_indirect_common_mutations(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_indirect_common_mutations_with_modules(
     program: &Program,
+    _modules: &[crate::module_graph::LoadedModule],
+    _root_module_id: Option<usize>,
     functions: &HashMap<(Scope, String), FnInfo>,
     modes: &HashMap<(Scope, String), Vec<ParamMode>>,
     vars: &HashMap<(Scope, String), Type>,
     names: &HashMap<usize, String>,
     lowered: &HashMap<usize, Expr>,
+    resolved_call_targets: &HashMap<usize, (Scope, String)>,
     mutated_where: &mut HashMap<Scope, BTreeSet<String>>,
 ) {
     let common: BTreeSet<String> = vars
@@ -598,10 +802,8 @@ pub(crate) fn record_indirect_common_mutations(
                 let ExprKind::Call { func, args } = &expr.kind else {
                     return;
                 };
-                let ExprKind::Name(callee) = &func.kind else {
-                    return;
-                };
-                let Some(key) = resolve_callee(&owner, callee, functions) else {
+                let Some(key) = resolve_callee_expr(&owner, func, functions, resolved_call_targets)
+                else {
                     return;
                 };
                 let Some(param_modes) = modes.get(&key) else {
@@ -822,7 +1024,9 @@ fn check_inline_callback_mutations(
                                 mutated = true;
                             }
                         }
-                        ExprKind::DoBlock { stmts, .. } => {
+                        ExprKind::DoBlock { stmts, .. }
+                        | ExprKind::UnsafeBlock { stmts, .. }
+                        | ExprKind::AsyncBlock { stmts, .. } => {
                             let mut check_stmts = |ss: &[Stmt]| {
                                 fn walk_targets(ss: &[Stmt], f: &mut impl FnMut(&Expr)) {
                                     for s in ss {
@@ -847,8 +1051,17 @@ fn check_inline_callback_mutations(
                                                 }
                                             }
                                             StmtKind::While { body, .. }
-                                            | StmtKind::For { body, .. } => {
+                                            | StmtKind::For { body, .. }
+                                            | StmtKind::Unsafe { body } => {
                                                 walk_targets(body, f);
+                                            }
+                                            StmtKind::When {
+                                                body, otherwise, ..
+                                            } => {
+                                                walk_targets(body, f);
+                                                if let Some(b) = otherwise {
+                                                    walk_targets(b, f);
+                                                }
                                             }
                                             _ => {}
                                         }
@@ -938,6 +1151,82 @@ pub fn aliasing_errors(
     constants: &BTreeSet<String>,
     stored_lambdas: &HashSet<usize>,
 ) -> Vec<CompileError> {
+    aliasing_errors_with_modules(
+        program,
+        &[],
+        None,
+        functions,
+        modes,
+        vars,
+        expr_types,
+        names,
+        lowered,
+        &HashMap::new(),
+        common_reads,
+        mutated_where,
+        lambda_roots,
+        constants,
+        stored_lambdas,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn aliasing_errors_with_modules(
+    program: &Program,
+    modules: &[crate::module_graph::LoadedModule],
+    root_module_id: Option<usize>,
+    functions: &HashMap<(Scope, String), FnInfo>,
+    modes: &HashMap<(Scope, String), Vec<ParamMode>>,
+    vars: &HashMap<(Scope, String), Type>,
+    expr_types: &HashMap<usize, Type>,
+    names: &HashMap<usize, String>,
+    lowered: &HashMap<usize, Expr>,
+    resolved_call_targets: &HashMap<usize, (Scope, String)>,
+    common_reads: &HashMap<Scope, BTreeSet<String>>,
+    mutated_where: &HashMap<Scope, BTreeSet<String>>,
+    lambda_roots: &HashMap<Scope, Scope>,
+    constants: &BTreeSet<String>,
+    stored_lambdas: &HashSet<usize>,
+) -> Vec<CompileError> {
+    aliasing_errors_with_modules_and_impls(
+        program,
+        modules,
+        root_module_id,
+        functions,
+        modes,
+        vars,
+        expr_types,
+        names,
+        lowered,
+        resolved_call_targets,
+        &HashMap::new(),
+        common_reads,
+        mutated_where,
+        lambda_roots,
+        constants,
+        stored_lambdas,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn aliasing_errors_with_modules_and_impls(
+    program: &Program,
+    modules: &[crate::module_graph::LoadedModule],
+    root_module_id: Option<usize>,
+    functions: &HashMap<(Scope, String), FnInfo>,
+    modes: &HashMap<(Scope, String), Vec<ParamMode>>,
+    vars: &HashMap<(Scope, String), Type>,
+    expr_types: &HashMap<usize, Type>,
+    names: &HashMap<usize, String>,
+    lowered: &HashMap<usize, Expr>,
+    resolved_call_targets: &HashMap<usize, (Scope, String)>,
+    impl_targets: &HashMap<usize, crate::types::TypeId>,
+    common_reads: &HashMap<Scope, BTreeSet<String>>,
+    mutated_where: &HashMap<Scope, BTreeSet<String>>,
+    lambda_roots: &HashMap<Scope, Scope>,
+    constants: &BTreeSet<String>,
+    stored_lambdas: &HashSet<usize>,
+) -> Vec<CompileError> {
     let common: BTreeSet<String> = vars
         .keys()
         .filter(|(scope, name)| *scope == Scope::Common && !name.contains('#'))
@@ -954,59 +1243,28 @@ pub fn aliasing_errors(
         &common,
     );
     let mut errors = Vec::new();
-    for section in &program.sections {
-        let owner = section_scope(section.kind);
-        // часть задачи и тела её функций: вызовы в них видят функции своей секции и общие
-        let mut check = |body: &[Stmt], scope: &Scope, caller_fn_scope: Option<&Scope>| {
-            let mut bound = Vec::new();
-            walk_statements_scoped(body, lowered, &mut bound, &mut |expr, bound| {
-                if let ExprKind::Method { recv, name, args } = &expr.kind {
-                    let mut borrowed: Vec<&Expr> = vec![recv];
-                    if name == "bfs_multi"
-                        && let Some(starts) = args.iter().find(|a| a.name.is_none())
-                    {
-                        borrowed.push(&starts.value);
-                    }
-                    check_inline_callback_mutations(
-                        &borrowed,
-                        args,
-                        bound,
-                        scope,
-                        caller_fn_scope,
-                        &common,
-                        functions,
-                        modes,
-                        &trans_muts,
-                        vars,
-                        names,
-                        lowered,
-                        stored_lambdas,
-                        &mut errors,
-                    );
-                    return;
-                }
-                let ExprKind::Call { func, args } = &expr.kind else {
-                    return;
-                };
-                let ExprKind::Name(callee) = &func.kind else {
-                    return;
-                };
-                let Some(key) = resolve_callee(scope, callee, functions) else {
-                    if matches!(
-                        callee.as_str(),
-                        "sorted"
-                            | "sorted!"
-                            | "min"
-                            | "max"
-                            | "count"
-                            | "group_by"
-                            | "bfs_multi"
-                            | "components"
-                            | "tap"
-                    ) && let Some(first_pos) = args.iter().find(|a| a.name.is_none())
-                    {
+    let mut check = |body: &[Stmt], scope: &Scope, caller_fn_scope: Option<&Scope>| {
+        let mut bound = Vec::new();
+        walk_statements_scoped(body, lowered, &mut bound, &mut |expr, bound| {
+            let (callee, key, call_args): (String, (Scope, String), Vec<&Expr>) = match &expr.kind {
+                ExprKind::Method { recv, name, args } => {
+                    if let Some(key) = resolved_call_targets.get(&expr.id).cloned() {
+                        let arity = functions.get(&key).map_or(0, |f| f.params.len());
+                        let mut all = Vec::with_capacity(args.len() + 1);
+                        if arity == args.len() + 1 {
+                            all.push(recv.as_ref());
+                        }
+                        all.extend(args.iter().map(|a| &a.value));
+                        (name.clone(), key, all)
+                    } else {
+                        let mut borrowed: Vec<&Expr> = vec![recv];
+                        if name == "bfs_multi"
+                            && let Some(starts) = args.iter().find(|a| a.name.is_none())
+                        {
+                            borrowed.push(&starts.value);
+                        }
                         check_inline_callback_mutations(
-                            &[&first_pos.value],
+                            &borrowed,
                             args,
                             bound,
                             scope,
@@ -1021,129 +1279,175 @@ pub fn aliasing_errors(
                             stored_lambdas,
                             &mut errors,
                         );
-                    }
-                    return;
-                };
-                let Some(param_modes) = modes.get(&key) else {
-                    return;
-                };
-                if param_modes.len() != args.len() {
-                    return;
-                }
-                for (arg, mode) in args.iter().zip(param_modes) {
-                    if *mode == ParamMode::Mutate && default_read(&arg.value, lowered) {
-                        errors.push(error_at_expr(&arg.value, DEFAULT_READ_ONLY));
-                    }
-                    if *mode == ParamMode::Mutate && tuple_indexed(&arg.value, lowered, expr_types)
-                    {
-                        errors.push(error_at_expr(
-                            &arg.value,
-                            "кортеж неизменяем: нельзя изменять вложенный контейнер через индекс кортежа",
-                        ));
-                    }
-                    if *mode == ParamMode::Mutate
-                        && let Some((root_expr, root_name)) = place_root_expr(&arg.value, lowered)
-                        && !names.get(&root_expr.id).is_some_and(|n| n.contains('#'))
-                        && bound.iter().any(|ps| ps.iter().any(|p| p == root_name))
-                    {
-                        errors.push(error_at_expr(
-                            &arg.value,
-                            format!(
-                                "параметр «{root_name}» стрелочной функции нельзя передавать в «{callee}», которая меняет аргумент — используйте обычную функцию fn"
-                            ),
-                        ));
-                    }
-                    if *mode == ParamMode::Mutate
-                        && let Some(c) = is_common_root(
-                            &arg.value,
-                            lowered,
-                            constants,
-                            vars,
-                            names,
-                            caller_fn_scope,
-                            bound,
-                        )
-                    {
-                        errors.push(error_at_expr(
-                            &arg.value,
-                            format!(
-                                "константу «{c}» нельзя передавать в «{callee}», которая меняет аргумент — скопируйте её в переменную"
-                            ),
-                        ));
+                        return;
                     }
                 }
-                for first in 0..args.len() {
-                    for second in first + 1..args.len() {
-                        let (a, b) = (&param_modes[first], &param_modes[second]);
-                        if *a != ParamMode::Mutate && *b != ParamMode::Mutate {
-                            continue;
-                        }
-                        // значение копируется до вызова и не занимает ссылку
-                        if *a == ParamMode::Value || *b == ParamMode::Value {
-                            continue;
-                        }
-                        let (Some(x), Some(y)) = (
-                            place_root(&args[first].value, lowered),
-                            place_root(&args[second].value, lowered),
-                        ) else {
-                            continue;
-                        };
-                        if x != y {
-                            continue;
-                        }
-                        let plain = matches!(args[first].value.kind, ExprKind::Name(_))
-                            && matches!(args[second].value.kind, ExprKind::Name(_));
-                        let both_change = *a == ParamMode::Mutate && *b == ParamMode::Mutate;
-                        let message = if plain && both_change {
-                            format!(
-                                "один и тот же контейнер передан двум параметрам, которые функция «{callee}» меняет"
+                ExprKind::Call { func, args } => {
+                    let callee = callee_display_name(func);
+                    let Some(key) =
+                        resolve_callee_expr(scope, func, functions, resolved_call_targets)
+                    else {
+                        if let ExprKind::Name(cname) = &func.kind
+                            && matches!(
+                                cname.as_str(),
+                                "sorted"
+                                    | "sorted!"
+                                    | "min"
+                                    | "max"
+                                    | "count"
+                                    | "group_by"
+                                    | "bfs_multi"
+                                    | "components"
+                                    | "tap"
                             )
-                        } else if plain {
-                            format!(
-                                "один и тот же контейнер передан двум параметрам функции «{callee}», и один из них она меняет"
-                            )
-                        } else {
-                            format!(
-                                "параметры функции «{callee}» получают части одного контейнера «{x}», и один из них она меняет: передайте контейнер один раз, а индексы — отдельно"
-                            )
-                        };
-                        errors.push(error_at_expr(expr, message));
-                    }
+                            && let Some(first_pos) = args.iter().find(|a| a.name.is_none())
+                        {
+                            check_inline_callback_mutations(
+                                &[&first_pos.value],
+                                args,
+                                bound,
+                                scope,
+                                caller_fn_scope,
+                                &common,
+                                functions,
+                                modes,
+                                &trans_muts,
+                                vars,
+                                names,
+                                lowered,
+                                stored_lambdas,
+                                &mut errors,
+                            );
+                        }
+                        return;
+                    };
+                    (callee, key, args.iter().map(|a| &a.value).collect())
                 }
-                if common.is_empty() {
-                    return;
+                _ => return,
+            };
+            let Some(param_modes) = modes.get(&key) else {
+                return;
+            };
+            if param_modes.len() != call_args.len() {
+                return;
+            }
+            for (arg_expr, mode) in call_args.iter().zip(param_modes) {
+                if *mode == ParamMode::Mutate && default_read(arg_expr, lowered) {
+                    errors.push(error_at_expr(arg_expr, DEFAULT_READ_ONLY));
                 }
-                let mut reported_common: HashSet<String> = HashSet::new();
-                for (idx, arg) in args.iter().enumerate() {
-                    if param_modes[idx] == ParamMode::Value {
-                        continue;
-                    }
-                    let Some(x) = is_common_root(
-                        &arg.value,
+                if *mode == ParamMode::Mutate && tuple_indexed(arg_expr, lowered, expr_types) {
+                    errors.push(error_at_expr(
+                        arg_expr,
+                        "кортеж неизменяем: нельзя изменять вложенный контейнер через индекс кортежа",
+                    ));
+                }
+                if *mode == ParamMode::Mutate
+                    && let Some((root_expr, root_name)) = place_root_expr(arg_expr, lowered)
+                    && !names.get(&root_expr.id).is_some_and(|n| n.contains('#'))
+                    && bound.iter().any(|ps| ps.iter().any(|p| p == root_name))
+                {
+                    errors.push(error_at_expr(
+                        arg_expr,
+                        format!(
+                            "параметр «{root_name}» стрелочной функции нельзя передавать в «{callee}», которая меняет аргумент — используйте обычную функцию fn"
+                        ),
+                    ));
+                }
+                if *mode == ParamMode::Mutate
+                    && let Some(c) = is_common_root(
+                        arg_expr,
                         lowered,
-                        &common,
+                        constants,
                         vars,
                         names,
                         caller_fn_scope,
                         bound,
+                    )
+                {
+                    errors.push(error_at_expr(
+                        arg_expr,
+                        format!(
+                            "константу «{c}» нельзя передавать в «{callee}», которая меняет аргумент — скопируйте её в переменную"
+                        ),
+                    ));
+                }
+            }
+            for first in 0..call_args.len() {
+                for second in first + 1..call_args.len() {
+                    let (a, b) = (&param_modes[first], &param_modes[second]);
+                    if *a != ParamMode::Mutate && *b != ParamMode::Mutate {
+                        continue;
+                    }
+                    if *a == ParamMode::Value || *b == ParamMode::Value {
+                        continue;
+                    }
+                    let (Some(x), Some(y)) = (
+                        place_root(call_args[first], lowered),
+                        place_root(call_args[second], lowered),
                     ) else {
                         continue;
                     };
-                    let callee_muts = trans_muts.get(&key).is_some_and(|s| s.contains(&x));
-                    let callee_reads = trans_reads.get(&key).is_some_and(|s| s.contains(&x));
-                    if (callee_muts || (param_modes[idx] == ParamMode::Mutate && callee_reads))
-                        && reported_common.insert(x.clone())
-                    {
-                        errors.push(error_at_expr(
-                            expr,
-                            format!(
-                                "общий контейнер «{x}» передан параметром функции «{callee}», которая сама обращается к «{x}»"
-                            ),
-                        ));
+                    if x != y {
+                        continue;
                     }
+                    let plain = matches!(call_args[first].kind, ExprKind::Name(_))
+                        && matches!(call_args[second].kind, ExprKind::Name(_));
+                    let both_change = *a == ParamMode::Mutate && *b == ParamMode::Mutate;
+                    let message = if plain && both_change {
+                        format!(
+                            "один и тот же контейнер передан двум параметрам, которые функция «{callee}» меняет"
+                        )
+                    } else if plain {
+                        format!(
+                            "один и тот же контейнер передан двум параметрам функции «{callee}», и один из них она меняет"
+                        )
+                    } else {
+                        format!(
+                            "параметры функции «{callee}» получают части одного контейнера «{x}», и один из них она меняет: передайте контейнер один раз, а индексы — отдельно"
+                        )
+                    };
+                    errors.push(error_at_expr(expr, message));
                 }
-            });
-        };
+            }
+            if common.is_empty()
+                || caller_fn_scope
+                    .is_some_and(|s| matches!(s, Scope::ModFn { .. } | Scope::Test(_)))
+            {
+                return;
+            }
+            let mut reported_common: HashSet<String> = HashSet::new();
+            for (idx, arg_expr) in call_args.iter().enumerate() {
+                if param_modes[idx] == ParamMode::Value {
+                    continue;
+                }
+                let Some(x) = is_common_root(
+                    arg_expr,
+                    lowered,
+                    &common,
+                    vars,
+                    names,
+                    caller_fn_scope,
+                    bound,
+                ) else {
+                    continue;
+                };
+                let callee_muts = trans_muts.get(&key).is_some_and(|s| s.contains(&x));
+                let callee_reads = trans_reads.get(&key).is_some_and(|s| s.contains(&x));
+                if (callee_muts || (param_modes[idx] == ParamMode::Mutate && callee_reads))
+                    && reported_common.insert(x.clone())
+                {
+                    errors.push(error_at_expr(
+                        expr,
+                        format!(
+                            "общий контейнер «{x}» передан параметром функции «{callee}», которая сама обращается к «{x}»"
+                        ),
+                    ));
+                }
+            }
+        });
+    };
+    for section in &program.sections {
+        let owner = section_scope(section.kind);
         check(&section.body, &owner, None);
         for stmt in &section.body {
             if let StmtKind::FnDef { name, body, .. } = &stmt.kind {
@@ -1152,6 +1456,71 @@ pub fn aliasing_errors(
                     name: name.clone(),
                 };
                 check(body, &owner, Some(&fn_scope));
+            }
+        }
+    }
+    if let Some(root_id) = root_module_id {
+        let owner = Scope::Module(root_id);
+        for item in &program.items {
+            match item {
+                TopItem::Fn { stmt, .. } => {
+                    if let StmtKind::FnDef { name, body, .. } = &stmt.kind {
+                        let fn_scope = Scope::ModFn {
+                            module_id: root_id,
+                            name: name.clone(),
+                        };
+                        check(body, &owner, Some(&fn_scope));
+                    }
+                }
+                TopItem::Test(t) => {
+                    let tscope = Scope::Test(t.id);
+                    check(&t.body, &owner, Some(&tscope));
+                }
+                TopItem::Const(_)
+                | TopItem::Struct(_)
+                | TopItem::Union(_)
+                | TopItem::Bitfield(_)
+                | TopItem::Enum(_)
+                | TopItem::TypeAlias(_)
+                | TopItem::Extern(_)
+                | TopItem::When(_) => {}
+                TopItem::Impl(imp) => {
+                    let tid_opt = impl_targets.get(&imp.id).copied();
+                    for (_, m_stmt) in &imp.methods {
+                        if let StmtKind::FnDef { name, body, .. } = &m_stmt.kind {
+                            let fn_scope = tid_opt.map(|tid| Scope::ModFn {
+                                module_id: root_id,
+                                name: format!("__impl_{tid}_{name}"),
+                            });
+                            check(body, &owner, fn_scope.as_ref());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for m in modules {
+        let owner = Scope::Module(m.id);
+        for item in &m.program.items {
+            if let TopItem::Fn { stmt, .. } = item
+                && let StmtKind::FnDef { name, body, .. } = &stmt.kind
+            {
+                let fn_scope = Scope::ModFn {
+                    module_id: m.id,
+                    name: name.clone(),
+                };
+                check(body, &owner, Some(&fn_scope));
+            } else if let TopItem::Impl(imp) = item {
+                let tid_opt = impl_targets.get(&imp.id).copied();
+                for (_, m_stmt) in &imp.methods {
+                    if let StmtKind::FnDef { name, body, .. } = &m_stmt.kind {
+                        let fn_scope = tid_opt.map(|tid| Scope::ModFn {
+                            module_id: m.id,
+                            name: format!("__impl_{tid}_{name}"),
+                        });
+                        check(body, &owner, fn_scope.as_ref());
+                    }
+                }
             }
         }
     }
@@ -1217,7 +1586,7 @@ pub fn ctx_mutable(
             _ => unreachable!(),
         };
         let mut callees = Vec::new();
-        walk_statements(body_of(program, scope), lowered, &mut |expr| {
+        walk_statements(body_of(program, &[], None, scope), lowered, &mut |expr| {
             if let ExprKind::Call { func, .. } = &expr.kind
                 && let ExprKind::Name(callee) = &func.kind
             {
@@ -1261,6 +1630,7 @@ pub fn loop_modified_vars(
 ) -> HashSet<String> {
     let fn_owner = match owner {
         Scope::Fn { section, .. } => section_scope(*section),
+        Scope::ModFn { module_id, .. } | Scope::Module(module_id) => Scope::Module(*module_id),
         other => other.clone(),
     };
     let mut out = HashSet::new();
@@ -1317,6 +1687,10 @@ fn collect_loop_mods_stmts(
                     collect_assign_target_keys(analysis, t, out);
                     collect_loop_mods_expr(analysis, fn_owner, t, out, may_touch_common);
                 }
+                collect_loop_mods_expr(analysis, fn_owner, value, out, may_touch_common);
+            }
+            StmtKind::TypedAssign { name, value, .. } => {
+                out.insert(name.clone());
                 collect_loop_mods_expr(analysis, fn_owner, value, out, may_touch_common);
             }
             StmtKind::AugAssign { target, value, .. } => {
@@ -1380,14 +1754,29 @@ fn collect_loop_mods_stmts(
                 collect_loop_mods_expr(analysis, fn_owner, iter, out, may_touch_common);
                 collect_loop_mods_stmts(analysis, fn_owner, body, out, may_touch_common);
             }
+            StmtKind::Unsafe { body } => {
+                collect_loop_mods_stmts(analysis, fn_owner, body, out, may_touch_common);
+            }
+            StmtKind::When {
+                body, otherwise, ..
+            } => {
+                collect_loop_mods_stmts(analysis, fn_owner, body, out, may_touch_common);
+                if let Some(b) = otherwise {
+                    collect_loop_mods_stmts(analysis, fn_owner, b, out, may_touch_common);
+                }
+            }
             StmtKind::FnDef { .. } | StmtKind::Break | StmtKind::Continue | StmtKind::Pass => {}
         }
     }
 }
 
 fn has_func_arg(analysis: &Analysis, args: &[Arg]) -> bool {
-    args.iter()
-        .any(|a| matches!(analysis.expr_types.get(&a.value.id), Some(Type::Func(..))))
+    args.iter().any(|a| {
+        matches!(
+            analysis.expr_types.get(&a.value.id),
+            Some(Type::Func { .. })
+        )
+    })
 }
 
 fn collect_loop_mods_expr(
@@ -1405,7 +1794,12 @@ fn collect_loop_mods_expr(
         out.insert(mutated.clone());
     }
     match &expr.kind {
-        ExprKind::Unary { operand, .. } | ExprKind::Not(operand) | ExprKind::Unwrap(operand) => {
+        ExprKind::Unary { operand, .. }
+        | ExprKind::Not(operand)
+        | ExprKind::Unwrap(operand)
+        | ExprKind::Try(operand)
+        | ExprKind::Await(operand)
+        | ExprKind::Cast { expr: operand, .. } => {
             collect_loop_mods_expr(analysis, fn_owner, operand, out, may_touch_common);
         }
         ExprKind::Binary { lhs, rhs, .. }
@@ -1435,25 +1829,29 @@ fn collect_loop_mods_expr(
             }
         }
         ExprKind::Call { func, args } => {
-            if let ExprKind::Name(callee) = &func.kind {
-                if let Some(target) = resolve_callee(fn_owner, callee, &analysis.functions) {
-                    if let Some(modes) = analysis.param_modes.get(&target) {
-                        for (pos, arg) in args.iter().enumerate() {
-                            if modes.get(pos) == Some(&ParamMode::Mutate)
-                                && let Some((root_expr, n)) =
-                                    place_root_expr(&arg.value, &analysis.lowered)
-                            {
-                                out.insert(resolved_key(analysis, root_expr.id, n));
-                            }
+            if let Some(target) = resolve_callee_expr(
+                fn_owner,
+                func,
+                &analysis.functions,
+                &analysis.resolved_call_targets,
+            ) {
+                if let Some(modes) = analysis.param_modes.get(&target) {
+                    for (pos, arg) in args.iter().enumerate() {
+                        if modes.get(pos) == Some(&ParamMode::Mutate)
+                            && let Some((root_expr, n)) =
+                                place_root_expr(&arg.value, &analysis.lowered)
+                        {
+                            out.insert(resolved_key(analysis, root_expr.id, n));
                         }
                     }
-                    *may_touch_common = true;
-                } else if matches!(analysis.expr_types.get(&func.id), Some(Type::Func(..)))
-                    || has_func_arg(analysis, args)
-                {
-                    *may_touch_common = true;
                 }
-            } else {
+                *may_touch_common = true;
+            } else if matches!(func.kind, ExprKind::Name(_))
+                && (matches!(analysis.expr_types.get(&func.id), Some(Type::Func { .. }))
+                    || has_func_arg(analysis, args))
+            {
+                *may_touch_common = true;
+            } else if !matches!(func.kind, ExprKind::Name(_)) {
                 // Вызов функционального значения / замыкания.
                 *may_touch_common = true;
             }
@@ -1590,18 +1988,27 @@ fn collect_loop_mods_expr(
                 collect_loop_mods_expr(analysis, fn_owner, &arm.body, out, may_touch_common);
             }
         }
-        ExprKind::DoBlock { stmts, result } => {
+        ExprKind::DoBlock { stmts, result }
+        | ExprKind::UnsafeBlock { stmts, result }
+        | ExprKind::AsyncBlock { stmts, result, .. } => {
             collect_loop_mods_stmts(analysis, fn_owner, stmts, out, may_touch_common);
             if let Some(res) = result {
                 collect_loop_mods_expr(analysis, fn_owner, res, out, may_touch_common);
             }
         }
-        ExprKind::Int(_)
+        ExprKind::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_loop_mods_expr(analysis, fn_owner, v, out, may_touch_common);
+            }
+        }
+        ExprKind::MacroCall { .. }
+        | ExprKind::Int { .. }
         | ExprKind::Float(_)
         | ExprKind::Str(_)
         | ExprKind::Bool(_)
         | ExprKind::Null
         | ExprKind::It
+        | ExprKind::Path(_)
         | ExprKind::Name(_) => {}
     }
 }

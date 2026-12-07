@@ -1,0 +1,10 @@
+[package]
+name = "aoclang-aoc"
+version = "0.1.0"
+edition = "2024"
+description = "Доменный рантайм AoC (input, Grid, Geom, algo, seq, comb, sim, RuntimePolicy::Exit101)"
+
+[dependencies]
+aoclang-rt-alloc = { path = "../aoclang-rt-alloc" }
+aoclang-rt-core = { path = "../aoclang-rt-core" }
+aoclang-rt-std = { path = "../aoclang-rt-std" }

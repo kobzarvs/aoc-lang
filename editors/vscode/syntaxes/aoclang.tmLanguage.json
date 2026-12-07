@@ -95,7 +95,11 @@
         },
         {
           "name": "keyword.other.section.aoclang",
-          "match": "(?<!\\.)\\b(const|common|part1|part2)\\b"
+          "match": "(?<!\\.)\\bconst\\b"
+        },
+        {
+          "name": "keyword.declaration.aoclang",
+          "match": "(?<!\\.)\\b(import|pub|struct|enum|impl|unsafe|extern|when|type|as|let|mut|async|await|test)\\b"
         },
         {
           "name": "keyword.other.fn.aoclang storage.type.function.aoclang",
@@ -153,12 +157,16 @@
           "match": "=>"
         },
         {
+          "name": "keyword.operator.arrow.thin.aoclang",
+          "match": "->"
+        },
+        {
           "name": "keyword.operator.range.aoclang",
           "match": "\\.\\.=?"
         },
         {
           "name": "keyword.operator.aoclang",
-          "match": "(\\?\\?|\\+\\+|--|\\*\\*|==|!=|<=|>=|\\+=|-=|\\*=|/=|%=|<<|>>|[+\\-*/%<>=&|^!:])"
+          "match": "(::|\\?\\?|\\+\\+|--|\\*\\*|==|!=|<=|>=|\\+=|-=|\\*=|/=|%=|<<|>>|[+\\-*/%<>=&|^!?:@])"
         },
         {
           "name": "punctuation.accessor.aoclang",
@@ -175,8 +183,16 @@
     "types": {
       "patterns": [
         {
+          "name": "storage.modifier.attribute.aoclang",
+          "match": "@[A-Za-z_][A-Za-z0-9_]*"
+        },
+        {
+          "name": "support.type.primitive.aoclang entity.name.type.aoclang",
+          "match": "(?<!\\.)\\b(int|float|bool|char|str|i8|i16|i32|i64|i128|isize|u8|u16|u32|u64|u128|usize|f32|f64|Bytes|Result|List|Dict|Set|Opt)\\b"
+        },
+        {
           "name": "support.class.builtin.aoclang entity.name.type.aoclang",
-          "match": "\\b(Grid|RectIndex|Rectangle|Rect|Box|Segment|Ray|Line|Circle|Sphere)\\b"
+          "match": "(?<!\\.)\\b(Ok|Err|Grid|RectIndex|Rectangle|Rect|Box|Segment|Ray|Line|Circle|Sphere)\\b"
         },
         {
           "name": "entity.name.type.aoclang",

@@ -16,6 +16,7 @@ const ALL_PROGRAMS: &[&[support::Program]] = &[
     cases::dec03::PROGRAMS,
     cases::pipelines::PROGRAMS,
     cases::review_2026::PROGRAMS,
+    cases::aoc_patterns_2026::PROGRAMS,
 ];
 
 const ALL_BROKEN: &[&[support::Broken]] = &[
@@ -27,6 +28,7 @@ const ALL_BROKEN: &[&[support::Broken]] = &[
     cases::dec03::BROKEN,
     cases::pipelines::BROKEN,
     cases::review_2026::BROKEN,
+    cases::aoc_patterns_2026::BROKEN,
 ];
 
 fn built_programs() -> &'static support::BuiltPrograms {
@@ -88,4 +90,10 @@ fn pipelines_and_ufcs() {
 fn review_2026_compiler_and_audit_regressions() {
     support::run_built(built_programs(), cases::review_2026::PROGRAMS);
     support::verify_broken(broken_batch(), cases::review_2026::BROKEN);
+}
+
+#[test]
+fn aoc_patterns_2026_and_h07_regressions() {
+    support::run_built(built_programs(), cases::aoc_patterns_2026::PROGRAMS);
+    support::verify_broken(broken_batch(), cases::aoc_patterns_2026::BROKEN);
 }

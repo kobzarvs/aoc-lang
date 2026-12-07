@@ -20,11 +20,31 @@ const KEYWORDS = new Set([
   'or',
   'not',
   'it',
+  'const',
+]);
+const CORE_KEYWORDS = new Set([
+  'import',
+  'pub',
+  'struct',
+  'enum',
+  'impl',
+  'unsafe',
+  'extern',
+  'when',
+  'type',
+  'as',
+  'let',
+  'mut',
+  'async',
+  'await',
+  'test',
 ]);
 const ATOMS = new Set([
   'true',
   'false',
   'null',
+  'Ok',
+  'Err',
   'NORTH',
   'EAST',
   'SOUTH',
@@ -38,6 +58,33 @@ const ATOMS = new Set([
   'X',
   'Y',
   'Z',
+]);
+const PRIMITIVE_TYPES = new Set([
+  'int',
+  'float',
+  'bool',
+  'char',
+  'str',
+  'i8',
+  'i16',
+  'i32',
+  'i64',
+  'i128',
+  'isize',
+  'u8',
+  'u16',
+  'u32',
+  'u64',
+  'u128',
+  'usize',
+  'f32',
+  'f64',
+  'Bytes',
+  'Result',
+  'List',
+  'Dict',
+  'Set',
+  'Opt',
 ]);
 
 interface AocLangState {
@@ -106,19 +153,23 @@ export const aoclangLanguage = StreamLanguage.define<AocLangState>({
       return 'string';
     }
 
+    if (stream.match(/^@[A-Za-z_][A-Za-z0-9_]*/)) {
+      return 'meta';
+    }
+
     if (stream.match(/^\d+(?:_\d+)*(?:\.\d+(?:_\d+)*)?(?:[eE][+-]?\d+(?:_\d+)*)?/)) {
       return 'number';
     }
 
     if (
       stream.match(
-        /^(?:\|\?>>|\|\?>|\|>>|\|>|=>|\.\.=|\.\.|\?\?|\+\+|--|\*\*|==|!=|<=|>=|\+=|-=|\*=|\/=|%=|<<|>>)/,
+        /^(?:\|\?>>|\|\?>|\|>>|\|>|=>|->|\.\.=|\.\.|\?\?|\+\+|--|\*\*|==|!=|<=|>=|\+=|-=|\*=|\/=|%=|<<|>>|::)/,
       )
     ) {
       return 'operator';
     }
 
-    if (stream.match(/^[+\-*/%<>=&|^!:]/)) {
+    if (stream.match(/^[+\-*/%<>=&|^!:?]/)) {
       return 'operator';
     }
 
@@ -128,7 +179,9 @@ export const aoclangLanguage = StreamLanguage.define<AocLangState>({
 
     if (stream.match(/^[A-Za-z_][A-Za-z0-9_]*!?/)) {
       const word = stream.current();
-      if (word === 'aoc!') return 'meta';
+      if (word === 'aoc!' || word === 'program!' || word === 'module!' || word === 'tests!') {
+        return 'meta';
+      }
       if (
         word === 'use' &&
         /^\s*$/.test(stream.string.slice(0, stream.start)) &&
@@ -136,16 +189,25 @@ export const aoclangLanguage = StreamLanguage.define<AocLangState>({
       ) {
         return 'keyword';
       }
-      if (SECTIONS.has(word) && /^\s*:/.test(stream.string.slice(stream.pos))) {
+      if (
+        SECTIONS.has(word) &&
+        /^\s*$/.test(stream.string.slice(0, stream.start)) &&
+        /^\s*:(?!:)/.test(stream.string.slice(stream.pos))
+      ) {
         return 'definitionKeyword';
       }
       const afterDot = stream.start > 0 && stream.string[stream.start - 1] === '.';
       if (!afterDot && word === 'do' && /^\s*\{/.test(stream.string.slice(stream.pos))) {
         return 'keyword';
       }
-      if (KEYWORDS.has(word)) return 'keyword';
-      if (ATOMS.has(word)) return 'atom';
-      if (word === 'Grid' || /^[A-Z][A-Za-z0-9_]*$/.test(word)) return 'typeName';
+      if (!afterDot && (KEYWORDS.has(word) || CORE_KEYWORDS.has(word))) return 'keyword';
+      if (!afterDot && ATOMS.has(word)) return 'atom';
+      if (
+        !afterDot &&
+        (PRIMITIVE_TYPES.has(word) || word === 'Grid' || /^[A-Z][A-Za-z0-9_]*$/.test(word))
+      ) {
+        return 'typeName';
+      }
       if (
         /^\s*\(/.test(stream.string.slice(stream.pos)) ||
         word.endsWith('!') ||

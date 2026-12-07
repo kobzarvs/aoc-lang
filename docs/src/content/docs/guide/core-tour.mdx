@@ -1,0 +1,260 @@
+---
+title: Язык общего назначения (Core)
+description: Самостоятельные программы на aoclang с fn main(), aoclang.toml, точными целыми i8..u128, struct/enum/impl, Result<T, E>, модулями import и тестами.
+sidebar:
+  order: 2
+---
+
+import { Aside, CardGrid, LinkCard, Tabs, TabItem, Steps } from '@astrojs/starlight/components';
+import { withBase } from '../../../data/paths';
+
+Помимо олимпиадного режима **Advent of Code**, `aoclang` поддерживает полноценный профиль **Core** — для утилит, сервисов, библиотек, системного кода и встраиваемых драйверов. В этом режиме вы пишете обычные `.aoc`-файлы с точкой входа `fn main()`, явными типами на границах модулей, структурами, перечислениями, локальным `import` и встроенными тестами `test`.
+
+---
+
+## Два трека одного языка: `Core` и `AoC`
+
+| Возможность | Трек `AoC` (`aoc!`) | Трек `Core` (`aoclangc` / `program!`) |
+|---|---|---|
+| Точка входа | Секции `const:`, `common:`, `part1:`, `part2:` | Обычная `fn main():` (или библиотека без `main`) |
+| Вывод типов | Полный без аннотаций | Полный внутри приватных `fn`; явные типы у `pub fn` и `struct` |
+| Целые по умолчанию | `Int` (`i64`) и `Float` (`f64`) | `Int` (`i64`) + явные `i8..i128`, `u8..u128`, `isize`, `usize`, `f32`, `Bytes` |
+| Переполнение целых | По умолчанию как в Cargo (`wrapping` в `release`) | По умолчанию **`checked`** (безопасная остановка при переполнении) |
+| Ошибки | `Opt<T>` (`null`, `!`, `??`) | `Opt<T>` для отсутствия + `Result<T, E>` (`Ok`, `Err`, `?`) для ошибок |
+| Стандартная библиотека | `core` + `std` + все 91 алгоритмов AoC (`Grid`, `bfs`, ...) | `core` + `std` (алгоритмы AoC подключаются через `import std::aoc::*`) |
+| Ключевые слова | 21 общее слово (`import` доступен в начале файла) | +15 слов: `import`, `pub`, `struct`, `enum`, `impl`, `unsafe`, `extern`, `when`, `type`, `as`, `let`, `mut`, `async`, `await`, `test` |
+
+<Aside type="tip" title="Собственный профиль не ломает старые AoC-решения">
+  Запуск `aoc file.aoc` без файла `aoclang.toml` по-прежнему использует профиль `AoC`, а ключевые слова `Core` (например `type`, `mut`, `test`) внутри секций `common:` / `part1:` / `part2:` остаются обычными именами переменных.
+</Aside>
+
+---
+
+## 1. Запуск проекта через `aoclangc` и `aoclang.toml`
+
+<Tabs>
+  <TabItem label="CLI aoclangc">
+    <Steps>
+      1. **Создайте проект профиля `Core`:**
+
+         ```bash
+         aoclangc init --profile core
+         ```
+
+         Команда создаст манифест `aoclang.toml` и стартовый файл `src/main.aoc`:
+
+         ```toml
+         lang_edition = "1"
+         profile = "core"
+         entry = "src/main.aoc"
+         ```
+
+      2. **Проверьте типы, соберите и запустите:**
+
+         ```bash
+         aoclangc check
+         aoclangc run
+         aoclangc test
+         ```
+
+         Компилятор автоматически сгенерирует сборочный проект в `.aocbuild/`, переведёт ошибки `rustc` обратно на строки `.aoc` через `.aocmap` и запустит бинарник.
+    </Steps>
+  </TabItem>
+
+  <TabItem label="Внутри Rust (макросы)">
+    Если вы встраиваете код `aoclang` в существующий Rust-крейт, используйте три макроса профиля `Core`:
+    - `program! { app { ... } }` — модуль с `fn main()`;
+    - `module! { math { ... } }` — библиотечный `pub mod` **без** `fn main()`;
+    - `tests! { suite { ... } }` — модульные тесты `#[cfg(test)]` **без** `fn main()`.
+
+    ```rust
+    use aoclang::{module, program, tests};
+
+    module! { helpers {
+        pub fn square(x: int) -> int:
+            return x * x
+    } }
+
+    program! { cli {
+        fn main():
+            print(helpers::square(9))
+    } }
+
+    tests! { unit {
+        test "square works":
+            assert helpers::square(5) == 25
+    } }
+    ```
+  </TabItem>
+</Tabs>
+
+---
+
+## 2. Точные числовые типы, `Bytes` и деление
+
+В системном и прикладном коде часто нужен точный размер числа в битах или байтовый буфер без лишних копирований:
+
+- **Знаковые целые:** `i8`, `i16`, `i32`, `int` / `i64`, `i128`, `isize`.
+- **Беззнаковые целые:** `u8`, `u16`, `u32`, `u64`, `u128`, `usize`.
+- **Вещественные и байты:** `f32`, `float` / `f64`, `Bytes` (`Vec<u8>`), срез `&[u8]` и срез строки `&str`.
+
+Компилятор проверяет границы числовых литералов **на этапе компиляции**: запись `x: u8 = -1` или `y: u8 = 300` сразу остановит сборку с понятным сообщением.
+
+- Для **знаковых** целых `/` и `%` сохраняют Python-деление вниз (`-7 / 2 == -4`), а для машинного усечения к нулю есть `.div_trunc(b)` и `.rem_trunc(b)`.
+- Для **беззнаковых** целых (`u8..u128`, `usize`) `/` и `%` сразу используют обычное аппаратное деление (с защитой от деления на ноль).
+
+```aoclang profile="core"
+fn main():
+    port: u16 = 8080
+    mask: u8 = 255
+    big: u128 = 1_000_000_000_000_000_000
+    ratio: f32 = 0.25 as f32
+
+    // Преобразование типов через `as` и байтовый буфер Bytes
+    wide = (port as u32) + (mask as u32)
+    raw = Bytes::from_static("OK")
+    print(wide, big, ratio, len(raw))
+
+    // Знаковое деление вниз против усечения к нулю
+    print(-7 / 2, (-7).div_trunc(2), (-7).rem_trunc(2))
+```
+
+---
+
+## 3. Структуры, перечисления и методы (`struct`, `enum`, `impl`)
+
+В `Core` вы можете описывать собственные типы данных, добавлять к ним методы через `impl` и разбирать варианты в `match`. Все типы имеют **номинальную** типизацию: две разные структуры с одинаковыми полями не взаимозаменяемы.
+
+```aoclang profile="core"
+@derive(Clone, Debug)
+struct Point:
+    x: int
+    y: int
+
+enum Action:
+    Move(Point)
+    Stop
+
+impl Point:
+    fn manhattan(self) -> int:
+        return abs(self.x) + abs(self.y)
+
+fn step_cost(act: Action) -> int:
+    match act:
+        Action::Move(p) => return p.manhattan()
+        Action::Stop => return 0
+
+fn main():
+    a = Action::Move(Point { x: 3, y: -4 })
+    b = Action::Stop
+    print(step_cost(a), step_cost(b))
+```
+
+---
+
+## 4. Обработка ошибок: `Result<T, E>` и оператор `?`
+
+В `aoclang` чётко разделены две ситуации:
+- **`Opt<T>` (`null`)** — «элемента нет» (например, `xs.find(...)`, `g.find("S")`). Используйте `!= null`, `??` или `!`.
+- **`Result<T, E>` (`Ok(v)` / `Err(e)`)** — «операция не удалась и вернула причину ошибки». Неявно вернуть `null` вместо `Result` нельзя — компилятор это запретит.
+
+Оператор **`?`** работает как в Rust: если выражение вернуло `Ok(val)`, разворачивает `val`; если `Err(e)` — немедленно возвращает ошибку из текущей функции.
+
+```aoclang profile="core"
+fn parse_port(raw: int) -> Result<u16, str>:
+    if raw <= 0 or raw > 65535:
+        return Err("порт вне диапазона 1..=65535")
+    return Ok(raw as u16)
+
+fn make_addr(port_num: int) -> Result<str, str>:
+    port = parse_port(port_num)?
+    return Ok("127.0.0.1:" + str(port))
+
+fn main():
+    for candidate in [8080, -5]:
+        match make_addr(candidate):
+            Ok(addr) => print("OK:", addr)
+            Err(msg) => print("ERR:", msg)
+```
+
+<p>
+  <a class="aoc-btn aoc-btn-primary" href={withBase('/playground/?preset=core-structs-result')}>
+    <span>Открыть struct, enum и Result в Playground</span>
+    <span aria-hidden="true">↗</span>
+  </a>
+</p>
+
+---
+
+## 5. Модули `import`, `pub`-границы и тесты `test`
+
+Крупные программы разбиваются на отдельные `.aoc`-файлы. Чтобы модули компилировались независимо и предсказуемо:
+
+1. **Приватное — без аннотаций, публичное — со строгой сигнатурой.** Внутри файла вспомогательные `fn` по-прежнему обходятся без типов, но всё, что помечено **`pub`**, обязано указать типы параметров, возвращаемый тип и режим владения (`mut` для изменения на месте, `own` для передачи владения; по умолчанию — чтение по ссылке).
+2. **Относительный импорт:**
+   - `import ./math_util` — подключает модуль под именем `math_util::...`;
+   - `import ./math_util as m` — задаёт псевдоним `m::...`;
+   - `import ./math_util.{sum_positive, SCALE}` — импортирует выбранные символы в текущую область видимости.
+3. **Защита от циклов:** взаимный импорт `a.aoc -> b.aoc -> a.aoc` отклоняется на этапе сборки, а взаимная рекурсия функций внутри одного файла разрешена.
+4. **Встроенные тесты:** блоки `test "описание":` компилируются только при `aoclangc test` (или `cargo test`) и не попадают в релизный бинарник.
+
+```aoclang snippet
+// Файл ./math_util.aoc
+pub const SCALE: int = 10
+
+pub fn clamp_scaled(x: int, lo: int, hi: int) -> int:
+    return clamp(x, lo, hi) * SCALE
+
+// Файл main.aoc
+import ./math_util as m
+
+fn main():
+    print(m::clamp_scaled(15, 0, 10))
+
+test "clamp_scaled bounds":
+    assert m::clamp_scaled(15, 0, 10) == 100
+```
+
+<p>
+  <a class="aoc-btn aoc-btn-primary" href={withBase('/playground/?preset=core-multifile-import')}>
+    <span>Открыть многофайловый проект с import в Playground</span>
+    <span aria-hidden="true">↗</span>
+  </a>
+</p>
+
+---
+
+## 6. FFI, `no_std` и прикладные домены (обзор)
+
+Когда одной чистой логики недостаточно, профиль `Core` и специальный профиль `NoStd` позволяют подключать существующую экосистему и собирать код под разные платформы:
+
+- **Внешние зависимости:** `import rust::serde_json` (подключение любого Rust-крейта с извлечением типов через `syn`), `import c::...` (`bindgen` + `cc` + экспорт заголовков `.h`), `import cpp::...` (`cxx` / `autocxx` + `@pinned` RAII-объекты).
+- **Условная компиляция `when target(...)` / `when cfg(...)`:** неактивные платформенные ветки отсекаются **до** генерации кода и **до** загрузки зависимостей.
+- **Пять доменов:** системные сервисы (`4A-sys`, `async fn main()`), десктоп (`4B`), full-stack веб (`4D`, `server` vs `frontend`), драйверы ядра (`4A-drv`, `no_std`, `alloc = false`, без FPU и паник, `MmioReg<T>`) и мобильные библиотеки (`4C`, iOS `xcframework` + Android `cdylib`/JNI).
+
+---
+
+## Куда двигаться дальше
+
+<CardGrid>
+  <LinkCard
+    title="Модули, профили и FFI"
+    description="Полный справочник по aoclang.toml, .aocmeta, rust::/c::/cpp::, unsafe и 5 доменам."
+    href={withBase('/reference/modules-and-ffi/')}
+  />
+  <LinkCard
+    title="Как устроен компилятор"
+    description="3-проходный вывод типов, HIR, кодогенерация Rust, CoW и границы WASM."
+    href={withBase('/reference/under-the-hood/')}
+  />
+  <LinkCard
+    title="Глоссарий терминов"
+    description="Простые объяснения всех терминов: HM-типизация, CoW, ABI, repr(C), MMIO, TRAMPOLINE."
+    href={withBase('/reference/glossary/')}
+  />
+  <LinkCard
+    title="Тур по Advent of Code"
+    description="Олимпиадные фишки языка: маски Octave, match + parse, Grid и графы."
+    href={withBase('/guide/tour/')}
+  />
+</CardGrid>

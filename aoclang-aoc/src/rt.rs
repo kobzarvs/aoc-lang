@@ -20,10 +20,66 @@ fn program() -> &'static str {
     PROGRAM.get().copied().unwrap_or("aoc")
 }
 
+pub use aoclang_rt_alloc::rt::{
+    StepRange, blocks, dict_entry_mut, dict_from, dict_get_lazy, dict_insert, find_str, in_dict,
+    in_list, in_range, in_set, in_str, max_val, min_val, set_from, sign_float, slice_list,
+    slice_str, str_add, try_check_alloc, try_repeat_count_for, try_resolve_index,
+    try_vec_with_capacity,
+};
+#[cfg(test)]
+use aoclang_rt_alloc::rt::{range, stepped_bounds};
+pub(crate) use aoclang_rt_alloc::rt::{
+    try_dict_at, try_dict_at_mut, try_ishl, try_ishr, try_nums, try_range_vec, try_repeat_str,
+    try_step_range, try_step_range_vec,
+};
+pub use aoclang_rt_alloc::{
+    LocalFunc0, LocalFunc1, LocalFunc2, LocalFunc3, LocalFunc4, LocalFunc5, LocalFunc6, LocalFunc7,
+    LocalFunc8, LocalFunc9, LocalFunc10, LocalFunc11, LocalFunc12, MAX_NATIVE_ALLOC_BYTES,
+    SyncFunc0, SyncFunc1, SyncFunc2, SyncFunc3, SyncFunc4, SyncFunc5, SyncFunc6, SyncFunc7,
+    SyncFunc8, SyncFunc9, SyncFunc10, SyncFunc11, SyncFunc12, max_single_alloc_bytes,
+    set_max_single_alloc_bytes,
+};
+pub use aoclang_rt_core::{
+    RuntimeErrorKind, RuntimePolicy, checked_add_i8, checked_add_i16, checked_add_i32,
+    checked_add_i64, checked_add_i128, checked_add_isize, checked_add_u8, checked_add_u16,
+    checked_add_u32, checked_add_u64, checked_add_u128, checked_add_usize, checked_mul_i8,
+    checked_mul_i16, checked_mul_i32, checked_mul_i64, checked_mul_i128, checked_mul_isize,
+    checked_mul_u8, checked_mul_u16, checked_mul_u32, checked_mul_u64, checked_mul_u128,
+    checked_mul_usize, checked_neg_i8, checked_neg_i16, checked_neg_i32, checked_neg_i64,
+    checked_neg_i128, checked_neg_isize, checked_neg_u8, checked_neg_u16, checked_neg_u32,
+    checked_neg_u64, checked_neg_u128, checked_neg_usize, checked_sub_i8, checked_sub_i16,
+    checked_sub_i32, checked_sub_i64, checked_sub_i128, checked_sub_isize, checked_sub_u8,
+    checked_sub_u16, checked_sub_u32, checked_sub_u64, checked_sub_u128, checked_sub_usize,
+    div_trunc_i8, div_trunc_i16, div_trunc_i32, div_trunc_i64, div_trunc_i128, div_trunc_isize,
+    idiv_i8, idiv_i16, idiv_i32, idiv_i128, idiv_isize, imod_i8, imod_i16, imod_i32, imod_i128,
+    imod_isize, rem_trunc_i8, rem_trunc_i16, rem_trunc_i32, rem_trunc_i64, rem_trunc_i128,
+    rem_trunc_isize, udiv_u8, udiv_u16, udiv_u32, udiv_u64, udiv_u128, udiv_usize, urem_u8,
+    urem_u16, urem_u32, urem_u64, urem_u128, urem_usize,
+};
+pub use aoclang_rt_std::{
+    SyncMutFunc0, SyncMutFunc1, SyncMutFunc2, SyncMutFunc3, SyncMutFunc4, SyncMutFunc5,
+    SyncMutFunc6, SyncMutFunc7, SyncMutFunc8, SyncMutFunc9, SyncMutFunc10, SyncMutFunc11,
+    SyncMutFunc12, fpow,
+};
+use aoclang_rt_std::{try_fdiv, try_fmod};
+
 /// Останавливает программу с сообщением и номером строки в блоке `aoc!`.
 pub fn fail(line: u32, message: impl std::fmt::Display) -> ! {
-    eprintln!("aoc! {}, строка {line}: {message}", program());
-    std::process::exit(101)
+    fail_kind(RuntimeErrorKind::UserFail, line, message)
+}
+
+/// Останавливает программу с классификатором ошибки и номером строки.
+pub fn fail_kind(kind: RuntimeErrorKind, line: u32, message: impl core::fmt::Display) -> ! {
+    aoclang_rt_std::fail_with_policy(RuntimePolicy::Exit101, kind, line, program(), message)
+}
+
+/// Ошибка при реентерабельном вызове замыкания, изменяющего захваченное состояние.
+pub fn reentrant_borrow_fail(line: u32) -> ! {
+    fail_kind(
+        RuntimeErrorKind::ReentrantBorrow,
+        line,
+        "реентерабельный вызов замыкания, изменяющего общие переменные",
+    )
 }
 
 pub fn check_unpack_len(actual: usize, expected: usize, line: u32) {
@@ -35,41 +91,14 @@ pub fn check_unpack_len(actual: usize, expected: usize, line: u32) {
     }
 }
 
-pub fn sign_float(x: f64) -> i64 {
-    i64::from(x > 0.0) - i64::from(x < 0.0)
-}
-
-/// Деление нацело вниз, как в Python: `-7 / 2` — это `-4`. (`div_euclid` не подходит:
-/// при отрицательном делителе он округляет частное к нулю.)
+/// Деление нацело вниз, как в Python: `-7 / 2` — это `-4`.
 pub fn idiv(a: i64, b: i64, line: u32) -> i64 {
-    if b == 0 {
-        fail(line, "деление на ноль");
-    }
-    let quotient = a
-        .checked_div(b)
-        .unwrap_or_else(|| fail(line, "переполнение при делении"));
-    let remainder = a % b;
-    if remainder != 0 && (remainder < 0) != (b < 0) {
-        quotient - 1
-    } else {
-        quotient
-    }
+    aoclang_rt_core::try_idiv_i64(a, b).unwrap_or_else(|(msg, _)| fail(line, msg))
 }
 
 /// Остаток со знаком делителя, как в Python: `-7 % 3` — это `2`.
 pub fn imod(a: i64, b: i64, line: u32) -> i64 {
-    if b == 0 {
-        fail(line, "деление на ноль");
-    }
-    if b == -1 {
-        return 0;
-    }
-    let remainder = a % b;
-    if remainder != 0 && (remainder < 0) != (b < 0) {
-        remainder + b
-    } else {
-        remainder
-    }
+    aoclang_rt_core::try_imod_i64(a, b).unwrap_or_else(|(msg, _)| fail(line, msg))
 }
 
 pub fn int_abs(value: i64, line: u32) -> i64 {
@@ -91,30 +120,13 @@ pub fn fdiv(a: f64, b: f64, line: u32) -> f64 {
     try_fdiv(a, b).unwrap_or_else(|message| fail(line, message))
 }
 
-fn try_fdiv(a: f64, b: f64) -> Result<f64, &'static str> {
-    if b == 0.0 {
-        return Err("деление на ноль");
-    }
-    Ok(a / b)
-}
-
 /// Остаток со знаком делителя для дробных: `-7.5 % 2` — это `0.5`.
 pub fn fmod(a: f64, b: f64, line: u32) -> f64 {
     try_fmod(a, b).unwrap_or_else(|message| fail(line, message))
 }
 
-fn try_fmod(a: f64, b: f64) -> Result<f64, &'static str> {
-    if b == 0.0 {
-        return Err("деление на ноль");
-    }
-    let mut r = a % b;
-    if r != 0.0 && (r < 0.0) != (b < 0.0) {
-        r += b;
-        if r == b {
-            r = 0.0;
-        }
-    }
-    Ok(r)
+fn try_ipow(a: i64, b: i64) -> Result<i64, &'static str> {
+    aoclang_rt_core::try_ipow(a, b).map_err(|(msg, _)| msg)
 }
 
 /// `a ** b` для целых: отрицательная степень допустима только у `1` и `-1`.
@@ -122,76 +134,25 @@ pub fn ipow(a: i64, b: i64, line: u32) -> i64 {
     try_ipow(a, b).unwrap_or_else(|message| fail(line, message))
 }
 
-fn try_ipow(a: i64, b: i64) -> Result<i64, &'static str> {
-    if b >= 0 {
-        return match a {
-            1 => Ok(1),
-            0 => Ok(if b == 0 { 1 } else { 0 }),
-            -1 => Ok(if b % 2 == 0 { 1 } else { -1 }),
-            _ => {
-                let exp = u32::try_from(b).map_err(|_| "переполнение при возведении в степень")?;
-                a.checked_pow(exp)
-                    .ok_or("переполнение при возведении в степень")
-            }
-        };
-    }
-    match a {
-        1 => Ok(1),
-        -1 if b % 2 == 0 => Ok(1),
-        -1 => Ok(-1),
-        _ => Err("целое число нельзя возвести в отрицательную степень"),
-    }
-}
-
-pub fn fpow(a: f64, b: f64) -> f64 {
-    a.powf(b)
-}
-
-/// Соединение строк: `a + b`.
-pub fn str_add(mut a: String, b: &str) -> String {
-    a.push_str(b);
-    a
-}
-
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// Элемент списка по индексу языка: отрицательные считаются с конца, выход за границы останавливает.
 pub fn at<T>(xs: &[T], index: i64, line: u32) -> &T {
-    let len = xs.len() as i64;
-    let position = if index < 0 { len + index } else { index };
-    if position < 0 || position >= len {
-        fail(line, format!("индекс {index} вне списка длины {len}"));
-    }
-    &xs[position as usize]
+    let idx = try_resolve_index(xs.len(), index)
+        .unwrap_or_else(|message| fail_kind(RuntimeErrorKind::IndexOutOfBounds, line, message));
+    &xs[idx]
 }
 
 /// То же для записи: `xs[i] = v`.
 pub fn at_mut<T>(xs: &mut [T], index: i64, line: u32) -> &mut T {
-    let len = xs.len() as i64;
-    let position = if index < 0 { len + index } else { index };
-    if position < 0 || position >= len {
-        fail(line, format!("индекс {index} вне списка длины {len}"));
-    }
-    &mut xs[position as usize]
+    let idx = try_resolve_index(xs.len(), index)
+        .unwrap_or_else(|message| fail_kind(RuntimeErrorKind::IndexOutOfBounds, line, message));
+    &mut xs[idx]
 }
 
 /// Символ строки по индексу языка.
 pub fn char_at(text: &str, index: i64, line: u32) -> char {
-    let found = if index < 0 {
-        usize::try_from(index.unsigned_abs() - 1)
-            .ok()
-            .and_then(|i| text.chars().rev().nth(i))
-    } else {
-        usize::try_from(index)
-            .ok()
-            .and_then(|i| text.chars().nth(i))
-    };
-    found.unwrap_or_else(|| {
-        fail(
-            line,
-            format!("индекс {index} вне списка длины {}", text.chars().count()),
-        )
-    })
+    aoclang_rt_alloc::rt::try_char_at(text, index).unwrap_or_else(|message| fail(line, message))
 }
 
 /// Значение словаря по ключу; отсутствие ключа останавливает программу.
@@ -200,8 +161,7 @@ pub fn dict_at<'a, K: Ord + std::fmt::Debug, V>(
     key: &K,
     line: u32,
 ) -> &'a V {
-    map.get(key)
-        .unwrap_or_else(|| fail(line, format!("в словаре нет ключа {key:?}")))
+    try_dict_at(map, key).unwrap_or_else(|message| fail(line, message))
 }
 
 /// Изменяемая ссылка на значение словаря по ключу; отсутствие ключа останавливает программу.
@@ -213,43 +173,9 @@ pub fn dict_at_mut<'a, K: Ord + std::fmt::Debug, V>(
     try_dict_at_mut(map, key).unwrap_or_else(|message| fail(line, message))
 }
 
-fn try_dict_at_mut<'a, K: Ord + std::fmt::Debug, V>(
-    map: &'a mut BTreeMap<K, V>,
-    key: &K,
-) -> Result<&'a mut V, String> {
-    map.get_mut(key)
-        .ok_or_else(|| format!("в словаре нет ключа {key:?}"))
-}
-
-/// Запись `m[k] = v`: новый ключ добавляется.
-pub fn dict_insert<K: Ord, V>(map: &mut BTreeMap<K, V>, key: K, value: V) {
-    map.insert(key, value);
-}
-
 /// Разыменование необязательного значения оператором `!`.
 pub fn unwrap_opt<T>(opt: Option<T>, line: u32) -> T {
     opt.unwrap_or_else(|| fail(line, "разыменование null через «!»"))
-}
-
-/// Чтение из словаря с ленивым значением по умолчанию: `m[k, default=expr]`.
-pub fn dict_get_lazy<K: Ord, V: Clone>(
-    map: &BTreeMap<K, V>,
-    key: &K,
-    default: impl FnOnce() -> V,
-) -> V {
-    match map.get(key) {
-        Some(v) => v.clone(),
-        None => default(),
-    }
-}
-
-/// Изменяемая ссылка на запись словаря с ленивой вставкой значения по умолчанию.
-pub fn dict_entry_mut<K: Ord, V>(
-    map: &mut BTreeMap<K, V>,
-    key: K,
-    default: impl FnOnce() -> V,
-) -> &mut V {
-    map.entry(key).or_insert_with(default)
 }
 
 /// Побитовый сдвиг влево `a << b`; допустим сдвиг в диапазоне `0..64`.
@@ -257,73 +183,15 @@ pub fn ishl(a: i64, b: i64, line: u32) -> i64 {
     try_ishl(a, b).unwrap_or_else(|message| fail(line, message))
 }
 
-fn try_ishl(a: i64, b: i64) -> Result<i64, String> {
-    if !(0..64).contains(&b) {
-        return Err(format!("сдвиг влево на {b}: допустимо от 0 до 63"));
-    }
-    Ok(a.wrapping_shl(b as u32))
-}
-
 /// Побитовый сдвиг вправо `a >> b` (арифметический); допустим сдвиг в диапазоне `0..64`.
 pub fn ishr(a: i64, b: i64, line: u32) -> i64 {
     try_ishr(a, b).unwrap_or_else(|message| fail(line, message))
-}
-
-fn try_ishr(a: i64, b: i64) -> Result<i64, String> {
-    if !(0..64).contains(&b) {
-        return Err(format!("сдвиг вправо на {b}: допустимо от 0 до 63"));
-    }
-    Ok(a.wrapping_shr(b as u32))
-}
-
-/// Потолок памяти одной массовой аллокации нативного рантайма (1 ГиБ).
-pub const MAX_NATIVE_ALLOC_BYTES: u128 = 1u128 << 30;
-
-pub(crate) fn try_check_alloc<T>(
-    count: u128,
-    extra_bytes: u128,
-    op: &str,
-) -> Result<usize, String> {
-    let elem_size = (std::mem::size_of::<T>().max(1)) as u128;
-    let total = count
-        .checked_mul(elem_size)
-        .and_then(|bytes| bytes.checked_add(extra_bytes));
-    if total.is_none_or(|bytes| bytes > MAX_NATIVE_ALLOC_BYTES) {
-        return Err(format!("{op}: превышен лимит памяти (1 ГиБ)"));
-    }
-    usize::try_from(count).map_err(|_| format!("{op}: превышен лимит памяти (1 ГиБ)"))
 }
 
 /// Проверяет, что выделение `count` элементов типа `T` (+ `extra_bytes`) укладывается в лимит
 /// памяти нативного рантайма и `usize`, иначе останавливает программу с номером строки.
 pub fn check_alloc_at<T>(count: u128, extra_bytes: u128, op: &str, line: u32) -> usize {
     try_check_alloc::<T>(count, extra_bytes, op).unwrap_or_else(|message| fail(line, message))
-}
-
-pub(crate) fn try_vec_with_capacity<T>(cap: usize, op: &str) -> Result<Vec<T>, String> {
-    let mut out = Vec::new();
-    out.try_reserve_exact(cap)
-        .map_err(|_| format!("{op}: не удалось выделить память"))?;
-    Ok(out)
-}
-
-fn try_range_vec(start: i64, stop: i64, inclusive: bool) -> Result<Vec<i64>, String> {
-    let diff = i128::from(stop) - i128::from(start);
-    let count: u128 = if inclusive {
-        if diff < 0 { 0 } else { (diff + 1) as u128 }
-    } else if diff <= 0 {
-        0
-    } else {
-        diff as u128
-    };
-    let cap = try_check_alloc::<i64>(count, 0, "range")?;
-    let mut out = try_vec_with_capacity::<i64>(cap, "range")?;
-    if inclusive {
-        out.extend(start..=stop);
-    } else {
-        out.extend(start..stop);
-    }
-    Ok(out)
 }
 
 /// Список целых диапазона `start..stop` или `start..=stop` с контролем памяти и строкой.
@@ -336,95 +204,18 @@ pub fn range_vec(start: i64, stop: i64, inclusive: bool) -> Vec<i64> {
     range_vec_at(start, stop, inclusive, 0)
 }
 
-/// Принадлежность `x` диапазону `start..stop` или `start..=stop`.
-pub fn in_range(x: i64, start: i64, stop: i64, inclusive: bool) -> bool {
-    if inclusive {
-        x >= start && x <= stop
-    } else {
-        x >= start && x < stop
-    }
-}
-
 /// Ни одна ветка `match` не совпала.
 pub fn match_failed(line: u32) -> ! {
     fail(line, "ни один вариант match не подошёл")
 }
 
-/// Итератор диапазона `range(start, stop, step)` с произвольным ненулевым шагом.
-pub struct StepRange {
-    cur: i128,
-    stop: i128,
-    step: i128,
-}
-
-impl Iterator for StepRange {
-    type Item = i64;
-
-    fn next(&mut self) -> Option<i64> {
-        let active = if self.step > 0 {
-            self.cur < self.stop
-        } else {
-            self.cur > self.stop
-        };
-        if !active {
-            return None;
-        }
-        let out = self.cur as i64;
-        self.cur += self.step;
-        Some(out)
-    }
-}
-
 pub fn step_range(start: i64, stop: i64, step: i64, line: u32) -> StepRange {
-    if step == 0 {
-        fail(line, "range: шаг не может быть равен нулю");
-    }
-    StepRange {
-        cur: i128::from(start),
-        stop: i128::from(stop),
-        step: i128::from(step),
-    }
-}
-
-fn try_step_range_vec(start: i64, stop: i64, step: i64) -> Result<Vec<i64>, String> {
-    if step == 0 {
-        return Err("range: шаг не может быть равен нулю".to_string());
-    }
-    let count: u128 = if step > 0 {
-        if start >= stop {
-            0
-        } else {
-            let span = (i128::from(stop) - i128::from(start)) as u128;
-            (span - 1) / (step as u128) + 1
-        }
-    } else if start <= stop {
-        0
-    } else {
-        let span = (i128::from(start) - i128::from(stop)) as u128;
-        (span - 1) / u128::from(step.unsigned_abs()) + 1
-    };
-    let cap = try_check_alloc::<i64>(count, 0, "range")?;
-    let mut out = try_vec_with_capacity::<i64>(cap, "range")?;
-    out.extend(StepRange {
-        cur: i128::from(start),
-        stop: i128::from(stop),
-        step: i128::from(step),
-    });
-    Ok(out)
+    try_step_range(start, stop, step).unwrap_or_else(|message| fail(line, message))
 }
 
 /// Список целых `range(start, stop, step)` с проверкой шага и лимита памяти.
 pub fn step_range_vec(start: i64, stop: i64, step: i64, line: u32) -> Vec<i64> {
     try_step_range_vec(start, stop, step).unwrap_or_else(|message| fail(line, message))
-}
-
-pub fn slice_list<T: Clone>(xs: &[T], start: Option<i64>, stop: Option<i64>) -> Vec<T> {
-    xs[range(xs.len(), start, stop)].to_vec()
-}
-
-pub fn slice_str(text: &str, start: Option<i64>, stop: Option<i64>) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    chars[range(chars.len(), start, stop)].iter().collect()
 }
 
 pub fn slice_list_step<T: Clone>(
@@ -437,16 +228,7 @@ pub fn slice_list_step<T: Clone>(
     if step == 0 {
         fail(line, "срез: шаг не может быть равен нулю");
     }
-    if step == 1 {
-        return slice_list(xs, start, stop);
-    }
-    let (mut cur, _end, stride, count) = stepped_bounds(xs.len(), start, stop, step);
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
-        out.push(xs[cur as usize].clone());
-        cur += stride;
-    }
-    out
+    aoclang_rt_alloc::rt::slice_list_step(xs, start, stop, step, line)
 }
 
 pub fn slice_str_step(
@@ -459,216 +241,12 @@ pub fn slice_str_step(
     if step == 0 {
         fail(line, "срез: шаг не может быть равен нулю");
     }
-    let chars: Vec<char> = text.chars().collect();
-    if step == 1 {
-        return chars[range(chars.len(), start, stop)].iter().collect();
-    }
-    let (mut cur, _end, stride, count) = stepped_bounds(chars.len(), start, stop, step);
-    let mut out = String::with_capacity(count);
-    for _ in 0..count {
-        out.push(chars[cur as usize]);
-        cur += stride;
-    }
-    out
+    aoclang_rt_alloc::rt::slice_str_step(text, start, stop, step, line)
 }
 
-fn stepped_bounds(
-    len: usize,
-    start: Option<i64>,
-    stop: Option<i64>,
-    step: i64,
-) -> (i128, i128, i128, usize) {
-    let len128 = len as i128;
-    let stride = i128::from(step);
-    if stride > 0 {
-        let s = match start {
-            Some(v) => {
-                let mut x = i128::from(v);
-                if x < 0 {
-                    x += len128;
-                }
-                x.clamp(0, len128)
-            }
-            None => 0,
-        };
-        let e = match stop {
-            Some(v) => {
-                let mut x = i128::from(v);
-                if x < 0 {
-                    x += len128;
-                }
-                x.clamp(0, len128)
-            }
-            None => len128,
-        };
-        let count = if s < e {
-            (((e - s - 1) / stride) + 1) as usize
-        } else {
-            0
-        };
-        (s, e, stride, count)
-    } else {
-        let s = match start {
-            Some(v) => {
-                let mut x = i128::from(v);
-                if x < 0 {
-                    x += len128;
-                }
-                x.clamp(-1, len128 - 1)
-            }
-            None => len128 - 1,
-        };
-        let e = match stop {
-            Some(v) => {
-                let mut x = i128::from(v);
-                if x < 0 {
-                    x += len128;
-                }
-                x.clamp(-1, len128 - 1)
-            }
-            None => -1,
-        };
-        let count = if s > e {
-            (((s - e - 1) / (-stride)) + 1) as usize
-        } else {
-            0
-        };
-        (s, e, stride, count)
-    }
-}
-
-/// Диапазон среза по правилам языка: границы могут быть отрицательными и выходить за пределы.
-fn range(len: usize, start: Option<i64>, stop: Option<i64>) -> std::ops::Range<usize> {
-    let len = len as i64;
-    let clamp = |v: i64| {
-        let v = if v < 0 { len + v } else { v };
-        v.clamp(0, len) as usize
-    };
-    let a = clamp(start.unwrap_or(0));
-    let b = clamp(stop.unwrap_or(len));
-    a.min(b)..b
-}
-
-pub fn in_list<T: PartialEq>(xs: &[T], item: &T) -> bool {
-    xs.contains(item)
-}
-
-pub fn in_set<T: Ord>(set: &BTreeSet<T>, item: &T) -> bool {
-    set.contains(item)
-}
-
-pub fn in_dict<K: Ord, V>(map: &BTreeMap<K, V>, key: &K) -> bool {
-    map.contains_key(key)
-}
-
-pub fn in_str(text: &str, part: &str) -> bool {
-    text.contains(part)
-}
-
-/// Позиция подстроки в символах (не в байтах) или `-1`.
-pub fn find_str(text: &str, part: &str) -> i64 {
-    text.find(part)
-        .map(|at| text[..at].chars().count() as i64)
-        .unwrap_or(-1)
-}
-
-/// Словарь из пар: при повторах ключей остаётся последнее значение.
-pub fn dict_from<K: Ord, V>(pairs: Vec<(K, V)>) -> BTreeMap<K, V> {
-    pairs.into_iter().collect()
-}
-
-pub fn set_from<K: Ord>(items: Vec<K>) -> BTreeSet<K> {
-    items.into_iter().collect()
-}
-
-/// Все целые числа текста со знаком, в порядке появления. Минус относится к числу, только если
-/// перед ним нет буквы или цифры: `x=-2` даёт -2, а диапазон `2-4` даёт 2 и 4.
+/// Все целые числа текста со знаком, в порядке появления.
 pub fn nums(text: &str, line: u32) -> Vec<i64> {
     try_nums(text).unwrap_or_else(|message| fail(line, message))
-}
-
-fn try_nums(text: &str) -> Result<Vec<i64>, String> {
-    const MIN_MAG: u64 = i64::MIN.unsigned_abs();
-    const MAX_MAG: u64 = i64::MAX as u64;
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = Vec::new();
-    let mut index = 0;
-    while index < chars.len() {
-        if chars[index].is_ascii_digit() {
-            let mut end = index + 1;
-            while end < chars.len() && chars[end].is_ascii_digit() {
-                end += 1;
-            }
-            let negative = index > 0
-                && chars[index - 1] == '-'
-                && (index < 2 || !chars[index - 2].is_alphanumeric());
-            let digits: String = chars[index..end].iter().collect();
-            let value = match digits.parse::<u64>() {
-                Ok(mag) if negative && mag == MIN_MAG => i64::MIN,
-                Ok(mag) if negative && mag <= MAX_MAG => -(mag as i64),
-                Ok(mag) if !negative && mag <= MAX_MAG => mag as i64,
-                _ => return Err(format!("число не помещается в 64 бита: {digits}")),
-            };
-            out.push(value);
-            index = end;
-        } else {
-            index += 1;
-        }
-    }
-    Ok(out)
-}
-
-/// Абзацы через пустую строку; абзац — список строк.
-pub fn blocks(text: &str) -> Vec<Vec<String>> {
-    let mut out: Vec<Vec<String>> = Vec::new();
-    let mut current: Vec<String> = Vec::new();
-    for line in text.lines() {
-        if line.trim().is_empty() {
-            if !current.is_empty() {
-                out.push(std::mem::take(&mut current));
-            }
-        } else {
-            current.push(line.to_string());
-        }
-    }
-    if !current.is_empty() {
-        out.push(current);
-    }
-    out
-}
-
-/// Меньшее из двух значений (дробные сравниваются частично, поэтому `std::cmp::min` не подходит).
-pub fn min_val<T: PartialOrd>(a: T, b: T) -> T {
-    if b < a { b } else { a }
-}
-
-pub fn max_val<T: PartialOrd>(a: T, b: T) -> T {
-    if b > a { b } else { a }
-}
-
-pub(crate) fn try_repeat_count_for<T>(n: i64) -> Result<usize, String> {
-    if n <= 0 {
-        return Ok(0);
-    }
-    try_check_alloc::<T>(n as u128, 0, "repeat")
-}
-
-fn try_repeat_str(text: &str, count: i64) -> Result<String, String> {
-    if count <= 0 || text.is_empty() {
-        return Ok(String::new());
-    }
-    let count_u = count as u128;
-    let total_bytes = (text.len() as u128).saturating_mul(count_u);
-    let cap = try_check_alloc::<u8>(total_bytes, 0, "repeat")?;
-    let mut out = String::new();
-    out.try_reserve_exact(cap)
-        .map_err(|_| "repeat: не удалось выделить память".to_string())?;
-    let times = usize::try_from(count_u)
-        .map_err(|_| "repeat: превышен лимит памяти (1 ГиБ)".to_string())?;
-    for _ in 0..times {
-        out.push_str(text);
-    }
-    Ok(out)
 }
 
 /// Повторение строки `count` раз с проверкой итогового размера в байтах и номером строки.
@@ -688,37 +266,20 @@ pub fn repeat_count(n: i64) -> usize {
 
 /// Код первого символа строки; пустая строка останавливает программу.
 pub fn code_str(text: &str, line: u32) -> i64 {
-    match text.chars().next() {
-        Some(c) => c as u32 as i64,
-        None => fail(line, "у пустой строки нет символа"),
-    }
+    aoclang_rt_alloc::rt::try_code_str(text).unwrap_or_else(|message| fail(line, message))
 }
 
 /// Символ по коду; вне диапазона Unicode останавливает программу.
 pub fn chr(code: i64, line: u32) -> char {
-    u32::try_from(code)
-        .ok()
-        .and_then(char::from_u32)
-        .unwrap_or_else(|| fail(line, format!("число {code} не код символа")))
+    aoclang_rt_alloc::rt::try_chr(code).unwrap_or_else(|message| fail(line, message))
 }
 
 pub fn parse_int(text: &str, line: u32) -> i64 {
-    let trimmed = text.trim();
-    trimmed.parse::<i64>().unwrap_or_else(|err| {
-        use std::num::IntErrorKind;
-        match err.kind() {
-            IntErrorKind::PosOverflow | IntErrorKind::NegOverflow => {
-                fail(line, format!("число не помещается в 64 бита: {trimmed}"))
-            }
-            _ => fail(line, format!("«{text}» не целое число")),
-        }
-    })
+    aoclang_rt_alloc::rt::try_parse_int(text).unwrap_or_else(|message| fail(line, message))
 }
 
 pub fn parse_float(text: &str, line: u32) -> f64 {
-    text.trim()
-        .parse::<f64>()
-        .unwrap_or_else(|_| fail(line, format!("«{text}» не число")))
+    aoclang_rt_alloc::rt::try_parse_float(text).unwrap_or_else(|message| fail(line, message))
 }
 
 /// Тело функции закончилось, а значения нет.
@@ -845,7 +406,14 @@ macro_rules! define_func_types {
 
                 #[allow(clippy::too_many_arguments)]
                 pub fn call(&self $(, $arg: &$T)*) -> R {
-                    self.0.borrow_mut().call($($arg),*)
+                    match self.0.try_borrow_mut() {
+                        Ok(mut f) => f.call($($arg),*),
+                        Err(_) => fail_kind(
+                            RuntimeErrorKind::ReentrantBorrow,
+                            0,
+                            "реентерабельный вызов замыкания, изменяющего общие переменные",
+                        ),
+                    }
                 }
             }
 
@@ -1128,5 +696,41 @@ mod tests {
             try_step_range_vec(i64::MIN, i64::MAX, i64::MAX).unwrap(),
             vec![i64::MIN, -1, i64::MAX - 1]
         );
+    }
+
+    #[test]
+    fn u32_boundary_and_runtime_error_kind_checks() {
+        // Симуляция 32-битных границ (>= 1i64 << 32) для индексации, срезов и выделений памяти.
+        assert_eq!(try_resolve_index(5, 0), Ok(0));
+        assert_eq!(try_resolve_index(5, -1), Ok(4));
+        assert!(try_resolve_index(5, 1i64 << 32).is_err());
+        assert!(try_resolve_index(5, -(1i64 << 32)).is_err());
+        assert_eq!(range(5, Some(1i64 << 32), None), 5..5);
+        assert_eq!(range(5, Some(-(1i64 << 32)), Some(1i64 << 32)), 0..5);
+        assert_eq!(
+            stepped_bounds(5, Some(-(1i64 << 32)), Some(1i64 << 32), 1i64 << 32),
+            (0, 5, 1i128 << 32, 1)
+        );
+        assert!(try_check_alloc::<u8>(1u128 << 32, 0, "repeat").is_err());
+        assert!(try_repeat_str("x", 1i64 << 32).is_err());
+
+        // Все варианты RuntimeErrorKind доступны и Copy + Eq.
+        let kinds = [
+            RuntimeErrorKind::DivByZero,
+            RuntimeErrorKind::Overflow,
+            RuntimeErrorKind::IndexOutOfBounds,
+            RuntimeErrorKind::MissingKey,
+            RuntimeErrorKind::UnwrapNull,
+            RuntimeErrorKind::MatchFailed,
+            RuntimeErrorKind::UnpackLen,
+            RuntimeErrorKind::AssertFailed,
+            RuntimeErrorKind::NoReturn,
+            RuntimeErrorKind::AllocLimit,
+            RuntimeErrorKind::InputError,
+            RuntimeErrorKind::UserFail,
+            RuntimeErrorKind::ReentrantBorrow,
+        ];
+        assert_eq!(kinds.len(), 13);
+        assert_eq!(kinds[0], RuntimeErrorKind::DivByZero);
     }
 }

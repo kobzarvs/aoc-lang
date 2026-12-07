@@ -5,14 +5,236 @@
 pub mod ast;
 pub mod codegen;
 pub mod diag;
+pub mod hir;
 pub mod infer;
 pub mod lexer;
+pub mod map;
+pub mod meta;
+pub mod module_graph;
 pub mod params;
 pub mod parser;
 pub mod template;
 pub mod types;
 
+use std::path::PathBuf;
+
 use proc_macro2::{Delimiter, Span, TokenStream, TokenTree};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CompileProfile {
+    Core,
+    NoStd,
+    #[default]
+    Aoc,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum EntryMode {
+    #[default]
+    AocBinary,
+    Bin,
+    Lib,
+    Tests,
+    ProgramBlock,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RuntimePolicy {
+    #[default]
+    Exit101,
+    Panic,
+    TrapAbort,
+    ReturnResult,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum OverflowPolicy {
+    #[default]
+    CargoDefault,
+    Checked,
+    Wrapping,
+    Saturating,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CrateKind {
+    #[default]
+    Bin,
+    Rlib,
+    Staticlib,
+    Cdylib,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TargetSpec {
+    pub os: String,
+    pub arch: String,
+    pub family: String,
+    pub env: String,
+    pub pointer_width: u8,
+    pub features: Vec<String>,
+}
+
+impl TargetSpec {
+    pub fn host() -> Self {
+        let env = if cfg!(target_env = "gnu") {
+            "gnu"
+        } else if cfg!(target_env = "musl") {
+            "musl"
+        } else if cfg!(target_env = "msvc") {
+            "msvc"
+        } else {
+            ""
+        };
+        let pointer_width = if cfg!(target_pointer_width = "32") {
+            32
+        } else {
+            64
+        };
+        Self {
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            family: std::env::consts::FAMILY.to_string(),
+            env: env.to_string(),
+            pointer_width,
+            features: Vec::new(),
+        }
+    }
+}
+
+impl Default for TargetSpec {
+    fn default() -> Self {
+        Self::host()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompileOptions {
+    pub profile: CompileProfile,
+    pub entry_mode: EntryMode,
+    pub runtime_policy: RuntimePolicy,
+    pub overflow: OverflowPolicy,
+    pub crate_kind: CrateKind,
+    pub alloc: bool,
+    pub forbid_implicit_panics: bool,
+    pub fpu_forbid: bool,
+    /// Изолированный FPU-подкрейт (`fpu = "enabled"`): разрешены только `extern "C"` границы с указателями/целыми (без `f32`/`f64` по значению).
+    pub fpu_isolated: bool,
+    /// Статический запрет рекурсии в драйвере (`E_DRIVER_RECURSION`).
+    pub forbid_recursion: bool,
+    /// Запрет `unsafe` в коде прикладного крейта (`#![forbid(unsafe_code)]` в `Core`).
+    pub forbid_unsafe_in_app: bool,
+    /// Лимит одной аллокации в байтах (`Some(u64::MAX)` — без искусственного лимита 1 ГиБ).
+    pub max_single_alloc_bytes: Option<u64>,
+    /// Подсистема Windows (`"windows"` -> `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`).
+    pub windows_subsystem: Option<String>,
+    /// Сериализация `i64`/`u64` как JSON-строк (`json_i64 = "string"`).
+    pub json_i64_string: bool,
+    pub target: TargetSpec,
+    pub import_roots: Vec<PathBuf>,
+    /// Прямая линковка `aoclang-rt-{core,alloc,std}` без фасада `aoclang` (для `aoc build`).
+    pub standalone_rt: bool,
+    /// Метаданные внешних Rust/C/C++ зависимостей (`aoclang-rustmeta` -> CLI -> core).
+    pub extern_crates: Vec<meta::ExternCrateMeta>,
+    /// Метаданные внешних `.aocmeta` модулей (включая признак `effects.server_only`).
+    pub extern_metas: Vec<meta::AocMeta>,
+}
+
+impl CompileOptions {
+    pub fn aoc_default() -> Self {
+        Self {
+            profile: CompileProfile::Aoc,
+            entry_mode: EntryMode::AocBinary,
+            runtime_policy: RuntimePolicy::Exit101,
+            overflow: OverflowPolicy::CargoDefault,
+            crate_kind: CrateKind::Bin,
+            alloc: true,
+            forbid_implicit_panics: false,
+            fpu_forbid: false,
+            fpu_isolated: false,
+            forbid_recursion: false,
+            forbid_unsafe_in_app: false,
+            max_single_alloc_bytes: None,
+            windows_subsystem: None,
+            json_i64_string: false,
+            target: TargetSpec::host(),
+            import_roots: Vec::new(),
+            standalone_rt: false,
+            extern_crates: Vec::new(),
+            extern_metas: Vec::new(),
+        }
+    }
+
+    pub fn core_default() -> Self {
+        Self {
+            profile: CompileProfile::Core,
+            entry_mode: EntryMode::Bin,
+            runtime_policy: RuntimePolicy::Panic,
+            overflow: OverflowPolicy::Checked,
+            crate_kind: CrateKind::Bin,
+            alloc: true,
+            forbid_implicit_panics: false,
+            fpu_forbid: false,
+            fpu_isolated: false,
+            forbid_recursion: false,
+            forbid_unsafe_in_app: false,
+            max_single_alloc_bytes: Some(u64::MAX),
+            windows_subsystem: None,
+            json_i64_string: false,
+            target: TargetSpec::host(),
+            import_roots: Vec::new(),
+            standalone_rt: false,
+            extern_crates: Vec::new(),
+            extern_metas: Vec::new(),
+        }
+    }
+
+    pub fn nostd_default() -> Self {
+        Self {
+            profile: CompileProfile::NoStd,
+            entry_mode: EntryMode::Bin,
+            runtime_policy: RuntimePolicy::TrapAbort,
+            overflow: OverflowPolicy::Wrapping,
+            crate_kind: CrateKind::Bin,
+            alloc: false,
+            forbid_implicit_panics: false,
+            fpu_forbid: false,
+            fpu_isolated: false,
+            forbid_recursion: false,
+            forbid_unsafe_in_app: false,
+            max_single_alloc_bytes: None,
+            windows_subsystem: None,
+            json_i64_string: false,
+            target: TargetSpec::host(),
+            import_roots: Vec::new(),
+            standalone_rt: true,
+            extern_crates: Vec::new(),
+            extern_metas: Vec::new(),
+        }
+    }
+
+    pub fn for_profile(profile: CompileProfile) -> Self {
+        match profile {
+            CompileProfile::Aoc => Self::aoc_default(),
+            CompileProfile::Core => Self::core_default(),
+            CompileProfile::NoStd => Self::nostd_default(),
+        }
+    }
+}
+
+impl Default for CompileOptions {
+    fn default() -> Self {
+        Self::aoc_default()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompileArtifact {
+    pub rust_code: String,
+    pub aocmap: Option<String>,
+    pub aocmeta: Option<String>,
+    pub tracked_files: Vec<PathBuf>,
+}
 
 /// Сообщение об ошибке, когда `Span::source_text()` вернул `None` (например, внутри `macro_rules!`
 /// или в сервере процедурных макросов IDE).
@@ -530,13 +752,77 @@ fn parse_quoted_string(inner: &str) -> Option<String> {
     Some(out)
 }
 
+/// Компилирует программу с заданными параметрами [`CompileOptions`]: лексер, парсер,
+/// разрешение локальных модулей, вывод типов, понижение в HIR и генерация Rust.
+pub fn compile_with_options(
+    name: &str,
+    source: &str,
+    opts: &CompileOptions,
+) -> Result<CompileArtifact, Vec<diag::CompileError>> {
+    compile_with_options_and_entry(name, source, opts, None)
+}
+
+/// То же, что [`compile_with_options`], с явным путём входного файла `entry_file` для
+/// разрешения относительных импортов (`import ./math`, `import ../shared`).
+pub fn compile_with_options_and_entry(
+    name: &str,
+    source: &str,
+    opts: &CompileOptions,
+    entry_file: Option<&std::path::Path>,
+) -> Result<CompileArtifact, Vec<diag::CompileError>> {
+    let tokens = lexer::lex_with_profile(source, opts.profile).map_err(|e| vec![e])?;
+    let mut program = parser::parse_with_profile(&tokens, opts.profile).map_err(|e| vec![e])?;
+    let module_graph =
+        module_graph::load_module_graph_with_options(&mut program, opts, entry_file)?;
+    let analysis = infer::analyze_with_options(&program, opts, &module_graph)?;
+    let hir_prog = hir::lower_program_with_modules(
+        &program,
+        &module_graph.modules,
+        &analysis,
+        &analysis.param_modes,
+    );
+    hir::verify_hir_ffi_and_lifetimes_with_modules(
+        &program,
+        &module_graph.modules,
+        &hir_prog,
+        &analysis,
+        opts,
+    )?;
+    let aocmeta = analysis.aocmeta.clone().map(|mut m| {
+        m.module_name = name.to_string();
+        m.to_json()
+    });
+    let entry_aoc_file = entry_file
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| {
+            if name.is_empty() || name == "main" {
+                "main.aoc".to_string()
+            } else {
+                format!("{name}.aoc")
+            }
+        });
+    let (rust_code, aocmap_json) = codegen::generate_with_options_and_map_with_entry(
+        name,
+        &program,
+        &analysis,
+        opts,
+        &module_graph.modules,
+        "src/main.rs",
+        &entry_aoc_file,
+    );
+    Ok(CompileArtifact {
+        rust_code,
+        aocmap: Some(aocmap_json),
+        aocmeta,
+        tracked_files: module_graph.tracked_files,
+    })
+}
+
 /// Компилирует программу: лексер, парсер, вывод типов, генерация Rust.
 /// Ошибки — с номерами строк внутри блока.
 pub fn compile(name: &str, source: &str) -> Result<String, Vec<diag::CompileError>> {
-    let tokens = lexer::lex(source).map_err(|e| vec![e])?;
-    let program = parser::parse(&tokens).map_err(|e| vec![e])?;
-    let analysis = infer::analyze(&program)?;
-    Ok(codegen::generate(name, &program, &analysis))
+    compile_with_options(name, source, &CompileOptions::aoc_default())
+        .map(|artifact| artifact.rust_code)
 }
 
 #[cfg(test)]
@@ -740,5 +1026,32 @@ mod tests {
             block_body_with_offset("{ part1: pass }"),
             Some(("part1: pass", 0, 2))
         );
+    }
+
+    #[test]
+    fn compile_options_and_compile_with_options_match_default_compile() {
+        let opts = CompileOptions::aoc_default();
+        assert_eq!(opts.profile, CompileProfile::Aoc);
+        assert_eq!(opts.entry_mode, EntryMode::AocBinary);
+        assert_eq!(opts.runtime_policy, RuntimePolicy::Exit101);
+        assert_eq!(opts.overflow, OverflowPolicy::CargoDefault);
+        assert_eq!(opts.crate_kind, CrateKind::Bin);
+        assert!(opts.alloc);
+        assert!(!opts.forbid_implicit_panics);
+        assert!(!opts.fpu_forbid);
+        assert!(opts.import_roots.is_empty());
+        assert!(opts.target.pointer_width == 32 || opts.target.pointer_width == 64);
+
+        let src = "part1:\n    xs = [1, 2, 3]\n    print(sum(xs))\n";
+        let legacy = compile("day01", src).unwrap();
+        let artifact = compile_with_options("day01", src, &opts).unwrap();
+        assert_eq!(artifact.rust_code, legacy);
+        let aocmap_json = artifact
+            .aocmap
+            .as_deref()
+            .expect("aocmap should be emitted");
+        assert!(crate::map::AocMap::from_json(aocmap_json).is_ok());
+        assert!(artifact.aocmeta.is_some());
+        assert!(artifact.tracked_files.is_empty());
     }
 }

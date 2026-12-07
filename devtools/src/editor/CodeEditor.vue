@@ -13,7 +13,7 @@ import {
   lineNumbers,
 } from '@codemirror/view';
 import { onBeforeUnmount, onMounted, shallowRef, useTemplateRef, watch } from 'vue';
-import type { WasmDiagnostic, WasmSymbolInfo } from '@/core/domain/schemas';
+import type { CompileProfile, WasmDiagnostic, WasmSymbolInfo } from '@/core/domain/schemas';
 import { createAoclangCompletion } from './aoclangCompletion';
 import { createAoclangHover } from './aoclangHover';
 import { aoclangLanguage } from './aoclangLanguage';
@@ -27,6 +27,7 @@ const props = withDefaults(
     diagnostics?: WasmDiagnostic[];
     warnings?: WasmDiagnostic[];
     symbols?: WasmSymbolInfo[];
+    profile?: CompileProfile;
     ariaLabel?: string;
   }>(),
   {
@@ -34,6 +35,7 @@ const props = withDefaults(
     diagnostics: () => [],
     warnings: () => [],
     symbols: () => [],
+    profile: 'aoc',
     ariaLabel: 'Редактор кода aoc-lang',
   },
 );
@@ -94,8 +96,8 @@ onMounted(() => {
       indentUnit.of('    '),
       aoclangLanguage,
       lintGutter(),
-      createAoclangCompletion(() => props.symbols),
-      createAoclangHover(() => props.symbols),
+      createAoclangCompletion(() => props.symbols, () => props.profile),
+      createAoclangHover(() => props.symbols, () => props.profile),
       themeCompartment.of(createAoclangTheme(props.theme)),
       readOnlyCompartment.of([
         EditorState.readOnly.of(props.readOnly),

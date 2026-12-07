@@ -3,7 +3,13 @@ import { ChromeAocPageClient } from '@/adapters/chromeAocPageClient';
 import { InMemoryStorageVault } from '@/adapters/chromeStorageVault';
 import { MockAocPageClient } from '@/adapters/mockAocPageClient';
 import { WasmWorkerRunner } from '@/adapters/wasmWorkerRunner';
-import type { WorkerRequest, WorkerResponse } from '@/adapters/workers/wasm.worker';
+import {
+  classifyTrap,
+  createWasmWorkerHandler,
+  type WasmWorkerBindings,
+  type WorkerRequest,
+  type WorkerResponse,
+} from '@/adapters/workers/wasm.worker';
 import {
   PageMessageSchema,
   RawPuzzleSnapshotSchema,
@@ -498,5 +504,310 @@ describe('WasmWorkerRunner: Fresh Worker Respawn on Trap, Continuation & Timeout
     } finally {
       (globalThis as Record<string, unknown>).chrome = prevChrome;
     }
+  });
+
+  it('Б14: cold first-run deep recursion trap skips free(), poisons worker, and recovers on respawn', async () => {
+    expect(classifyTrap(new RangeError('Maximum call stack size exceeded')).isStackOverflow).toBe(
+      true,
+    );
+    const firefoxErr = new Error('too much recursion');
+    firefoxErr.name = 'InternalError';
+    expect(classifyTrap(firefoxErr).isStackOverflow).toBe(true);
+
+    const freeCalls: number[] = [];
+    let workerSeq = 0;
+
+    class RealHandlerWorker {
+      onmessage: ((event: MessageEvent<WorkerResponse>) => void) | null = null;
+      onerror: ((event: ErrorEvent) => void) | null = null;
+      terminated = false;
+      private readonly handler: (event: MessageEvent<WorkerRequest>) => void;
+
+      constructor(workerIdx: number) {
+        this.handler = createWasmWorkerHandler(
+          (msg) => {
+            if (!this.terminated) {
+              this.onmessage?.({ data: msg } as MessageEvent<WorkerResponse>);
+            }
+          },
+          {
+            initSync: vi.fn() as unknown as WasmWorkerBindings['initSync'],
+            lint_program: vi.fn(() => JSON.stringify({ ok: true, diagnostics: [], warnings: [], symbols: [] })),
+            check_program: vi.fn(() => JSON.stringify({ ok: true, diagnostics: [], generated_rust: 'fn main() {}' })),
+            compile_program: vi.fn(() => ({
+              check_json: () => JSON.stringify({ ok: true, diagnostics: [], generated_rust: 'fn main() {}' }),
+              run_case: (input: string) => {
+                if (workerIdx === 0 && input === 'down(500)') {
+                  throw new RangeError('Maximum call stack size exceeded');
+                }
+                return JSON.stringify({
+                  ok: true,
+                  diagnostics: [],
+                  generated_rust: 'fn main() {}',
+                  setup_ms: 0.1,
+                  setup_output: null,
+                  part1: { output: '42\n', ms: 0.2, interrupted: false },
+                  part2: null,
+                  runtime_error: null,
+                  runtime_error_line: null,
+                });
+              },
+              free: () => {
+                freeCalls.push(workerIdx);
+              },
+            })) as unknown as WasmWorkerBindings['compile_program'],
+          },
+        );
+      }
+
+      postMessage(msg: WorkerRequest): void {
+        queueMicrotask(() => {
+          if (!this.terminated) {
+            this.handler({ data: msg } as MessageEvent<WorkerRequest>);
+          }
+        });
+      }
+
+      terminate(): void {
+        this.terminated = true;
+      }
+    }
+
+    const workers: RealHandlerWorker[] = [];
+    const runner = new WasmWorkerRunner({
+      compiledModule: {} as WebAssembly.Module,
+      workerFactory: () => {
+        const w = new RealHandlerWorker(workerSeq++);
+        workers.push(w);
+        return w as unknown as Worker;
+      },
+    });
+
+    const cases: SuiteTestCaseInput[] = [
+      {
+        id: 'cold-deep-500',
+        label: 'down(500)',
+        kind: 'example',
+        partFilter: 1,
+        input: 'down(500)',
+        expectedPart1: '0',
+        maxSteps: 5_000_000,
+      },
+      {
+        id: 'post-trap-healthy',
+        label: 'healthy',
+        kind: 'example',
+        partFilter: 1,
+        input: 'ok',
+        expectedPart1: '42',
+        maxSteps: 5_000_000,
+      },
+    ];
+
+    const res = await runner.runSuite(
+      'b14',
+      'part1:\n    fn down(n):\n        if n <= 0: return 0\n        return 1 + down(n - 1)\n    print(down(500))\n',
+      cases,
+    );
+
+    expect(workers).toHaveLength(2);
+    expect(workers[0]!.terminated).toBe(true);
+    expect(workers[1]!.terminated).toBe(false);
+    // Trapped worker #0 must NEVER call compiled.free(); clean worker #1 DOES call free().
+    expect(freeCalls).toEqual([1]);
+    expect(res.results).toHaveLength(2);
+    expect(res.results[0]!.status).toBe('error');
+    expect(res.results[0]!.runtimeError).toContain('Переполнение стека');
+    expect(res.results[1]!.status).toBe('pass');
+    expect(res.results[1]!.part1?.answer).toBe('42');
+
+    // Also verify a poisoned handler directly rejects subsequent messages without touching WASM
+    const directPosted: WorkerResponse[] = [];
+    const checkSpy = vi.fn(() => JSON.stringify({ ok: true, diagnostics: [], generated_rust: '' }));
+    const directHandler = createWasmWorkerHandler((m) => directPosted.push(m), {
+      initSync: vi.fn() as unknown as WasmWorkerBindings['initSync'],
+      lint_program: vi.fn(() => {
+        throw new RangeError('Maximum call stack size exceeded');
+      }),
+      check_program: checkSpy,
+      compile_program: vi.fn() as unknown as WasmWorkerBindings['compile_program'],
+    });
+    directHandler({ data: { type: 'INIT', reqId: 1, module: {} as WebAssembly.Module } } as MessageEvent<WorkerRequest>);
+    directHandler({ data: { type: 'LINT', reqId: 2, blockName: 'x', source: 'part1:\n    pass' } } as MessageEvent<WorkerRequest>);
+    directHandler({ data: { type: 'CHECK', reqId: 3, blockName: 'x', source: 'part1:\n    pass' } } as MessageEvent<WorkerRequest>);
+    expect(checkSpy).not.toHaveBeenCalled();
+    expect(directPosted[1]).toMatchObject({ type: 'WORKER_TRAP', reqId: 2, isStackOverflow: true });
+    expect(directPosted[2]).toMatchObject({ type: 'WORKER_TRAP', reqId: 3 });
+
+    runner.dispose();
+  });
+
+  it('dispatches *_project_json in wasm.worker and WasmWorkerRunner with clean fallback when absent', async () => {
+    const lintProjectSpy = vi.fn(() =>
+      JSON.stringify({ ok: true, block_name: 'main', diagnostics: [], symbols: [] }),
+    );
+    const checkProjectSpy = vi.fn(() =>
+      JSON.stringify({ ok: true, diagnostics: [], generated_rust: 'fn main() {}' }),
+    );
+    const runProjectSpy = vi.fn(() =>
+      JSON.stringify({
+        ok: true,
+        diagnostics: [],
+        generated_rust: 'fn main() {}',
+        setup_ms: 0,
+        part1: null,
+        part2: null,
+        main_output: 'hello core\n',
+        runtime_error: null,
+      }),
+    );
+    const lintSingleSpy = vi.fn(() =>
+      JSON.stringify({ ok: true, block_name: 'main', diagnostics: [], symbols: [] }),
+    );
+    const checkSingleSpy = vi.fn(() =>
+      JSON.stringify({ ok: true, diagnostics: [], generated_rust: '// single' }),
+    );
+    const compileSingleSpy = vi.fn(() => ({
+      check_json: () => JSON.stringify({ ok: true, diagnostics: [], generated_rust: '// single' }),
+      run_case: () =>
+        JSON.stringify({
+          ok: true,
+          diagnostics: [],
+          generated_rust: '// single',
+          setup_ms: 0,
+          part1: { output: 'fallback-ok', ms: 0.1, interrupted: false },
+          part2: null,
+          runtime_error: null,
+        }),
+      free: vi.fn(),
+    }));
+
+    // 1. Project-capable WASM bindings: core profile / non-empty VFS files use *_project_json
+    const posted: WorkerResponse[] = [];
+    const handler = createWasmWorkerHandler((m) => posted.push(m), {
+      initSync: vi.fn() as unknown as WasmWorkerBindings['initSync'],
+      lint_program: lintSingleSpy,
+      check_program: checkSingleSpy,
+      compile_program: compileSingleSpy as unknown as WasmWorkerBindings['compile_program'],
+      lint_project_json: lintProjectSpy,
+      check_project_json: checkProjectSpy,
+      run_project_json: runProjectSpy,
+    });
+
+    handler({ data: { type: 'INIT', reqId: 1, module: {} as WebAssembly.Module } } as MessageEvent<WorkerRequest>);
+    const vfsFiles = { 'helper.aoc': 'pub fn ans() -> int:\n    return 99\n' };
+
+    handler({
+      data: {
+        type: 'LINT',
+        reqId: 2,
+        blockName: 'day01',
+        source: 'import ./helper\nfn main():\n    print("hello core")',
+        profile: 'core',
+        files: vfsFiles,
+      } satisfies WorkerRequest,
+    } as unknown as MessageEvent<WorkerRequest>);
+    expect(lintProjectSpy).toHaveBeenCalledWith(
+      'day01',
+      'import ./helper\nfn main():\n    print("hello core")',
+      JSON.stringify(vfsFiles),
+      'core',
+    );
+    expect(lintSingleSpy).not.toHaveBeenCalled();
+
+    handler({
+      data: {
+        type: 'CHECK',
+        reqId: 3,
+        blockName: 'day01',
+        source: 'import ./helper',
+        profile: 'aoc',
+        files: vfsFiles,
+      } satisfies WorkerRequest,
+    } as unknown as MessageEvent<WorkerRequest>);
+    expect(checkProjectSpy).toHaveBeenCalledWith('day01', 'import ./helper', JSON.stringify(vfsFiles), 'aoc');
+    expect(checkSingleSpy).not.toHaveBeenCalled();
+
+    handler({
+      data: {
+        type: 'RUN_SUITE',
+        reqId: 4,
+        blockName: 'day01',
+        source: 'fn main():\n    print("hello core")',
+        profile: 'core',
+        files: vfsFiles,
+        cases: [
+          {
+            id: 'c1',
+            label: 'core',
+            kind: 'example',
+            partFilter: 1,
+            input: 'abc',
+            expectedPart1: 'hello core',
+            maxSteps: 1000,
+          },
+        ],
+      } satisfies WorkerRequest,
+    } as unknown as MessageEvent<WorkerRequest>);
+
+    expect(runProjectSpy).toHaveBeenCalledWith(
+      'day01',
+      'fn main():\n    print("hello core")',
+      JSON.stringify(vfsFiles),
+      'abc',
+      1000,
+      'core',
+    );
+    const caseDone = posted.find((m) => m.type === 'CASE_DONE');
+    expect(caseDone?.type === 'CASE_DONE' && caseDone.result.part1?.answer).toBe('hello core');
+    expect(caseDone?.type === 'CASE_DONE' && caseDone.result.status).toBe('pass');
+
+    // 2. Fallback when *_project_json bindings are absent (pre-rebuild WASM package)
+    class FallbackWorker {
+      onmessage: ((event: MessageEvent<WorkerResponse>) => void) | null = null;
+      private h: (ev: MessageEvent<WorkerRequest>) => void;
+      constructor() {
+        this.h = createWasmWorkerHandler(
+          (msg) => queueMicrotask(() => this.onmessage?.({ data: msg } as MessageEvent<WorkerResponse>)),
+          {
+            initSync: vi.fn() as unknown as WasmWorkerBindings['initSync'],
+            lint_program: lintSingleSpy,
+            check_program: checkSingleSpy,
+            compile_program: compileSingleSpy as unknown as WasmWorkerBindings['compile_program'],
+          },
+        );
+      }
+      postMessage(msg: WorkerRequest): void {
+        queueMicrotask(() => this.h({ data: msg } as MessageEvent<WorkerRequest>));
+      }
+      terminate(): void {}
+    }
+
+    const runner = new WasmWorkerRunner({
+      compiledModule: {} as WebAssembly.Module,
+      workerFactory: () => new FallbackWorker() as unknown as Worker,
+    });
+    const lintRes = await runner.lint('day02', 'part1:\n    pass', {
+      profile: 'core',
+      files: vfsFiles,
+    });
+    expect(lintRes.ok).toBe(true);
+    expect(lintSingleSpy).toHaveBeenCalledWith('day02', 'part1:\n    pass');
+
+    const checkRes = await runner.check('day02', 'part1:\n    pass', {
+      profile: 'core',
+      files: vfsFiles,
+    });
+    expect(checkRes.generated_rust).toBe('// single');
+    expect(checkSingleSpy).toHaveBeenCalledWith('day02', 'part1:\n    pass');
+
+    const suiteRes = await runner.runSuite(
+      'day02',
+      'part1:\n    pass',
+      [{ id: 'fb', label: 'fb', kind: 'example', partFilter: 1, input: '1', expectedPart1: 'fallback-ok', maxSteps: 100 }],
+      { profile: 'core', files: vfsFiles },
+    );
+    expect(suiteRes.results[0]!.part1?.answer).toBe('fallback-ok');
+    runner.dispose();
   });
 });

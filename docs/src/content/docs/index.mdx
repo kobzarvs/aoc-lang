@@ -37,17 +37,18 @@ import algoParsing from '../../assets/images/algo-parsing.png';
     <div class="aoc-hero-copy">
       <div class="aoc-eyebrow">
         <span class="aoc-eyebrow-dot" aria-hidden="true"></span>
-        <span>Rust proc-macro · AoC DSL</span>
+        <span>Core + AoC DSL · компилируется в Rust</span>
       </div>
 
       <h1 class="aoc-hero-title">
-        Язык для олимпиадных задач и <em>Advent of Code.</em>
+        Читается как псевдокод, <em>компилируется в нативный Rust.</em>
       </h1>
 
       <p class="aoc-hero-lead">
-        Пишите решения так, как рассуждаете на бумаге: <strong>векторные маски</strong> в духе GNU Octave,
-        <strong>шаблонный разбор</strong> без регулярных выражений и <strong>готовые графовые алгоритмы</strong>.
-        Компилятор выводит все типы, страхует от <code>null</code> и генерирует чистый нативный Rust через <code>cargo build</code>.
+        Два профиля одного языка: <strong>общеязыковой Core</strong> (<code>fn main()</code>, модули <code>import</code>,
+        <code>struct</code>/<code>enum</code>, <code>Result</code>, FFI и <code>no_std</code>) и <strong>Advent of Code</strong>
+        (векторные маски, шаблонный разбор <code>parse</code> и готовые графовые алгоритмы).
+        Компилятор выводит типы, страхует от <code>null</code> и собирает быстрый машинный код через <code>rustc</code>.
       </p>
 
       <div class="aoc-hero-actions">
@@ -55,8 +56,11 @@ import algoParsing from '../../assets/images/algo-parsing.png';
           <span>Открыть Playground IDE</span>
           <span aria-hidden="true">↗</span>
         </a>
+        <a class="aoc-btn aoc-btn-secondary" href={withBase('/guide/core-tour/')}>
+          <span>Трек Core →</span>
+        </a>
         <a class="aoc-btn aoc-btn-secondary" href={withBase('/guide/tour/')}>
-          <span>Пройти тур →</span>
+          <span>Трек AoC →</span>
         </a>
         <a class="aoc-btn aoc-btn-secondary" href={withBase('/algorithms/')}>
           <span>Алгоритмы</span>
@@ -87,6 +91,53 @@ import algoParsing from '../../assets/images/algo-parsing.png';
 
     <div class="aoc-hero-editor">
       <Playground mode="hero" initialPreset="tour-parse" />
+    </div>
+  </section>
+
+  {/* 1.5 Two Learning Tracks: Core vs AoC */}
+  <section class="aoc-section not-content">
+    <p class="aoc-section-kicker">Два пути изучения</p>
+    <h2 class="aoc-section-title">Выберите трек под свою задачу</h2>
+    <p class="aoc-section-desc">
+      Язык разделён на два чистых профиля: можно писать модульные прикладные программы с <code>aoclangc</code> или решать задачи за минуты в <code>aoc!</code>.
+    </p>
+
+    <div class="aoc-tracks-grid">
+      <article class="aoc-track-card aoc-track-card--core">
+        <div class="aoc-pillar-num">ТРЕК 1 · ЯЗЫК ОБЩЕГО НАЗНАЧЕНИЯ (CORE)</div>
+        <h3>Программы, модули и системный код</h3>
+        <p>
+          Отдельные <code>.aoc</code>-файлы с <code>fn main()</code> и манифестом <code>aoclang.toml</code>,
+          точные целые <code>i8..u128</code>, <code>struct</code>/<code>enum</code>/<code>impl</code>,
+          ошибки <code>Result&lt;T, E&gt;</code> + <code>?</code>, локальный <code>import ./mod</code>,
+          тесты <code>test</code>, FFI (<code>rust::</code>, <code>c::</code>, <code>cpp::</code>) и профиль <code>no_std</code>.
+        </p>
+        <div class="aoc-showcase-links">
+          <a class="aoc-text-link" href={withBase('/guide/core-tour/')}>Тур по Core →</a>
+          <a class="aoc-text-link" href={withBase('/reference/modules-and-ffi/')}>Модули и FFI →</a>
+          <a class="aoc-text-link" href={withBase('/playground/?preset=core-multifile-import')}>Открыть в Playground ▸</a>
+        </div>
+      </article>
+
+      <article class="aoc-track-card aoc-track-card--aoc">
+        <div class="aoc-pillar-num">ТРЕК 2 · ADVENT OF CODE (AOC)</div>
+        <h3>Олимпиадный DSL без шаблонного кода</h3>
+        <p>
+          Секции <code>const:</code> / <code>common:</code> / <code>part1:</code> / <code>part2:</code> с независимой изоляцией,
+          автозагрузка <code>input()</code>, сетка <code>Grid</code>, векторные маски Octave, графовые и числовые алгоритмы,
+          а также встраивание в Rust через макрос <code>aoc!</code>.
+        </p>
+        <div class="aoc-showcase-links">
+          <a class="aoc-text-link" href={withBase('/guide/tour/')}>Тур по AoC →</a>
+          <a class="aoc-text-link" href={withBase('/algorithms/')}>Справочник алгоритмов →</a>
+          <a class="aoc-text-link" href={withBase('/playground/?preset=tour-parse')}>Открыть в Playground ▸</a>
+        </div>
+      </article>
+    </div>
+
+    <div class="aoc-showcase-links" style="margin-top: 1.25rem;">
+      <a class="aoc-btn aoc-btn-secondary" href={withBase('/reference/under-the-hood/')}>Как всё устроено под капотом →</a>
+      <a class="aoc-btn aoc-btn-secondary" href={withBase('/reference/glossary/')}>Глоссарий терминов →</a>
     </div>
   </section>
 

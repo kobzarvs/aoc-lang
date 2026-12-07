@@ -4,8 +4,11 @@ import {
   LintResultSchema,
   RunResultSchema,
   type CaseExecutionResult,
+  type CompileProfile,
+  type ProjectFilesMap,
   type SuiteTestCaseInput,
 } from '../../core/domain/schemas';
+import * as wasmPkg from '../wasm-pkg/aoclang_wasm';
 import {
   check_program,
   compile_program,
@@ -16,8 +19,22 @@ import {
 
 export type WorkerRequest =
   | { type: 'INIT'; reqId: number; module: WebAssembly.Module }
-  | { type: 'LINT'; reqId: number; blockName: string; source: string }
-  | { type: 'CHECK'; reqId: number; blockName: string; source: string }
+  | {
+      type: 'LINT';
+      reqId: number;
+      blockName: string;
+      source: string;
+      profile?: CompileProfile;
+      files?: ProjectFilesMap;
+    }
+  | {
+      type: 'CHECK';
+      reqId: number;
+      blockName: string;
+      source: string;
+      profile?: CompileProfile;
+      files?: ProjectFilesMap;
+    }
   | {
       type: 'RUN_SUITE';
       reqId: number;
@@ -25,6 +42,8 @@ export type WorkerRequest =
       source: string;
       cases: SuiteTestCaseInput[];
       skipCompiledEvent?: boolean;
+      profile?: CompileProfile;
+      files?: ProjectFilesMap;
     };
 
 export type WorkerResponse =
@@ -44,166 +63,364 @@ export type WorkerResponse =
     }
   | { type: 'ERROR'; reqId: number; message: string };
 
-let initialized = false;
+export interface WasmWorkerBindings {
+  initSync: typeof initSync;
+  lint_program: typeof lint_program;
+  check_program: typeof check_program;
+  compile_program: typeof compile_program;
+  lint_project_json?: (
+    entry_name: string,
+    source: string,
+    files_json: string,
+    profile?: string,
+  ) => string;
+  check_project_json?: (
+    entry_name: string,
+    source: string,
+    files_json: string,
+    profile?: string,
+  ) => string;
+  run_project_json?: (
+    entry_name: string,
+    source: string,
+    files_json: string,
+    input: string,
+    max_steps: number,
+    profile?: string,
+  ) => string;
+  run_project_part_json?: (
+    entry_name: string,
+    source: string,
+    files_json: string,
+    input: string,
+    part_filter: number,
+    max_steps: number,
+    profile?: string,
+  ) => string;
+}
 
-function classifyTrap(err: unknown): { isTrap: boolean; isStackOverflow: boolean; message: string } {
+function getDefaultBindings(): WasmWorkerBindings {
+  const dynamicPkg = wasmPkg as unknown as Partial<WasmWorkerBindings>;
+  return {
+    initSync,
+    lint_program,
+    check_program,
+    compile_program,
+    lint_project_json:
+      typeof dynamicPkg.lint_project_json === 'function' ? dynamicPkg.lint_project_json : undefined,
+    check_project_json:
+      typeof dynamicPkg.check_project_json === 'function'
+        ? dynamicPkg.check_project_json
+        : undefined,
+    run_project_json:
+      typeof dynamicPkg.run_project_json === 'function' ? dynamicPkg.run_project_json : undefined,
+    run_project_part_json:
+      typeof dynamicPkg.run_project_part_json === 'function'
+        ? dynamicPkg.run_project_part_json
+        : undefined,
+  };
+}
+
+function shouldUseProjectApi(profile?: CompileProfile, files?: ProjectFilesMap): boolean {
+  const hasFiles = Boolean(files && Object.keys(files).length > 0);
+  const isCustomProfile = Boolean(profile && profile !== 'aoc');
+  return hasFiles || isCustomProfile;
+}
+
+function buildCaseExecutionResult(
+  tc: SuiteTestCaseInput,
+  runParsed: ReturnType<typeof RunResultSchema.parse>,
+): CaseExecutionResult {
+  const coreStdout = runParsed.main_output ?? runParsed.stdout ?? runParsed.output ?? null;
+  const rawPart1 =
+    tc.partFilter === 2
+      ? null
+      : (runParsed.part1 ??
+        (coreStdout !== null
+          ? { output: coreStdout, ms: 0, interrupted: false }
+          : null));
+  const rawPart2 = tc.partFilter === 1 ? null : runParsed.part2;
+
+  const p1Ans = normalizeAnswerOutput(rawPart1?.output);
+  const p2Ans = normalizeAnswerOutput(rawPart2?.output);
+
+  const p1Matched =
+    tc.expectedPart1 !== undefined ? compareAnswers(p1Ans, tc.expectedPart1) : undefined;
+  const p2Matched =
+    tc.expectedPart2 !== undefined ? compareAnswers(p2Ans, tc.expectedPart2) : undefined;
+
+  let status: CaseExecutionResult['status'] = 'done';
+  if (runParsed.runtime_error) {
+    status = 'error';
+  } else if (tc.kind === 'example') {
+    const checks: boolean[] = [];
+    if (tc.expectedPart1 !== undefined) checks.push(Boolean(p1Matched));
+    if (tc.expectedPart2 !== undefined) checks.push(Boolean(p2Matched));
+    if (checks.length > 0) {
+      status = checks.every(Boolean) ? 'pass' : 'fail';
+    }
+  }
+
+  return {
+    caseId: tc.id,
+    label: tc.label,
+    kind: tc.kind,
+    partFilter: tc.partFilter,
+    status,
+    setupMs: runParsed.setup_ms ?? 0,
+    setupOutput: runParsed.setup_output ?? null,
+    part1: rawPart1
+      ? {
+          output: rawPart1.output,
+          answer: p1Ans,
+          expected: tc.expectedPart1,
+          matched: p1Matched,
+          ms: rawPart1.ms,
+          interrupted: rawPart1.interrupted,
+        }
+      : null,
+    part2: rawPart2
+      ? {
+          output: rawPart2.output,
+          answer: p2Ans,
+          expected: tc.expectedPart2,
+          matched: p2Matched,
+          ms: rawPart2.ms,
+          interrupted: rawPart2.interrupted,
+        }
+      : null,
+    runtimeError: runParsed.runtime_error,
+    runtimeErrorLine: runParsed.runtime_error_line ?? null,
+  };
+}
+
+export function classifyTrap(err: unknown): {
+  isTrap: boolean;
+  isStackOverflow: boolean;
+  message: string;
+} {
   const message = err instanceof Error ? err.message : String(err);
   const isStackOverflow =
     err instanceof RangeError ||
-    /call stack|stack size|too much recursion|maximum call stack/i.test(message);
+    (err instanceof Error && err.name === 'InternalError' && /recursion/i.test(message)) ||
+    /call stack|stack size|too much recursion|maximum call stack|stack overflow/i.test(message);
   const isTrap =
     isStackOverflow ||
-    err instanceof WebAssembly.RuntimeError ||
+    (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) ||
     /unreachable|memory access out of bounds|table index is out of bounds/i.test(message);
   return { isTrap, isStackOverflow, message };
 }
 
-function post(msg: WorkerResponse): void {
-  self.postMessage(msg);
-}
+export function createWasmWorkerHandler(
+  postFn: (msg: WorkerResponse) => void = (msg) => self.postMessage(msg),
+  bindings: WasmWorkerBindings = getDefaultBindings(),
+): (event: MessageEvent<WorkerRequest>) => void {
+  let initialized = false;
+  let poisoned = false;
 
-self.onmessage = (event: MessageEvent<WorkerRequest>) => {
-  const req = event.data;
-  try {
-    if (req.type === 'INIT') {
-      initSync({ module: req.module });
-      initialized = true;
-      post({ type: 'INIT_OK', reqId: req.reqId });
-      return;
-    }
+  return (event: MessageEvent<WorkerRequest>) => {
+    const req = event.data;
+    try {
+      if (req.type === 'INIT') {
+        bindings.initSync({ module: req.module });
+        initialized = true;
+        poisoned = false;
+        postFn({ type: 'INIT_OK', reqId: req.reqId });
+        return;
+      }
 
-    if (!initialized) {
-      throw new Error('WASM module has not been initialized yet');
-    }
+      if (!initialized) {
+        throw new Error('WASM module has not been initialized yet');
+      }
 
-    if (req.type === 'LINT') {
-      const raw = lint_program(req.blockName, req.source);
-      const parsed = LintResultSchema.parse(JSON.parse(raw));
-      post({ type: 'LINT_OK', reqId: req.reqId, data: parsed });
-      return;
-    }
+      if (poisoned) {
+        postFn({
+          type: 'WORKER_TRAP',
+          reqId: req.reqId,
+          message: 'WASM worker poisoned after previous trap',
+          isStackOverflow: false,
+        });
+        return;
+      }
 
-    if (req.type === 'CHECK') {
-      const raw = check_program(req.blockName, req.source);
-      const parsed = CheckResultSchema.parse(JSON.parse(raw));
-      post({ type: 'CHECK_OK', reqId: req.reqId, data: parsed });
-      return;
-    }
+      if (req.type === 'LINT') {
+        const useProject =
+          shouldUseProjectApi(req.profile, req.files) &&
+          typeof bindings.lint_project_json === 'function';
+        const raw = useProject
+          ? bindings.lint_project_json!(
+              req.blockName,
+              req.source,
+              JSON.stringify(req.files ?? {}),
+              req.profile ?? 'aoc',
+            )
+          : bindings.lint_program(req.blockName, req.source);
+        const parsed = LintResultSchema.parse(JSON.parse(raw));
+        postFn({ type: 'LINT_OK', reqId: req.reqId, data: parsed });
+        return;
+      }
 
-    if (req.type === 'RUN_SUITE') {
-      let compiled: CompiledProgram | null = null;
-      let trapped = false;
-      try {
-        compiled = compile_program(req.blockName, req.source);
-        const check = CheckResultSchema.parse(JSON.parse(compiled.check_json()));
-        if (!req.skipCompiledEvent) {
-          post({ type: 'SUITE_COMPILED', reqId: req.reqId, check });
-        }
+      if (req.type === 'CHECK') {
+        const useProject =
+          shouldUseProjectApi(req.profile, req.files) &&
+          typeof bindings.check_project_json === 'function';
+        const raw = useProject
+          ? bindings.check_project_json!(
+              req.blockName,
+              req.source,
+              JSON.stringify(req.files ?? {}),
+              req.profile ?? 'aoc',
+            )
+          : bindings.check_program(req.blockName, req.source);
+        const parsed = CheckResultSchema.parse(JSON.parse(raw));
+        postFn({ type: 'CHECK_OK', reqId: req.reqId, data: parsed });
+        return;
+      }
 
-        if (!check.ok) {
-          post({ type: 'SUITE_DONE', reqId: req.reqId });
-          return;
-        }
+      if (req.type === 'RUN_SUITE') {
+        const useProject =
+          shouldUseProjectApi(req.profile, req.files) &&
+          typeof bindings.check_project_json === 'function' &&
+          (typeof bindings.run_project_part_json === 'function' ||
+            typeof bindings.run_project_json === 'function');
 
-        for (const tc of req.cases) {
-          post({ type: 'CASE_START', reqId: req.reqId, caseId: tc.id });
-          let runParsed: ReturnType<typeof RunResultSchema.parse>;
+        if (useProject) {
+          const filesJson = JSON.stringify(req.files ?? {});
+          const profileArg = req.profile ?? 'aoc';
+          const check = CheckResultSchema.parse(
+            JSON.parse(
+              bindings.check_project_json!(req.blockName, req.source, filesJson, profileArg),
+            ),
+          );
+          if (!req.skipCompiledEvent) {
+            postFn({ type: 'SUITE_COMPILED', reqId: req.reqId, check });
+          }
 
-          try {
-            const raw = compiled.run_case(tc.input, tc.partFilter, tc.maxSteps);
-            runParsed = RunResultSchema.parse(JSON.parse(raw));
-          } catch (trapErr) {
-            // NEVER call `compiled.free()` or `initSync` on a trapped wasm32 instance (`panic = "abort"`
-            // leaves `__stack_pointer` and allocator state poisoned). Notify host to terminate & respawn.
-            trapped = true;
-            const info = classifyTrap(trapErr);
-            post({
-              type: 'WORKER_TRAP',
-              reqId: req.reqId,
-              caseId: tc.id,
-              message: info.message,
-              isStackOverflow: info.isStackOverflow,
-            });
+          if (!check.ok) {
+            postFn({ type: 'SUITE_DONE', reqId: req.reqId });
             return;
           }
 
-          const p1Ans = normalizeAnswerOutput(runParsed.part1?.output);
-          const p2Ans = normalizeAnswerOutput(runParsed.part2?.output);
-
-          const p1Matched =
-            tc.expectedPart1 !== undefined ? compareAnswers(p1Ans, tc.expectedPart1) : undefined;
-          const p2Matched =
-            tc.expectedPart2 !== undefined ? compareAnswers(p2Ans, tc.expectedPart2) : undefined;
-
-          let status: CaseExecutionResult['status'] = 'done';
-          if (runParsed.runtime_error) {
-            status = 'error';
-          } else if (tc.kind === 'example') {
-            const checks: boolean[] = [];
-            if (tc.expectedPart1 !== undefined) checks.push(Boolean(p1Matched));
-            if (tc.expectedPart2 !== undefined) checks.push(Boolean(p2Matched));
-            if (checks.length > 0) {
-              status = checks.every(Boolean) ? 'pass' : 'fail';
+          for (const tc of req.cases) {
+            postFn({ type: 'CASE_START', reqId: req.reqId, caseId: tc.id });
+            let runParsed: ReturnType<typeof RunResultSchema.parse>;
+            try {
+              const raw =
+                typeof bindings.run_project_part_json === 'function'
+                  ? bindings.run_project_part_json(
+                      req.blockName,
+                      req.source,
+                      filesJson,
+                      tc.input,
+                      tc.partFilter,
+                      tc.maxSteps,
+                      profileArg,
+                    )
+                  : bindings.run_project_json!(
+                      req.blockName,
+                      req.source,
+                      filesJson,
+                      tc.input,
+                      tc.maxSteps,
+                      profileArg,
+                    );
+              runParsed = RunResultSchema.parse(JSON.parse(raw));
+            } catch (trapErr) {
+              poisoned = true;
+              const info = classifyTrap(trapErr);
+              postFn({
+                type: 'WORKER_TRAP',
+                reqId: req.reqId,
+                caseId: tc.id,
+                message: info.message,
+                isStackOverflow: info.isStackOverflow,
+              });
+              return;
             }
+
+            postFn({
+              type: 'CASE_DONE',
+              reqId: req.reqId,
+              result: buildCaseExecutionResult(tc, runParsed),
+            });
           }
 
-          const caseResult: CaseExecutionResult = {
-            caseId: tc.id,
-            label: tc.label,
-            kind: tc.kind,
-            partFilter: tc.partFilter,
-            status,
-            setupMs: runParsed.setup_ms ?? 0,
-            setupOutput: runParsed.setup_output ?? null,
-            part1: runParsed.part1
-              ? {
-                  output: runParsed.part1.output,
-                  answer: p1Ans,
-                  expected: tc.expectedPart1,
-                  matched: p1Matched,
-                  ms: runParsed.part1.ms,
-                  interrupted: runParsed.part1.interrupted,
-                }
-              : null,
-            part2: runParsed.part2
-              ? {
-                  output: runParsed.part2.output,
-                  answer: p2Ans,
-                  expected: tc.expectedPart2,
-                  matched: p2Matched,
-                  ms: runParsed.part2.ms,
-                  interrupted: runParsed.part2.interrupted,
-                }
-              : null,
-            runtimeError: runParsed.runtime_error,
-            runtimeErrorLine: runParsed.runtime_error_line ?? null,
-          };
-
-          post({ type: 'CASE_DONE', reqId: req.reqId, result: caseResult });
+          postFn({ type: 'SUITE_DONE', reqId: req.reqId });
+          return;
         }
 
-        post({ type: 'SUITE_DONE', reqId: req.reqId });
-      } finally {
-        if (!trapped) {
-          compiled?.free();
+        let compiled: CompiledProgram | null = null;
+        let trapped = false;
+        try {
+          compiled = bindings.compile_program(req.blockName, req.source);
+          const check = CheckResultSchema.parse(JSON.parse(compiled.check_json()));
+          if (!req.skipCompiledEvent) {
+            postFn({ type: 'SUITE_COMPILED', reqId: req.reqId, check });
+          }
+
+          if (!check.ok) {
+            postFn({ type: 'SUITE_DONE', reqId: req.reqId });
+            return;
+          }
+
+          for (const tc of req.cases) {
+            postFn({ type: 'CASE_START', reqId: req.reqId, caseId: tc.id });
+            let runParsed: ReturnType<typeof RunResultSchema.parse>;
+
+            try {
+              const raw = compiled.run_case(tc.input, tc.partFilter, tc.maxSteps);
+              runParsed = RunResultSchema.parse(JSON.parse(raw));
+            } catch (trapErr) {
+              // NEVER call `compiled.free()` or `initSync` on a trapped wasm32 instance (`panic = "abort"`
+              // leaves `__stack_pointer` and allocator state poisoned). Notify host to terminate & respawn.
+              trapped = true;
+              poisoned = true;
+              const info = classifyTrap(trapErr);
+              postFn({
+                type: 'WORKER_TRAP',
+                reqId: req.reqId,
+                caseId: tc.id,
+                message: info.message,
+                isStackOverflow: info.isStackOverflow,
+              });
+              return;
+            }
+
+            postFn({
+              type: 'CASE_DONE',
+              reqId: req.reqId,
+              result: buildCaseExecutionResult(tc, runParsed),
+            });
+          }
+
+          postFn({ type: 'SUITE_DONE', reqId: req.reqId });
+        } finally {
+          if (!trapped) {
+            compiled?.free();
+          }
         }
       }
-    }
-  } catch (err) {
-    const info = classifyTrap(err);
-    if (info.isTrap) {
-      post({
-        type: 'WORKER_TRAP',
+    } catch (err) {
+      const info = classifyTrap(err);
+      if (info.isTrap) {
+        poisoned = true;
+        postFn({
+          type: 'WORKER_TRAP',
+          reqId: req.reqId,
+          message: info.message,
+          isStackOverflow: info.isStackOverflow,
+        });
+        return;
+      }
+      postFn({
+        type: 'ERROR',
         reqId: req.reqId,
         message: info.message,
-        isStackOverflow: info.isStackOverflow,
       });
-      return;
     }
-    post({
-      type: 'ERROR',
-      reqId: req.reqId,
-      message: info.message,
-    });
-  }
-};
+  };
+}
+
+if (typeof self !== 'undefined') {
+  self.onmessage = createWasmWorkerHandler();
+}

@@ -1,6 +1,7 @@
 //! Лексер: текст блока -> токены. Отступы превращаются в токены `Indent` и `Dedent`,
 //! поэтому парсеру не нужно знать о пробелах.
 
+use crate::CompileProfile;
 use crate::diag::CompileError;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -24,19 +25,26 @@ pub struct Token {
     pub col: u32,
 }
 
+/// 21 общее жёсткое ключевое слово во всех профилях.
 const KEYWORDS: &[&str] = &[
     "if", "elif", "else", "while", "for", "in", "fn", "return", "break", "continue", "pass",
-    "assert", "and", "or", "not", "null", "true", "false", "const", "common", "part1", "part2",
-    "match", "case", "it", "X", "Y", "Z",
+    "assert", "and", "or", "not", "null", "true", "false", "match", "case", "const",
+];
+
+/// 15 ключевых слов модулей и ядра — ТОЛЬКО в `Profile::Core` и `Profile::NoStd`.
+/// `own`, `ref`, `target`, `cfg` не являются жёсткими ключевыми словами ни в одном профиле.
+pub(crate) const CORE_KEYWORDS: &[&str] = &[
+    "import", "pub", "struct", "enum", "impl", "unsafe", "extern", "when", "type", "as", "let",
+    "mut", "async", "await", "test",
 ];
 
 /// Многосимвольные операторы стоят раньше коротких префиксов: `..=` раньше `..` и `.`,
-/// `|?>>` раньше `|?>`, `|>>`, `|>` и `|`, `=>` не распадается на `=` и `>`, `!=` раньше `!`,
-/// `<<`/`>>` раньше `<`/`>`.
+/// `|?>>` раньше `|?>`, `|>>`, `|>` и `|`, `=>` не распадается на `=` и `>`, `->` раньше `-`,
+/// `!=` раньше `!`, `<<`/`>>` раньше `<`/`>`, `::` раньше `:`, `?` после `??` и `|?>`.
 const PUNCT: &[&str] = &[
-    "..=", "..", "??", "<<", ">>", "|?>>", "|?>", "|>>", "|>", "=>", "++", "--", "**", "==", "!=",
-    "<=", ">=", "+=", "-=", "*=", "/=", "%=", "+", "-", "*", "/", "%", "<", ">", "=", "!", "(",
-    ")", "[", "]", "{", "}", ",", ":", ";", ".", "&", "|", "^",
+    "..=", "..", "??", "<<", ">>", "::", "|?>>", "|?>", "|>>", "|>", "=>", "->", "++", "--", "**",
+    "==", "!=", "<=", ">=", "+=", "-=", "*=", "/=", "%=", "+", "-", "*", "/", "%", "<", ">", "=",
+    "!", "(", ")", "[", "]", "{", "}", ",", ":", ";", ".", "&", "|", "^", "?", "@",
 ];
 
 fn is_pipe_punct(p: &str) -> bool {
@@ -126,9 +134,17 @@ fn is_do_open(out: &[Token]) -> bool {
         return false;
     }
     matches!(&out[idx - 1].tok, Tok::Ident(w) if w == "do")
+        || matches!(&out[idx - 1].tok, Tok::Kw("unsafe" | "async"))
+        || (idx >= 2
+            && matches!(&out[idx - 2].tok, Tok::Kw("async"))
+            && matches!(&out[idx - 1].tok, Tok::Ident(w) if w == "move"))
 }
 
 pub fn lex(source: &str) -> Result<Vec<Token>, CompileError> {
+    lex_with_profile(source, CompileProfile::Aoc)
+}
+
+pub fn lex_with_profile(source: &str, profile: CompileProfile) -> Result<Vec<Token>, CompileError> {
     let mut out: Vec<Token> = Vec::new();
     // блок обычно записан с отступом внутри вызова aoc!: отступ первой строки считается нулевым
     let base = base_indent(source);
@@ -174,7 +190,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, CompileError> {
                 emit_line_indent(&mut state, &mut out, &chars, start, line, width)?;
             }
         }
-        lex_line(&chars, start, width, line, &mut out, &mut state)?;
+        lex_line(&chars, start, width, line, profile, &mut out, &mut state)?;
     }
     if let Some((_, open_line)) = state.groups.first() {
         return Err(CompileError::new(*open_line, "не закрыта скобка"));
@@ -276,6 +292,7 @@ fn lex_line(
     start: usize,
     line_width: u32,
     line: u32,
+    profile: CompileProfile,
     out: &mut Vec<Token>,
     state: &mut LexState,
 ) -> Result<(), CompileError> {
@@ -329,7 +346,14 @@ fn lex_line(
                     .take_while(|c| c.is_ascii_alphanumeric() || **c == '_')
                     .count();
             let word: String = chars[i..next].iter().collect();
-            let found = KEYWORDS.iter().find(|k| **k == word);
+            let after_dot = out.last().is_some_and(|t| t.tok == Tok::Punct("."));
+            let found = KEYWORDS.iter().find(|k| **k == word).or_else(|| {
+                if !after_dot && matches!(profile, CompileProfile::Core | CompileProfile::NoStd) {
+                    CORE_KEYWORDS.iter().find(|k| **k == word)
+                } else {
+                    None
+                }
+            });
             (
                 match found {
                     Some(k) => Tok::Kw(k),
@@ -549,7 +573,7 @@ mod tests {
         assert_eq!(
             toks,
             vec![
-                Tok::Kw("part1"),
+                Tok::Ident("part1".into()),
                 Tok::Punct(":"),
                 Tok::Newline,
                 Tok::Indent,
@@ -574,7 +598,7 @@ mod tests {
                 Tok::Int("3".into()),
                 Tok::Newline,
                 Tok::Dedent,
-                Tok::Kw("part2"),
+                Tok::Ident("part2".into()),
                 Tok::Punct(":"),
                 Tok::Newline,
                 Tok::Indent,
@@ -731,7 +755,7 @@ mod tests {
             err("if x:\n    y = 1\n  z = 2\n").message,
             "отступ не совпадает ни с одним из открытых блоков"
         );
-        assert_eq!(err("x = 1 @ 2\n").message, "неизвестный символ '@'");
+        assert_eq!(err("x = 1 ~ 2\n").message, "неизвестный символ '~'");
         assert_eq!(err("x = (1 + 2\n").message, "не закрыта скобка");
         assert_eq!(err("x = 1)\n").message, "лишняя закрывающая скобка");
     }
@@ -851,7 +875,7 @@ mod tests {
                 Tok::Ident("b".into()),
             ]
         );
-        assert_eq!(err("x = a ? b\n").message, "неизвестный символ '?'");
+        assert_eq!(err("x = a ~ b\n").message, "неизвестный символ '~'");
     }
 
     #[test]
@@ -867,7 +891,7 @@ mod tests {
                 Tok::Punct("|>>"),
                 Tok::Ident("d".into()),
                 Tok::Punct("|?>>"),
-                Tok::Kw("it"),
+                Tok::Ident("it".into()),
                 Tok::Newline,
                 Tok::Eof,
             ]
@@ -911,9 +935,9 @@ mod tests {
         assert_eq!(
             kinds("X Y Z x y z X1 XY\n"),
             vec![
-                Tok::Kw("X"),
-                Tok::Kw("Y"),
-                Tok::Kw("Z"),
+                Tok::Ident("X".into()),
+                Tok::Ident("Y".into()),
+                Tok::Ident("Z".into()),
                 Tok::Ident("x".into()),
                 Tok::Ident("y".into()),
                 Tok::Ident("z".into()),
@@ -923,5 +947,59 @@ mod tests {
                 Tok::Eof,
             ]
         );
+    }
+
+    #[test]
+    fn profile_keyword_separation_and_dot_fields() {
+        // В Profile::Aoc 15 core-слов + common/part1/part2/target/own/ref/cfg — идентификаторы.
+        let aoc_toks: Vec<Tok> = lex_with_profile(
+            "import pub type let mut test target own ref cfg common part1 part2\n",
+            CompileProfile::Aoc,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|t| t.tok)
+        .collect();
+        assert!(aoc_toks[..13].iter().all(|t| matches!(t, Tok::Ident(_))));
+
+        // В Profile::Core 15 core-слов становятся Kw (кроме позиции после `.`),
+        // а target/own/ref/cfg/common/part1/part2 остаются Ident.
+        let core_toks: Vec<Tok> = lex_with_profile(
+            "import pub struct enum impl unsafe extern when type as let mut async await test obj.type obj.test target own ref cfg common part1 part2\n",
+            CompileProfile::Core,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|t| t.tok)
+        .collect();
+        for (i, tok) in core_toks.iter().enumerate().take(15) {
+            assert!(matches!(tok, Tok::Kw(_)), "expected Kw at {i}, got {tok:?}");
+        }
+        assert_eq!(core_toks[16], Tok::Punct("."));
+        assert_eq!(core_toks[17], Tok::Ident("type".into()));
+        assert_eq!(core_toks[19], Tok::Punct("."));
+        assert_eq!(core_toks[20], Tok::Ident("test".into()));
+        for (i, tok) in core_toks.iter().enumerate().take(28).skip(21) {
+            assert!(
+                matches!(tok, Tok::Ident(_)),
+                "expected Ident at {i}, got {tok:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn phase2_arrow_try_and_attr_tokens() {
+        let toks: Vec<_> = lex_with_profile(
+            "@repr(C)\nfn f(x: u8) -> Result<u8, str>:\n    return (x ?? 0)?\n",
+            CompileProfile::Core,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|t| t.tok)
+        .collect();
+        assert!(toks.contains(&Tok::Punct("@")));
+        assert!(toks.contains(&Tok::Punct("->")));
+        assert!(toks.contains(&Tok::Punct("??")));
+        assert!(toks.contains(&Tok::Punct("?")));
     }
 }

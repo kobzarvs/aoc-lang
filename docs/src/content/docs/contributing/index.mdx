@@ -125,8 +125,10 @@ part1:
 export interface PlaygroundPreset {
   id: string;                              // уникальный ключ, например 'algo-flow'
   title: string;                           // заголовок в списке пресетов
-  category: 'Тур' | 'Алгоритмы' | 'Примеры AoC';
-  blockName: string;                       // имя блока aoc! (например 'day16')
+  category: 'Тур' | 'Язык Core' | 'Алгоритмы' | 'Примеры AoC';
+  blockName: string;                       // имя блока aoc! или проекта
+  profile?: 'aoc' | 'core';                // профиль компиляции (по умолчанию 'aoc')
+  files?: Record<string, string>;          // виртуальные импортируемые модули ('./mod.aoc')
   description: string;                     // краткое описание сути примера
   hint: string;                            // подсказка, что попробовать изменить
   code: string;                            // валидный код aoclang (проверьте в Playground!)
@@ -136,7 +138,7 @@ export interface PlaygroundPreset {
 }
 ```
 
-После добавления объекта в `docs/src/data/presets.json` вы сможете ссылаться на него с любой страницы документации:
+После добавления AoC-пресета в `docs/src/data/presets.json` (или Core/многофайлового пресета в `docs/src/data/presets.ts`) вы сможете ссылаться на него с любой страницы документации:
 
 ```mdx
 <TryInPlayground preset="algo-flow" label="Открыть пример в Playground" />
@@ -198,7 +200,7 @@ export interface PlaygroundPreset {
 
 <Aside type="tip" title="Правила, которые держит портал">
   - **Синтаксис и сигнатуры:** сверяйте каждый вызов, оператор и крайний случай с `SPEC.md` в корне `aoc-lang/`.
-  - **Компилируемость блоков `aoclang`:** каждый полный блок ```` ```aoclang ```` автоматически проверяется тестами через `aoclang_core`. Для коротких фрагментов без секций используйте мета-флаг ```` ```aoclang snippet ````, а для демонстрации ошибок компиляции — ```` ```aoclang compile-error ````.
+  - **Компилируемость блоков `aoclang`:** каждый полный блок ```` ```aoclang ```` автоматически проверяется тестами через `aoclang_core`. Для примеров профиля Core используйте ```` ```aoclang profile="core" ```` (или `profile="no_std"`), для проверки без запуска — `check-only`, для коротких фрагментов без секций — ```` ```aoclang snippet ````, а для демонстрации ошибок компиляции — ```` ```aoclang compile-error ````.
   - **Порядок в меню:** задавайте `sidebar: { order: N }` во frontmatter каждой новой страницы.
   - **Ссылки и `DOCS_BASE`:** в Markdown используйте относительные ссылки (`../tour/`, `../../reference/syntax/`), а в компонентах типа `<LinkCard>` — хелпер `withBase('/...')` из `docs/src/data/paths.ts`, чтобы сайт одинаково работал локально (`/`) и на GitHub Pages (`DOCS_BASE=/aoc-lang`).
   - **Типографика и SVG:** минимальный размер любого шрифта на портале (включая подписи, бейджи и `<text>` внутри встроенных SVG) — **не меньше `12px` (`0.75rem`)**, базовый размер текста — **`16px` (`1rem`)**.

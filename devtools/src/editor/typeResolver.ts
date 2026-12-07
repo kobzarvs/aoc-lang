@@ -6,10 +6,24 @@ import type { MemberDoc, ReceiverKind, WasmSymbolInfo } from '../core/domain/sch
 
 export type AocType =
   | { kind: 'Int' }
+  | { kind: 'i8' }
+  | { kind: 'i16' }
+  | { kind: 'i32' }
+  | { kind: 'i128' }
+  | { kind: 'isize' }
+  | { kind: 'u8' }
+  | { kind: 'u16' }
+  | { kind: 'u32' }
+  | { kind: 'u64' }
+  | { kind: 'u128' }
+  | { kind: 'usize' }
   | { kind: 'Float' }
+  | { kind: 'f32' }
   | { kind: 'Bool' }
   | { kind: 'Char' }
   | { kind: 'Str' }
+  | { kind: 'str' }
+  | { kind: 'Bytes' }
   | { kind: 'Grid' }
   | { kind: 'RectIndex' }
   | { kind: 'Rectangle' }
@@ -29,6 +43,11 @@ export type AocType =
   | { kind: 'List'; item: AocType }
   | { kind: 'Set'; item: AocType }
   | { kind: 'Dict'; key: AocType; value: AocType }
+  | { kind: 'Result'; ok: AocType; err: AocType }
+  | { kind: 'Slice'; elem: AocType }
+  | { kind: 'Array'; elem: AocType; len: number }
+  | { kind: 'Struct'; name: string; args: AocType[] }
+  | { kind: 'Enum'; name: string; args: AocType[] }
   | { kind: 'Tuple'; items: AocType[] }
   | { kind: 'Opt'; inner: AocType }
   | { kind: 'Func'; params: AocType[]; ret: AocType };
@@ -66,10 +85,24 @@ export interface ResolvedMember {
 }
 
 const T_INT: AocType = { kind: 'Int' };
+const T_I8: AocType = { kind: 'i8' };
+const T_I16: AocType = { kind: 'i16' };
+const T_I32: AocType = { kind: 'i32' };
+const T_I128: AocType = { kind: 'i128' };
+const T_ISIZE: AocType = { kind: 'isize' };
+const T_U8: AocType = { kind: 'u8' };
+const T_U16: AocType = { kind: 'u16' };
+const T_U32: AocType = { kind: 'u32' };
+const T_U64: AocType = { kind: 'u64' };
+const T_U128: AocType = { kind: 'u128' };
+const T_USIZE: AocType = { kind: 'usize' };
 const T_FLOAT: AocType = { kind: 'Float' };
+const T_F32: AocType = { kind: 'f32' };
 const T_BOOL: AocType = { kind: 'Bool' };
 const T_CHAR: AocType = { kind: 'Char' };
 const T_STR: AocType = { kind: 'Str' };
+const T_STR_SLICE: AocType = { kind: 'str' };
+const T_BYTES: AocType = { kind: 'Bytes' };
 const T_GRID: AocType = { kind: 'Grid' };
 const T_RECT_INDEX: AocType = { kind: 'RectIndex' };
 const T_RECTANGLE: AocType = { kind: 'Rectangle' };
@@ -91,7 +124,7 @@ const T_POINT3: AocType = { kind: 'Tuple', items: [T_INT, T_INT, T_INT] };
 const T_FPOINT: AocType = { kind: 'Tuple', items: [T_FLOAT, T_FLOAT] };
 const T_FPOINT3: AocType = { kind: 'Tuple', items: [T_FLOAT, T_FLOAT, T_FLOAT] };
 
-const NON_RECEIVER_KEYWORDS = new Set([
+export const NON_RECEIVER_KEYWORDS = new Set([
   'const',
   'common',
   'part1',
@@ -114,6 +147,22 @@ const NON_RECEIVER_KEYWORDS = new Set([
   'or',
   'not',
   'use',
+  // Core profile keywords
+  'import',
+  'pub',
+  'struct',
+  'enum',
+  'impl',
+  'unsafe',
+  'extern',
+  'when',
+  'type',
+  'as',
+  'let',
+  'mut',
+  'async',
+  'await',
+  'test',
 ]);
 
 const BUILTIN_CONST_TYPES: Record<string, AocType> = {
@@ -156,6 +205,57 @@ function tSet(item: AocType): AocType {
 
 function tDict(key: AocType, value: AocType): AocType {
   return { kind: 'Dict', key, value };
+}
+
+function tResult(ok: AocType, err: AocType): AocType {
+  return { kind: 'Result', ok, err };
+}
+
+function tSlice(elem: AocType): AocType {
+  return { kind: 'Slice', elem };
+}
+
+function tArray(elem: AocType, len: number): AocType {
+  return { kind: 'Array', elem, len };
+}
+
+function tStruct(name: string, args: AocType[] = []): AocType {
+  return { kind: 'Struct', name, args };
+}
+
+function tEnum(name: string, args: AocType[] = []): AocType {
+  return { kind: 'Enum', name, args };
+}
+
+function isSizedIntKind(kind: AocType['kind']): kind is
+  | 'i8'
+  | 'i16'
+  | 'i32'
+  | 'i128'
+  | 'isize'
+  | 'u8'
+  | 'u16'
+  | 'u32'
+  | 'u64'
+  | 'u128'
+  | 'usize' {
+  return (
+    kind === 'i8' ||
+    kind === 'i16' ||
+    kind === 'i32' ||
+    kind === 'i128' ||
+    kind === 'isize' ||
+    kind === 'u8' ||
+    kind === 'u16' ||
+    kind === 'u32' ||
+    kind === 'u64' ||
+    kind === 'u128' ||
+    kind === 'usize'
+  );
+}
+
+function isAnyIntType(ty: AocType): boolean {
+  return ty.kind === 'Int' || isSizedIntKind(ty.kind);
 }
 
 function tTuple(items: AocType[]): AocType {
@@ -309,15 +409,50 @@ export function parseAocType(raw: string): AocType {
 
   switch (s) {
     case 'Int':
+    case 'int':
+    case 'i64':
       return T_INT;
+    case 'i8':
+      return T_I8;
+    case 'i16':
+      return T_I16;
+    case 'i32':
+      return T_I32;
+    case 'i128':
+      return T_I128;
+    case 'isize':
+      return T_ISIZE;
+    case 'u8':
+      return T_U8;
+    case 'u16':
+      return T_U16;
+    case 'u32':
+      return T_U32;
+    case 'u64':
+      return T_U64;
+    case 'u128':
+      return T_U128;
+    case 'usize':
+      return T_USIZE;
     case 'Float':
+    case 'float':
+    case 'f64':
       return T_FLOAT;
+    case 'f32':
+      return T_F32;
     case 'Bool':
+    case 'bool':
       return T_BOOL;
     case 'Char':
+    case 'char':
       return T_CHAR;
     case 'Str':
       return T_STR;
+    case 'str':
+    case '&str':
+      return T_STR_SLICE;
+    case 'Bytes':
+      return T_BYTES;
     case 'Grid':
       return T_GRID;
     case 'RectIndex':
@@ -354,6 +489,7 @@ export function parseAocType(raw: string): AocType {
     case 'Ball<3>':
       return T_SPHERE;
     case 'Unit':
+    case '()':
       return T_UNIT;
     case 'Null':
       return T_NULL;
@@ -376,8 +512,27 @@ export function parseAocType(raw: string): AocType {
     }
     return tDict(T_UNKNOWN, T_UNKNOWN);
   }
+  if (s.startsWith('Result<') && s.endsWith('>')) {
+    const inner = splitTopLevel(s.slice(7, -1), ',');
+    if (inner.length === 2) {
+      return tResult(parseAocType(inner[0]!), parseAocType(inner[1]!));
+    }
+    return tResult(T_UNKNOWN, T_UNKNOWN);
+  }
   if (s.startsWith('Opt<') && s.endsWith('>')) {
     return tOpt(parseAocType(s.slice(4, -1)));
+  }
+  if ((s.startsWith('&[') || s.startsWith('&mut [')) && s.endsWith(']')) {
+    const open = s.indexOf('[');
+    return tSlice(parseAocType(s.slice(open + 1, -1)));
+  }
+  if (s.startsWith('[') && s.endsWith(']')) {
+    const inner = s.slice(1, -1).trim();
+    const semiParts = splitTopLevel(inner, ';');
+    if (semiParts.length === 2 && /^\d+$/.test(semiParts[1]!.trim())) {
+      return tArray(parseAocType(semiParts[0]!), Number.parseInt(semiParts[1]!.trim(), 10));
+    }
+    return tSlice(parseAocType(inner));
   }
   if (s.startsWith('(') && s.endsWith(')')) {
     const closeIdx = findMatchingClose(s, 0);
@@ -391,16 +546,45 @@ export function parseAocType(raw: string): AocType {
       }
     }
   }
+  const enumPrefixed = s.match(/^enum\s+([A-Za-z_][A-Za-z0-9_#]*)(?:<([\s\S]+)>)?$/);
+  if (enumPrefixed) {
+    const args = enumPrefixed[2] ? splitTopLevel(enumPrefixed[2], ',').map(parseAocType) : [];
+    return tEnum(enumPrefixed[1]!, args);
+  }
+  const structPrefixed = s.match(/^struct\s+([A-Za-z_][A-Za-z0-9_#]*)(?:<([\s\S]+)>)?$/);
+  if (structPrefixed) {
+    const args = structPrefixed[2] ? splitTopLevel(structPrefixed[2], ',').map(parseAocType) : [];
+    return tStruct(structPrefixed[1]!, args);
+  }
+  const nominalMatch = s.match(/^(Type#\d+|[A-Z][A-Za-z0-9_]*)(?:<([\s\S]+)>)?$/);
+  if (nominalMatch && nominalMatch[1] !== 'Unknown' && nominalMatch[1] !== 'Self') {
+    const args = nominalMatch[2] ? splitTopLevel(nominalMatch[2], ',').map(parseAocType) : [];
+    return tStruct(nominalMatch[1]!, args);
+  }
   return T_UNKNOWN;
 }
 
 export function formatAocType(ty: AocType): string {
   switch (ty.kind) {
     case 'Int':
+    case 'i8':
+    case 'i16':
+    case 'i32':
+    case 'i128':
+    case 'isize':
+    case 'u8':
+    case 'u16':
+    case 'u32':
+    case 'u64':
+    case 'u128':
+    case 'usize':
     case 'Float':
+    case 'f32':
     case 'Bool':
     case 'Char':
     case 'Str':
+    case 'str':
+    case 'Bytes':
     case 'Grid':
     case 'RectIndex':
     case 'Rectangle':
@@ -425,6 +609,17 @@ export function formatAocType(ty: AocType): string {
       return `Set<${formatAocType(ty.item)}>`;
     case 'Dict':
       return `Dict<${formatAocType(ty.key)}, ${formatAocType(ty.value)}>`;
+    case 'Result':
+      return `Result<${formatAocType(ty.ok)}, ${formatAocType(ty.err)}>`;
+    case 'Slice':
+      return `[${formatAocType(ty.elem)}]`;
+    case 'Array':
+      return `[${formatAocType(ty.elem)}; ${ty.len}]`;
+    case 'Struct':
+    case 'Enum':
+      return ty.args.length === 0
+        ? ty.name
+        : `${ty.name}<${ty.args.map(formatAocType).join(', ')}>`;
     case 'Tuple':
       return `(${ty.items.map(formatAocType).join(', ')})`;
     case 'Opt':
@@ -450,10 +645,18 @@ export function typeSpecificity(ty: AocType): number {
     case 'List':
     case 'Set':
       return 1 + typeSpecificity(ty.item);
+    case 'Slice':
+    case 'Array':
+      return 1 + typeSpecificity(ty.elem);
     case 'Opt':
       return 1 + typeSpecificity(ty.inner);
     case 'Dict':
       return 1 + typeSpecificity(ty.key) + typeSpecificity(ty.value);
+    case 'Result':
+      return 1 + typeSpecificity(ty.ok) + typeSpecificity(ty.err);
+    case 'Struct':
+    case 'Enum':
+      return 2 + ty.args.reduce((acc, a) => acc + typeSpecificity(a), 0);
     case 'Tuple':
       return 1 + ty.items.reduce((acc, item) => acc + typeSpecificity(item), 0);
     case 'Func':
@@ -478,6 +681,15 @@ export function moreSpecificType(a: AocType, b: AocType): AocType {
   }
   if (a.kind === 'Dict' && b.kind === 'Dict') {
     return tDict(moreSpecificType(a.key, b.key), moreSpecificType(a.value, b.value));
+  }
+  if (a.kind === 'Result' && b.kind === 'Result') {
+    return tResult(moreSpecificType(a.ok, b.ok), moreSpecificType(a.err, b.err));
+  }
+  if (a.kind === 'Slice' && b.kind === 'Slice') {
+    return tSlice(moreSpecificType(a.elem, b.elem));
+  }
+  if (a.kind === 'Array' && b.kind === 'Array' && a.len === b.len) {
+    return tArray(moreSpecificType(a.elem, b.elem), a.len);
   }
   if (a.kind === 'Opt' && b.kind === 'Opt') {
     return tOpt(moreSpecificType(a.inner, b.inner));
@@ -597,7 +809,9 @@ export function detectCursorScope(docText: string, pos: number): CursorScope {
       fnStack.pop();
     }
 
-    const fnMatch = code.match(/^\s*fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
+    const fnMatch = code.match(
+      /^\s*(?:pub\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\(/,
+    );
     if (fnMatch) {
       // Single-line function (`fn f(x): x + 1`) only owns its own line
       const colonIdx = code.indexOf(':');
@@ -615,7 +829,7 @@ export function detectCursorScope(docText: string, pos: number): CursorScope {
 }
 
 export function isSymbolVisibleInScope(sym: WasmSymbolInfo, scope: CursorScope): boolean {
-  if (sym.scope === 'const') return true;
+  if (sym.scope === 'const' || sym.scope === 'module') return true;
   if (sym.scope === 'common') return scope.section !== 'const';
   if (sym.scope.startsWith('fn ')) {
     return scope.fnName !== null && sym.scope === `fn ${scope.fnName}`;
@@ -630,7 +844,7 @@ export function isSymbolVisibleInScope(sym: WasmSymbolInfo, scope: CursorScope):
 export function symbolScopePriority(sym: WasmSymbolInfo, scope: CursorScope): number {
   if (scope.fnName && sym.scope === `fn ${scope.fnName}`) return 4;
   if (scope.section && sym.scope === scope.section) return 3;
-  if (sym.scope === 'common') return 2;
+  if (sym.scope === 'common' || sym.scope === 'module') return 2;
   if (sym.scope === 'const') return 1;
   return 0;
 }
@@ -646,8 +860,12 @@ export function extractReceiverBeforeDot(lineBeforeDot: string): {
   let segmentCount = 0;
 
   while (i >= 0) {
-    // Allow postfix `!` unwrap operator
-    while (i >= 0 && lineBeforeDot[i] === '!') {
+    // Allow postfix `!` / `?` unwrap/try operator (but not `??`)
+    while (
+      i >= 0 &&
+      (lineBeforeDot[i] === '!' ||
+        (lineBeforeDot[i] === '?' && (i === 0 || lineBeforeDot[i - 1] !== '?')))
+    ) {
       i -= 1;
     }
     if (i < 0) return null;
@@ -1185,6 +1403,80 @@ function inferMethodReturnType(
     case 'Int':
       return methodName === 'chr' ? T_CHAR : T_UNKNOWN;
 
+    case 'i8':
+    case 'i16':
+    case 'i32':
+    case 'i128':
+    case 'isize':
+    case 'u8':
+    case 'u16':
+    case 'u32':
+    case 'u64':
+    case 'u128':
+    case 'usize':
+      if (methodName === 'checked_add' || methodName === 'checked_sub' || methodName === 'checked_mul') {
+        return tOpt(type);
+      }
+      if (
+        methodName === 'wrapping_add' ||
+        methodName === 'wrapping_sub' ||
+        methodName === 'wrapping_mul' ||
+        methodName === 'saturating_add' ||
+        methodName === 'saturating_sub' ||
+        methodName === 'saturating_mul' ||
+        ((type.kind === 'i8' ||
+          type.kind === 'i16' ||
+          type.kind === 'i32' ||
+          type.kind === 'i128' ||
+          type.kind === 'isize') &&
+          (methodName === 'div_trunc' || methodName === 'rem_trunc'))
+      ) {
+        return type;
+      }
+      return T_UNKNOWN;
+
+    case 'Result':
+      switch (methodName) {
+        case 'is_ok':
+        case 'is_err':
+          return T_BOOL;
+        case 'unwrap':
+        case 'unwrap_or':
+          return type.ok;
+        case 'ok':
+          return tOpt(type.ok);
+        case 'err':
+          return tOpt(type.err);
+        case 'map':
+          return tResult(T_UNKNOWN, type.err);
+        case 'map_err':
+          return tResult(type.ok, T_UNKNOWN);
+        default:
+          return T_UNKNOWN;
+      }
+
+    case 'Bytes':
+      switch (methodName) {
+        case 'len':
+          return T_USIZE;
+        case 'is_empty':
+          return T_BOOL;
+        case 'get':
+          return tOpt(T_U8);
+        case 'push':
+          return T_UNIT;
+        case 'as_slice':
+        case 'as_bytes':
+          return tSlice(T_U8);
+        default:
+          return T_UNKNOWN;
+      }
+
+    case 'str':
+      if (methodName === 'as_bytes') return tSlice(T_U8);
+      if (methodName === 'as_str') return T_STR_SLICE;
+      return T_UNKNOWN;
+
     default:
       return T_UNKNOWN;
   }
@@ -1285,6 +1577,40 @@ function inferBuiltinCallReturnType(
     case 'input':
     case 'str':
       return T_STR;
+    case 'Bytes':
+      return T_BYTES;
+    case 'Ok':
+      return tResult(argType(0), T_UNKNOWN);
+    case 'Err':
+      return tResult(T_UNKNOWN, argType(0));
+    case 'i8':
+      return T_I8;
+    case 'i16':
+      return T_I16;
+    case 'i32':
+      return T_I32;
+    case 'i64':
+      return T_INT;
+    case 'i128':
+      return T_I128;
+    case 'isize':
+      return T_ISIZE;
+    case 'u8':
+      return T_U8;
+    case 'u16':
+      return T_U16;
+    case 'u32':
+      return T_U32;
+    case 'u64':
+      return T_U64;
+    case 'u128':
+      return T_U128;
+    case 'usize':
+      return T_USIZE;
+    case 'f32':
+      return T_F32;
+    case 'f64':
+      return T_FLOAT;
     case 'Grid':
       return T_GRID;
     case 'RectIndex':
@@ -2111,6 +2437,13 @@ function inferExprTypeInternal(
     );
   }
 
+  // Type cast expression `expr as Type`
+  const asMatch = findTopLevelBinaryOp(expr, ['as']);
+  if (asMatch) {
+    const targetTy = parseAocType(expr.slice(asMatch.idx + 2).trim());
+    if (targetTy.kind !== 'Unknown') return targetTy;
+  }
+
   // Concatenation/exclude `++`/`--`, arithmetic `+`/`-`, set/bitwise `|`/`^`/`&`/`<<`/`>>`, multiplicative `*`/`/`/`%`
   const arithOp = findTopLevelBinaryOp(expr, [
     '|',
@@ -2157,7 +2490,10 @@ function inferExprTypeInternal(
     if (lhs.kind === 'Set' || rhs.kind === 'Set') return moreSpecificType(lhs, rhs);
     if (lhs.kind === 'List' || rhs.kind === 'List') return lhs.kind === 'List' ? lhs : rhs;
     if (lhs.kind === 'Tuple' && rhs.kind === 'Tuple') return moreSpecificType(lhs, rhs);
+    if (lhs.kind === 'f32' || rhs.kind === 'f32') return T_F32;
     if (lhs.kind === 'Float' || rhs.kind === 'Float') return T_FLOAT;
+    if (isSizedIntKind(lhs.kind)) return lhs;
+    if (isSizedIntKind(rhs.kind)) return rhs;
     if (lhs.kind === 'Int' || rhs.kind === 'Int') return T_INT;
     return moreSpecificType(lhs, rhs);
   }
@@ -2171,12 +2507,19 @@ function inferExprTypeInternal(
   // Unary minus `-v` on vector or number
   if (expr.startsWith('-') && !/^-\d/.test(expr)) {
     const inner = inferExprTypeInternal(expr.slice(1), env, fnEnv, depth + 1);
-    if (inner.kind === 'Tuple' || inner.kind === 'Int' || inner.kind === 'Float') return inner;
+    if (inner.kind === 'Tuple' || isAnyIntType(inner) || inner.kind === 'Float' || inner.kind === 'f32') {
+      return inner;
+    }
   }
 
-  // Postfix unwrap `!` (mutating method calls end with `)`, so trailing `!` is always Opt unwrap)
+  // Postfix unwrap `!` or try `?`
   if (expr.endsWith('!') && !expr.endsWith('!=')) {
     const inner = inferExprTypeInternal(expr.slice(0, -1), env, fnEnv, depth + 1);
+    return unwrapOpt(inner).type;
+  }
+  if (expr.endsWith('?') && !expr.endsWith('??')) {
+    const inner = inferExprTypeInternal(expr.slice(0, -1), env, fnEnv, depth + 1);
+    if (inner.kind === 'Result') return inner.ok;
     return unwrapOpt(inner).type;
   }
 
@@ -2360,10 +2703,35 @@ function inferExprTypeInternal(
         return inferred;
       }
 
+      // Check `Bytes::new()` / `Bytes::from(...)` / `Enum::Variant(...)`
+      const pathCallMatch = callee.match(/^([A-Za-z_][A-Za-z0-9_]*)::([A-Za-z_][A-Za-z0-9_]*)$/);
+      if (pathCallMatch) {
+        const typeHead = pathCallMatch[1]!;
+        if (typeHead === 'Bytes') return T_BYTES;
+        if (/^[A-Z][A-Za-z0-9_]*$/.test(typeHead)) return tEnum(typeHead);
+      }
+
       if (/^[A-Za-z_][A-Za-z0-9_]*!?$/.test(callee)) {
-        return inferBuiltinCallReturnType(callee, argExprs, env, fnEnv, depth);
+        const res = inferBuiltinCallReturnType(callee, argExprs, env, fnEnv, depth);
+        if (res.kind !== 'Unknown') return res;
+        if (/^[A-Z][A-Za-z0-9_]*$/.test(callee) && !RESERVED_CONST_KEYWORDS.has(callee)) {
+          return tStruct(callee);
+        }
+        return res;
       }
     }
+  }
+
+  // Struct literal `StructName { field: value, ... }`
+  const structLitMatch = expr.match(/^([A-Z][A-Za-z0-9_]*)\s*\{[\s\S]*\}$/);
+  if (structLitMatch) {
+    return tStruct(structLitMatch[1]!);
+  }
+
+  // Enum unit variant `EnumName::Variant`
+  const enumUnitMatch = expr.match(/^([A-Z][A-Za-z0-9_]*)::[A-Za-z_][A-Za-z0-9_]*$/);
+  if (enumUnitMatch) {
+    return tEnum(enumUnitMatch[1]!);
   }
 
   // Postfix property access `base.prop`
@@ -2885,6 +3253,21 @@ function bindMatchPattern(env: Map<string, AocType>, rawPat: string, subjectType
     return;
   }
 
+  // `Ok(inner)` / `Err(inner)` pattern
+  const resultPatMatch = pat.match(/^(Ok|Err)\s*\(([\s\S]+)\)$/);
+  if (resultPatMatch) {
+    const innerPat = resultPatMatch[2]!.trim();
+    const unwrapped = unwrapOpt(subjectType).type;
+    const payloadTy =
+      unwrapped.kind === 'Result'
+        ? resultPatMatch[1] === 'Ok'
+          ? unwrapped.ok
+          : unwrapped.err
+        : T_UNKNOWN;
+    bindMatchPattern(env, innerPat, payloadTy);
+    return;
+  }
+
   // `parse("tpl", innerPat)` or `parse('tpl', innerPat)`
   const parseMatch = pat.match(/^parse\s*\(([\s\S]+)\)$/);
   if (parseMatch) {
@@ -3194,12 +3577,50 @@ export function buildTypeEnvironment(
       }
     }
 
-    const fnMatch = code.match(/^\s*fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
+    const fnMatch = code.match(
+      /^\s*(?:pub\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\(/,
+    );
     if (fnMatch) {
-      const colonIdx = code.indexOf(':');
+      const fnName = fnMatch[1]!;
+      const openParen = code.indexOf('(', fnMatch[0].length - 1);
+      const closeParen = openParen >= 0 ? findMatchingClose(code, openParen) : -1;
+      const paramTypes: AocType[] = [];
+      const namedParamTypes: Array<[string, AocType]> = [];
+      if (openParen >= 0 && closeParen > openParen) {
+        const paramsStr = code.slice(openParen + 1, closeParen).trim();
+        if (paramsStr.length > 0) {
+          for (const rawParam of splitTopLevel(paramsStr, ',')) {
+            const cleaned = rawParam.trim().replace(/^(?:mut|own|ref)\s+/, '');
+            if (cleaned === 'self') continue;
+            const colonPos = cleaned.indexOf(':');
+            if (colonPos > 0) {
+              const pName = cleaned.slice(0, colonPos).trim();
+              const pTy = parseAocType(cleaned.slice(colonPos + 1).trim());
+              paramTypes.push(pTy);
+              if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(pName) && pTy.kind !== 'Unknown') {
+                namedParamTypes.push([pName, pTy]);
+              }
+            } else {
+              paramTypes.push(T_UNKNOWN);
+            }
+          }
+        }
+      }
+      const afterClose = closeParen >= 0 ? code.slice(closeParen + 1) : '';
+      const retMatch = afterClose.match(/^\s*->\s*([\s\S]+?)\s*:/);
+      const retTy = retMatch ? parseAocType(retMatch[1]!) : T_UNIT;
+      fnEnv.set(fnName, { kind: 'Func', params: paramTypes, ret: retTy });
+
+      const colonIdx = closeParen >= 0 ? code.indexOf(':', closeParen) : code.indexOf(':');
       const isSingleLine = colonIdx >= 0 && code.slice(colonIdx + 1).trim().length > 0;
       if (!isSingleLine) {
-        fnStack.push({ name: fnMatch[1]!, indent: lineIndent });
+        fnStack.push({ name: fnName, indent: lineIndent });
+        if (fnName === scope.fnName) {
+          for (const [pName, pTy] of namedParamTypes) {
+            const prev = env.get(pName);
+            env.set(pName, prev ? moreSpecificType(prev, pTy) : pTy);
+          }
+        }
       }
       continue;
     }
@@ -3275,11 +3696,14 @@ export function buildTypeEnvironment(
       continue;
     }
 
-    // Simple assignment `lhs = rhs` (joining multiline pipe / `??` continuations!)
-    const assignMatch = trimmed.match(/^([A-Za-z_][A-Za-z0-9_,\s()[\]]*)\s*=(?![=>])\s*([\s\S]+)$/);
-    if (assignMatch) {
-      const lhs = assignMatch[1]!.trim();
-      let rhs = assignMatch[2]!.trim();
+    // Assignment `lhs = rhs`, `let [mut] x [: T] = rhs`, `const NAME [: T] = rhs`, or `x: T = rhs`
+    const declAssignMatch = trimmed.match(
+      /^(?:(?:pub\s+)?const\s+|let\s+(?:mut\s+)?)?([A-Za-z_][A-Za-z0-9_,\s()[\]]*)(?:\s*:\s*([^=]+?))?\s*=(?![=>])\s*([\s\S]+)$/,
+    );
+    if (declAssignMatch) {
+      const lhs = declAssignMatch[1]!.trim();
+      const annotatedRaw = declAssignMatch[2]?.trim();
+      let rhs = declAssignMatch[3]!.trim();
       let look = idx + 1;
       while (look < cursorLineIdx) {
         const nextCode = stripLineComment(lines[look]!).trim();
@@ -3296,7 +3720,14 @@ export function buildTypeEnvironment(
         }
       }
       if (!RESERVED_CONST_KEYWORDS.has(lhs) && !NON_RECEIVER_KEYWORDS.has(lhs.split(/\s+/)[0] ?? '')) {
-        const rhsTy = inferExprTypeInternal(rhs, env, fnEnv, 0);
+        const annotatedTy = annotatedRaw ? parseAocType(annotatedRaw) : T_UNKNOWN;
+        const inferredTy = inferExprTypeInternal(rhs, env, fnEnv, 0);
+        const rhsTy =
+          annotatedTy.kind !== 'Unknown'
+            ? inferredTy.kind !== 'Unknown'
+              ? moreSpecificType(annotatedTy, inferredTy)
+              : annotatedTy
+            : inferredTy;
         if (rhsTy.kind !== 'Unknown') {
           const temp = new Map<string, AocType>();
           bindUnpackNames(temp, lhs, rhsTy);
@@ -3362,6 +3793,13 @@ function instantiateTemplate(template: string, receiverType: AocType): string {
     if (kStr !== '?') out = out.replace(/\bK\b/g, kStr);
     if (vStr !== '?') out = out.replace(/\bV\b/g, vStr);
     return out;
+  } else if (receiverType.kind === 'Result') {
+    const okStr = formatAocType(receiverType.ok);
+    const errStr = formatAocType(receiverType.err);
+    let out = template;
+    if (okStr !== '?') out = out.replace(/\bT\b/g, okStr);
+    if (errStr !== '?') out = out.replace(/\bE\b/g, errStr);
+    return out;
   }
   return template;
 }
@@ -3385,6 +3823,9 @@ export function isReceiverKindWithMembers(ty: AocType): ty is Extract<
   return (
     ty.kind === 'List' ||
     ty.kind === 'Str' ||
+    ty.kind === 'str' ||
+    ty.kind === 'Bytes' ||
+    ty.kind === 'Result' ||
     ty.kind === 'Dict' ||
     ty.kind === 'Set' ||
     ty.kind === 'Grid' ||
@@ -3400,7 +3841,8 @@ export function isReceiverKindWithMembers(ty: AocType): ty is Extract<
     ty.kind === 'Circle' ||
     ty.kind === 'Sphere' ||
     ty.kind === 'Char' ||
-    ty.kind === 'Int'
+    ty.kind === 'Int' ||
+    isSizedIntKind(ty.kind)
   );
 }
 
@@ -3582,12 +4024,152 @@ export function findMemberDocForType(
   return members.find((m) => m.doc.name === memberName) ?? null;
 }
 
+export function collectNominalMembers(
+  docText: string,
+  typeName: string,
+): ResolvedMember[] {
+  if (!typeName || typeName.startsWith('Type#')) return [];
+  const members: ResolvedMember[] = [];
+  const seen = new Set<string>();
+  const lines = docText.split('\n');
+  let mode: 'struct' | 'impl' | null = null;
+  let blockIndent = -1;
+  let usesBraces = false;
+
+  const pushField = (rawField: string) => {
+    const clean = rawField.trim().replace(/,$/, '');
+    const fieldMatch = clean.match(/^(?:pub\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([\s\S]+)$/);
+    if (!fieldMatch) return;
+    const fName = fieldMatch[1]!;
+    const fType = fieldMatch[2]!.trim();
+    if (seen.has(fName)) return;
+    seen.add(fName);
+    members.push({
+      doc: {
+        name: fName,
+        receiver: 'Int', // placeholder ReceiverKind for nominal property display
+        kind: 'property',
+        params: '',
+        returnType: fType,
+        summaryRu: `Поле ${fName} структуры ${typeName}.`,
+        boost: 20,
+        profile: 'core',
+      },
+      signature: `${typeName}.${fName} -> ${fType}`,
+      detail: fType,
+      returnType: fType,
+    });
+  };
+
+  for (const rawLine of lines) {
+    const code = stripLineComment(rawLine);
+    const trimmed = code.trim();
+    if (!trimmed) continue;
+    const indent = indentOf(rawLine);
+
+    if (mode !== null && ((usesBraces && trimmed === '}') || (!usesBraces && indent <= blockIndent))) {
+      mode = null;
+      blockIndent = -1;
+      usesBraces = false;
+      if (trimmed === '}') continue;
+    }
+
+    if (mode === null) {
+      const inlineStructMatch = trimmed.match(
+        /^(?:pub\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)(?:<[^>]*>)?\s*\{([^}]*)\}/,
+      );
+      if (inlineStructMatch) {
+        if (inlineStructMatch[1] === typeName) {
+          for (const part of splitTopLevel(inlineStructMatch[2]!, ',')) {
+            pushField(part);
+          }
+        }
+        continue;
+      }
+
+      const structMatch = trimmed.match(
+        /^(?:pub\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)(?:<[^>]*>)?\s*(:|\{)\s*$/,
+      );
+      if (structMatch && structMatch[1] === typeName) {
+        mode = 'struct';
+        blockIndent = indent;
+        usesBraces = structMatch[2] === '{';
+        continue;
+      }
+
+      const implMatch = trimmed.match(
+        /^impl(?:<[^>]*>)?\s+([A-Za-z_][A-Za-z0-9_]*)(?:<[^>]*>)?\s*(:|\{)\s*$/,
+      );
+      if (implMatch && implMatch[1] === typeName) {
+        mode = 'impl';
+        blockIndent = indent;
+        usesBraces = implMatch[2] === '{';
+        continue;
+      }
+      continue;
+    }
+
+    if (mode === 'struct') {
+      if (usesBraces && trimmed.endsWith('}')) {
+        pushField(trimmed.slice(0, -1));
+        mode = null;
+        blockIndent = -1;
+        usesBraces = false;
+      } else {
+        pushField(trimmed);
+      }
+    } else if (mode === 'impl') {
+      const fnMatch = trimmed.match(
+        /^(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([\s\S]*)\)\s*(?:->\s*([\s\S]+?))?\s*(?::|\{)/,
+      );
+      if (fnMatch) {
+        const mName = fnMatch[1]!;
+        const rawParams = fnMatch[2]!.trim();
+        const rawRet = fnMatch[3]?.trim() || 'Unit';
+        const paramParts = rawParams
+          ? splitTopLevel(rawParams, ',')
+              .map((p) => p.trim())
+              .filter((p) => p !== 'self' && p !== 'mut self' && p !== 'own self' && p !== '&self' && p !== '&mut self')
+          : [];
+        const paramsFmt = `(${paramParts.join(', ')})`;
+        if (!seen.has(mName)) {
+          seen.add(mName);
+          members.push({
+            doc: {
+              name: mName,
+              receiver: 'Int',
+              kind: 'method',
+              params: paramsFmt,
+              returnType: rawRet,
+              takesArgs: paramParts.length === 0 ? 'none' : 'required',
+              summaryRu: `Метод ${mName} типа ${typeName}.`,
+              boost: 19,
+              profile: 'core',
+            },
+            signature: `${typeName}.${mName}${paramsFmt} -> ${rawRet}`,
+            detail: `${paramsFmt} -> ${rawRet}`,
+            returnType: rawRet,
+          });
+        }
+      }
+    }
+  }
+
+  return members;
+}
+
 export function receiverSectionLabel(receiverType: AocType): string {
   switch (receiverType.kind) {
     case 'List':
       return `Список · ${formatAocType(receiverType)}`;
     case 'Str':
       return 'Строка · Str';
+    case 'str':
+      return 'Срез строки · str';
+    case 'Bytes':
+      return 'Буфер байтов · Bytes';
+    case 'Result':
+      return `Результат · ${formatAocType(receiverType)}`;
     case 'Dict':
       return `Словарь · ${formatAocType(receiverType)}`;
     case 'Set':
@@ -3619,7 +4201,24 @@ export function receiverSectionLabel(receiverType: AocType): string {
     case 'Char':
       return 'Символ · Char';
     case 'Int':
-      return 'Число · Int';
+    case 'i8':
+    case 'i16':
+    case 'i32':
+    case 'i128':
+    case 'isize':
+    case 'u8':
+    case 'u16':
+    case 'u32':
+    case 'u64':
+    case 'u128':
+    case 'usize':
+      return `Число · ${receiverType.kind}`;
+    case 'f32':
+      return 'Дробное · f32';
+    case 'Struct':
+      return `Структура · ${formatAocType(receiverType)}`;
+    case 'Enum':
+      return `Перечисление · ${formatAocType(receiverType)}`;
     default:
       return 'Методы и поля';
   }

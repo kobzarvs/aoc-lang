@@ -5,9 +5,14 @@ import { EditorState } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { initSync, lint_program } from '@/adapters/wasm-pkg/aoclang_wasm';
-import { LintResultSchema, type WasmSymbolInfo } from '@/core/domain/schemas';
+import {
+  LintResultSchema,
+  type CompileProfile,
+  type WasmSymbolInfo,
+} from '@/core/domain/schemas';
 import { aoclangCompletionSource } from '@/editor/aoclangCompletion';
 import { resolveHoverInfo } from '@/editor/aoclangHover';
+import { NON_RECEIVER_KEYWORDS } from '@/editor/typeResolver';
 
 function completeAt(
   codeWithCaret: string,
@@ -790,5 +795,119 @@ describe('Context-aware aoc-lang completion, hover & WASM symbol recovery', () =
     expect(resolveHoverInfo(setDoc, filterHoverIdx, lintRes.symbols)?.signature).toBe(
       'Set<Int>.filter(pred) -> Set<Int>',
     );
+  });
+
+  it('supports Result<T, E>, Bytes, sized integers, nominal struct/impl, NON_RECEIVER_KEYWORDS, and Core/AoC profiles', () => {
+    const completeProfile = (src: string, profile: CompileProfile = 'core', symbols: WasmSymbolInfo[] = []) => {
+      const pos = src.indexOf('¦');
+      const doc = src.slice(0, pos) + src.slice(pos + 1);
+      return aoclangCompletionSource(
+        new CompletionContext(EditorState.create({ doc }), pos, false),
+        () => symbols,
+        profile,
+      );
+    };
+
+    // 1. NON_RECEIVER_KEYWORDS includes Core keywords so `<kw> <ident>.` never treats keyword as receiver
+    for (const kw of [
+      'import',
+      'pub',
+      'struct',
+      'enum',
+      'impl',
+      'unsafe',
+      'extern',
+      'when',
+      'type',
+      'as',
+      'let',
+      'mut',
+      'async',
+      'await',
+      'test',
+    ]) {
+      expect(NON_RECEIVER_KEYWORDS.has(kw)).toBe(true);
+    }
+
+    // 2. Result<T, E> dot completion & hover + postfix `?` unwrapping
+    const resultDot = completeProfile('fn main() -> Result<i64, str>:\n    let r = Ok(42)\n    r.¦');
+    expect(optionLabels(resultDot)).toEqual(
+      expect.arrayContaining(['unwrap', 'unwrap_or', 'is_ok', 'is_err', 'map', 'map_err', 'ok', 'err']),
+    );
+    const resultHoverDoc = 'fn main():\n    let r = Ok(42)\n    let v = r.unwrap()\n    let p = Err("bad")';
+    expect(resolveHoverInfo(resultHoverDoc, resultHoverDoc.indexOf('unwrap') + 2, [], 'core')?.signature).toContain(
+      'Result<Int, ?>.unwrap() -> Int',
+    );
+    expect(resolveHoverInfo(resultHoverDoc, resultHoverDoc.indexOf('Ok('), [], 'core')?.signature).toContain(
+      'Ok(val)',
+    );
+    expect(resolveHoverInfo(resultHoverDoc, resultHoverDoc.indexOf('Err('), [], 'core')?.signature).toContain(
+      'Err(err)',
+    );
+
+    const tryUnwrapDot = completeProfile('fn parse_buf(r: Result<Bytes, str>):\n    let b = r?\n    b.¦');
+    expect(optionLabels(tryUnwrapDot)).toEqual(
+      expect.arrayContaining(['len', 'is_empty', 'get', 'push', 'as_slice', 'as_bytes']),
+    );
+
+    // 3. Bytes:: static completion/hover and Bytes dot completion
+    const bytesStatic = completeProfile('fn main():\n    Bytes::¦');
+    expect(optionLabels(bytesStatic)).toEqual(expect.arrayContaining(['new', 'from', 'from_static']));
+    const bytesHoverDoc = 'fn main():\n    let b = Bytes::new()\n    let s = Bytes::from_static("hi")\n    b.as_slice()';
+    expect(resolveHoverInfo(bytesHoverDoc, bytesHoverDoc.indexOf('new'), [], 'core')?.signature).toBe(
+      'Bytes::new() -> Bytes',
+    );
+    expect(resolveHoverInfo(bytesHoverDoc, bytesHoverDoc.indexOf('from_static') + 2, [], 'core')?.signature).toBe(
+      'Bytes::from_static(s: str) -> Bytes',
+    );
+    expect(resolveHoverInfo(bytesHoverDoc, bytesHoverDoc.indexOf('as_slice') + 2, [], 'core')?.signature).toBe(
+      'Bytes.as_slice() -> [u8]',
+    );
+
+    // 4. Sized integer methods (`u32`, `usize`, etc.) without breaking `Int` (`['chr']` only)
+    const u32Dot = completeProfile('fn calc(x: u32):\n    x.¦');
+    expect(optionLabels(u32Dot)).toEqual(
+      expect.arrayContaining(['checked_add', 'wrapping_add', 'saturating_add', 'div_trunc', 'rem_trunc']),
+    );
+    const u32HoverDoc = 'fn calc(x: u32):\n    x.checked_add(1)';
+    expect(resolveHoverInfo(u32HoverDoc, u32HoverDoc.indexOf('checked_add') + 2, [], 'core')?.signature).toContain(
+      'u32.checked_add',
+    );
+    const intOnly = completeAt('part1:\n    x = 42\n    x.|');
+    expect(optionLabels(intOnly)).toEqual(['chr']);
+
+    // 5. Nominal `struct` + `impl` field and method completion & hover
+    const structDoc = [
+      'struct Pt { x: i32, y: i32 }',
+      'impl Pt:',
+      '    fn norm(self) -> i32:',
+      '        self.x + self.y',
+      'fn main():',
+      '    let p = Pt { x: 1, y: 2 }',
+      '    p.¦',
+    ].join('\n');
+    const ptDot = completeProfile(structDoc);
+    expect(optionLabels(ptDot)).toEqual(expect.arrayContaining(['x', 'y', 'norm']));
+    const ptHoverDoc = structDoc.replace('p.¦', 'p.norm()');
+    expect(resolveHoverInfo(ptHoverDoc, ptHoverDoc.indexOf('p.norm') + 3, [], 'core')?.signature).toBe(
+      'Pt.norm() -> i32',
+    );
+
+    // 6. Profile-aware completion & hover (`core` hides AoC builtins unless `import std::aoc::*`)
+    const coreStandalone = completeProfile('fn main():\n    bf¦', 'core');
+    expect(optionLabels(coreStandalone)).not.toContain('bfs');
+    expect(optionLabels(coreStandalone)).not.toContain('common');
+
+    const coreKeywords = completeProfile('im¦', 'core');
+    expect(optionLabels(coreKeywords)).toContain('import');
+
+    const coreWithAocImport = completeProfile('import std::aoc::*\nfn main():\n    bf¦', 'core');
+    expect(optionLabels(coreWithAocImport)).toContain('bfs');
+
+    const aocBfsHover = resolveHoverInfo('fn main():\n    bfs', 18, [], 'core');
+    expect(aocBfsHover?.description).toContain('import std::aoc::*');
+
+    const aocStandalone = completeProfile('fn main():\n    bf¦', 'aoc');
+    expect(optionLabels(aocStandalone)).toContain('bfs');
   });
 });

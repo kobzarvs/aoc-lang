@@ -1,0 +1,8 @@
+[package]
+name = "aoclang-rt-core"
+version = "0.1.0"
+edition = "2024"
+description = "Базовое no_std-ядро времени выполнения aoclang (без alloc и std)"
+
+[features]
+default = []

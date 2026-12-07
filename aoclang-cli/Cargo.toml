@@ -8,5 +8,13 @@ description = "Компилятор и раннер для автономных 
 name = "aoc"
 path = "src/main.rs"
 
+[[bin]]
+name = "aoclangc"
+path = "src/bin/aoclangc.rs"
+
 [dependencies]
 aoclang-core = { path = "../aoclang-core" }
+aoclang-rustmeta = { path = "../aoclang-rustmeta" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "1.1"

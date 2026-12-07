@@ -1,22 +1,14 @@
-//! Библиотека выполнения aoclang: печать, помощники сгенерированного кода, чтение ввода.
-//! Сгенерированный код ссылается только на стандартную библиотеку и на эту библиотеку.
+//! Библиотека выполнения `aoclang`: фасад поверх `aoclang-rt-core`, `aoclang-rt-alloc`,
+//! `aoclang-rt-std` и `aoclang-aoc`. Сгенерированный код AoC ссылается только на эту библиотеку.
 
-pub mod algo;
-pub mod comb;
-pub mod geom;
-pub mod grid;
-pub mod input;
-pub mod rect;
-pub mod rt;
-pub mod seq;
-pub mod show;
-pub mod sim;
-pub mod text;
+pub use aoclang_aoc::{algo, comb, geom, grid, input, rect, rt, seq, sim, text};
+pub use aoclang_rt_alloc as rt_alloc;
+pub use aoclang_rt_core as rt_core;
+pub use aoclang_rt_std as rt_std;
+pub use aoclang_rt_std as show;
 
-pub use geom::{AABox, Ball, Line, Ray, Segment};
-pub use grid::Grid;
-pub use rect::RectIndex;
+pub use aoclang_aoc::{AABox, Ball, Grid, Line, Ray, RectIndex, Segment};
+pub use aoclang_rt_std::{Show, dbg_concat, dbg_write, print, to_str};
 
 #[cfg(feature = "macros")]
-pub use aoclang_macros::aoc;
-pub use show::{Show, dbg_concat, dbg_write, print, to_str};
+pub use aoclang_macros::{aoc, module, program, tests};

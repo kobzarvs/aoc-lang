@@ -5,7 +5,9 @@ import type {
   AvailableDay,
   AvailableYear,
   CaseExecutionResult,
+  CompileProfile,
   InputShape,
+  ProjectFilesMap,
   PurifiedBrief,
   RawPuzzleSnapshot,
   RecordNamespace,
@@ -47,17 +49,24 @@ export interface IAlgorithmAdvisor {
   ): AlgoRecommendation[];
 }
 
+export interface WasmProjectOptions {
+  profile?: CompileProfile;
+  files?: ProjectFilesMap;
+}
+
 export interface SuiteRunHandlers {
   onCompiled?: (check: WasmCheckResult) => void;
   onCaseStart?: (caseId: string) => void;
   onCaseDone?: (result: CaseExecutionResult) => void;
   caseTimeoutMs?: number;
+  profile?: CompileProfile;
+  files?: ProjectFilesMap;
 }
 
 export interface IWasmRunner {
   init(): Promise<void>;
-  lint(blockName: string, source: string): Promise<WasmLintResult>;
-  check(blockName: string, source: string): Promise<WasmCheckResult>;
+  lint(blockName: string, source: string, options?: WasmProjectOptions): Promise<WasmLintResult>;
+  check(blockName: string, source: string, options?: WasmProjectOptions): Promise<WasmCheckResult>;
   runSuite(
     blockName: string,
     source: string,

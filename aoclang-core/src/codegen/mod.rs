@@ -10,14 +10,19 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use crate::ast::*;
-use crate::infer::{Analysis, ParamMode, Scope, is_lambda, rust_ident};
-use crate::types::Type;
+use crate::infer::{
+    Analysis, EnumVariantInfo, ParamMode, ROOT_MODULE_ID, ResolvedRef, Scope, is_lambda, rust_ident,
+};
+use crate::module_graph::LoadedModule;
+use crate::types::{FuncTier, Type, TypeId};
+use crate::{CompileOptions, CompileProfile, EntryMode, OverflowPolicy};
 
 mod data;
 mod dataset;
 mod geom;
 #[cfg(test)]
 mod tests;
+mod web;
 
 /// Сгенерированный код не обязан быть безупречным для rustc: переменные объявлены заранее,
 /// поэтому часть присваиваний «не используется», а имена пользователя могут нарушать змеиный регистр.
@@ -28,9 +33,48 @@ const INDENT: &str = "    ";
 
 /// Сгенерированный код программы `name`.
 pub fn generate(name: &str, program: &Program, analysis: &Analysis) -> String {
-    let mut generator = Gen::new(program, analysis);
+    generate_with_options(name, program, analysis, &CompileOptions::aoc_default(), &[])
+}
+
+/// Сгенерированный код программы `name` с учётом профиля, режима точки входа и графа модулей.
+pub fn generate_with_options(
+    name: &str,
+    program: &Program,
+    analysis: &Analysis,
+    opts: &CompileOptions,
+    modules: &[LoadedModule],
+) -> String {
+    generate_with_options_and_map(name, program, analysis, opts, modules, "src/main.rs").0
+}
+
+/// То же, что [`generate_with_options`], с одновременной сборкой спан-карты `.aocmap`.
+pub fn generate_with_options_and_map(
+    name: &str,
+    program: &Program,
+    analysis: &Analysis,
+    opts: &CompileOptions,
+    modules: &[LoadedModule],
+    rs_file: &str,
+) -> (String, String) {
+    generate_with_options_and_map_with_entry(
+        name, program, analysis, opts, modules, rs_file, "main.aoc",
+    )
+}
+
+/// Вариант [`generate_with_options_and_map`] с явным именем исходного `.aoc`-файла.
+pub fn generate_with_options_and_map_with_entry(
+    name: &str,
+    program: &Program,
+    analysis: &Analysis,
+    opts: &CompileOptions,
+    modules: &[LoadedModule],
+    rs_file: &str,
+    aoc_file: &str,
+) -> (String, String) {
+    let mut generator = Gen::new(program, analysis, opts, modules, rs_file, aoc_file);
     generator.module(name);
-    generator.out
+    let aocmap_json = generator.aocmap.to_json();
+    (generator.out, aocmap_json)
 }
 
 /// Строка подготовки: отступ относительно строки оператора и текст.
@@ -80,7 +124,13 @@ fn is_rust_quoted(s: &str, quote: u8) -> bool {
 }
 
 fn is_numeric_literal(s: &str) -> bool {
-    let Some(body) = s.strip_suffix("i64").or_else(|| s.strip_suffix("f64")) else {
+    let body = [
+        "i128", "u128", "isize", "usize", "i64", "u64", "i32", "u32", "i16", "u16", "i8", "u8",
+        "f64", "f32",
+    ]
+    .iter()
+    .find_map(|sfx| s.strip_suffix(sfx));
+    let Some(body) = body else {
         return false;
     };
     let body = body.strip_prefix('-').unwrap_or(body);
@@ -127,7 +177,15 @@ fn is_numeric_literal(s: &str) -> bool {
 fn is_pure_literal(s: &str, ty: &Type) -> bool {
     if matches!(
         s,
-        "true" | "false" | "()" | "f64::NAN" | "f64::INFINITY" | "f64::NEG_INFINITY"
+        "true"
+            | "false"
+            | "()"
+            | "f64::NAN"
+            | "f64::INFINITY"
+            | "f64::NEG_INFINITY"
+            | "f32::NAN"
+            | "f32::INFINITY"
+            | "f32::NEG_INFINITY"
     ) {
         return true;
     }
@@ -158,7 +216,7 @@ fn is_frozen(code: &Code) -> bool {
     let Val::Owned(s) = &code.val else {
         return false;
     };
-    if matches!(code.ty, Type::Func(..)) && s.starts_with('|') {
+    if matches!(code.ty, Type::Func { .. }) && s.starts_with('|') {
         return true;
     }
     is_temp_ident(s) || is_pure_literal(s, &code.ty)
@@ -274,14 +332,76 @@ impl Code {
     }
 }
 
+pub(crate) fn rust_int_suffix(ty: &Type) -> Option<&'static str> {
+    match ty {
+        Type::Int => Some("i64"),
+        Type::I8 => Some("i8"),
+        Type::I16 => Some("i16"),
+        Type::I32 => Some("i32"),
+        Type::I128 => Some("i128"),
+        Type::Isize => Some("isize"),
+        Type::U8 => Some("u8"),
+        Type::U16 => Some("u16"),
+        Type::U32 => Some("u32"),
+        Type::U64 => Some("u64"),
+        Type::U128 => Some("u128"),
+        Type::Usize => Some("usize"),
+        _ => None,
+    }
+}
+
 /// Тип языка в типе Rust.
 pub fn rust_type(ty: &Type) -> String {
     match ty {
         Type::Int => "i64".to_string(),
+        Type::I8 => "i8".to_string(),
+        Type::I16 => "i16".to_string(),
+        Type::I32 => "i32".to_string(),
+        Type::I128 => "i128".to_string(),
+        Type::Isize => "isize".to_string(),
+        Type::U8 => "u8".to_string(),
+        Type::U16 => "u16".to_string(),
+        Type::U32 => "u32".to_string(),
+        Type::U64 => "u64".to_string(),
+        Type::U128 => "u128".to_string(),
+        Type::Usize => "usize".to_string(),
         Type::Float => "f64".to_string(),
+        Type::F32 => "f32".to_string(),
         Type::Bool => "bool".to_string(),
         Type::Char => "char".to_string(),
         Type::Str => "String".to_string(),
+        Type::Bytes => "Vec<u8>".to_string(),
+        Type::StrSlice => "&'static str".to_string(),
+        Type::Slice { elem, mutable } => {
+            if *mutable {
+                format!("&mut [{}]", rust_type(elem))
+            } else {
+                format!("&[{}]", rust_type(elem))
+            }
+        }
+        Type::Array { elem, len } => format!("[{}; {len}]", rust_type(elem)),
+        Type::Ptr { mutable, inner } => {
+            if *mutable {
+                format!("*mut {}", rust_type(inner))
+            } else {
+                format!("*const {}", rust_type(inner))
+            }
+        }
+        Type::NonNull(inner) => format!("core::ptr::NonNull<{}>", rust_type(inner)),
+        Type::CStr => "&'static core::ffi::CStr".to_string(),
+        Type::CString => "std::ffi::CString".to_string(),
+        Type::Opaque(id) => format!("__AocType_{id}"),
+        Type::ForeignRust { path, args, .. } => {
+            if args.is_empty() {
+                path.clone()
+            } else {
+                format!(
+                    "{path}<{}>",
+                    args.iter().map(rust_type).collect::<Vec<_>>().join(", ")
+                )
+            }
+        }
+        Type::Future(inner) => format!("/* Future<{}> */ _", rust_type(inner)),
         Type::Grid => "aoclang::Grid".to_string(),
         Type::RectIndex => "aoclang::RectIndex".to_string(),
         Type::AABox(d) => format!("aoclang::AABox<{d}>"),
@@ -292,11 +412,49 @@ pub fn rust_type(ty: &Type) -> String {
         Type::Unit => "()".to_string(),
         Type::Null => "Option<()>".to_string(),
         Type::Error | Type::Var(_) | Type::Never => "()".to_string(),
-        Type::Func(params, ret) => {
-            let mut parts: Vec<String> = params.iter().map(rust_type).collect();
-            parts.push(rust_type(ret));
-            format!("aoclang::rt::Func{}<{}>", params.len(), parts.join(", "))
+        Type::Generic(name) => name.clone(),
+        Type::Struct { id, args } | Type::Enum { id, args } => {
+            if args.is_empty() {
+                format!("__AocType_{id}")
+            } else {
+                format!(
+                    "__AocType_{id}<{}>",
+                    args.iter().map(rust_type).collect::<Vec<_>>().join(", ")
+                )
+            }
         }
+        Type::Result(ok, err) => format!("Result<{}, {}>", rust_type(ok), rust_type(err)),
+        Type::Func { tier, params, ret } => match tier {
+            FuncTier::FnPtr => {
+                let ps: Vec<String> = params
+                    .iter()
+                    .map(|p| format!("&{}", rust_type(p)))
+                    .collect();
+                format!("fn({}) -> {}", ps.join(", "), rust_type(ret))
+            }
+            FuncTier::ExternC => {
+                let ps: Vec<String> = params.iter().map(rust_type).collect();
+                format!("extern \"C\" fn({}) -> {}", ps.join(", "), rust_type(ret))
+            }
+            FuncTier::Local => {
+                let mut parts: Vec<String> = params.iter().map(rust_type).collect();
+                parts.push(rust_type(ret));
+                format!(
+                    "aoclang::rt::LocalFunc{}<'static, {}>",
+                    params.len(),
+                    parts.join(", ")
+                )
+            }
+            FuncTier::Sync => {
+                let mut parts: Vec<String> = params.iter().map(rust_type).collect();
+                parts.push(rust_type(ret));
+                format!(
+                    "aoclang::rt::SyncFunc{}<'static, {}>",
+                    params.len(),
+                    parts.join(", ")
+                )
+            }
+        },
         Type::List(item) => format!("Vec<{}>", rust_type(item)),
         Type::Tuple(items) => {
             let parts = items.iter().map(rust_type).collect::<Vec<_>>().join(", ");
@@ -314,11 +472,16 @@ pub fn rust_type(ty: &Type) -> String {
 
 /// Копируется ли значение присваиванием само (числа, символы, логические, кортежи из них).
 pub(crate) fn is_copy(ty: &Type) -> bool {
+    if ty.is_int() || ty.is_float() {
+        return true;
+    }
     match ty {
-        Type::Int
-        | Type::Float
-        | Type::Bool
+        Type::Bool
         | Type::Char
+        | Type::StrSlice
+        | Type::CStr
+        | Type::Ptr { .. }
+        | Type::NonNull(_)
         | Type::AABox(_)
         | Type::Segment(_)
         | Type::Ray(_)
@@ -327,8 +490,15 @@ pub(crate) fn is_copy(ty: &Type) -> bool {
         | Type::Unit
         | Type::Null
         | Type::Never => true,
+        Type::ForeignRust { copy, .. } => *copy,
+        Type::Slice { mutable: false, .. } => true,
+        Type::Func {
+            tier: FuncTier::FnPtr | FuncTier::ExternC,
+            ..
+        } => true,
+        Type::Array { elem, .. } | Type::Opt(elem) => is_copy(elem),
         Type::Tuple(items) => items.iter().all(is_copy),
-        Type::Opt(inner) => is_copy(inner),
+        Type::Result(ok, err) => is_copy(ok) && is_copy(err),
         _ => false,
     }
 }
@@ -337,10 +507,22 @@ pub(crate) fn is_copy(ty: &Type) -> bool {
 fn default_value(ty: &Type) -> String {
     match ty {
         Type::Int => "0".to_string(),
+        t if rust_int_suffix(t).is_some() => format!("0{}", rust_int_suffix(t).unwrap()),
         Type::Float => "0.0".to_string(),
+        Type::F32 => "0.0f32".to_string(),
         Type::Bool => "false".to_string(),
         Type::Char => "' '".to_string(),
         Type::Str => "String::new()".to_string(),
+        Type::Bytes => "Vec::new()".to_string(),
+        Type::StrSlice => "\"\"".to_string(),
+        Type::Slice { mutable: false, .. } => "&[]".to_string(),
+        Type::Slice { mutable: true, .. } => "&mut []".to_string(),
+        Type::Ptr { mutable: true, .. } => "core::ptr::null_mut()".to_string(),
+        Type::Ptr { mutable: false, .. } => "core::ptr::null()".to_string(),
+        Type::NonNull(_) => "core::ptr::NonNull::dangling()".to_string(),
+        Type::CStr => "c\"\"".to_string(),
+        Type::CString => "std::ffi::CString::default()".to_string(),
+        Type::Array { elem, len } => format!("[{}; {len}]", default_value(elem)),
         Type::List(_) => "Vec::new()".to_string(),
         Type::Dict(_, _) => "std::collections::BTreeMap::new()".to_string(),
         Type::Set(_) => "std::collections::BTreeSet::new()".to_string(),
@@ -353,6 +535,7 @@ fn default_value(ty: &Type) -> String {
                 .join(", ")
         ),
         Type::Opt(_) | Type::Null => "None".to_string(),
+        Type::Result(_, err) => format!("Err({})", default_value(err)),
         Type::Grid => "aoclang::Grid::default()".to_string(),
         Type::RectIndex => "aoclang::RectIndex::default()".to_string(),
         Type::AABox(d) => format!("aoclang::AABox::<{d}>::default()"),
@@ -360,16 +543,41 @@ fn default_value(ty: &Type) -> String {
         Type::Ray(d) => format!("aoclang::Ray::<{d}>::default()"),
         Type::Line(d) => format!("aoclang::Line::<{d}>::default()"),
         Type::Ball(d) => format!("aoclang::Ball::<{d}>::default()"),
-        Type::Func(params, ret) => {
-            let mut parts: Vec<String> = params.iter().map(rust_type).collect();
-            parts.push(rust_type(ret));
-            format!(
-                "aoclang::rt::Func{}::<{}>::empty()",
-                params.len(),
-                parts.join(", ")
-            )
-        }
+        Type::Func { tier, params, ret } => match tier {
+            FuncTier::FnPtr => {
+                let ps: Vec<String> = params
+                    .iter()
+                    .map(|p| format!("_: &{}", rust_type(p)))
+                    .collect();
+                format!(
+                    "((|{}| {}) as {})",
+                    ps.join(", "),
+                    default_value(ret),
+                    rust_type(ty)
+                )
+            }
+            FuncTier::ExternC => "unsafe { core::mem::zeroed() }".to_string(),
+            FuncTier::Local => {
+                let mut parts: Vec<String> = params.iter().map(rust_type).collect();
+                parts.push(rust_type(ret));
+                format!(
+                    "aoclang::rt::LocalFunc{}::<{}>::empty()",
+                    params.len(),
+                    parts.join(", ")
+                )
+            }
+            FuncTier::Sync => {
+                let mut parts: Vec<String> = params.iter().map(rust_type).collect();
+                parts.push(rust_type(ret));
+                format!(
+                    "aoclang::rt::SyncFunc{}::<{}>::empty()",
+                    params.len(),
+                    parts.join(", ")
+                )
+            }
+        },
         Type::Unit | Type::Error | Type::Var(_) | Type::Never => "()".to_string(),
+        _ => "Default::default()".to_string(),
     }
 }
 
@@ -420,12 +628,23 @@ fn scope_section(scope: &Scope) -> SectionKind {
         Scope::Common => SectionKind::Common,
         Scope::Part(kind) => *kind,
         Scope::Fn { section, .. } => *section,
+        Scope::Module(_) | Scope::ModFn { .. } | Scope::Test(_) => SectionKind::Common,
+    }
+}
+
+pub(crate) fn module_of(scope: &Scope) -> Option<usize> {
+    match scope {
+        Scope::Module(id) | Scope::ModFn { module_id: id, .. } => Some(*id),
+        Scope::Test(_) => Some(ROOT_MODULE_ID),
+        _ => None,
     }
 }
 
 fn scope_of(scope: &Scope) -> Scope {
     match scope {
         Scope::Fn { section, .. } => section_scope(*section),
+        Scope::ModFn { module_id, .. } | Scope::Module(module_id) => Scope::Module(*module_id),
+        Scope::Test(_) => Scope::Module(ROOT_MODULE_ID),
         other => other.clone(),
     }
 }
@@ -434,12 +653,65 @@ fn is_optional(ty: &Type) -> bool {
     matches!(ty, Type::Opt(_) | Type::Null)
 }
 
+fn eval_const_scalar(expr: &Expr, ty: &Type) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Int { neg, mag } => {
+            let sfx = rust_int_suffix(ty).unwrap_or("i64");
+            if *neg {
+                Some(format!("-{mag}{sfx}"))
+            } else {
+                Some(format!("{mag}{sfx}"))
+            }
+        }
+        ExprKind::Float(v) => {
+            if *ty == Type::F32 {
+                Some(format!("{}f32", *v as f32))
+            } else {
+                Some(format!("{v:?}_f64"))
+            }
+        }
+        ExprKind::Bool(b) => Some(b.to_string()),
+        ExprKind::Unary {
+            op: UnOp::Neg,
+            operand,
+        } => {
+            if let ExprKind::Int { neg, mag } = &operand.kind {
+                let sfx = rust_int_suffix(ty).unwrap_or("i64");
+                if !*neg {
+                    Some(format!("-{mag}{sfx}"))
+                } else {
+                    Some(format!("{mag}{sfx}"))
+                }
+            } else {
+                eval_const_scalar(operand, ty).map(|s| format!("(-({s}))"))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn rust_item_ident(name: &str) -> String {
+    match name {
+        "self" | "super" | "crate" | "Self" => format!("__aoc_item_{name}"),
+        "as" | "break" | "const" | "continue" | "else" | "enum" | "extern" | "false" | "fn"
+        | "for" | "if" | "impl" | "in" | "let" | "loop" | "match" | "mod" | "move" | "mut"
+        | "pub" | "ref" | "return" | "static" | "struct" | "trait" | "true" | "type" | "unsafe"
+        | "use" | "where" | "while" | "async" | "await" | "dyn" | "abstract" | "become" | "box"
+        | "do" | "final" | "macro" | "override" | "priv" | "typeof" | "unsized" | "virtual"
+        | "yield" | "try" | "gen" => format!("r#{name}"),
+        _ => name.to_string(),
+    }
+}
+
 /// Имя функции в Rust: в разных секциях могут быть одноимённые функции.
 fn rust_fn_name(owner: &Scope, name: &str) -> String {
     match owner {
         Scope::Common => format!("aoc_fn_common_{name}"),
         Scope::Part(kind) => format!("aoc_fn_part{}_{}", section_number(*kind), name),
-        Scope::Fn { .. } => unreachable!("владелец функции — секция"),
+        Scope::Module(_) => rust_item_ident(name),
+        Scope::Fn { .. } | Scope::ModFn { .. } | Scope::Test(_) => {
+            unreachable!("владелец функции — секция или модуль")
+        }
     }
 }
 
@@ -471,6 +743,9 @@ impl LoopStrings {
 struct Gen<'a> {
     program: &'a Program,
     analysis: &'a Analysis,
+    opts: &'a CompileOptions,
+    modules: &'a [LoadedModule],
+    module_idents: HashMap<usize, String>,
     out: String,
     indent: usize,
     temp: usize,
@@ -498,10 +773,38 @@ struct Gen<'a> {
     loop_sources: Vec<(String, String, String)>,
     /// Функции, которым общая структура нужна изменяемой.
     ctx_mut: HashSet<(Scope, String)>,
+    aocmap: crate::map::AocMap,
+    rs_file: String,
+    aoc_file: String,
+    rs_line: u32,
+    current_aoc_line: u32,
+    in_temp_buf: usize,
+}
+
+enum AugStep<'e> {
+    Index {
+        recv: &'e Expr,
+        index: &'e Expr,
+        line: u32,
+    },
+    Unwrap {
+        line: u32,
+    },
 }
 
 impl<'a> Gen<'a> {
-    fn new(program: &'a Program, analysis: &'a Analysis) -> Self {
+    fn new(
+        program: &'a Program,
+        analysis: &'a Analysis,
+        opts: &'a CompileOptions,
+        modules: &'a [LoadedModule],
+        rs_file: &str,
+        aoc_file: &str,
+    ) -> Self {
+        let mut module_idents = HashMap::new();
+        for m in modules {
+            module_idents.insert(m.id, m.rust_ident.clone());
+        }
         // поля структуры — общие переменные; имена циклов и включений общей секции — её локальные
         let mut common: Vec<String> = analysis
             .vars
@@ -522,6 +825,9 @@ impl<'a> Gen<'a> {
         Gen {
             program,
             analysis,
+            opts,
+            modules,
+            module_idents,
             out: String::new(),
             indent: 0,
             temp: 0,
@@ -539,6 +845,12 @@ impl<'a> Gen<'a> {
             loop_id: 0,
             loop_sources: Vec::new(),
             ctx_mut,
+            aocmap: crate::map::AocMap::new(),
+            rs_file: rs_file.to_string(),
+            aoc_file: aoc_file.to_string(),
+            rs_line: 1,
+            current_aoc_line: 1,
+            in_temp_buf: 0,
         }
     }
 
@@ -557,11 +869,102 @@ impl<'a> Gen<'a> {
     }
 
     fn line_at(&mut self, indent: usize, text: &str) {
+        let byte_start = self.out.len();
         for _ in 0..indent {
             self.out.push_str(INDENT);
         }
+        let text_start = self.out.len();
         self.out.push_str(text);
+        let byte_end = self.out.len();
         self.out.push('\n');
+        if self.in_temp_buf > 0 {
+            return;
+        }
+        let line_no = self.rs_line;
+        self.rs_line += 1;
+        if !text.is_empty() {
+            self.aocmap.push_span(
+                &self.rs_file,
+                byte_start,
+                byte_end,
+                line_no,
+                &self.aoc_file,
+                self.current_aoc_line,
+                1,
+                "stmt",
+            );
+            let mut found = Vec::new();
+            scan_rust_idents(text, |rs, re, tok| {
+                found.push((rs, re, tok.to_string()));
+            });
+            for (rs, re, tok) in found {
+                let sym_start = text_start + rs;
+                let sym_end = text_start + re;
+                if tok == "__ctx" {
+                    self.aocmap.push_symbol(
+                        &self.rs_file,
+                        sym_start,
+                        sym_end,
+                        &tok,
+                        crate::map::SymbolOrigin::HiddenCtx,
+                    );
+                } else if is_temp_ident(&tok) || tok.starts_with("__pipe_") {
+                    self.aocmap.push_symbol(
+                        &self.rs_file,
+                        sym_start,
+                        sym_end,
+                        &tok,
+                        crate::map::SymbolOrigin::CompilerTemp {
+                            role: "temp".to_string(),
+                        },
+                    );
+                } else if let Some((internal, aoc_name)) = parse_user_rust_ident(&tok)
+                    && let Some((decl_line, scope_id)) = self.lookup_var_decl(&internal)
+                {
+                    self.aocmap.push_symbol(
+                        &self.rs_file,
+                        sym_start,
+                        sym_end,
+                        &tok,
+                        crate::map::SymbolOrigin::UserBinding {
+                            aoc_name,
+                            decl_line,
+                            scope_id,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    fn lookup_var_decl(&self, internal: &str) -> Option<(u32, String)> {
+        for s in self.scopes.iter().rev() {
+            if let Some(&decl_line) = self
+                .analysis
+                .var_lines
+                .get(&(s.clone(), internal.to_string()))
+            {
+                return Some((decl_line, format!("{s:?}")));
+            }
+        }
+        if let Some(mod_id) = self.scopes.last().and_then(module_of) {
+            let ms = Scope::Module(mod_id);
+            if let Some(&decl_line) = self
+                .analysis
+                .var_lines
+                .get(&(ms.clone(), internal.to_string()))
+            {
+                return Some((decl_line, format!("{ms:?}")));
+            }
+        }
+        if let Some(&decl_line) = self
+            .analysis
+            .var_lines
+            .get(&(Scope::Common, internal.to_string()))
+        {
+            return Some((decl_line, format!("{:?}", Scope::Common)));
+        }
+        None
     }
 
     /// Печатает подготовку выражения в текущем блоке.
@@ -610,7 +1013,7 @@ impl<'a> Gen<'a> {
             let temp = self.fresh();
             pre.push(stmt_line(format!(
                 "let mut {temp}: {} = unreachable!();",
-                rust_type(&ty)
+                self.rust_type(&ty)
             )));
             Code {
                 pre,
@@ -737,8 +1140,19 @@ impl<'a> Gen<'a> {
                                         return true;
                                     }
                                 }
-                                StmtKind::While { body, .. } | StmtKind::For { body, .. }
+                                StmtKind::While { body, .. }
+                                | StmtKind::For { body, .. }
+                                | StmtKind::Unsafe { body }
                                     if hits_target(body, root, lowered) =>
+                                {
+                                    return true;
+                                }
+                                StmtKind::When {
+                                    body, otherwise, ..
+                                } if hits_target(body, root, lowered)
+                                    || otherwise
+                                        .as_deref()
+                                        .is_some_and(|b| hits_target(b, root, lowered)) =>
                                 {
                                     return true;
                                 }
@@ -861,6 +1275,9 @@ impl<'a> Gen<'a> {
                 return scope.clone();
             }
         }
+        if let Some(mod_id) = self.scopes.last().and_then(module_of) {
+            return Scope::Module(mod_id);
+        }
         Scope::Common
     }
 
@@ -910,6 +1327,9 @@ impl<'a> Gen<'a> {
 
     /// Скрытый параметр у функции, читающей общие переменные; изменяемый — если она их меняет.
     fn ctx_parameter(&self, key: &(Scope, String)) -> Option<&'static str> {
+        if matches!(key.0, Scope::Module(_)) {
+            return None;
+        }
         if !self.has_common() || !self.fn_reads_common(&self.scope_of_key(key)) {
             return None;
         }
@@ -921,10 +1341,79 @@ impl<'a> Gen<'a> {
     }
 
     fn scope_of_key(&self, key: &(Scope, String)) -> Scope {
-        Scope::Fn {
-            section: scope_section(&key.0),
-            name: key.1.clone(),
+        match key.0 {
+            Scope::Module(module_id) => Scope::ModFn {
+                module_id,
+                name: key.1.clone(),
+            },
+            _ => Scope::Fn {
+                section: scope_section(&key.0),
+                name: key.1.clone(),
+            },
         }
+    }
+
+    fn current_module_id(&self) -> Option<usize> {
+        self.scopes.last().and_then(module_of)
+    }
+
+    fn path_prefix_for_module(&self, target_id: usize) -> String {
+        if target_id == ROOT_MODULE_ID || self.current_module_id() == Some(target_id) {
+            return String::new();
+        }
+        let target_ident = &self.module_idents[&target_id];
+        if self
+            .current_module_id()
+            .is_some_and(|cur| cur != ROOT_MODULE_ID)
+        {
+            format!("super::{target_ident}::")
+        } else {
+            format!("{target_ident}::")
+        }
+    }
+
+    fn call_fn_target(&self, key: &(Scope, String)) -> String {
+        match key.0 {
+            Scope::Module(target_id) => {
+                let prefix = self.path_prefix_for_module(target_id);
+                format!("{prefix}{}", rust_item_ident(&key.1))
+            }
+            _ => rust_fn_name(&key.0, &key.1),
+        }
+    }
+
+    fn mod_const_code(&self, module_id: usize, name: &str, ty: Type) -> Code {
+        let prefix = self.path_prefix_for_module(module_id);
+        let ident = rust_item_ident(name);
+        let c_decl = self.find_module_const(module_id, name);
+        let is_const_lit = c_decl.is_some_and(|c| {
+            (ty.is_int() || ty.is_float() || ty == Type::Bool)
+                && eval_const_scalar(&c.value, &ty).is_some()
+        });
+        if is_const_lit {
+            Code::owned(format!("{prefix}{ident}"), ty)
+        } else if self.opts.profile == CompileProfile::NoStd {
+            Code::owned(format!("{prefix}__aoc_const_{name}()"), ty)
+        } else {
+            Code {
+                pre: Vec::new(),
+                val: Val::Place(format!("(*{prefix}__aoc_const_{name})")),
+                ty,
+                deferred_effect: false,
+            }
+        }
+    }
+
+    fn find_module_const(&self, module_id: usize, name: &str) -> Option<&'a ConstDecl> {
+        let items = if module_id == ROOT_MODULE_ID {
+            &self.program.items
+        } else {
+            &self.modules.get(module_id)?.program.items
+        };
+        items.iter().find_map(|item| match item {
+            TopItem::Const(c) if c.name == name => Some(c),
+            _ => None,
+        })
     }
 
     fn fn_reads_common(&self, scope: &Scope) -> bool {
@@ -955,30 +1444,855 @@ impl<'a> Gen<'a> {
         })
     }
 
+    pub(super) fn is_standalone_core(&self) -> bool {
+        self.opts.standalone_rt
+    }
+
+    pub(super) fn runtime_policy_expr(&self) -> &'static str {
+        match self.opts.runtime_policy {
+            crate::RuntimePolicy::Exit101 => "aoclang_rt_core::RuntimePolicy::Exit101",
+            crate::RuntimePolicy::Panic => "aoclang_rt_core::RuntimePolicy::Panic",
+            crate::RuntimePolicy::TrapAbort => "aoclang_rt_core::RuntimePolicy::TrapAbort",
+            crate::RuntimePolicy::ReturnResult => "aoclang_rt_core::RuntimePolicy::ReturnResult",
+        }
+    }
+
+    pub(super) fn rt_mod(&self) -> &'static str {
+        if self.is_standalone_core() {
+            "aoclang_rt_core"
+        } else {
+            "aoclang::rt"
+        }
+    }
+
+    pub(super) fn alloc_rt_mod(&self) -> &'static str {
+        if self.is_standalone_core() {
+            "aoclang_rt_alloc::rt"
+        } else {
+            "aoclang::rt"
+        }
+    }
+
+    pub(super) fn alloc_seq_mod(&self) -> &'static str {
+        if self.is_standalone_core() {
+            "aoclang_rt_alloc::seq"
+        } else {
+            "aoclang::seq"
+        }
+    }
+
+    pub(super) fn func_mod(&self) -> &'static str {
+        if self.is_standalone_core() {
+            "aoclang_rt_alloc"
+        } else {
+            "aoclang::rt"
+        }
+    }
+
+    pub(super) fn io_mod(&self) -> &'static str {
+        if self.is_standalone_core() {
+            if self.opts.profile == CompileProfile::Core {
+                "aoclang_rt_std"
+            } else if self.opts.alloc {
+                "aoclang_rt_alloc"
+            } else {
+                "aoclang_rt_core"
+            }
+        } else {
+            "aoclang"
+        }
+    }
+
+    pub(super) fn call_seq_policy(&self, fn_name: &str, args: &str) -> String {
+        if self.is_standalone_core() {
+            format!(
+                "aoclang_rt_alloc::seq::{fn_name}_policy({args}, {})",
+                self.runtime_policy_expr()
+            )
+        } else {
+            format!("aoclang::seq::{fn_name}({args})")
+        }
+    }
+
+    pub(super) fn call_rt_policy(&self, fn_name: &str, args: &str) -> String {
+        if self.is_standalone_core() {
+            format!(
+                "aoclang_rt_alloc::rt::{fn_name}_policy({args}, {})",
+                self.runtime_policy_expr()
+            )
+        } else {
+            format!("aoclang::rt::{fn_name}({args})")
+        }
+    }
+
+    pub(super) fn call_rt_core_bin(&self, fn_name: &str, a: &str, b: &str, line: u32) -> String {
+        if self.is_standalone_core() {
+            format!(
+                "aoclang_rt_core::{fn_name}_policy({a}, {b}, {line}, {})",
+                self.runtime_policy_expr()
+            )
+        } else {
+            format!("aoclang::rt::{fn_name}({a}, {b}, {line})")
+        }
+    }
+
+    pub(super) fn call_rt_core_neg(&self, sfx: &str, a: &str, line: u32) -> String {
+        if self.is_standalone_core() {
+            format!(
+                "aoclang_rt_core::checked_neg_{sfx}_policy({a}, {line}, {})",
+                self.runtime_policy_expr()
+            )
+        } else {
+            format!("aoclang::rt::checked_neg_{sfx}({a}, {line})")
+        }
+    }
+
+    pub(super) fn call_std_policy(&self, fn_name: &str, args: &str, line: u32) -> String {
+        if self.is_standalone_core() {
+            format!(
+                "aoclang_rt_std::{fn_name}_policy({args}, {line}, {})",
+                self.runtime_policy_expr()
+            )
+        } else {
+            format!("aoclang::rt::{fn_name}({args}, {line})")
+        }
+    }
+
+    pub(super) fn call_rt_at(&self, recv: &str, idx: &str, line: u32) -> String {
+        self.call_rt_policy("at", &format!("{recv}, {idx}, {line}"))
+    }
+
+    pub(super) fn call_rt_at_mut(&self, recv_mut: &str, idx: &str, line: u32) -> String {
+        self.call_rt_policy("at_mut", &format!("{recv_mut}, {idx}, {line}"))
+    }
+
+    pub(super) fn call_rt_char_at(&self, recv: &str, idx: &str, line: u32) -> String {
+        self.call_rt_policy("char_at", &format!("{recv}, {idx}, {line}"))
+    }
+
+    pub(super) fn call_rt_dict_at(&self, recv: &str, key_ref: &str, line: u32) -> String {
+        self.call_rt_policy("dict_at", &format!("{recv}, {key_ref}, {line}"))
+    }
+
+    pub(super) fn call_rt_dict_at_mut(&self, recv_mut: &str, key_ref: &str, line: u32) -> String {
+        self.call_rt_policy("dict_at_mut", &format!("{recv_mut}, {key_ref}, {line}"))
+    }
+
+    pub(super) fn call_rt_check_unpack_len(
+        &self,
+        actual: &str,
+        expected: usize,
+        line: u32,
+    ) -> String {
+        if self.is_standalone_core() {
+            format!(
+                "aoclang_rt_core::check_unpack_len_policy({actual}, {expected}, {line}, {});",
+                self.runtime_policy_expr()
+            )
+        } else {
+            format!("aoclang::rt::check_unpack_len({actual}, {expected}, {line});")
+        }
+    }
+
+    fn no_return_call(&self, name: &str, line: u32) -> String {
+        if self.is_standalone_core() {
+            let pol = self.runtime_policy_expr();
+            if self.opts.profile == CompileProfile::Core {
+                format!("aoclang_rt_std::no_return_policy({name:?}, {line}, {pol})")
+            } else {
+                format!(
+                    "aoclang_rt_core::fail_core({pol}, aoclang_rt_core::RuntimeErrorKind::NoReturn, {line}, \"no return\")"
+                )
+            }
+        } else {
+            format!("aoclang::rt::no_return({name:?}, {line})")
+        }
+    }
+
+    pub(super) fn checked_overflow_fail(&self, line: u32, msg: &str) -> String {
+        if self.is_standalone_core() {
+            format!(
+                "aoclang_rt_core::fail_core({}, aoclang_rt_core::RuntimeErrorKind::Overflow, {line}, {msg:?})",
+                self.runtime_policy_expr()
+            )
+        } else {
+            format!(
+                "aoclang::rt::fail_kind(aoclang::rt::RuntimeErrorKind::Overflow, {line}, {msg:?})"
+            )
+        }
+    }
+
+    pub(super) fn index_oob_fail(&self, line: u32) -> String {
+        if self.is_standalone_core() {
+            format!(
+                "aoclang_rt_core::fail_core({}, aoclang_rt_core::RuntimeErrorKind::IndexOutOfBounds, {line}, \"index out of bounds\")",
+                self.runtime_policy_expr()
+            )
+        } else {
+            format!(
+                "aoclang::rt::fail_kind(aoclang::rt::RuntimeErrorKind::IndexOutOfBounds, {line}, \"индекс за пределами диапазона\")"
+            )
+        }
+    }
+
+    pub(super) fn user_fail_call(&self, line: u32, msg: &str) -> String {
+        if self.is_standalone_core() {
+            format!(
+                "aoclang_rt_core::fail_core({}, aoclang_rt_core::RuntimeErrorKind::UserFail, {line}, {msg:?})",
+                self.runtime_policy_expr()
+            )
+        } else {
+            format!("aoclang::rt::fail({line}, {msg:?})")
+        }
+    }
+
+    pub(super) fn fail_expr_call(&self, kind: &str, line: u32, msg_expr: &str) -> String {
+        if self.is_standalone_core() {
+            let pol = self.runtime_policy_expr();
+            if self.opts.profile == CompileProfile::Core {
+                format!(
+                    "aoclang_rt_std::fail_kind_policy(aoclang_rt_core::RuntimeErrorKind::{kind}, {line}, {pol}, {msg_expr})"
+                )
+            } else {
+                format!(
+                    "aoclang_rt_core::fail_core({pol}, aoclang_rt_core::RuntimeErrorKind::{kind}, {line}, \"runtime error\")"
+                )
+            }
+        } else {
+            format!("aoclang::rt::fail({line}, {msg_expr})")
+        }
+    }
+
+    fn assert_failed_call(&self, line: u32, msg_fn: &str) -> String {
+        if self.is_standalone_core() {
+            let pol = self.runtime_policy_expr();
+            if self.opts.profile == CompileProfile::Core {
+                format!("aoclang_rt_std::assert_failed_policy({line}, {pol}, {msg_fn})")
+            } else {
+                format!(
+                    "aoclang_rt_core::fail_core({pol}, aoclang_rt_core::RuntimeErrorKind::AssertFailed, {line}, \"assert failed\")"
+                )
+            }
+        } else {
+            format!("aoclang::rt::assert_failed({line}, {msg_fn})")
+        }
+    }
+
+    fn unwrap_opt_call(&self, opt_val: &str, line: u32) -> String {
+        if self.is_standalone_core() {
+            let pol = self.runtime_policy_expr();
+            if self.opts.profile == CompileProfile::Core {
+                format!("aoclang_rt_std::unwrap_opt_policy({opt_val}, {line}, {pol})")
+            } else {
+                format!(
+                    "({opt_val}).unwrap_or_else(|| aoclang_rt_core::fail_core({pol}, aoclang_rt_core::RuntimeErrorKind::UnwrapNull, {line}, \"unwrap of null\"))"
+                )
+            }
+        } else {
+            format!("aoclang::rt::unwrap_opt({opt_val}, {line})")
+        }
+    }
+
+    fn match_failed_call(&self, line: u32) -> String {
+        if self.is_standalone_core() {
+            self.fail_expr_call("MatchFailed", line, "\"не подошёл ни один вариант match\"")
+        } else {
+            format!("aoclang::rt::match_failed({line})")
+        }
+    }
+
+    fn nominal_rust_path(&self, id: TypeId) -> String {
+        let (def_mod, def_name) = if let Some(sd) = self.analysis.struct_defs.get(&id) {
+            (sd.module_id, sd.name.as_str())
+        } else if let Some(ed) = self.analysis.enum_defs.get(&id) {
+            (ed.module_id, ed.name.as_str())
+        } else {
+            return format!("__AocType_{id}");
+        };
+        let cur_mod = self.scopes.last().and_then(module_of);
+        let ident = rust_item_ident(def_name);
+        if cur_mod == Some(def_mod) || (cur_mod.is_none() && def_mod == ROOT_MODULE_ID) {
+            ident
+        } else if def_mod == ROOT_MODULE_ID {
+            format!("super::{ident}")
+        } else if let Some(mod_ident) = self.module_idents.get(&def_mod) {
+            if cur_mod.is_some_and(|m| m != ROOT_MODULE_ID) {
+                format!("super::{mod_ident}::{ident}")
+            } else {
+                format!("{mod_ident}::{ident}")
+            }
+        } else {
+            ident
+        }
+    }
+
+    pub(super) fn is_copy_val(&self, ty: &Type) -> bool {
+        if is_copy(ty) {
+            return true;
+        }
+        match ty {
+            Type::Struct { id, .. } => self.analysis.struct_defs.get(id).is_some_and(|s| {
+                s.is_bitfield
+                    || (s.is_union && s.fields.iter().all(|(_, _, t)| self.is_copy_val(t)))
+                    || s.derives.iter().any(|d| d == "Copy")
+            }),
+            Type::Enum { id, .. } => self
+                .analysis
+                .enum_defs
+                .get(id)
+                .is_some_and(|e| e.derives.iter().any(|d| d == "Copy")),
+            Type::Tuple(items) => items.iter().all(|t| self.is_copy_val(t)),
+            Type::Opt(inner) | Type::Array { elem: inner, .. } => self.is_copy_val(inner),
+            Type::Result(ok, err) => self.is_copy_val(ok) && self.is_copy_val(err),
+            _ => false,
+        }
+    }
+
+    pub(super) fn rust_type(&self, ty: &Type) -> String {
+        match ty {
+            Type::Struct { id, args } | Type::Enum { id, args } => {
+                let path = self.nominal_rust_path(*id);
+                if args.is_empty() {
+                    path
+                } else {
+                    format!(
+                        "{path}<{}>",
+                        args.iter()
+                            .map(|a| self.rust_type(a))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                }
+            }
+            Type::Opaque(id) => self.nominal_rust_path(*id),
+            Type::Ptr { mutable, inner } => {
+                if *mutable {
+                    format!("*mut {}", self.rust_type(inner))
+                } else {
+                    format!("*const {}", self.rust_type(inner))
+                }
+            }
+            Type::NonNull(inner) => format!("core::ptr::NonNull<{}>", self.rust_type(inner)),
+            Type::CStr => "&'static core::ffi::CStr".to_string(),
+            Type::CString => "std::ffi::CString".to_string(),
+            Type::ForeignRust { path, args, .. } => {
+                if args.is_empty() {
+                    path.clone()
+                } else {
+                    format!(
+                        "{path}<{}>",
+                        args.iter()
+                            .map(|a| self.rust_type(a))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                }
+            }
+            Type::Future(inner) => format!("/* Future<{}> */ _", self.rust_type(inner)),
+            Type::List(item) => format!("Vec<{}>", self.rust_type(item)),
+            Type::Tuple(items) => {
+                let parts = items
+                    .iter()
+                    .map(|i| self.rust_type(i))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("({parts},)")
+            }
+            Type::Dict(key, value) => format!(
+                "std::collections::BTreeMap<{}, {}>",
+                self.rust_type(key),
+                self.rust_type(value)
+            ),
+            Type::Set(item) => format!("std::collections::BTreeSet<{}>", self.rust_type(item)),
+            Type::Opt(inner) => format!("Option<{}>", self.rust_type(inner)),
+            Type::Result(ok, err) => {
+                format!("Result<{}, {}>", self.rust_type(ok), self.rust_type(err))
+            }
+            Type::Slice { elem, mutable } => {
+                if *mutable {
+                    format!("&mut [{}]", self.rust_type(elem))
+                } else {
+                    format!("&[{}]", self.rust_type(elem))
+                }
+            }
+            Type::Array { elem, len } => format!("[{}; {len}]", self.rust_type(elem)),
+            Type::Func { tier, params, ret } => match tier {
+                FuncTier::FnPtr => {
+                    let ps: Vec<String> = params
+                        .iter()
+                        .map(|p| format!("&{}", self.rust_type(p)))
+                        .collect();
+                    format!("fn({}) -> {}", ps.join(", "), self.rust_type(ret))
+                }
+                FuncTier::ExternC => {
+                    let ps: Vec<String> = params.iter().map(|p| self.rust_type(p)).collect();
+                    format!(
+                        "extern \"C\" fn({}) -> {}",
+                        ps.join(", "),
+                        self.rust_type(ret)
+                    )
+                }
+                FuncTier::Local => {
+                    let mut parts: Vec<String> = params.iter().map(|p| self.rust_type(p)).collect();
+                    parts.push(self.rust_type(ret));
+                    format!(
+                        "{}::LocalFunc{}<'static, {}>",
+                        self.func_mod(),
+                        params.len(),
+                        parts.join(", ")
+                    )
+                }
+                FuncTier::Sync => {
+                    let mut parts: Vec<String> = params.iter().map(|p| self.rust_type(p)).collect();
+                    parts.push(self.rust_type(ret));
+                    format!(
+                        "{}::SyncFunc{}<'static, {}>",
+                        self.func_mod(),
+                        params.len(),
+                        parts.join(", ")
+                    )
+                }
+            },
+            _ => rust_type(ty),
+        }
+    }
+
+    pub(super) fn is_packed_struct(&self, id: TypeId) -> bool {
+        self.analysis
+            .struct_defs
+            .get(&id)
+            .and_then(|sd| sd.repr.as_deref())
+            .is_some_and(|r| {
+                r.split(',')
+                    .map(str::trim)
+                    .any(|p| p == "packed" || p.starts_with("packed("))
+            })
+    }
+
+    #[allow(dead_code)]
+    fn record_user_symbol(&mut self, rust_ident: &str, aoc_name: &str, decl_line: u32) {
+        let scope_id = self
+            .scopes
+            .last()
+            .map_or_else(|| "mod".to_string(), |s| format!("{s:?}"));
+        let origin = if rust_ident.starts_with("__ctx") || rust_ident == "c" {
+            crate::map::SymbolOrigin::HiddenCtx
+        } else if is_temp_ident(rust_ident) || rust_ident.starts_with("__pipe_") {
+            crate::map::SymbolOrigin::CompilerTemp {
+                role: "temp".to_string(),
+            }
+        } else {
+            crate::map::SymbolOrigin::UserBinding {
+                aoc_name: aoc_name.to_string(),
+                decl_line,
+                scope_id,
+            }
+        };
+        let pos = self.out.len();
+        self.aocmap.push_symbol(
+            &self.rs_file,
+            pos,
+            pos + rust_ident.len(),
+            rust_ident,
+            origin,
+        );
+    }
+
+    pub(super) fn default_value(&self, ty: &Type) -> String {
+        match ty {
+            Type::Struct { id, .. } => {
+                if let Some(sdef) = self.analysis.struct_defs.get(id)
+                    && sdef.generics.is_empty()
+                {
+                    let path = self.nominal_rust_path(*id);
+                    if sdef.is_bitfield {
+                        let backing_default = sdef
+                            .bitfield_backing
+                            .as_ref()
+                            .map_or_else(|| "0".to_string(), |b| self.default_value(b));
+                        return format!("{path}::new({backing_default})");
+                    }
+                    if sdef.is_union {
+                        if let Some((n, _, fty)) = sdef.fields.first() {
+                            let val = if is_copy(fty) {
+                                self.default_value(fty)
+                            } else {
+                                format!("core::mem::ManuallyDrop::new({})", self.default_value(fty))
+                            };
+                            return format!("{path} {{ {}: {val} }}", rust_item_ident(n));
+                        }
+                        return "unsafe { core::mem::zeroed() }".to_string();
+                    }
+                    let fields: Vec<String> = sdef
+                        .fields
+                        .iter()
+                        .map(|(n, _, fty)| {
+                            format!("{}: {}", rust_item_ident(n), self.default_value(fty))
+                        })
+                        .collect();
+                    return format!("{path} {{ {} }}", fields.join(", "));
+                }
+                "Default::default()".to_string()
+            }
+            Type::Enum { id, .. } => {
+                if let Some(edef) = self.analysis.enum_defs.get(id)
+                    && let Some((vname, vk)) = edef.variants.first()
+                {
+                    let path = self.nominal_rust_path(*id);
+                    let vident = rust_item_ident(vname);
+                    return match vk {
+                        EnumVariantInfo::Unit => format!("{path}::{vident}"),
+                        EnumVariantInfo::Tuple(ts) => format!(
+                            "{path}::{vident}({})",
+                            ts.iter()
+                                .map(|t| self.default_value(t))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                        EnumVariantInfo::Struct(fs) => format!(
+                            "{path}::{vident} {{ {} }}",
+                            fs.iter()
+                                .map(|(n, _, t)| format!(
+                                    "{}: {}",
+                                    rust_item_ident(n),
+                                    self.default_value(t)
+                                ))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    };
+                }
+                "Default::default()".to_string()
+            }
+            Type::Tuple(items) => format!(
+                "({})",
+                items
+                    .iter()
+                    .map(|i| self.default_value(i))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Type::Array { elem, len } => format!("[{}; {len}]", self.default_value(elem)),
+            Type::Result(_, err) => format!("Err({})", self.default_value(err)),
+            Type::Func { tier, params, ret } => match tier {
+                FuncTier::FnPtr => {
+                    let ps: Vec<String> = params
+                        .iter()
+                        .map(|p| format!("_: &{}", self.rust_type(p)))
+                        .collect();
+                    format!(
+                        "((|{}| {}) as {})",
+                        ps.join(", "),
+                        self.default_value(ret),
+                        self.rust_type(ty)
+                    )
+                }
+                FuncTier::Local => {
+                    let mut parts: Vec<String> = params.iter().map(|p| self.rust_type(p)).collect();
+                    parts.push(self.rust_type(ret));
+                    format!(
+                        "{}::LocalFunc{}::<{}>::empty()",
+                        self.func_mod(),
+                        params.len(),
+                        parts.join(", ")
+                    )
+                }
+                FuncTier::Sync => {
+                    let mut parts: Vec<String> = params.iter().map(|p| self.rust_type(p)).collect();
+                    parts.push(self.rust_type(ret));
+                    format!(
+                        "{}::SyncFunc{}::<{}>::empty()",
+                        self.func_mod(),
+                        params.len(),
+                        parts.join(", ")
+                    )
+                }
+                _ => default_value(ty),
+            },
+            _ => default_value(ty),
+        }
+    }
+
+    fn rust_generic_bound(&self, b: &str) -> String {
+        match b {
+            "Eq" => "PartialEq + Eq".to_string(),
+            "Ord" => "PartialOrd + Ord".to_string(),
+            "Show" | "Display" => format!("{}::Show", self.io_mod()),
+            "Debug" => "core::fmt::Debug".to_string(),
+            "Hash" => "core::hash::Hash".to_string(),
+            other => other.to_string(),
+        }
+    }
+
+    fn format_generics_decl(&self, generics: &[GenericParam]) -> String {
+        if generics.is_empty() {
+            return String::new();
+        }
+        let parts: Vec<String> = generics
+            .iter()
+            .map(|g| {
+                if g.bounds.is_empty() {
+                    g.name.clone()
+                } else {
+                    let bs: Vec<String> = g
+                        .bounds
+                        .iter()
+                        .map(|b| self.rust_generic_bound(b))
+                        .collect();
+                    format!("{}: {}", g.name, bs.join(" + "))
+                }
+            })
+            .collect();
+        format!("<{}>", parts.join(", "))
+    }
+
+    #[allow(clippy::only_used_in_recursion)]
+    fn rust_type_expr(&self, module_id: usize, te: &TypeExpr) -> String {
+        match te {
+            TypeExpr::Unit => "()".to_string(),
+            TypeExpr::StrSlice => "&'static str".to_string(),
+            TypeExpr::Ptr { mutable, inner } => {
+                if *mutable {
+                    format!("*mut {}", self.rust_type_expr(module_id, inner))
+                } else {
+                    format!("*const {}", self.rust_type_expr(module_id, inner))
+                }
+            }
+            TypeExpr::Opt(inner) => format!("Option<{}>", self.rust_type_expr(module_id, inner)),
+            TypeExpr::Tuple(items) => {
+                let parts: Vec<String> = items
+                    .iter()
+                    .map(|i| self.rust_type_expr(module_id, i))
+                    .collect();
+                format!("({},)", parts.join(", "))
+            }
+            TypeExpr::Slice { elem, mutable } => {
+                if *mutable {
+                    format!("&mut [{}]", self.rust_type_expr(module_id, elem))
+                } else {
+                    format!("&[{}]", self.rust_type_expr(module_id, elem))
+                }
+            }
+            TypeExpr::Array { elem, len } => {
+                format!("[{}; {len}]", self.rust_type_expr(module_id, elem))
+            }
+            TypeExpr::FnPtr { tier, params, ret } => {
+                let r = ret
+                    .as_ref()
+                    .map_or_else(|| "()".to_string(), |rt| self.rust_type_expr(module_id, rt));
+                match tier {
+                    FuncTier::FnPtr => {
+                        let ps: Vec<String> = params
+                            .iter()
+                            .map(|p| format!("&{}", self.rust_type_expr(module_id, p)))
+                            .collect();
+                        format!("fn({}) -> {r}", ps.join(", "))
+                    }
+                    FuncTier::ExternC => {
+                        let ps: Vec<String> = params
+                            .iter()
+                            .map(|p| self.rust_type_expr(module_id, p))
+                            .collect();
+                        format!("extern \"C\" fn({}) -> {r}", ps.join(", "))
+                    }
+                    FuncTier::Local => {
+                        let mut parts: Vec<String> = params
+                            .iter()
+                            .map(|p| self.rust_type_expr(module_id, p))
+                            .collect();
+                        parts.push(r);
+                        format!(
+                            "{}::LocalFunc{}<'static, {}>",
+                            self.func_mod(),
+                            params.len(),
+                            parts.join(", ")
+                        )
+                    }
+                    FuncTier::Sync => {
+                        let mut parts: Vec<String> = params
+                            .iter()
+                            .map(|p| self.rust_type_expr(module_id, p))
+                            .collect();
+                        parts.push(r);
+                        format!(
+                            "{}::SyncFunc{}<'static, {}>",
+                            self.func_mod(),
+                            params.len(),
+                            parts.join(", ")
+                        )
+                    }
+                }
+            }
+            TypeExpr::Named { path, args } => {
+                let rargs: Vec<String> = args
+                    .iter()
+                    .map(|a| self.rust_type_expr(module_id, a))
+                    .collect();
+                if path.len() == 1 {
+                    match path[0].as_str() {
+                        "int" | "i64" => return "i64".to_string(),
+                        "i8" | "i16" | "i32" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64"
+                        | "u128" | "usize" | "f32" | "bool" | "char" => return path[0].clone(),
+                        "float" | "f64" => return "f64".to_string(),
+                        "str" => return "String".to_string(),
+                        "Bytes" => return "Vec<u8>".to_string(),
+                        "List" => return format!("Vec<{}>", rargs.join(", ")),
+                        "Set" => {
+                            return format!("std::collections::BTreeSet<{}>", rargs.join(", "));
+                        }
+                        "Dict" => {
+                            return format!("std::collections::BTreeMap<{}>", rargs.join(", "));
+                        }
+                        "Opt" | "Option" => return format!("Option<{}>", rargs.join(", ")),
+                        "Result" => return format!("Result<{}>", rargs.join(", ")),
+                        "NonNull" => return format!("core::ptr::NonNull<{}>", rargs.join(", ")),
+                        "CStr" => return "&'static core::ffi::CStr".to_string(),
+                        "CString" => return "std::ffi::CString".to_string(),
+                        "c_void" => return "core::ffi::c_void".to_string(),
+                        "c_char" | "c_int" | "c_uint" | "c_long" | "c_ulong" => {
+                            return format!("core::ffi::{}", path[0]);
+                        }
+                        "c_size_t" => return "usize".to_string(),
+                        _ => {}
+                    }
+                    let base = rust_item_ident(&path[0]);
+                    if rargs.is_empty() {
+                        base
+                    } else {
+                        format!("{base}<{}>", rargs.join(", "))
+                    }
+                } else {
+                    let ident = path
+                        .iter()
+                        .map(|s| rust_item_ident(s))
+                        .collect::<Vec<_>>()
+                        .join("::");
+                    if rargs.is_empty() {
+                        ident
+                    } else {
+                        format!("{ident}<{}>", rargs.join(", "))
+                    }
+                }
+            }
+        }
+    }
+
+    fn emit_derive_and_repr(&mut self, attrs: &[Attr]) {
+        let mut derives: Vec<String> = Vec::new();
+        let mut is_packed = false;
+        let mut is_pinned = false;
+        for attr in attrs {
+            if attr.name == "pinned" {
+                is_pinned = true;
+            } else if attr.name == "repr" && !attr.args.is_empty() {
+                if attr.args.iter().any(|a| {
+                    let t = a.trim();
+                    t == "packed" || t.starts_with("packed(")
+                }) {
+                    is_packed = true;
+                }
+                self.line(&format!("#[repr({})]", attr.args.join(", ")));
+            } else if attr.name == "derive" {
+                for d in &attr.args {
+                    let cleaned = d.trim();
+                    let cleaned = cleaned.strip_prefix("rust::").unwrap_or(cleaned);
+                    match cleaned {
+                        "Eq" => {
+                            if !derives.iter().any(|x| x == "PartialEq") {
+                                derives.push("PartialEq".to_string());
+                            }
+                            if !derives.iter().any(|x| x == "Eq") {
+                                derives.push("Eq".to_string());
+                            }
+                        }
+                        "Ord" => {
+                            if !derives.iter().any(|x| x == "PartialOrd") {
+                                derives.push("PartialOrd".to_string());
+                            }
+                            if !derives.iter().any(|x| x == "Ord") {
+                                derives.push("Ord".to_string());
+                            }
+                        }
+                        "Serialize" | "serde::Serialize" => {
+                            if !derives.iter().any(|x| x == "serde::Serialize") {
+                                derives.push("serde::Serialize".to_string());
+                            }
+                        }
+                        "Deserialize" | "serde::Deserialize" => {
+                            if !derives.iter().any(|x| x == "serde::Deserialize") {
+                                derives.push("serde::Deserialize".to_string());
+                            }
+                        }
+                        other => {
+                            if !derives.iter().any(|x| x == other) {
+                                derives.push(other.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if derives.is_empty() {
+            if is_packed || is_pinned {
+                // Никакого авто-#derive(Debug, PartialEq) на packed (избегаем E0793) и без Clone на @pinned
+            } else {
+                self.line("#[derive(Clone, Debug, PartialEq)]");
+            }
+        } else {
+            if !is_pinned && !derives.iter().any(|x| x == "Clone") {
+                derives.insert(0, "Clone".to_string());
+            }
+            if !is_packed && !derives.iter().any(|x| x == "Debug") {
+                derives.push("Debug".to_string());
+            }
+            if !is_packed && !derives.iter().any(|x| x == "PartialEq") {
+                derives.push("PartialEq".to_string());
+            }
+            if !derives.is_empty() {
+                self.line(&format!("#[derive({})]", derives.join(", ")));
+            }
+        }
+    }
+
     /// Тип переменной в Rust. Переменная, которой присваивали только `null`, не знает, чего именно
     /// не оказалось: тип её значения берётся из первого использования после проверки на `null`.
     fn rust_var_type(&self, owner: &Scope, key: &str, ty: &Type) -> String {
         if *ty != Type::Null {
-            return rust_type(ty);
+            return self.rust_type(ty);
         }
         match self
             .analysis
             .null_inner
             .get(&(owner.clone(), key.to_string()))
         {
-            Some(inner) => format!("Option<{}>", rust_type(inner)),
-            None => rust_type(ty),
+            Some(inner) => format!("Option<{}>", self.rust_type(inner)),
+            None => self.rust_type(ty),
         }
     }
 
     // ---------------------------------------------------------------- программа
 
     fn module(&mut self, name: &str) {
+        if self.opts.profile != CompileProfile::Aoc {
+            self.module_core(name);
+            return;
+        }
         let program = self.program;
         let safe_name: String = name.chars().filter(|c| !c.is_control()).collect();
         self.line(&format!(
             "// aoclang: блок «{safe_name}», сгенерировано макросом aoc!"
         ));
+        if web::needs_json_i64_helpers(self.program, self.modules, self.opts) {
+            for line in web::json_i64_helper_lines() {
+                self.line(&line);
+            }
+        }
+        for m in self.modules {
+            self.emit_imported_module(m);
+        }
+        if !self.program.items.is_empty() {
+            self.emit_module_items(ROOT_MODULE_ID, &self.program.items, false);
+        }
         self.line(&format!("const AOC_NAME: &str = {name:?};"));
         // константы из секции const — хранятся один раз в Arc и не клонируются между частями
         let constants: Vec<String> = self.analysis.constants.iter().cloned().collect();
@@ -1119,6 +2433,895 @@ impl<'a> Gen<'a> {
         self.line("}");
     }
 
+    fn module_core(&mut self, name: &str) {
+        let safe_name: String = name.chars().filter(|c| !c.is_control()).collect();
+        self.line(&format!(
+            "// aoclang: модуль «{safe_name}» ({:?})",
+            self.opts.profile
+        ));
+        if self.opts.profile == CompileProfile::Core
+            && self.opts.forbid_unsafe_in_app
+            && self.opts.entry_mode != EntryMode::ProgramBlock
+        {
+            self.line("#![forbid(unsafe_code)]");
+        }
+        if self.opts.profile == CompileProfile::Core
+            && self.opts.entry_mode == EntryMode::Bin
+            && self.opts.windows_subsystem.as_deref() == Some("windows")
+        {
+            self.line("#![cfg_attr(not(debug_assertions), windows_subsystem = \"windows\")]");
+        }
+        if self.opts.profile == CompileProfile::NoStd
+            && self.opts.entry_mode != EntryMode::ProgramBlock
+        {
+            self.line("#![no_std]");
+            if self.opts.alloc {
+                self.line("extern crate alloc;");
+                self.line("use alloc::boxed::Box;");
+                self.line("use alloc::string::{String, ToString};");
+                self.line("use alloc::vec::Vec;");
+                self.line("use alloc::vec;");
+                self.line("use alloc::format;");
+                self.line("use alloc::collections::{BTreeMap, BTreeSet};");
+            }
+        }
+        let has_c_import = self
+            .program
+            .imports
+            .iter()
+            .any(|d| matches!(&d.root, crate::ast::ImportRoot::Package(p) if p == "c"))
+            || self.modules.iter().any(|m| {
+                m.program
+                    .imports
+                    .iter()
+                    .any(|d| matches!(&d.root, crate::ast::ImportRoot::Package(p) if p == "c"))
+            });
+        if has_c_import {
+            self.line(
+                "#[allow(non_upper_case_globals, non_camel_case_types, non_snake_case, dead_code)]",
+            );
+            self.line("mod __aoc_c_ffi {");
+            self.indent += 1;
+            self.line("include!(concat!(env!(\"OUT_DIR\"), \"/bindings.rs\"));");
+            self.indent -= 1;
+            self.line("}");
+        }
+        let uses_ffi_helpers = has_c_import
+            || !self.analysis.extern_blocks.is_empty()
+            || self.modules.iter().any(|m| {
+                m.program
+                    .items
+                    .iter()
+                    .any(|it| matches!(it, TopItem::Extern(_)))
+            })
+            || self.analysis.vars.values().any(|t| {
+                matches!(
+                    t,
+                    Type::ForeignRust { path, .. }
+                        if matches!(path.as_str(), "CAllocated" | "RustBoxed" | "CallbackGuard")
+                )
+            })
+            || self.analysis.expr_types.values().any(|t| {
+                matches!(
+                    t,
+                    Type::ForeignRust { path, .. }
+                        if matches!(path.as_str(), "CAllocated" | "RustBoxed" | "CallbackGuard")
+                )
+            });
+        if uses_ffi_helpers {
+            self.emit_ffi_helpers();
+        }
+        for decl in &self.program.imports {
+            if let crate::ast::ImportRoot::Package(p) = &decl.root
+                && p == "rust"
+                && let crate::ast::ImportSpec::Items(items) = &decl.spec
+            {
+                let base = decl.sub_path.join("::");
+                for it in items {
+                    let tail = it.path.join("::");
+                    let full = if base.is_empty() {
+                        tail.clone()
+                    } else {
+                        format!("{base}::{tail}")
+                    };
+                    if let Some(last) = it.path.last()
+                        && matches!(
+                            last.as_str(),
+                            "Read"
+                                | "Write"
+                                | "BufRead"
+                                | "AsyncReadExt"
+                                | "AsyncWriteExt"
+                                | "Serialize"
+                                | "Deserialize"
+                        )
+                    {
+                        self.line(&format!("use {full} as _;"));
+                    }
+                }
+            }
+        }
+        if web::needs_json_i64_helpers(self.program, self.modules, self.opts) {
+            for line in web::json_i64_helper_lines() {
+                self.line(&line);
+            }
+        }
+        for m in self.modules {
+            self.emit_imported_module(m);
+        }
+        self.emit_module_items(ROOT_MODULE_ID, &self.program.items, false);
+    }
+
+    fn emit_ffi_helpers(&mut self) {
+        self.line("");
+        self.line("#[allow(dead_code)]");
+        self.line("#[repr(C)]");
+        self.line("pub struct CAllocated<T> {");
+        self.indent += 1;
+        self.line("ptr: core::ptr::NonNull<T>,");
+        self.line("free_fn: unsafe extern \"C\" fn(*mut T),");
+        self.indent -= 1;
+        self.line("}");
+        self.line("#[allow(dead_code)]");
+        self.line("impl<T> CAllocated<T> {");
+        self.indent += 1;
+        self.line("pub fn new(ptr: core::ptr::NonNull<T>, free_fn: unsafe extern \"C\" fn(*mut T)) -> Self {");
+        self.indent += 1;
+        self.line("Self { ptr, free_fn }");
+        self.indent -= 1;
+        self.line("}");
+        self.line("pub fn as_ptr(&self) -> *mut T { self.ptr.as_ptr() }");
+        self.indent -= 1;
+        self.line("}");
+        self.line("impl<T> Drop for CAllocated<T> {");
+        self.indent += 1;
+        self.line("fn drop(&mut self) { unsafe { (self.free_fn)(self.ptr.as_ptr()); } }");
+        self.indent -= 1;
+        self.line("}");
+        self.line("");
+        self.line("#[allow(dead_code)]");
+        self.line("pub struct CallbackGuard<F: FnOnce()> {");
+        self.indent += 1;
+        self.line("unregister: Option<F>,");
+        self.indent -= 1;
+        self.line("}");
+        self.line("#[allow(dead_code)]");
+        self.line("impl<F: FnOnce()> CallbackGuard<F> {");
+        self.indent += 1;
+        self.line("pub fn new(unregister: F) -> Self { Self { unregister: Some(unregister) } }");
+        self.line("pub fn disarm(mut self) { self.unregister = None; }");
+        self.indent -= 1;
+        self.line("}");
+        self.line("impl<F: FnOnce()> Drop for CallbackGuard<F> {");
+        self.indent += 1;
+        self.line("fn drop(&mut self) { if let Some(f) = self.unregister.take() { f(); } }");
+        self.indent -= 1;
+        self.line("}");
+        if self.opts.profile != CompileProfile::NoStd || self.opts.alloc {
+            self.line("");
+            self.line("#[allow(dead_code)]");
+            self.line("#[repr(transparent)]");
+            self.line("pub struct RustBoxed<T>(*mut T);");
+            self.line("#[allow(dead_code)]");
+            self.line("impl<T> RustBoxed<T> {");
+            self.indent += 1;
+            self.line("pub fn new(val: T) -> Self { Self(Box::into_raw(Box::new(val))) }");
+            self.line("pub fn as_raw(&self) -> *mut T { self.0 }");
+            self.line("pub unsafe fn from_raw(ptr: *mut T) -> Self { Self(ptr) }");
+            self.indent -= 1;
+            self.line("}");
+            self.line("impl<T> Drop for RustBoxed<T> {");
+            self.indent += 1;
+            self.line("fn drop(&mut self) { if !self.0.is_null() { unsafe { drop(Box::from_raw(self.0)); } } }");
+            self.indent -= 1;
+            self.line("}");
+            self.line("");
+            self.line("#[allow(dead_code)]");
+            self.line(
+                "pub unsafe extern \"C\" fn __drop_trampoline<T>(ctx: *mut core::ffi::c_void) {",
+            );
+            self.indent += 1;
+            self.line("if !ctx.is_null() { unsafe { drop(Box::from_raw(ctx.cast::<T>())); } }");
+            self.indent -= 1;
+            self.line("}");
+        }
+    }
+
+    fn find_extern_fn_meta(&self, full: &str) -> Option<&crate::meta::ExternFnMeta> {
+        let crate_root = full.split("::").next().unwrap_or("");
+        for ec in &self.opts.extern_crates {
+            if ec.crate_name != crate_root {
+                continue;
+            }
+            if let Some(fm) = ec.fns.iter().find(|f| f.path == full) {
+                return Some(fm);
+            }
+            if let Some(fm) = ec
+                .fns
+                .iter()
+                .find(|f| f.path.ends_with(&format!("::{full}")))
+            {
+                return Some(fm);
+            }
+            if let Some(fm) = ec
+                .fns
+                .iter()
+                .find(|f| f.path.split("::").last() == full.split("::").last())
+            {
+                return Some(fm);
+            }
+        }
+        None
+    }
+
+    fn emit_imported_module(&mut self, m: &'a LoadedModule) {
+        self.line("");
+        self.line(&format!("pub mod {} {{", m.rust_ident));
+        self.indent += 1;
+        if self.opts.profile == CompileProfile::NoStd
+            && self.opts.alloc
+            && self.opts.entry_mode != EntryMode::ProgramBlock
+        {
+            self.line("use alloc::string::{String, ToString};");
+            self.line("use alloc::vec::Vec;");
+            self.line("use alloc::vec;");
+            self.line("use alloc::format;");
+        }
+        let mod_has_c = m
+            .program
+            .imports
+            .iter()
+            .any(|d| matches!(&d.root, crate::ast::ImportRoot::Package(p) if p == "c"));
+        if mod_has_c {
+            self.line("#[allow(unused_imports)]");
+            self.line("use super::__aoc_c_ffi;");
+        }
+        let mod_has_extern = mod_has_c
+            || m.program
+                .items
+                .iter()
+                .any(|it| matches!(it, TopItem::Extern(_)));
+        if mod_has_extern {
+            self.line("#[allow(unused_imports)]");
+            self.line("use super::{CAllocated, CallbackGuard};");
+            if self.opts.profile != CompileProfile::NoStd || self.opts.alloc {
+                self.line("#[allow(unused_imports)]");
+                self.line("use super::{RustBoxed, __drop_trampoline};");
+            }
+        }
+        let saved_aoc_file = std::mem::replace(&mut self.aoc_file, m.path.display().to_string());
+        self.emit_module_items(m.id, &m.program.items, true);
+        self.aoc_file = saved_aoc_file;
+        self.indent -= 1;
+        self.line("}");
+    }
+
+    fn emit_module_items(
+        &mut self,
+        module_id: usize,
+        items: &'a [TopItem],
+        is_imported_submod: bool,
+    ) {
+        let mod_scope = Scope::Module(module_id);
+        for item in items {
+            match item {
+                TopItem::TypeAlias(ta) => {
+                    let vis = if is_imported_submod || ta.is_pub {
+                        "pub "
+                    } else {
+                        ""
+                    };
+                    let ident = rust_item_ident(&ta.name);
+                    let gens = self.format_generics_decl(&ta.generics);
+                    let target = self.rust_type_expr(module_id, &ta.target);
+                    self.line(&format!("{vis}type {ident}{gens} = {target};"));
+                }
+                TopItem::Struct(s) => {
+                    self.emit_derive_and_repr(&s.attrs);
+                    let vis = if is_imported_submod || s.is_pub {
+                        "pub "
+                    } else {
+                        ""
+                    };
+                    let ident = rust_item_ident(&s.name);
+                    let gens = self.format_generics_decl(&s.generics);
+                    self.line(&format!("{vis}struct {ident}{gens} {{"));
+                    self.indent += 1;
+                    let apply_json_i64 =
+                        self.opts.json_i64_string && web::struct_has_serde_derive(&s.attrs);
+                    for f in &s.fields {
+                        if apply_json_i64
+                            && let Some(serde_attr) =
+                                web::field_serde_with_attr(&f.ty, is_imported_submod)
+                        {
+                            self.line(serde_attr);
+                        }
+                        let fvis = if f.is_pub || is_imported_submod {
+                            "pub "
+                        } else {
+                            ""
+                        };
+                        let fty = self.rust_type_expr(module_id, &f.ty);
+                        self.line(&format!("{fvis}{}: {fty},", rust_item_ident(&f.name)));
+                    }
+                    self.indent -= 1;
+                    self.line("}");
+                    self.line("");
+                    if s.attrs.iter().any(|a| a.name == "pinned") {
+                        self.line(&format!("impl{gens} !Unpin for {ident}{gens} {{}}"));
+                        self.line("");
+                    }
+                }
+                TopItem::Union(u) => {
+                    let has_repr = u.attrs.iter().any(|a| a.name == "repr");
+                    if !has_repr {
+                        self.line("#[repr(C)]");
+                    } else {
+                        for attr in &u.attrs {
+                            if attr.name == "repr" && !attr.args.is_empty() {
+                                self.line(&format!("#[repr({})]", attr.args.join(", ")));
+                            }
+                        }
+                    }
+                    let sdef_fields = self
+                        .analysis
+                        .struct_defs
+                        .values()
+                        .find(|sd| sd.module_id == module_id && sd.name == u.name)
+                        .map(|sd| sd.fields.clone())
+                        .unwrap_or_default();
+                    let all_copy = sdef_fields.iter().all(|(_, _, t)| is_copy(t));
+                    if all_copy {
+                        self.line("#[derive(Clone, Copy)]");
+                    }
+                    let vis = if is_imported_submod || u.is_pub {
+                        "pub "
+                    } else {
+                        ""
+                    };
+                    let ident = rust_item_ident(&u.name);
+                    let gens = self.format_generics_decl(&u.generics);
+                    self.line(&format!("{vis}union {ident}{gens} {{"));
+                    self.indent += 1;
+                    for f in &u.fields {
+                        let fvis = if f.is_pub || is_imported_submod {
+                            "pub "
+                        } else {
+                            ""
+                        };
+                        let fty_str = self.rust_type_expr(module_id, &f.ty);
+                        let is_fcopy = sdef_fields
+                            .iter()
+                            .find(|(n, _, _)| n == &f.name)
+                            .is_none_or(|(_, _, t)| is_copy(t));
+                        let wrapped = if is_fcopy {
+                            fty_str
+                        } else {
+                            format!("core::mem::ManuallyDrop<{fty_str}>")
+                        };
+                        self.line(&format!("{fvis}{}: {wrapped},", rust_item_ident(&f.name)));
+                    }
+                    self.indent -= 1;
+                    self.line("}");
+                    self.line("");
+                }
+                TopItem::Bitfield(bf) => {
+                    let vis = if is_imported_submod || bf.is_pub {
+                        "pub "
+                    } else {
+                        ""
+                    };
+                    let ident = rust_item_ident(&bf.name);
+                    let backing = self.rust_type_expr(module_id, &bf.backing);
+                    self.line("#[repr(transparent)]");
+                    self.line("#[derive(Clone, Copy, Debug, PartialEq, Eq)]");
+                    self.line(&format!("{vis}struct {ident}(pub {backing});"));
+                    self.line(&format!("impl {ident} {{"));
+                    self.indent += 1;
+                    self.line(&format!(
+                        "{vis}const fn new(raw: {backing}) -> Self {{ Self(raw) }}"
+                    ));
+                    let mut shift = 0u32;
+                    for f in &bf.fields {
+                        let fname = rust_item_ident(&f.name);
+                        let fty = self.rust_type_expr(module_id, &f.ty);
+                        let bits = u32::from(f.bits.max(1));
+                        let mask: u128 = if bits >= 128 {
+                            u128::MAX
+                        } else {
+                            (1u128 << bits) - 1
+                        };
+                        if fty == "bool" {
+                            self.line(&format!(
+                                "{vis}fn {fname}(self) -> bool {{ ((self.0 >> {shift}) & 1) != 0 }}"
+                            ));
+                            self.line(&format!(
+                                "{vis}fn set_{}(&mut self, v: bool) {{ if v {{ self.0 |= 1 << {shift}; }} else {{ self.0 &= !(1 << {shift}); }} }}",
+                                f.name
+                            ));
+                        } else {
+                            self.line(&format!(
+                                "{vis}fn {fname}(self) -> {fty} {{ ((self.0 >> {shift}) & ({mask} as {backing})) as {fty} }}"
+                            ));
+                            self.line(&format!(
+                                "{vis}fn set_{}(&mut self, v: {fty}) {{ self.0 = (self.0 & !({mask} as {backing} << {shift})) | (((v as {backing}) & ({mask} as {backing})) << {shift}); }}",
+                                f.name
+                            ));
+                        }
+                        shift += bits;
+                    }
+                    self.indent -= 1;
+                    self.line("}");
+                    self.line("");
+                }
+                TopItem::Extern(eb) => {
+                    self.line(&format!("unsafe extern \"{}\" {{", eb.abi));
+                    self.indent += 1;
+                    for ex in &eb.items {
+                        match ex {
+                            ExternItem::Type { name, .. } => {
+                                let tident = rust_item_ident(name);
+                                self.line(&format!("pub type {tident};"));
+                            }
+                            ExternItem::Static {
+                                name, mutable, ty, ..
+                            } => {
+                                let sident = rust_item_ident(name);
+                                let mut_kw = if *mutable { "mut " } else { "" };
+                                let rty = self.rust_type_expr(module_id, ty);
+                                self.line(&format!("pub static {mut_kw}{sident}: {rty};"));
+                            }
+                            ExternItem::Fn(ef) => {
+                                let fident = rust_item_ident(&ef.name);
+                                let mut ps: Vec<String> = ef
+                                    .sig
+                                    .params
+                                    .iter()
+                                    .map(|pa| {
+                                        let pty = pa.ty.as_ref().map_or_else(
+                                            || "()".into(),
+                                            |te| self.rust_type_expr(module_id, te),
+                                        );
+                                        format!("{}: {pty}", rust_ident(&pa.name))
+                                    })
+                                    .collect();
+                                if ef.is_variadic {
+                                    ps.push("...".to_string());
+                                }
+                                let ret = ef.sig.ret.as_ref().map_or_else(String::new, |te| {
+                                    format!(" -> {}", self.rust_type_expr(module_id, te))
+                                });
+                                self.line(&format!("pub fn {fident}({}){ret};", ps.join(", ")));
+                            }
+                        }
+                    }
+                    self.indent -= 1;
+                    self.line("}");
+                    self.line("");
+                }
+                TopItem::Enum(e) => {
+                    self.emit_derive_and_repr(&e.attrs);
+                    let vis = if is_imported_submod || e.is_pub {
+                        "pub "
+                    } else {
+                        ""
+                    };
+                    let ident = rust_item_ident(&e.name);
+                    let gens = self.format_generics_decl(&e.generics);
+                    self.line(&format!("{vis}enum {ident}{gens} {{"));
+                    self.indent += 1;
+                    for v in &e.variants {
+                        let vident = rust_item_ident(&v.name);
+                        match &v.kind {
+                            EnumVariantKind::Unit => self.line(&format!("{vident},")),
+                            EnumVariantKind::Tuple(ts) => {
+                                let pts: Vec<String> = ts
+                                    .iter()
+                                    .map(|te| self.rust_type_expr(module_id, te))
+                                    .collect();
+                                self.line(&format!("{vident}({}),", pts.join(", ")));
+                            }
+                            EnumVariantKind::Struct(fs) => {
+                                let flds: Vec<String> = fs
+                                    .iter()
+                                    .map(|f| {
+                                        format!(
+                                            "{}: {}",
+                                            rust_item_ident(&f.name),
+                                            self.rust_type_expr(module_id, &f.ty)
+                                        )
+                                    })
+                                    .collect();
+                                self.line(&format!("{vident} {{ {} }},", flds.join(", ")));
+                            }
+                        }
+                    }
+                    self.indent -= 1;
+                    self.line("}");
+                    self.line("");
+                }
+                _ => {}
+            }
+        }
+        for item in items {
+            if let TopItem::Const(c) = item {
+                let ty = self
+                    .analysis
+                    .vars
+                    .get(&(mod_scope.clone(), c.name.clone()))
+                    .cloned()
+                    .unwrap_or(Type::Int);
+                let vis = if is_imported_submod
+                    || (c.is_pub && matches!(self.opts.entry_mode, EntryMode::Lib))
+                {
+                    "pub "
+                } else {
+                    ""
+                };
+                let ident = rust_item_ident(&c.name);
+                let raw_name = &c.name;
+                let rty = self.rust_type(&ty);
+                if (ty.is_int() || ty.is_float() || ty == Type::Bool)
+                    && let Some(lit) = eval_const_scalar(&c.value, &ty)
+                {
+                    self.line(&format!("{vis}const {ident}: {rty} = {lit};"));
+                } else if self.opts.profile == CompileProfile::NoStd {
+                    self.line("");
+                    self.line(ALLOW);
+                    self.line(&format!(
+                        "#[inline] {vis}fn __aoc_const_{raw_name}() -> {rty} {{"
+                    ));
+                    self.indent += 1;
+                    self.scopes = vec![mod_scope.clone()];
+                    self.temp = 0;
+                    let code = self.expr_as(&c.value, Some(&ty));
+                    self.emit(&code);
+                    self.line(&self.stored(&ty, &code));
+                    self.scopes.clear();
+                    self.indent -= 1;
+                    self.line("}");
+                } else {
+                    self.line("");
+                    self.line(&format!(
+                        "{vis}static __aoc_const_{raw_name}: std::sync::LazyLock<{rty}> = std::sync::LazyLock::new(|| {{"
+                    ));
+                    self.indent += 1;
+                    self.scopes = vec![mod_scope.clone()];
+                    self.temp = 0;
+                    let code = self.expr_as(&c.value, Some(&ty));
+                    self.emit(&code);
+                    self.line(&self.stored(&ty, &code));
+                    self.scopes.clear();
+                    self.indent -= 1;
+                    self.line("});");
+                }
+            }
+        }
+        for item in items {
+            if let TopItem::Fn { is_pub, stmt } = item {
+                let StmtKind::FnDef { name, .. } = &stmt.kind else {
+                    continue;
+                };
+                let force_pub = is_imported_submod
+                    || *is_pub
+                    || (self.opts.entry_mode == EntryMode::ProgramBlock && name == "main");
+                self.module_function(module_id, stmt, force_pub, None);
+            } else if let TopItem::Impl(imp) = item {
+                let type_id = self
+                    .analysis
+                    .struct_defs
+                    .values()
+                    .find(|s| s.module_id == module_id && s.name == imp.target)
+                    .map(|s| s.id)
+                    .or_else(|| {
+                        self.analysis
+                            .enum_defs
+                            .values()
+                            .find(|e| e.module_id == module_id && e.name == imp.target)
+                            .map(|e| e.id)
+                    });
+                if let Some(tid) = type_id {
+                    for (m_pub, m_stmt) in &imp.methods {
+                        self.module_function(
+                            module_id,
+                            m_stmt,
+                            is_imported_submod || *m_pub,
+                            Some((tid, &imp.generics)),
+                        );
+                    }
+                }
+            }
+        }
+        if !is_imported_submod {
+            for item in items {
+                if let TopItem::Test(t) = item {
+                    self.emit_test(t);
+                }
+            }
+        }
+    }
+
+    fn module_function(
+        &mut self,
+        module_id: usize,
+        stmt: &Stmt,
+        is_pub: bool,
+        impl_ctx: Option<(TypeId, &[GenericParam])>,
+    ) {
+        let StmtKind::FnDef {
+            name, params, body, ..
+        } = &stmt.kind
+        else {
+            unreachable!("module_function вызывается для FnDef");
+        };
+        let fn_key_name = if let Some((tid, _)) = impl_ctx {
+            format!("__impl_{tid}_{name}")
+        } else {
+            name.clone()
+        };
+        let key = (Scope::Module(module_id), fn_key_name.clone());
+        let info = self
+            .analysis
+            .functions
+            .get(&key)
+            .expect("типы функции модуля выведены")
+            .clone();
+        let sig_opt = self.analysis.fn_sigs.get(&key).cloned();
+        let scope = Scope::ModFn {
+            module_id,
+            name: fn_key_name.clone(),
+        };
+        self.scopes = vec![scope.clone()];
+        self.ret = info.ret.clone();
+        self.may_return_null = info.may_return_null;
+        self.temp = 0;
+        self.by_ref.clear();
+        self.by_mut.clear();
+        self.captured_common.clear();
+        self.ctx_owned = false;
+        let is_no_mangle = sig_opt
+            .as_ref()
+            .is_some_and(|s| s.sig.attrs.iter().any(|a| a.name == "no_mangle"));
+        let wasm_bindgen_attr = sig_opt
+            .as_ref()
+            .and_then(|s| s.sig.attrs.iter().find(|a| a.name == "wasm_bindgen"))
+            .cloned();
+        let tokio_main_attr = sig_opt
+            .as_ref()
+            .and_then(|s| s.sig.attrs.iter().find(|a| a.name == "tokio::main"))
+            .cloned();
+        let is_unsafe_fn = sig_opt.as_ref().is_some_and(|s| s.sig.is_unsafe);
+        let is_async_fn = sig_opt.as_ref().is_some_and(|s| s.sig.is_async);
+        let extern_abi = sig_opt.as_ref().and_then(|s| s.sig.extern_abi.clone());
+        let modes = self
+            .analysis
+            .param_modes
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
+        let mut signature: Vec<String> = Vec::new();
+        for (position, (param, ty)) in params.iter().zip(&info.params).enumerate() {
+            let ident = rust_ident(param);
+            let _ = ident;
+            let rty = self.rust_type(ty);
+            if extern_abi.is_some() || wasm_bindgen_attr.is_some() {
+                signature.push(format!("mut {ident}: {rty}"));
+                continue;
+            }
+            match modes.get(position) {
+                Some(ParamMode::Read) => {
+                    signature.push(format!("{ident}: &{rty}"));
+                    self.by_ref.insert(param.clone());
+                }
+                Some(ParamMode::Mutate) => {
+                    signature.push(format!("{ident}: &mut {rty}"));
+                    self.by_ref.insert(param.clone());
+                    self.by_mut.insert(param.clone());
+                }
+                _ => signature.push(format!("mut {ident}: {rty}")),
+            }
+        }
+        let mut all_generics: Vec<GenericParam> = Vec::new();
+        if let Some((_, impl_gens)) = impl_ctx {
+            all_generics.extend(impl_gens.iter().cloned());
+        }
+        if let Some(rsig) = &sig_opt {
+            for g in &rsig.sig.generics {
+                if !all_generics.iter().any(|existing| existing.name == g.name) {
+                    all_generics.push(g.clone());
+                }
+            }
+        }
+        let generics_str = self.format_generics_decl(&all_generics);
+        let effective_ret = match &info.ret {
+            Type::Future(inner) if is_async_fn => inner.as_ref(),
+            other => other,
+        };
+        let returns_value = !matches!(effective_ret, Type::Unit | Type::Var(_) | Type::Error)
+            || info.may_return_null;
+        let result = if !returns_value {
+            String::new()
+        } else if info.may_return_null {
+            format!(" -> Option<{}>", self.rust_type(effective_ret))
+        } else {
+            format!(" -> {}", self.rust_type(effective_ret))
+        };
+        self.current_aoc_line = stmt.line;
+        self.line("");
+        let is_tokio_main = is_async_fn
+            && name == "main"
+            && impl_ctx.is_none()
+            && self.opts.entry_mode == EntryMode::Bin;
+        if is_no_mangle {
+            self.line("#[unsafe(no_mangle)]");
+        }
+        if let Some(wb) = &wasm_bindgen_attr {
+            if wb.args.is_empty() {
+                self.line("#[wasm_bindgen::prelude::wasm_bindgen]");
+            } else {
+                self.line(&format!(
+                    "#[wasm_bindgen::prelude::wasm_bindgen({})]",
+                    wb.args.join(", ")
+                ));
+            }
+        }
+        if is_tokio_main {
+            if let Some(tm) = &tokio_main_attr
+                && !tm.args.is_empty()
+            {
+                self.line(&format!("#[tokio::main({})]", tm.args.join(", ")));
+            } else {
+                self.line("#[tokio::main]");
+            }
+        }
+        self.line(ALLOW);
+        let vis = if is_pub || extern_abi.is_some() {
+            "pub "
+        } else {
+            ""
+        };
+        let unsafe_kw = if is_unsafe_fn { "unsafe " } else { "" };
+        let async_kw = if is_async_fn { "async " } else { "" };
+        let abi_kw = match &extern_abi {
+            Some(abi) => format!("extern \"{abi}\" "),
+            None => String::new(),
+        };
+        let rust_name = if impl_ctx.is_some() {
+            fn_key_name.clone()
+        } else {
+            rust_item_ident(name)
+        };
+        self.line(&format!(
+            "{vis}{unsafe_kw}{async_kw}{abi_kw}fn {rust_name}{generics_str}({}){result} {{",
+            signature.join(", ")
+        ));
+        self.indent += 1;
+        let wrap_catch_unwind =
+            extern_abi.as_deref() == Some("C") && self.opts.profile != CompileProfile::NoStd;
+        if wrap_catch_unwind {
+            self.line("std::panic::catch_unwind(core::panic::AssertUnwindSafe(move || {");
+            self.indent += 1;
+        }
+        for (local, ty) in self.locals(&scope) {
+            if params.contains(&local) {
+                continue;
+            }
+            let ident = rust_ident(&local);
+            let uninit = matches!(
+                ty,
+                Type::Future(_)
+                    | Type::ForeignRust { .. }
+                    | Type::Opaque(_)
+                    | Type::CStr
+                    | Type::Result(..)
+            );
+            let declaration = if uninit {
+                if let Type::ForeignRust { path, args, .. } = &ty
+                    && path == "aoclang_rt_core::mmio::MmioReg"
+                    && !args.is_empty()
+                    && args
+                        .iter()
+                        .all(|a| !matches!(a, Type::Var(_) | Type::Error | Type::Null))
+                {
+                    format!(
+                        "let mut {ident}: {};",
+                        self.rust_var_type(&scope, &local, &ty)
+                    )
+                } else {
+                    format!("let mut {ident};")
+                }
+            } else {
+                format!(
+                    "let mut {ident}: {} = {};",
+                    self.rust_var_type(&scope, &local, &ty),
+                    self.default_value(&ty)
+                )
+            };
+            self.line(&declaration);
+        }
+        if self.opts.profile == CompileProfile::Core
+            && self.opts.entry_mode == EntryMode::Bin
+            && impl_ctx.is_none()
+            && name == "main"
+            && self.opts.alloc
+            && let Some(limit) = self.opts.max_single_alloc_bytes
+        {
+            let limit_expr = if limit == u64::MAX {
+                "u64::MAX".to_string()
+            } else {
+                format!("{limit}u64")
+            };
+            let alloc_mod = if self.is_standalone_core() {
+                "aoclang_rt_alloc"
+            } else {
+                "aoclang::rt_alloc"
+            };
+            self.line(&format!(
+                "{alloc_mod}::set_max_single_alloc_bytes({limit_expr});",
+            ));
+        }
+        self.stmts(body);
+        if returns_value && !(self.opts.forbid_implicit_panics && stmt_list_always_returns(body)) {
+            let tail = self.no_return_call(name, stmt.line);
+            self.line(&format!("{tail};"));
+        }
+        if wrap_catch_unwind {
+            self.indent -= 1;
+            self.line("})).unwrap_or_else(|_| std::process::abort())");
+        }
+        self.indent -= 1;
+        self.line("}");
+        self.scopes.clear();
+    }
+
+    fn emit_test(&mut self, t: &TestDecl) {
+        let scope = Scope::Test(t.id);
+        self.scopes = vec![scope.clone()];
+        self.ret = Type::Unit;
+        self.may_return_null = false;
+        self.temp = 0;
+        self.by_ref.clear();
+        self.by_mut.clear();
+        self.captured_common.clear();
+        self.ctx_owned = false;
+        let slug: String = t
+            .desc
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let slug = slug.trim_matches('_');
+        let fn_name = if slug.is_empty() {
+            format!("__aoc_test_{}", t.id)
+        } else {
+            format!("__aoc_test_{}_{}", t.id, slug)
+        };
+        self.line("");
+        self.line("#[cfg(test)]");
+        self.line("#[test]");
+        self.line(ALLOW);
+        self.line(&format!("fn {fn_name}() {{"));
+        self.indent += 1;
+        for (local, ty) in self.locals(&scope) {
+            let declaration = format!(
+                "let mut {}: {} = {};",
+                rust_ident(&local),
+                self.rust_var_type(&scope, &local, &ty),
+                self.default_value(&ty)
+            );
+            self.line(&declaration);
+        }
+        self.stmts(&t.body);
+        self.indent -= 1;
+        self.line("}");
+        self.scopes.clear();
+    }
+
     /// Переменные области видимости: внутреннее имя и тип, в алфавитном порядке.
     fn locals(&self, scope: &Scope) -> Vec<(String, Type)> {
         let mut names = self
@@ -1167,18 +3370,20 @@ impl<'a> Gen<'a> {
         let mut signature: Vec<String> = Vec::new();
         for (position, (param, ty)) in params.iter().zip(&info.params).enumerate() {
             let ident = rust_ident(param);
+            let _ = ident;
+            let rty = self.rust_type(ty);
             match modes.get(position) {
                 Some(ParamMode::Read) => {
-                    signature.push(format!("{ident}: &{}", rust_type(ty)));
+                    signature.push(format!("{ident}: &{rty}"));
                     self.by_ref.insert(param.clone());
                 }
                 Some(ParamMode::Mutate) => {
-                    signature.push(format!("{ident}: &mut {}", rust_type(ty)));
+                    signature.push(format!("{ident}: &mut {rty}"));
                     self.by_ref.insert(param.clone());
                     self.by_mut.insert(param.clone());
                 }
                 // изменяемый: функция может менять параметр на месте до присваивания ему нового значения
-                _ => signature.push(format!("mut {ident}: {}", rust_type(ty))),
+                _ => signature.push(format!("mut {ident}: {rty}")),
             }
         }
         // структура общих переменных — последним параметром: к этому моменту аргументы уже вычислены
@@ -1189,9 +3394,9 @@ impl<'a> Gen<'a> {
         let result = if !returns_value {
             String::new()
         } else if info.may_return_null {
-            format!(" -> Option<{}>", rust_type(&info.ret))
+            format!(" -> Option<{}>", self.rust_type(&info.ret))
         } else {
-            format!(" -> {}", rust_type(&info.ret))
+            format!(" -> {}", self.rust_type(&info.ret))
         };
         self.line("");
         self.line(ALLOW);
@@ -1209,13 +3414,13 @@ impl<'a> Gen<'a> {
                 "let mut {}: {} = {};",
                 rust_ident(&local),
                 self.rust_var_type(&scope, &local, &ty),
-                default_value(&ty)
+                self.default_value(&ty)
             );
             self.line(&declaration);
         }
         self.stmts(body);
         if returns_value {
-            let tail = format!("aoclang::rt::no_return({name:?}, {});", stmt.line);
+            let tail = format!("{};", self.no_return_call(name, stmt.line));
             self.line(&tail);
         }
         self.indent -= 1;
@@ -1247,7 +3452,7 @@ impl<'a> Gen<'a> {
                 "let mut {}: {} = {};",
                 rust_ident(&key),
                 self.rust_var_type(&scope, &key, &ty),
-                default_value(&ty)
+                self.default_value(&ty)
             );
             self.line(&declaration);
         }
@@ -1274,8 +3479,30 @@ impl<'a> Gen<'a> {
     /// `true` — оператор заканчивает блок выходом.
     fn stmt(&mut self, stmt: &Stmt) -> bool {
         let line = stmt.line;
+        self.current_aoc_line = line;
         match &stmt.kind {
             StmtKind::Pass | StmtKind::FnDef { .. } => {}
+            StmtKind::Unsafe { body } => {
+                self.line("unsafe {");
+                self.indent += 1;
+                let diverged = self.stmts(body);
+                self.indent -= 1;
+                self.line("}");
+                return diverged;
+            }
+            StmtKind::When {
+                cond,
+                body,
+                otherwise,
+                ..
+            } => {
+                if crate::module_graph::eval_when_cond(cond, self.opts) {
+                    return self.stmts(body);
+                } else if let Some(alt) = otherwise {
+                    return self.stmts(alt);
+                }
+                return false;
+            }
             StmtKind::Expr(expr) => {
                 let code = self.expr(expr);
                 self.emit(&code);
@@ -1310,6 +3537,56 @@ impl<'a> Gen<'a> {
                 [target] => self.assign_to(target, value),
                 parts => self.unpack(parts, value, line),
             },
+            StmtKind::TypedAssign { name, value, .. } => {
+                if name == "_" {
+                    let code = self.expr(value);
+                    self.emit(&code);
+                    if code.ty != Type::Unit {
+                        self.line(&format!("let _ = {};", code.value()));
+                    }
+                    return false;
+                }
+                let scope = self.scope();
+                let key = self
+                    .analysis
+                    .typed_assign_vars
+                    .get(&stmt.id)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        if self
+                            .analysis
+                            .vars
+                            .contains_key(&(scope.clone(), name.clone()))
+                        {
+                            name.clone()
+                        } else {
+                            self.analysis
+                                .vars
+                                .keys()
+                                .find(|(s, n)| {
+                                    *s == scope
+                                        && n.starts_with(name.as_str())
+                                        && n[name.len()..].starts_with('#')
+                                })
+                                .map(|(_, n)| n.clone())
+                                .unwrap_or_else(|| name.clone())
+                        }
+                    });
+                let owner = self.owner_of(&key);
+                let hint = self.value_hint(&owner, &key);
+                let code = self.expr_as(value, Some(&hint));
+                self.emit(&code);
+                if code.ty == Type::Never {
+                    if !matches!(&code.val, Val::Owned(s) if is_temp_ident(s)) {
+                        self.line(&format!("let _ = {};", code.value()));
+                    }
+                    return true;
+                }
+                let place = self.owned_place(&owner, &key);
+                let expected = self.var_type(&owner, &key).clone();
+                let rhs = self.stored(&expected, &code);
+                self.line(&format!("{place} = {rhs};"));
+            }
             StmtKind::AugAssign { target, op, value } => self.aug_assign(target, *op, value),
             StmtKind::If { arms, otherwise } => {
                 // блок заканчивается выходом, только если выходят все ветки и ветка «иначе» есть
@@ -1336,9 +3613,19 @@ impl<'a> Gen<'a> {
                 body,
             } => {
                 let names = self.analysis.loop_vars[&stmt.id].clone();
-                self.with_loop_strings(body, &[iter], names, |g| {
-                    g.for_statement(stmt, pattern, iter, body)
-                });
+                if let Some(iter_ty) =
+                    self.analysis.expr_types.get(&iter.id).cloned().filter(|t| {
+                        matches!(t, Type::Array { .. } | Type::Slice { .. } | Type::Bytes)
+                    })
+                {
+                    self.with_loop_strings(body, &[iter], names.clone(), |g| {
+                        g.for_slice_or_array_stmt(pattern, iter, &iter_ty, &names, body);
+                    });
+                } else {
+                    self.with_loop_strings(body, &[iter], names, |g| {
+                        g.for_statement(stmt, pattern, iter, body)
+                    });
+                }
             }
         }
         false
@@ -1403,7 +3690,7 @@ impl<'a> Gen<'a> {
         }
         if code.ty == Type::Null && is_optional(var_ty) {
             let inner_rs = match var_ty {
-                Type::Opt(inner) => rust_type(inner),
+                Type::Opt(inner) => self.rust_type(inner),
                 _ => "()".to_string(),
             };
             if matches!(&code.val, Val::Owned(s) if is_pure_literal(s, &Type::Null)) {
@@ -1412,6 +3699,39 @@ impl<'a> Gen<'a> {
             return format!("{{ let _ = {}; None::<{inner_rs}> }}", code.refer());
         }
         let value = code.value();
+        let value = match (var_ty, &code.ty) {
+            (
+                Type::Func {
+                    tier: FuncTier::Local,
+                    params,
+                    ..
+                },
+                Type::Func {
+                    tier: FuncTier::FnPtr,
+                    ..
+                },
+            ) => format!(
+                "{}::LocalFunc{}::new({value})",
+                self.func_mod(),
+                params.len()
+            ),
+            (
+                Type::Func {
+                    tier: FuncTier::Sync,
+                    params,
+                    ..
+                },
+                Type::Func {
+                    tier: FuncTier::FnPtr,
+                    ..
+                },
+            ) => format!(
+                "{}::SyncFunc{}::new({value})",
+                self.func_mod(),
+                params.len()
+            ),
+            _ => value,
+        };
         if is_optional(var_ty) && !is_optional(&code.ty) {
             format!("Some({value})")
         } else {
@@ -1450,8 +3770,45 @@ impl<'a> Gen<'a> {
                 index,
                 default,
             } => self.aug_assign_index_default(target, recv, index, default, op, value),
-            _ => unreachable!("слева от «+=» — имя или элемент контейнера"),
+            ExprKind::Attr { recv, name } => self.aug_assign_attr(target, recv, name, op, value),
+            _ => unreachable!("слева от «+=» — имя, поле или элемент контейнера"),
         }
+    }
+
+    fn aug_assign_attr(&mut self, target: &Expr, recv: &Expr, name: &str, op: BinOp, value: &Expr) {
+        let field_ty = self.ty(target);
+        let rhs_ty = self.ty(value);
+        let old_code = self.attr(target, recv, name, false);
+        self.emit(&old_code);
+        if old_code.ty == Type::Never {
+            if !matches!(&old_code.val, Val::Owned(s) if is_temp_ident(s)) {
+                self.line(&format!("let _ = {};", old_code.value()));
+            }
+            return;
+        }
+        let old_temp = self.fresh();
+        self.line(&format!("let {old_temp} = {};", old_code.value()));
+        let rhs = self.expr(value);
+        self.emit(&rhs);
+        if rhs.ty == Type::Never {
+            if !matches!(&rhs.val, Val::Owned(s) if is_temp_ident(s)) {
+                self.line(&format!("let _ = {};", rhs.value()));
+            }
+            return;
+        }
+        let old_wrapped = Code::owned(old_temp, field_ty.clone());
+        let new_expr = self.binary_text(
+            op,
+            &old_wrapped,
+            &field_ty,
+            &rhs,
+            &rhs_ty,
+            &field_ty,
+            target.line,
+        );
+        let new_temp = self.fresh();
+        self.line(&format!("let mut {new_temp} = {new_expr};"));
+        self.store(target, Code::owned(new_temp, field_ty));
     }
 
     /// `m[k, default=expr] += v`: лениво читает текущее значение или `default`, вычисляет новое и записывает обратно.
@@ -1508,7 +3865,7 @@ impl<'a> Gen<'a> {
             return;
         }
         let old_code = Code::owned(old_temp, elem_ty.clone());
-        let new_expr = binary_text(
+        let new_expr = self.binary_text(
             op,
             &old_code,
             &elem_ty,
@@ -1520,22 +3877,20 @@ impl<'a> Gen<'a> {
         let new_temp = self.fresh();
         self.line(&format!("let mut {new_temp} = {new_expr};"));
         self.line(&format!(
-            "aoclang::rt::dict_insert(&mut {recv_place}, {key_temp}, {new_temp});"
+            "{}::dict_insert(&mut {recv_place}, {key_temp}, {new_temp});",
+            self.alloc_rt_mod()
         ));
     }
 
     /// `xs[i] += v`, `m[k][j] += v`, `p![0] += v`: корень и каждый индекс вычисляются строго один раз,
     /// старое значение читается до вычисления правой части (освобождая заимствование контейнера).
     fn aug_assign_index(&mut self, target: &Expr, op: BinOp, value: &Expr) {
-        enum AugStep<'e> {
-            Index {
-                recv: &'e Expr,
-                index: &'e Expr,
-                line: u32,
-            },
-            Unwrap {
-                line: u32,
-            },
+        fn is_lvalue_place(expr: &Expr) -> bool {
+            match &expr.kind {
+                ExprKind::Name(_) => true,
+                ExprKind::Attr { recv, .. } => is_lvalue_place(recv),
+                _ => false,
+            }
         }
         let mut steps: Vec<AugStep<'_>> = Vec::new();
         let mut cur = target;
@@ -1558,8 +3913,154 @@ impl<'a> Gen<'a> {
         }
         steps.reverse();
         let root_expr = cur;
-        let is_name_root = matches!(root_expr.kind, ExprKind::Name(_));
-        let non_name_root = if is_name_root {
+        let packed_first = match steps.first() {
+            Some(AugStep::Index { recv, line, .. }) => {
+                let rty = self.ty(recv);
+                if matches!(&rty, Type::Bytes | Type::Array { .. } | Type::Slice { .. })
+                    && let ExprKind::Attr {
+                        recv: struct_recv,
+                        name: field_name,
+                    } = &recv.kind
+                    && let Type::Struct { id, .. } = self.ty(struct_recv)
+                    && self.is_packed_struct(id)
+                {
+                    Some((struct_recv.as_ref(), field_name.as_str(), rty, *line))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        // Вычисляем все индексы цепочки строго один раз слева направо.
+        let mut raw_indices: Vec<Code> = Vec::new();
+        let mut idx_tys: Vec<Type> = Vec::new();
+        for step in &steps {
+            if let AugStep::Index { index, .. } = step {
+                idx_tys.push(self.ty(index));
+                raw_indices.push(self.expr(index));
+            }
+        }
+        let (idx_pre, idx_codes) = self.materialize(raw_indices);
+        for Line(rel, statement) in &idx_pre {
+            self.line_at(self.indent + rel, statement);
+        }
+        if idx_codes.iter().any(|c| c.ty == Type::Never) {
+            for c in &idx_codes {
+                if c.ty == Type::Never && !matches!(&c.val, Val::Owned(s) if is_temp_ident(s)) {
+                    self.line(&format!("let _ = {};", c.value()));
+                }
+            }
+            return;
+        }
+        let mut idx_vars: Vec<(String, Type)> = Vec::with_capacity(idx_codes.len());
+        for (idx_code, idx_ty) in idx_codes.into_iter().zip(idx_tys) {
+            if let Val::Owned(ref name) = idx_code.val
+                && is_temp_ident(name)
+            {
+                idx_vars.push((name.clone(), idx_ty));
+            } else {
+                let temp = self.fresh();
+                self.line(&format!("let mut {temp} = {};", idx_code.value()));
+                idx_vars.push((temp, idx_ty));
+            }
+        }
+
+        if let Some((struct_recv, field_name, field_ty, first_line)) = packed_first {
+            let (idx0_var, idx0_ty) = &idx_vars[0];
+            let oob0 = self.index_oob_fail(first_line);
+            let conv0 = if *idx0_ty == Type::Usize {
+                idx0_var.clone()
+            } else {
+                format!("usize::try_from({idx0_var}).unwrap_or_else(|_| {oob0})")
+            };
+            let cidx0 = self.fresh();
+            self.line(&format!("let {cidx0}: usize = {conv0};"));
+            let struct_read = self.expr(struct_recv);
+            self.emit(&struct_read);
+            if struct_read.ty == Type::Never {
+                return;
+            }
+            let ident = rust_item_ident(field_name);
+            let len_expr = match &field_ty {
+                Type::Array { len, .. } => format!("{len}usize"),
+                _ => format!(
+                    "unsafe {{ core::ptr::addr_of!({}.{ident}).read_unaligned() }}.len()",
+                    struct_read.place()
+                ),
+            };
+            self.line(&format!("if {cidx0} >= {len_expr} {{ {oob0} }}"));
+            let slot_ty = match &field_ty {
+                Type::Array { elem, .. } | Type::Slice { elem, .. } => (**elem).clone(),
+                Type::Bytes => Type::U8,
+                _ => unreachable!(),
+            };
+            let rs_slot_ty = self.rust_type(&slot_ty);
+            if steps.len() == 1 {
+                let old_temp = self.fresh();
+                self.line(&format!(
+                    "let {old_temp} = unsafe {{ core::ptr::addr_of!({}.{ident}).cast::<{rs_slot_ty}>().add({cidx0}).read_unaligned() }};",
+                    struct_read.place()
+                ));
+                let rhs_ty = self.ty(value);
+                let rhs = self.expr(value);
+                self.emit(&rhs);
+                if rhs.ty == Type::Never {
+                    if !matches!(&rhs.val, Val::Owned(s) if is_temp_ident(s)) {
+                        self.line(&format!("let _ = {};", rhs.value()));
+                    }
+                    return;
+                }
+                let old_code = Code::owned(old_temp, slot_ty.clone());
+                let new_expr = self.binary_text(
+                    op,
+                    &old_code,
+                    &slot_ty,
+                    &rhs,
+                    &rhs_ty,
+                    &slot_ty,
+                    target.line,
+                );
+                let new_temp = self.fresh();
+                self.line(&format!("let mut {new_temp} = {new_expr};"));
+                let struct_write = self.expr_mut(struct_recv);
+                self.emit(&struct_write);
+                self.line(&format!(
+                    "unsafe {{ core::ptr::addr_of_mut!({}.{ident}).cast::<{rs_slot_ty}>().add({cidx0}).write_unaligned({new_temp}); }}",
+                    struct_write.place()
+                ));
+                return;
+            }
+            let slot_temp = self.fresh();
+            self.line(&format!(
+                "let mut {slot_temp}: {rs_slot_ty} = unsafe {{ core::ptr::addr_of!({}.{ident}).cast::<{rs_slot_ty}>().add({cidx0}).read_unaligned() }};",
+                struct_read.place()
+            ));
+            let slot_code = Code {
+                pre: Vec::new(),
+                val: Val::Place(slot_temp.clone()),
+                ty: slot_ty,
+                deferred_effect: false,
+            };
+            self.aug_assign_index_from_root(
+                target,
+                op,
+                value,
+                &steps[1..],
+                &idx_vars[1..],
+                None,
+                Some(slot_code),
+            );
+            let struct_write = self.expr_mut(struct_recv);
+            self.emit(&struct_write);
+            self.line(&format!(
+                "unsafe {{ core::ptr::addr_of_mut!({}.{ident}).cast::<{rs_slot_ty}>().add({cidx0}).write_unaligned({slot_temp}); }}",
+                struct_write.place()
+            ));
+            return;
+        }
+
+        let non_name_root = if is_lvalue_place(root_expr) {
             None
         } else {
             let root_code = self.expr(root_expr);
@@ -1580,68 +4081,80 @@ impl<'a> Gen<'a> {
             })
         };
 
-        // Вычисляем все индексы цепочки строго один раз слева направо.
-        let raw_indices: Vec<Code> = steps
-            .iter()
-            .filter_map(|step| match step {
-                AugStep::Index { index, .. } => Some(self.expr(index)),
-                AugStep::Unwrap { .. } => None,
-            })
-            .collect();
-        let (idx_pre, idx_codes) = self.materialize(raw_indices);
-        for Line(rel, statement) in &idx_pre {
-            self.line_at(self.indent + rel, statement);
-        }
-        if idx_codes.iter().any(|c| c.ty == Type::Never) {
-            for c in &idx_codes {
-                if c.ty == Type::Never && !matches!(&c.val, Val::Owned(s) if is_temp_ident(s)) {
-                    self.line(&format!("let _ = {};", c.value()));
-                }
-            }
-            return;
-        }
-        let mut idx_vars: Vec<String> = Vec::with_capacity(idx_codes.len());
-        for idx_code in idx_codes {
-            if let Val::Owned(ref name) = idx_code.val
-                && is_temp_ident(name)
-            {
-                idx_vars.push(name.clone());
-            } else {
-                let temp = self.fresh();
-                self.line(&format!("let mut {temp} = {};", idx_code.value()));
-                idx_vars.push(temp);
-            }
-        }
+        self.aug_assign_index_from_root(
+            target,
+            op,
+            value,
+            &steps,
+            &idx_vars,
+            Some(root_expr),
+            non_name_root,
+        );
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn aug_assign_index_from_root(
+        &mut self,
+        target: &Expr,
+        op: BinOp,
+        value: &Expr,
+        steps: &[AugStep<'_>],
+        idx_vars: &[(String, Type)],
+        root_expr: Option<&Expr>,
+        non_name_root: Option<Code>,
+    ) {
         // Читаем старое значение элемента и сразу завершаем заимствование контейнера до `value`.
         let read_root = match &non_name_root {
             Some(root) => root.clone(),
-            None => self.expr(root_expr),
+            None => {
+                let r = self.expr(root_expr.expect("lvalue корень"));
+                self.emit(&r);
+                if r.ty == Type::Never {
+                    return;
+                }
+                r
+            }
         };
         let mut cur_ref = read_root.refer();
         let mut idx_pos = 0usize;
-        for step in &steps {
+        let mut checked_idx_vars: Vec<Option<String>> = vec![None; idx_vars.len()];
+        for step in steps {
             match step {
                 AugStep::Index {
                     recv,
                     line: step_line,
                     ..
                 } => {
-                    let idx_var = &idx_vars[idx_pos];
+                    let (idx_var, idx_ty) = &idx_vars[idx_pos];
+                    let pos = idx_pos;
                     idx_pos += 1;
                     cur_ref = match self.ty(recv) {
-                        Type::List(_) => {
-                            format!("aoclang::rt::at({cur_ref}, {idx_var}, {step_line})")
-                        }
+                        Type::List(_) => self.call_rt_at(&cur_ref, idx_var, *step_line),
                         Type::Dict(..) => {
-                            format!("aoclang::rt::dict_at({cur_ref}, &{idx_var}, {step_line})")
+                            self.call_rt_dict_at(&cur_ref, &format!("&{idx_var}"), *step_line)
                         }
-                        _ => unreachable!("изменяемый элемент — в списке или словаре"),
+                        Type::Array { .. } | Type::Slice { .. } | Type::Bytes => {
+                            let oob = self.index_oob_fail(*step_line);
+                            let conv = if *idx_ty == Type::Usize {
+                                idx_var.clone()
+                            } else {
+                                format!("usize::try_from({idx_var}).unwrap_or_else(|_| {oob})")
+                            };
+                            let cidx = self.fresh();
+                            self.line(&format!("let {cidx}: usize = {conv};"));
+                            self.line(&format!("if {cidx} >= ({cur_ref}).len() {{ {oob} }}"));
+                            checked_idx_vars[pos] = Some(cidx.clone());
+                            format!("(&({cur_ref})[{cidx}])")
+                        }
+                        _ => unreachable!(
+                            "изменяемый элемент — в списке, словаре, массиве или срезе"
+                        ),
                     };
                 }
                 AugStep::Unwrap { line: step_line } => {
-                    cur_ref =
-                        format!("&(*aoclang::rt::unwrap_opt(({cur_ref}).as_ref(), {step_line}))");
+                    let unwrapped =
+                        self.unwrap_opt_call(&format!("({cur_ref}).as_ref()"), *step_line);
+                    cur_ref = format!("&(*{unwrapped})");
                 }
             }
         }
@@ -1664,7 +4177,7 @@ impl<'a> Gen<'a> {
             return;
         }
         let old_code = Code::owned(old_temp, elem_ty.clone());
-        let new_expr = binary_text(
+        let new_expr = self.binary_text(
             op,
             &old_code,
             &elem_ty,
@@ -1679,7 +4192,11 @@ impl<'a> Gen<'a> {
         // Записываем новое значение по уже сохранённым индексам.
         let write_root = match non_name_root {
             Some(root) => root,
-            None => self.expr_mut(root_expr),
+            None => {
+                let w = self.expr_mut(root_expr.expect("lvalue корень"));
+                self.emit(&w);
+                w
+            }
         };
         let mut cur_mut = write_root.place();
         let last = steps.len() - 1;
@@ -1691,23 +4208,35 @@ impl<'a> Gen<'a> {
                     line: step_line,
                     ..
                 } => {
-                    let idx_var = &idx_vars[write_idx_pos];
+                    let (idx_var, _) = &idx_vars[write_idx_pos];
+                    let pos = write_idx_pos;
                     write_idx_pos += 1;
                     cur_mut = match self.ty(recv) {
-                        Type::List(_) => {
-                            format!("*aoclang::rt::at_mut(&mut {cur_mut}, {idx_var}, {step_line})")
-                        }
-                        Type::Dict(..) => {
-                            format!(
-                                "*aoclang::rt::dict_at_mut(&mut {cur_mut}, &{idx_var}, {step_line})"
+                        Type::List(_) => format!(
+                            "*{}",
+                            self.call_rt_at_mut(&format!("&mut {cur_mut}"), idx_var, *step_line)
+                        ),
+                        Type::Dict(..) => format!(
+                            "*{}",
+                            self.call_rt_dict_at_mut(
+                                &format!("&mut {cur_mut}"),
+                                &format!("&{idx_var}"),
+                                *step_line,
                             )
+                        ),
+                        Type::Array { .. } | Type::Slice { mutable: true, .. } => {
+                            let cidx = checked_idx_vars[pos].as_deref().expect("checked");
+                            format!("({cur_mut})[{cidx}]")
                         }
-                        _ => unreachable!("изменяемый элемент — в списке или словаре"),
+                        _ => unreachable!(
+                            "изменяемый элемент — в списке, словаре, массиве или срезе"
+                        ),
                     };
                 }
                 AugStep::Unwrap { line: step_line } => {
-                    cur_mut =
-                        format!("*aoclang::rt::unwrap_opt(({cur_mut}).as_mut(), {step_line})");
+                    let unwrapped =
+                        self.unwrap_opt_call(&format!("({cur_mut}).as_mut()"), *step_line);
+                    cur_mut = format!("*{unwrapped}");
                 }
             }
         }
@@ -1719,19 +4248,24 @@ impl<'a> Gen<'a> {
         else {
             unreachable!("запись по индексу заканчивается шагом индексации");
         };
-        let last_idx = &idx_vars[write_idx_pos];
+        let (last_idx, _) = &idx_vars[write_idx_pos];
         match self.ty(last_recv) {
             Type::List(_) => {
-                self.line(&format!(
-                    "*aoclang::rt::at_mut(&mut {cur_mut}, {last_idx}, {last_line}) = {new_temp};"
-                ));
+                let target_mut =
+                    self.call_rt_at_mut(&format!("&mut {cur_mut}"), last_idx, last_line);
+                self.line(&format!("*{target_mut} = {new_temp};"));
             }
             Type::Dict(..) => {
                 self.line(&format!(
-                    "aoclang::rt::dict_insert(&mut {cur_mut}, {last_idx}, {new_temp});"
+                    "{}::dict_insert(&mut {cur_mut}, {last_idx}, {new_temp});",
+                    self.alloc_rt_mod()
                 ));
             }
-            _ => unreachable!("запись по индексу — в список или словарь"),
+            Type::Array { .. } | Type::Slice { mutable: true, .. } => {
+                let cidx = checked_idx_vars[write_idx_pos].as_deref().expect("checked");
+                self.line(&format!("({cur_mut})[{cidx}] = {new_temp};"));
+            }
+            _ => unreachable!("запись по индексу — в список, словарь, массив или изменяемый срез"),
         }
     }
 
@@ -1778,7 +4312,51 @@ impl<'a> Gen<'a> {
                 self.emit(&code);
                 self.unpack_parts(parts, code, target.line);
             }
-            ExprKind::Attr { .. } => unreachable!("запись в поле добавляется с сеткой"),
+            ExprKind::Attr { recv, name } => {
+                let r = self.expr_mut(recv);
+                self.emit(&r);
+                self.emit(&code);
+                if r.ty == Type::Never || code.ty == Type::Never {
+                    return;
+                }
+                let place = r.place();
+                let ident = rust_item_ident(name);
+                if let Type::Struct { id, .. } = &r.ty {
+                    let sdef = self.analysis.struct_defs.get(id);
+                    let field_ty = sdef
+                        .and_then(|sd| sd.fields.iter().find(|(n, _, _)| n == name))
+                        .map(|(_, _, t)| t);
+                    let val_expr =
+                        field_ty.map_or_else(|| code.value(), |ft| self.stored(ft, &code));
+                    if sdef.is_some_and(|sd| sd.is_bitfield) {
+                        self.line(&format!("{place}.set_{name}({val_expr});"));
+                        return;
+                    }
+                    if self.is_packed_struct(*id) {
+                        let write_val = if sdef.is_some_and(|sd| sd.is_union)
+                            && field_ty.is_some_and(|ft| !is_copy(ft))
+                        {
+                            format!("core::mem::ManuallyDrop::new({val_expr})")
+                        } else {
+                            val_expr
+                        };
+                        self.line(&format!(
+                            "unsafe {{ core::ptr::addr_of_mut!({place}.{ident}).write_unaligned({write_val}); }}"
+                        ));
+                        return;
+                    }
+                    if sdef.is_some_and(|sd| sd.is_union) && field_ty.is_some_and(|ft| !is_copy(ft))
+                    {
+                        self.line(&format!(
+                            "{place}.{ident} = core::mem::ManuallyDrop::new({val_expr});"
+                        ));
+                        return;
+                    }
+                    self.line(&format!("{place}.{ident} = {val_expr};"));
+                    return;
+                }
+                self.line(&format!("{place}.{ident} = {};", code.value()));
+            }
             _ => unreachable!("слева от «=» — имя или элемент контейнера"),
         }
     }
@@ -1787,7 +4365,26 @@ impl<'a> Gen<'a> {
     fn store_index(&mut self, recv: &Expr, index: &Expr, code: Code) {
         // как в Python: сначала значение, затем индекс, затем контейнер
         let index_code = self.expr(index);
-        let recv_code = self.expr_mut(recv);
+        let recv_ty = self.ty(recv);
+        let packed_attr = if matches!(
+            &recv_ty,
+            Type::Bytes | Type::Array { .. } | Type::Slice { .. }
+        ) && let ExprKind::Attr {
+            recv: struct_recv,
+            name: field_name,
+        } = &recv.kind
+            && let Type::Struct { id, .. } = self.ty(struct_recv)
+            && self.is_packed_struct(id)
+        {
+            Some((struct_recv, field_name.as_str()))
+        } else {
+            None
+        };
+        let recv_code = if let Some((struct_recv, _)) = packed_attr {
+            self.expr_mut(struct_recv)
+        } else {
+            self.expr_mut(recv)
+        };
         let (pre, mut parts) =
             self.materialize_except(vec![code, index_code, recv_code], &[false, false, true]);
         let recv_code = parts.pop().expect("контейнер");
@@ -1809,13 +4406,13 @@ impl<'a> Gen<'a> {
         let key = self.fresh();
         self.line(&format!("let mut {key} = {};", index_code.value()));
         let value = self.fresh();
-        let stored_val = match &recv_code.ty {
+        let stored_val = match &recv_ty {
             Type::List(item) => self.stored(item, &code),
             Type::Dict(_, item) => self.stored(item, &code),
             _ => code.value(),
         };
         self.line(&format!("let mut {value} = {stored_val};"));
-        match recv_code.ty {
+        match recv_ty {
             Type::Grid => {
                 let place = match &recv_code.val {
                     Val::Place(s) if s.starts_with('*') => format!("({s})"),
@@ -1824,16 +4421,48 @@ impl<'a> Gen<'a> {
                 self.line(&format!("{place}.set({key}.0, {key}.1, {value}, {line});"));
             }
             Type::List(_) => {
-                self.line(&format!(
-                    "*aoclang::rt::at_mut(&mut {}, {key}, {line}) = {value};",
-                    recv_code.place()
-                ));
+                let target_mut =
+                    self.call_rt_at_mut(&format!("&mut {}", recv_code.place()), &key, line);
+                self.line(&format!("*{target_mut} = {value};"));
             }
             Type::Dict(..) => {
                 self.line(&format!(
-                    "aoclang::rt::dict_insert(&mut {}, {key}, {value});",
+                    "{}::dict_insert(&mut {}, {key}, {value});",
+                    self.alloc_rt_mod(),
                     recv_code.place()
                 ));
+            }
+            Type::Bytes | Type::Array { .. } | Type::Slice { .. } => {
+                let oob = self.index_oob_fail(line);
+                let conv = if index_code.ty == Type::Usize {
+                    key.clone()
+                } else {
+                    format!("usize::try_from({key}).unwrap_or_else(|_| {oob})")
+                };
+                let cidx = self.fresh();
+                self.line(&format!("let {cidx}: usize = {conv};"));
+                if let Some((_, field_name)) = packed_attr {
+                    let elem_ty = self.rust_type(&code.ty);
+                    let ident = rust_item_ident(field_name);
+                    let len_expr = match &recv_ty {
+                        Type::Array { len, .. } => format!("{len}usize"),
+                        _ => format!(
+                            "unsafe {{ core::ptr::addr_of!({}.{ident}).read_unaligned() }}.len()",
+                            recv_code.place()
+                        ),
+                    };
+                    self.line(&format!("if {cidx} >= {len_expr} {{ {oob} }}"));
+                    self.line(&format!(
+                        "unsafe {{ core::ptr::addr_of_mut!({}.{ident}).cast::<{elem_ty}>().add({cidx}).write_unaligned({value}); }}",
+                        recv_code.place()
+                    ));
+                } else {
+                    self.line(&format!(
+                        "if {cidx} >= ({}).len() {{ {oob} }}",
+                        recv_code.place()
+                    ));
+                    self.line(&format!("({})[{cidx}] = {value};", recv_code.place()));
+                }
             }
             _ => unreachable!("запись по индексу — в список или словарь"),
         }
@@ -1921,10 +4550,8 @@ impl<'a> Gen<'a> {
         let temp = self.fresh();
         self.line(&format!("let mut {temp} = {};", code.value()));
         if matches!(code.ty, Type::List(_)) {
-            let count = parts.len();
-            self.line(&format!(
-                "aoclang::rt::check_unpack_len({temp}.len(), {count}, {line});"
-            ));
+            let check = self.call_rt_check_unpack_len(&format!("{temp}.len()"), parts.len(), line);
+            self.line(&check);
         }
         for (position, part) in parts.iter().enumerate() {
             if matches!(&part.kind, ExprKind::Name(n) if n == "_") {
@@ -1937,7 +4564,9 @@ impl<'a> Gen<'a> {
             };
             let val = match code.ty {
                 Type::Tuple(_) => Val::Ref(format!("&{temp}.{position}")),
-                _ => Val::Ref(format!("aoclang::rt::at(&{temp}, {position}i64, {line})")),
+                _ => {
+                    Val::Ref(self.call_rt_at(&format!("&{temp}"), &format!("{position}i64"), line))
+                }
             };
             let item = Code {
                 pre: Vec::new(),
@@ -1957,7 +4586,7 @@ impl<'a> Gen<'a> {
             if !matches!(&inner_code.val, Val::Owned(s) if is_temp_ident(s)) {
                 pre.push(stmt_line(format!("let _ = {};", inner_code.value())));
             }
-            format!("None::<{}>", rust_type(payload_ty))
+            format!("None::<{}>", self.rust_type(payload_ty))
         } else if inner_code.ty == Type::Null {
             self.stored(&opt_hint, &inner_code)
         } else {
@@ -2001,10 +4630,12 @@ impl<'a> Gen<'a> {
                         }
                     }
                     Type::List(item_ty) => {
-                        self.line(&format!(
-                            "aoclang::rt::check_unpack_len({temp}.len(), {}, {line});",
-                            parts.len()
-                        ));
+                        let check = self.call_rt_check_unpack_len(
+                            &format!("{temp}.len()"),
+                            parts.len(),
+                            line,
+                        );
+                        self.line(&check);
                         let iter_tmp = self.fresh();
                         self.line(&format!("let mut {iter_tmp} = {temp}.into_iter();"));
                         for part in parts {
@@ -2220,14 +4851,16 @@ impl<'a> Gen<'a> {
     }
 
     fn return_statement(&mut self, value: Option<&Expr>, line: u32) {
-        let in_function = matches!(self.scope(), Scope::Fn { .. }) && !is_lambda(&self.scope());
+        let in_function = matches!(self.scope(), Scope::Fn { .. } | Scope::ModFn { .. })
+            && !is_lambda(&self.scope());
         let Some(expr) = value else {
             if in_function && (self.ret != Type::Unit || self.may_return_null) {
                 let name = match self.scope() {
-                    Scope::Fn { name, .. } => name,
+                    Scope::Fn { name, .. } | Scope::ModFn { name, .. } => name,
                     _ => unreachable!(),
                 };
-                self.line(&format!("aoclang::rt::no_return({name:?}, {line});"));
+                let call = self.no_return_call(&name, line);
+                self.line(&format!("{call};"));
             } else {
                 self.line("return;");
             }
@@ -2254,8 +4887,10 @@ impl<'a> Gen<'a> {
         let value = match (&code.ty, self.may_return_null) {
             (Type::Null, _) if !code.deferred_effect => "None".to_string(),
             (Type::Null, _) => format!("{{ let _ = {}; None }}", code.refer()),
-            (_, true) if !is_optional(&code.ty) => format!("Some({})", code.value()),
-            _ => code.value(),
+            (_, true) if !is_optional(&code.ty) => {
+                format!("Some({})", self.stored(&self.ret, &code))
+            }
+            _ => self.stored(&hint, &code),
         };
         self.line(&format!("return {value};"));
     }
@@ -2271,7 +4906,8 @@ impl<'a> Gen<'a> {
             self.line(&format!("if !({}) {{", condition.place()));
             self.indent += 1;
             self.line(&format!(
-                "aoclang::rt::assert_failed({line}, || String::new());"
+                "{};",
+                self.assert_failed_call(line, "|| String::new()")
             ));
             self.indent -= 1;
             self.line("}");
@@ -2334,9 +4970,14 @@ impl<'a> Gen<'a> {
         };
         self.line(&format!("if !({condition}) {{"));
         self.indent += 1;
-        self.line(&format!(
-            "aoclang::rt::assert_failed({line}, || format!(\"{{}} {operator} {{}}\", aoclang::to_str(&{a}), aoclang::to_str(&{b})));"
-        ));
+        let io = self.io_mod();
+        let assert_call = self.assert_failed_call(
+            line,
+            &format!(
+                "|| format!(\"{{}} {operator} {{}}\", {io}::to_str(&{a}), {io}::to_str(&{b}))"
+            ),
+        );
+        self.line(&format!("{assert_call};"));
         self.indent -= 1;
         self.line("}");
     }
@@ -2372,9 +5013,18 @@ impl<'a> Gen<'a> {
             }
             let (x, a, b) = (&names[0], &names[1], &names[2]);
             let dots = if *inclusive { "..=" } else { ".." };
+            let in_range_expr = if self.is_standalone_core() {
+                if *inclusive {
+                    format!("({a}..={b}).contains(&{x})")
+                } else {
+                    format!("({a}..{b}).contains(&{x})")
+                }
+            } else {
+                format!("aoclang::rt::in_range({x}, {a}, {b}, {inclusive})")
+            };
             (
                 pre,
-                format!("aoclang::rt::in_range({x}, {a}, {b}, {inclusive})"),
+                in_range_expr,
                 format!("format!(\"{{{x}}} {op} {{{a}}}{dots}{{{b}}}\")"),
             )
         } else {
@@ -2396,11 +5046,12 @@ impl<'a> Gen<'a> {
                 pre.push(stmt_line(format!("let {name} = {};", code.refer())));
                 code.val = Val::Ref(name);
             }
+            let io = self.io_mod();
             (
                 pre,
                 self.membership_text(&item, &container),
                 format!(
-                    "format!(\"{{}} {op} {{}}\", aoclang::to_str({}), aoclang::to_str({}))",
+                    "format!(\"{{}} {op} {{}}\", {io}::to_str({}), {io}::to_str({}))",
                     item.refer(),
                     container.refer()
                 ),
@@ -2414,9 +5065,8 @@ impl<'a> Gen<'a> {
         } else {
             format!("!({condition})")
         };
-        self.line(&format!(
-            "if {failed} {{ aoclang::rt::assert_failed({line}, || {message}); }}"
-        ));
+        let assert_call = self.assert_failed_call(line, &format!("|| {message}"));
+        self.line(&format!("if {failed} {{ {assert_call}; }}"));
     }
 
     // ---------------------------------------------------------------- выражения
@@ -2444,24 +5094,48 @@ impl<'a> Gen<'a> {
         // переменную p, а не само число
         let ty = match (&expr.kind, &ty) {
             (
-                ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_),
+                ExprKind::Int { .. } | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_),
                 Type::Opt(inner),
             ) => (**inner).clone(),
             _ => ty,
         };
         match &expr.kind {
-            ExprKind::Int(value) => {
-                let text = if ty == Type::Float {
-                    format!("{}f64", *value as f64)
+            ExprKind::Int { neg, mag } => {
+                let text = if ty == Type::F32 {
+                    if *neg {
+                        format!("-({mag} as f32)")
+                    } else {
+                        format!("{mag}.0f32")
+                    }
+                } else if ty == Type::Float {
+                    if *neg {
+                        format!("-({mag} as f64)")
+                    } else {
+                        format!("{mag}f64")
+                    }
                 } else {
-                    format!("{value}i64")
+                    let sfx = rust_int_suffix(&ty).unwrap_or("i64");
+                    if *neg {
+                        format!("-{mag}{sfx}")
+                    } else {
+                        format!("{mag}{sfx}")
+                    }
                 };
                 Code::owned(text, ty)
             }
-            ExprKind::Float(value) => Code::owned(float_literal(*value), ty),
+            ExprKind::Float(value) => {
+                let text = if ty == Type::F32 {
+                    format!("({} as f32)", float_literal(*value))
+                } else {
+                    float_literal(*value)
+                };
+                Code::owned(text, ty)
+            }
             ExprKind::Str(text) => {
                 let literal = if ty == Type::Char {
                     format!("{:?}", text.chars().next().expect("в символе один знак"))
+                } else if ty == Type::StrSlice {
+                    format!("{text:?}")
                 } else {
                     format!("String::from({text:?})")
                 };
@@ -2470,13 +5144,41 @@ impl<'a> Gen<'a> {
             ExprKind::Bool(value) => Code::owned(value.to_string(), ty),
             ExprKind::Null => {
                 let inner = match hint {
-                    Some(Type::Opt(inner)) => rust_type(inner),
+                    Some(Type::Opt(inner)) => self.rust_type(inner),
                     _ => "()".to_string(),
                 };
                 Code::owned(format!("None::<{inner}>"), Type::Null)
             }
             ExprKind::Name(_) => self.name(expr, ty, mutate, true),
-            ExprKind::Unary { operand, .. } => {
+            ExprKind::Path(_) => self.path_code(expr, ty),
+            ExprKind::StructLit { path: _, fields } => self.emit_struct_lit(expr, fields, ty),
+            ExprKind::Unary { op, operand } => {
+                if *op == UnOp::Neg
+                    && let ExprKind::Int { neg, mag } = &operand.kind
+                {
+                    let folded_neg = !*neg;
+                    let text = if ty == Type::F32 {
+                        if folded_neg {
+                            format!("-({mag} as f32)")
+                        } else {
+                            format!("{mag}.0f32")
+                        }
+                    } else if ty == Type::Float {
+                        if folded_neg {
+                            format!("-({mag} as f64)")
+                        } else {
+                            format!("{mag}f64")
+                        }
+                    } else {
+                        let sfx = rust_int_suffix(&ty).unwrap_or("i64");
+                        if folded_neg {
+                            format!("-{mag}{sfx}")
+                        } else {
+                            format!("{mag}{sfx}")
+                        }
+                    };
+                    return Code::owned(text, ty);
+                }
                 let inner = self.expr(operand);
                 if inner.ty == Type::Never || ty == Type::Never {
                     let pre = inner.pre.clone();
@@ -2491,6 +5193,21 @@ impl<'a> Gen<'a> {
                             "{{ let __u = {}; (-__u.0, -__u.1, -__u.2) }}",
                             inner.value()
                         )
+                    }
+                    t if t.is_int() && self.opts.overflow != OverflowPolicy::CargoDefault => {
+                        let sfx = rust_int_suffix(t).unwrap_or("i64");
+                        match self.opts.overflow {
+                            OverflowPolicy::Checked => {
+                                self.call_rt_core_neg(sfx, &inner.value(), expr.line)
+                            }
+                            OverflowPolicy::Wrapping => {
+                                format!("({}).wrapping_neg()", inner.value())
+                            }
+                            OverflowPolicy::Saturating => {
+                                format!("({}).saturating_neg()", inner.value())
+                            }
+                            OverflowPolicy::CargoDefault => format!("(-{})", inner.value()),
+                        }
                     }
                     _ => format!("(-{})", inner.value()),
                 };
@@ -2562,13 +5279,55 @@ impl<'a> Gen<'a> {
                 start,
                 stop,
                 step,
-            } => self.slice_of(
-                expr,
-                recv,
-                start.as_deref(),
-                stop.as_deref(),
-                step.as_deref(),
-            ),
+            } => {
+                let recv_ty = self.ty(recv);
+                let is_zero_copy_slice = step.is_none()
+                    && (matches!(
+                        recv_ty,
+                        Type::Bytes | Type::Slice { .. } | Type::Array { .. }
+                    ) || matches!(
+                        &recv_ty,
+                        Type::ForeignRust { path, .. } if path == "bytes::Bytes"
+                    ));
+                if is_zero_copy_slice {
+                    let mut raw = vec![self.expr(recv)];
+                    if let Some(s) = start {
+                        raw.push(self.expr(s));
+                    }
+                    if let Some(e) = stop {
+                        raw.push(self.expr(e));
+                    }
+                    let (pre, codes) = self.materialize(raw);
+                    if codes.iter().any(|c| c.ty == Type::Never) {
+                        return self.never_code_from(pre, &codes, ty);
+                    }
+                    let mut it = codes.into_iter();
+                    let r = it.next().expect("slice recv");
+                    let r_place = r.place();
+                    let lo = match start {
+                        Some(_) => format!("(({}) as usize)", it.next().expect("start").value()),
+                        None => "0usize".to_string(),
+                    };
+                    let hi = match stop {
+                        Some(_) => format!("(({}) as usize)", it.next().expect("stop").value()),
+                        None => format!("({r_place}).len()"),
+                    };
+                    Code {
+                        pre,
+                        val: Val::Owned(format!("(&({r_place})[{lo}..{hi}])")),
+                        ty,
+                        deferred_effect: false,
+                    }
+                } else {
+                    self.slice_of(
+                        expr,
+                        recv,
+                        start.as_deref(),
+                        stop.as_deref(),
+                        step.as_deref(),
+                    )
+                }
+            }
             ExprKind::Range {
                 start,
                 stop,
@@ -2579,25 +5338,238 @@ impl<'a> Gen<'a> {
             {
                 let opt = self.expr_mut(inner);
                 let place = opt.place();
+                let unwrapped = self.unwrap_opt_call(&format!("({place}).as_mut()"), expr.line);
                 Code {
                     pre: opt.pre,
-                    val: Val::Ref(format!(
-                        "aoclang::rt::unwrap_opt(({place}).as_mut(), {})",
-                        expr.line
-                    )),
+                    val: Val::Ref(unwrapped),
                     ty,
                     deferred_effect: true,
                 }
             }
             ExprKind::Unwrap(inner) => self.unwrap_expr(expr, inner),
+            ExprKind::Try(inner) => {
+                let inner_code = self.expr(inner);
+                if inner_code.ty == Type::Never {
+                    return self.never_code_from(inner_code.pre.clone(), &[inner_code], ty);
+                }
+                let text = format!("({})?", inner_code.value());
+                self.result(text, ty, inner_code.pre)
+            }
             ExprKind::Coalesce { lhs, rhs } => self.coalesce_expr(expr, lhs, rhs, hint),
             ExprKind::Match { subject, arms } => self.match_expr(expr, subject, arms, hint),
+            ExprKind::List(items) if matches!(self.ty(expr), Type::Array { .. }) => {
+                let arr_ty = self.ty(expr);
+                let Type::Array { elem, .. } = &arr_ty else {
+                    unreachable!()
+                };
+                let mut raw = Vec::with_capacity(items.len());
+                for item in items {
+                    raw.push(self.expr_as(item, Some(elem)));
+                }
+                let (pre, codes) = self.materialize(raw);
+                if codes.iter().any(|c| c.ty == Type::Never) {
+                    return self.never_code_from(pre, &codes, arr_ty);
+                }
+                let parts: Vec<String> = codes.iter().map(|c| self.stored(elem, c)).collect();
+                self.result(format!("[{}]", parts.join(", ")), arr_ty, pre)
+            }
             ExprKind::List(items) => self.list_literal(expr, items),
             ExprKind::Dict(pairs) => self.dict_literal(expr, pairs),
             ExprKind::Set(items) => self.set_literal(expr, items),
             ExprKind::Tuple(items) => self.tuple_literal(expr, items),
-            ExprKind::Method { recv, name, args } => self.method(expr, recv, name, args),
-            ExprKind::Attr { recv, name } => self.attr(expr, recv, name, mutate),
+            ExprKind::Method { recv, name, args } => {
+                let recv_ty = self.analysis.expr_types.get(&recv.id).cloned();
+                match (recv_ty.as_ref(), name.as_str()) {
+                    (Some(Type::Str | Type::StrSlice), "as_bytes") if args.is_empty() => {
+                        if let ExprKind::Str(lit) = &recv.kind {
+                            self.result(format!("{lit:?}.as_bytes()"), ty, Vec::new())
+                        } else {
+                            let r = self.expr(recv);
+                            let pre = r.pre.clone();
+                            self.result(format!("({}.as_bytes())", r.place()), ty, pre)
+                        }
+                    }
+                    (Some(Type::Bytes), "as_bytes") if args.is_empty() => {
+                        let r = self.expr(recv);
+                        let pre = r.pre.clone();
+                        self.result(format!("({}.as_slice())", r.place()), ty, pre)
+                    }
+                    (Some(Type::Str | Type::StrSlice), "as_str") if args.is_empty() => {
+                        if let ExprKind::Str(lit) = &recv.kind {
+                            self.result(format!("{lit:?}"), ty, Vec::new())
+                        } else {
+                            let r = self.expr(recv);
+                            let pre = r.pre.clone();
+                            self.result(format!("({}.as_str())", r.place()), ty, pre)
+                        }
+                    }
+                    (Some(Type::Bytes | Type::Slice { .. } | Type::Array { .. }), "len")
+                        if args.is_empty() =>
+                    {
+                        let r = self.expr(recv);
+                        let pre = r.pre.clone();
+                        self.result(format!("({}.len())", r.place()), ty, pre)
+                    }
+                    (Some(Type::Bytes | Type::Slice { .. } | Type::Array { .. }), "get")
+                        if args.len() == 1 =>
+                    {
+                        let r = self.expr(recv);
+                        let idx = self.expr(&args[0].value);
+                        let (pre, codes) = self.materialize(vec![r, idx]);
+                        if codes.iter().any(|c| c.ty == Type::Never) {
+                            return self.never_code_from(pre, &codes, ty);
+                        }
+                        let elem_copy = match recv_ty.as_ref() {
+                            Some(Type::Bytes) => true,
+                            Some(Type::Slice { elem, .. } | Type::Array { elem, .. }) => {
+                                self.is_copy_val(elem)
+                            }
+                            _ => false,
+                        };
+                        let conv = if elem_copy { "copied()" } else { "cloned()" };
+                        self.result(
+                            format!(
+                                "({}).get(({}) as usize).{conv}",
+                                codes[0].place(),
+                                codes[1].value()
+                            ),
+                            ty,
+                            pre,
+                        )
+                    }
+                    (
+                        Some(Type::Bytes | Type::Slice { .. } | Type::Array { .. }),
+                        "split_at_checked",
+                    ) if args.len() == 1 => {
+                        let r = self.expr(recv);
+                        let idx = self.expr(&args[0].value);
+                        let (pre, codes) = self.materialize(vec![r, idx]);
+                        if codes.iter().any(|c| c.ty == Type::Never) {
+                            return self.never_code_from(pre, &codes, ty);
+                        }
+                        self.result(
+                            format!(
+                                "({}).split_at_checked(({}) as usize)",
+                                codes[0].place(),
+                                codes[1].value()
+                            ),
+                            ty,
+                            pre,
+                        )
+                    }
+                    (Some(rty), "checked_div" | "checked_rem")
+                        if rty.is_int() && args.len() == 1 =>
+                    {
+                        let r = self.expr(recv);
+                        let d = self.expr(&args[0].value);
+                        let (pre, codes) = self.materialize(vec![r, d]);
+                        if codes.iter().any(|c| c.ty == Type::Never) {
+                            return self.never_code_from(pre, &codes, ty);
+                        }
+                        self.result(
+                            format!("({}).{name}({})", codes[0].value(), codes[1].value()),
+                            ty,
+                            pre,
+                        )
+                    }
+                    (Some(Type::ForeignRust { path, .. }), mname)
+                        if path == "aoclang_rt_core::mmio::MmioReg" =>
+                    {
+                        let r = self.expr(recv);
+                        match mname {
+                            "read" if args.is_empty() => {
+                                let pre = r.pre.clone();
+                                self.result(format!("unsafe {{ ({}).read() }}", r.place()), ty, pre)
+                            }
+                            "write" if args.len() == 1 => {
+                                let v = self.expr(&args[0].value);
+                                let (pre, codes) = self.materialize(vec![r, v]);
+                                if codes.iter().any(|c| c.ty == Type::Never) {
+                                    return self.never_code_from(pre, &codes, ty);
+                                }
+                                self.result(
+                                    format!(
+                                        "unsafe {{ ({}).write({}) }}",
+                                        codes[0].place(),
+                                        codes[1].value()
+                                    ),
+                                    ty,
+                                    pre,
+                                )
+                            }
+                            "as_ptr" if args.is_empty() => {
+                                let pre = r.pre.clone();
+                                self.result(format!("({}).as_ptr()", r.place()), ty, pre)
+                            }
+                            _ => self.method(expr, recv, name, args),
+                        }
+                    }
+                    (Some(Type::ForeignRust { path, .. }), "get")
+                        if is_nonzero_rust_path(path) && args.is_empty() =>
+                    {
+                        let r = self.expr(recv);
+                        let pre = r.pre.clone();
+                        self.result(format!("({}).get()", r.place()), ty, pre)
+                    }
+                    (Some(Type::ForeignRust { path, .. }), mname)
+                        if path == "bytes::Bytes"
+                            && matches!(
+                                mname,
+                                "len" | "is_empty" | "as_bytes" | "as_slice" | "as_ref"
+                            ) =>
+                    {
+                        let r = self.expr(recv);
+                        let pre = r.pre.clone();
+                        let call = match mname {
+                            "len" => format!("({}.len())", r.place()),
+                            "is_empty" => format!("({}.is_empty())", r.place()),
+                            _ => format!("(&*{})", r.place()),
+                        };
+                        self.result(call, ty, pre)
+                    }
+                    (Some(Type::Var(_)), _) => {
+                        let recv_c = self.expr(recv);
+                        let mut raw = Vec::with_capacity(args.len() + 1);
+                        raw.push(recv_c);
+                        for a in args {
+                            raw.push(self.expr(&a.value));
+                        }
+                        let (pre, codes) = self.materialize(raw);
+                        if codes.iter().any(|c| c.ty == Type::Never) {
+                            return self.never_code_from(pre, &codes, ty);
+                        }
+                        let r_val = codes[0].value();
+                        let a_vals: Vec<String> = codes[1..].iter().map(Code::value).collect();
+                        self.result(format!("({r_val}).{name}({})", a_vals.join(", ")), ty, pre)
+                    }
+                    _ => self.method(expr, recv, name, args),
+                }
+            }
+            ExprKind::Attr { recv, name }
+                if name == "await" && self.opts.profile != CompileProfile::Aoc =>
+            {
+                let c = self.expr(recv);
+                if c.ty == Type::Never {
+                    return self.never_code_from(c.pre.clone(), &[c], ty);
+                }
+                self.result(format!("({}).await", c.value()), ty, c.pre)
+            }
+            ExprKind::Attr { recv, name } => {
+                if self
+                    .analysis
+                    .expr_types
+                    .get(&recv.id)
+                    .is_some_and(|t| matches!(t, Type::ForeignRust { .. }))
+                {
+                    let c = self.expr(recv);
+                    if c.ty == Type::Never {
+                        return self.never_code_from(c.pre.clone(), &[c], ty);
+                    }
+                    self.result(format!("({}).{name}", c.value()), ty, c.pre)
+                } else {
+                    self.attr(expr, recv, name, mutate)
+                }
+            }
             ExprKind::Lambda { params, body } => self.lambda(expr, params, body),
             ExprKind::Comprehension {
                 expr: item,
@@ -2614,6 +5586,42 @@ impl<'a> Gen<'a> {
             } => self.dict_comp(expr, key, value, clauses),
             ExprKind::DoBlock { stmts, result } => {
                 self.do_block(expr, stmts, result.as_deref(), hint)
+            }
+            ExprKind::UnsafeBlock { stmts, result } => {
+                self.prefixed_brace_block("unsafe", expr, stmts, result.as_deref(), hint)
+            }
+            ExprKind::AsyncBlock {
+                is_move,
+                stmts,
+                result,
+            } => {
+                let prefix = if *is_move { "async move" } else { "async" };
+                self.prefixed_brace_block(prefix, expr, stmts, result.as_deref(), hint)
+            }
+            ExprKind::Await(inner) => {
+                let c = self.expr(inner);
+                if c.ty == Type::Never {
+                    return self.never_code_from(c.pre.clone(), &[c], ty);
+                }
+                self.result(format!("({}).await", c.value()), ty, c.pre)
+            }
+            ExprKind::Cast {
+                expr: inner,
+                ty: target_te,
+            } => {
+                let c = self.expr(inner);
+                if c.ty == Type::Never {
+                    return self.never_code_from(c.pre.clone(), &[c], ty);
+                }
+                let mod_id = match self.scopes.last() {
+                    Some(Scope::Module(id)) | Some(Scope::ModFn { module_id: id, .. }) => *id,
+                    _ => ROOT_MODULE_ID,
+                };
+                let rty = self.rust_type_expr(mod_id, target_te);
+                self.result(format!("(({}) as {rty})", c.value()), ty, c.pre)
+            }
+            ExprKind::MacroCall { path, raw_args } => {
+                self.result(format!("{}!{raw_args}", path.join("::")), ty, Vec::new())
             }
             ExprKind::PipeBind(pb) if !pb.optional => {
                 let input = &pb.input;
@@ -2712,7 +5720,7 @@ impl<'a> Gen<'a> {
                     ty.clone()
                 };
                 let none_rs = match &effective_ty {
-                    Type::Opt(inner) => format!("None::<{}>", rust_type(inner)),
+                    Type::Opt(inner) => format!("None::<{}>", self.rust_type(inner)),
                     _ => "None::<()>".to_string(),
                 };
                 let saved_indent = self.indent;
@@ -2748,7 +5756,14 @@ impl<'a> Gen<'a> {
                     deferred_effect,
                 }
             }
-            ExprKind::It | ExprKind::Pipe { .. } => {
+            ExprKind::It => {
+                if self.analysis.names.contains_key(&expr.id) {
+                    self.name(expr, ty, mutate, true)
+                } else {
+                    unreachable!("непониженный it без привязки")
+                }
+            }
+            ExprKind::Pipe { .. } => {
                 unreachable!("конвейер и it должны быть понижены при проверке типов")
             }
         }
@@ -2764,31 +5779,182 @@ impl<'a> Gen<'a> {
             })
     }
 
+    fn builtin_const_code(&self, name: &str, ty: Type) -> Option<Code> {
+        let seq = self.alloc_seq_mod();
+        match name {
+            "LEFT" | "FORWARD" => Some(Code::owned(format!("{seq}::DIR_LEFT"), ty)),
+            "RIGHT" | "BACK" => Some(Code::owned(format!("{seq}::DIR_RIGHT"), ty)),
+            "DIRS4" => Some(Code::owned("aoclang::grid::dirs4()".to_string(), ty)),
+            "DIRS8" => Some(Code::owned("aoclang::grid::dirs8()".to_string(), ty)),
+            "NORTH" => Some(Code::owned("aoclang::grid::north()".to_string(), ty)),
+            "EAST" => Some(Code::owned("aoclang::grid::east()".to_string(), ty)),
+            "SOUTH" => Some(Code::owned("aoclang::grid::south()".to_string(), ty)),
+            "WEST" => Some(Code::owned("aoclang::grid::west()".to_string(), ty)),
+            _ => None,
+        }
+    }
+
+    fn emit_struct_lit(&mut self, expr: &Expr, fields: &[(String, Expr)], ty: Type) -> Code {
+        let ctor_prefix = match self.analysis.resolved_refs.get(&expr.id) {
+            Some(ResolvedRef::StructCtor { type_id }) => {
+                if self
+                    .analysis
+                    .struct_defs
+                    .get(type_id)
+                    .is_some_and(|sd| sd.is_bitfield)
+                {
+                    let path = self.nominal_rust_path(*type_id);
+                    let mut raw = Vec::with_capacity(fields.len());
+                    for (_, fexpr) in fields {
+                        raw.push(self.expr(fexpr));
+                    }
+                    let (mut pre, codes) = self.materialize(raw);
+                    if codes.iter().any(|c| c.ty == Type::Never) {
+                        return self.never_code_from(pre, &codes, ty);
+                    }
+                    let tmp = self.fresh();
+                    pre.push(stmt_line(format!("let mut {tmp} = {path}::new(0);")));
+                    for ((fname, _), c) in fields.iter().zip(codes) {
+                        pre.push(stmt_line(format!("{tmp}.set_{fname}({});", c.value())));
+                    }
+                    return Code {
+                        pre,
+                        val: Val::Owned(tmp),
+                        ty,
+                        deferred_effect: false,
+                    };
+                }
+                self.nominal_rust_path(*type_id)
+            }
+            Some(ResolvedRef::EnumVariant { type_id, variant }) => {
+                format!(
+                    "{}::{}",
+                    self.nominal_rust_path(*type_id),
+                    rust_item_ident(variant)
+                )
+            }
+            _ => unreachable!("конструктор структуры разрешён при проверке типов"),
+        };
+        let field_types: HashMap<String, Type> = match &ty {
+            Type::Struct { id, .. } => self
+                .analysis
+                .struct_defs
+                .get(id)
+                .map(|sd| {
+                    sd.fields
+                        .iter()
+                        .map(|(n, _, t)| (n.clone(), t.clone()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Type::Enum { id, .. } => {
+                let vname = match self.analysis.resolved_refs.get(&expr.id) {
+                    Some(ResolvedRef::EnumVariant { variant, .. }) => variant.as_str(),
+                    _ => "",
+                };
+                self.analysis
+                    .enum_defs
+                    .get(id)
+                    .and_then(|ed| ed.variants.iter().find(|(vn, _)| vn == vname))
+                    .and_then(|(_, vk)| match vk {
+                        EnumVariantInfo::Struct(fs) => {
+                            Some(fs.iter().map(|(n, _, t)| (n.clone(), t.clone())).collect())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_default()
+            }
+            _ => HashMap::new(),
+        };
+        let mut raw = Vec::with_capacity(fields.len());
+        for (fname, fexpr) in fields {
+            let fhint = field_types.get(fname);
+            raw.push(self.expr_as(fexpr, fhint));
+        }
+        let (pre, codes) = self.materialize(raw);
+        if codes.iter().any(|c| c.ty == Type::Never) {
+            return self.never_code_from(pre, &codes, ty);
+        }
+        let is_union = matches!(
+            &ty,
+            Type::Struct { id, .. }
+                if self.analysis.struct_defs.get(id).is_some_and(|sd| sd.is_union)
+        );
+        let mut field_strs = Vec::with_capacity(fields.len());
+        for ((fname, _), code) in fields.iter().zip(codes) {
+            let fty = field_types.get(fname).unwrap_or(&code.ty);
+            let stored = self.stored(fty, &code);
+            let val = if is_union && !is_copy(fty) {
+                format!("core::mem::ManuallyDrop::new({stored})")
+            } else {
+                stored
+            };
+            field_strs.push(format!("{}: {val}", rust_item_ident(fname)));
+        }
+        let text = format!("{ctor_prefix} {{ {} }}", field_strs.join(", "));
+        self.result(text, ty, pre)
+    }
+
+    fn path_code(&self, expr: &Expr, ty: Type) -> Code {
+        match self.analysis.resolved_refs.get(&expr.id) {
+            Some(ResolvedRef::AxisConst(v)) => Code::owned(v.to_string(), ty),
+            Some(ResolvedRef::Builtin(bname)) => self
+                .builtin_const_code(bname, ty)
+                .expect("известная встроенная константа"),
+            Some(ResolvedRef::ModConst { module_id, name }) => {
+                self.mod_const_code(*module_id, name, ty)
+            }
+            Some(ResolvedRef::EnumVariant { type_id, variant }) => Code::owned(
+                format!(
+                    "{}::{}",
+                    self.nominal_rust_path(*type_id),
+                    rust_item_ident(variant)
+                ),
+                ty,
+            ),
+            Some(ResolvedRef::ExternalPath(full)) => Code::owned(full.clone(), ty),
+            Some(ResolvedRef::CFfiFn(name)) => Code::owned(format!("__aoc_c_ffi::{name}"), ty),
+            Some(ResolvedRef::CppFfiFn(name)) => Code::owned(format!("__aoc_cpp_ffi::{name}"), ty),
+            _ => unreachable!("путь должен быть разрешён при проверке типов"),
+        }
+    }
+
     /// Имя переменной: по ссылке — параметр-контейнер; после проверки на null — само значение.
     fn name(&mut self, expr: &Expr, ty: Type, mutate: bool, unwrap: bool) -> Code {
+        if let Some(resolved) = self.analysis.resolved_refs.get(&expr.id) {
+            match resolved {
+                ResolvedRef::AxisConst(v) => return Code::owned(v.to_string(), ty),
+                ResolvedRef::Builtin(bname) => {
+                    if let Some(code) = self.builtin_const_code(bname, ty.clone()) {
+                        return code;
+                    }
+                }
+                ResolvedRef::ModConst { module_id, name } => {
+                    return self.mod_const_code(*module_id, name, ty);
+                }
+                ResolvedRef::EnumVariant { type_id, variant } => {
+                    return Code::owned(
+                        format!(
+                            "{}::{}",
+                            self.nominal_rust_path(*type_id),
+                            rust_item_ident(variant)
+                        ),
+                        ty,
+                    );
+                }
+                ResolvedRef::ModFn { .. }
+                | ResolvedRef::StructCtor { .. }
+                | ResolvedRef::TypeMethod { .. }
+                | ResolvedRef::ExternalPath(_)
+                | ResolvedRef::CFfiFn(_)
+                | ResolvedRef::CppFfiFn(_) => {}
+            }
+        }
         let key = self.name_key(expr);
-        if self.is_builtin_const(&key) {
-            match key.as_str() {
-                "LEFT" | "FORWARD" => {
-                    return Code::owned("aoclang::seq::DIR_LEFT".to_string(), ty);
-                }
-                "RIGHT" | "BACK" => {
-                    return Code::owned("aoclang::seq::DIR_RIGHT".to_string(), ty);
-                }
-                _ => {}
-            }
-            let source = match key.as_str() {
-                "DIRS4" => Some("dirs4"),
-                "DIRS8" => Some("dirs8"),
-                "NORTH" => Some("north"),
-                "EAST" => Some("east"),
-                "SOUTH" => Some("south"),
-                "WEST" => Some("west"),
-                _ => None,
-            };
-            if let Some(source) = source {
-                return Code::owned(format!("aoclang::grid::{source}()"), ty);
-            }
+        if self.is_builtin_const(&key)
+            && let Some(code) = self.builtin_const_code(&key, ty.clone())
+        {
+            return code;
         }
         let owner = self.owner_of(&key);
         let ident = rust_ident(&key);
@@ -2839,7 +6005,7 @@ impl<'a> Gen<'a> {
             return self.never_code_from(pre, &[left, right], result);
         }
         let deferred_effect = left.deferred_effect || right.deferred_effect;
-        let text = binary_text(op, &left, &left_ty, &right, &right_ty, &result, line);
+        let text = self.binary_text(op, &left, &left_ty, &right, &right_ty, &result, line);
         Code {
             pre,
             val: Val::Owned(text),
@@ -2855,7 +6021,7 @@ impl<'a> Gen<'a> {
         }
         // сравнение с null смотрит на саму переменную, даже если она уже проверена
         let code = match &other.kind {
-            ExprKind::Name(_) => {
+            ExprKind::Name(_) | ExprKind::It => {
                 let ty = self.ty(other);
                 self.name(other, ty, false, false)
             }
@@ -2959,6 +6125,7 @@ impl<'a> Gen<'a> {
                 let (pre, [left, right]) = self.materialize_pair(left, right);
                 let deferred_effect = left.deferred_effect || right.deferred_effect;
                 let text = dataset::mask_text(
+                    self,
                     *op,
                     &left,
                     &left.ty.clone(),
@@ -3086,9 +6253,13 @@ impl<'a> Gen<'a> {
         let probe = code.place();
         let text = match &code.ty {
             Type::Bool => probe,
-            Type::Int => format!("({probe} != 0)"),
-            Type::Float => format!("({probe} != 0.0)"),
+            t if t.is_int() => format!("({probe} != 0)"),
+            t if t.is_float() => format!("({probe} != 0.0)"),
             Type::Str
+            | Type::Bytes
+            | Type::StrSlice
+            | Type::Slice { .. }
+            | Type::Array { .. }
             | Type::List(_)
             | Type::Dict(..)
             | Type::Set(_)
@@ -3107,9 +6278,13 @@ impl<'a> Gen<'a> {
             }
             Type::Opt(inner) => match inner.as_ref() {
                 Type::Bool => format!("(({probe}) == Some(true))"),
-                Type::Int => format!("(({probe}).is_some_and(|__v| __v != 0))"),
-                Type::Float => format!("(({probe}).is_some_and(|__v| __v != 0.0))"),
+                t if t.is_int() => format!("(({probe}).is_some_and(|__v| __v != 0))"),
+                t if t.is_float() => format!("(({probe}).is_some_and(|__v| __v != 0.0))"),
                 Type::Str
+                | Type::Bytes
+                | Type::StrSlice
+                | Type::Slice { .. }
+                | Type::Array { .. }
                 | Type::List(_)
                 | Type::Dict(..)
                 | Type::Set(_)
@@ -3120,6 +6295,8 @@ impl<'a> Gen<'a> {
                 }
                 _ => format!("({probe}.is_some())"),
             },
+            Type::Ptr { .. } => format!("(!({probe}).is_null())"),
+            Type::ForeignRust { .. } => probe.to_string(),
             other => unreachable!("вывод типов не пропускает {other:?} в условии"),
         };
         Code {
@@ -3133,24 +6310,164 @@ impl<'a> Gen<'a> {
     fn call(&mut self, expr: &Expr, func: &Expr, args: &[Arg], hint: Option<&Type>) -> Code {
         let line = expr.line;
         let ty = self.ty(expr);
-        let ExprKind::Name(name) = &func.kind else {
-            // (x => x * 2)(3): вызов записанной прямо стрелочной функции
-            return self.call_value(expr, func, args);
-        };
-        // переменная или параметр, в котором хранится функция-значение: f = x => x * 2; f(3)
-        if self.analysis.names.contains_key(&func.id) && matches!(self.ty(func), Type::Func(..)) {
-            return self.call_value(expr, func, args);
-        }
-        if let Some(key) = self.function_key(name) {
+        if let Some(key) = self.analysis.resolved_call_targets.get(&func.id).cloned() {
             return self.call_function(expr, &key, args);
         }
-        match name.as_str() {
+        if let Some(ResolvedRef::EnumVariant { type_id, variant }) =
+            self.analysis.resolved_refs.get(&func.id).cloned()
+        {
+            let v_tys: Vec<Type> = self
+                .analysis
+                .enum_defs
+                .get(&type_id)
+                .and_then(|ed| ed.variants.iter().find(|(vn, _)| *vn == variant))
+                .and_then(|(_, vk)| match vk {
+                    EnumVariantInfo::Tuple(ts) => Some(ts.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let raw: Vec<Code> = args
+                .iter()
+                .enumerate()
+                .map(|(i, a)| self.expr_as(&a.value, v_tys.get(i)))
+                .collect();
+            let (pre, codes) = self.materialize(raw);
+            if codes.iter().any(|c| c.ty == Type::Never) {
+                return self.never_code_from(pre, &codes, ty);
+            }
+            let call_args: Vec<String> = codes
+                .iter()
+                .enumerate()
+                .map(|(i, c)| self.stored(v_tys.get(i).unwrap_or(&c.ty), c))
+                .collect();
+            let path = self.nominal_rust_path(type_id);
+            let text = format!(
+                "{path}::{}({})",
+                rust_item_ident(&variant),
+                call_args.join(", ")
+            );
+            return self.result(text, ty, pre);
+        }
+        if let Some(ResolvedRef::ExternalPath(full)) =
+            self.analysis.resolved_refs.get(&func.id).cloned()
+        {
+            if full == "bytes::Bytes::from_static"
+                && args.len() == 1
+                && let ExprKind::Str(lit) = &args[0].value.kind
+            {
+                return self.result(
+                    format!("bytes::Bytes::from_static({lit:?}.as_bytes())"),
+                    ty,
+                    Vec::new(),
+                );
+            }
+            let fn_meta_params: Vec<String> = self
+                .find_extern_fn_meta(&full)
+                .map(|fm| fm.params.clone())
+                .unwrap_or_default();
+            let mut raw = Vec::with_capacity(args.len());
+            let mut keep_place = Vec::with_capacity(args.len());
+            let mut ref_kinds: Vec<Option<bool>> = Vec::with_capacity(args.len());
+            for (i, a) in args.iter().enumerate() {
+                let kind = fn_meta_params
+                    .get(i)
+                    .and_then(|p| parse_extern_ref_param(p));
+                ref_kinds.push(kind);
+                if kind == Some(true) {
+                    raw.push(self.expr_mut(&a.value));
+                    keep_place.push(true);
+                } else {
+                    raw.push(self.expr(&a.value));
+                    keep_place.push(false);
+                }
+            }
+            let (pre, codes) = self.materialize_except(raw, &keep_place);
+            if codes.iter().any(|c| c.ty == Type::Never) {
+                return self.never_code_from(pre, &codes, ty);
+            }
+            let call_args: Vec<String> = codes
+                .iter()
+                .zip(&ref_kinds)
+                .map(|(c, rk)| match rk {
+                    Some(true) => {
+                        if matches!(c.ty, Type::Slice { mutable: true, .. }) {
+                            c.value()
+                        } else {
+                            c.mut_ref()
+                        }
+                    }
+                    Some(false) => {
+                        if matches!(c.ty, Type::StrSlice | Type::CStr | Type::Slice { .. }) {
+                            c.value()
+                        } else {
+                            c.refer()
+                        }
+                    }
+                    None => c.value(),
+                })
+                .collect();
+            let text = if matches!(
+                full.as_str(),
+                "aoclang_rt_core::mmio::MmioReg::from_raw"
+                    | "aoclang_rt_core::mmio::MmioReg::from_addr"
+            ) {
+                format!("unsafe {{ {full}({}) }}", call_args.join(", "))
+            } else {
+                format!("{full}({})", call_args.join(", "))
+            };
+            return self.result(text, ty, pre);
+        }
+        if let Some(ResolvedRef::CFfiFn(name)) = self.analysis.resolved_refs.get(&func.id).cloned()
+        {
+            let raw: Vec<Code> = args.iter().map(|a| self.expr(&a.value)).collect();
+            let (pre, codes) = self.materialize(raw);
+            if codes.iter().any(|c| c.ty == Type::Never) {
+                return self.never_code_from(pre, &codes, ty);
+            }
+            let call_args: Vec<String> = codes.iter().map(Code::value).collect();
+            let text = format!("__aoc_c_ffi::{name}({})", call_args.join(", "));
+            return self.result(text, ty, pre);
+        }
+        if let Some(ResolvedRef::CppFfiFn(name)) =
+            self.analysis.resolved_refs.get(&func.id).cloned()
+        {
+            let raw: Vec<Code> = args.iter().map(|a| self.expr(&a.value)).collect();
+            let (pre, codes) = self.materialize(raw);
+            if codes.iter().any(|c| c.ty == Type::Never) {
+                return self.never_code_from(pre, &codes, ty);
+            }
+            let call_args: Vec<String> = codes.iter().map(Code::value).collect();
+            let text = format!("__aoc_cpp_ffi::{name}({})", call_args.join(", "));
+            return self.result(text, ty, pre);
+        }
+        let builtin_name = match self.analysis.resolved_refs.get(&func.id) {
+            Some(ResolvedRef::Builtin(bname)) => Some(bname.as_str()),
+            _ => match &func.kind {
+                ExprKind::Name(n) => {
+                    if self.analysis.names.contains_key(&func.id)
+                        && matches!(self.ty(func), Type::Func { .. })
+                    {
+                        return self.call_value(expr, func, args);
+                    }
+                    if let Some(key) = self.function_key(n) {
+                        return self.call_function(expr, &key, args);
+                    }
+                    Some(n.as_str())
+                }
+                _ => return self.call_value(expr, func, args),
+            },
+        };
+        let Some(name) = builtin_name else {
+            return self.call_value(expr, func, args);
+        };
+        match name {
             "print" => {
                 let raw: Vec<Code> = args.iter().map(|arg| self.expr(&arg.value)).collect();
                 let (mut pre, codes) = self.materialize(raw);
                 let shown: Vec<String> = codes.iter().map(Code::refer).collect();
                 pre.push(stmt_line(format!(
-                    "aoclang::print(&[{}]);",
+                    "{}::print(&[{}]);",
+                    self.io_mod(),
                     shown.join(", ")
                 )));
                 Code::unit(pre)
@@ -3171,9 +6488,9 @@ impl<'a> Gen<'a> {
                     let stored_v = self.stored(&effective_ty, &v);
                     pre.push(stmt_line(format!(
                         "let mut {tmp}: {} = {stored_v};",
-                        rust_type(&effective_ty)
+                        self.rust_type(&effective_ty)
                     )));
-                    pre.push(stmt_line(format!("aoclang::dbg_write(&{tmp});")));
+                    pre.push(stmt_line(format!("{}::dbg_write(&{tmp});", self.io_mod())));
                     Code {
                         pre,
                         val: Val::Owned(tmp),
@@ -3188,11 +6505,22 @@ impl<'a> Gen<'a> {
                     }
                     let shown: Vec<String> = codes.iter().map(Code::refer).collect();
                     let tmp = self.fresh();
-                    pre.push(stmt_line(format!(
-                        "let mut {tmp}: String = aoclang::dbg_concat(&[{}], {});",
-                        shown.join(", "),
-                        expr.line
-                    )));
+                    let concat_stmt = if self.is_standalone_core() {
+                        format!(
+                            "let mut {tmp}: String = aoclang_rt_std::dbg_concat_policy(&[{}], {}, {});",
+                            shown.join(", "),
+                            expr.line,
+                            self.runtime_policy_expr()
+                        )
+                    } else {
+                        format!(
+                            "let mut {tmp}: String = {}::dbg_concat(&[{}], {});",
+                            self.io_mod(),
+                            shown.join(", "),
+                            expr.line
+                        )
+                    };
+                    pre.push(stmt_line(concat_stmt));
                     Code {
                         pre,
                         val: Val::Owned(tmp),
@@ -3214,7 +6542,7 @@ impl<'a> Gen<'a> {
                     return self.never_code_from(pre, &[v, cb_code], effective_ty);
                 }
                 let val_param_ty = match &cb_code.ty {
-                    Type::Func(ps, _) if ps.len() == 1 => ps[0].clone(),
+                    Type::Func { params: ps, .. } if ps.len() == 1 => ps[0].clone(),
                     _ => effective_ty.clone(),
                 };
                 let mut pre = v.pre.clone();
@@ -3222,10 +6550,10 @@ impl<'a> Gen<'a> {
                 let stored_v = self.stored(&effective_ty, &v);
                 pre.push(stmt_line(format!(
                     "let mut {tmp}: {} = {stored_v};",
-                    rust_type(&effective_ty)
+                    self.rust_type(&effective_ty)
                 )));
                 pre.extend(cb_code.pre.iter().cloned());
-                let cb = data::callback(&cb_code);
+                let cb = self.callback_code(&cb_code);
                 let arg_ref = if effective_ty == val_param_ty {
                     format!("&{tmp}")
                 } else if val_param_ty == Type::Null {
@@ -3241,6 +6569,105 @@ impl<'a> Gen<'a> {
                     ty: effective_ty,
                     deferred_effect: false,
                 }
+            }
+            "Ok" => {
+                let ok_hint = match &ty {
+                    Type::Result(ok, _) => Some(ok.as_ref()),
+                    _ => None,
+                };
+                let code = self.expr_as(&args[0].value, ok_hint);
+                let pre = code.pre.clone();
+                if code.ty == Type::Never {
+                    return self.never_code_from(pre, &[code], ty);
+                }
+                let val = ok_hint.map_or_else(|| code.value(), |h| self.stored(h, &code));
+                self.result(format!("Ok({val})"), ty, pre)
+            }
+            "Err" => {
+                let err_hint = match &ty {
+                    Type::Result(_, err) => Some(err.as_ref()),
+                    _ => None,
+                };
+                let code = self.expr_as(&args[0].value, err_hint);
+                let pre = code.pre.clone();
+                if code.ty == Type::Never {
+                    return self.never_code_from(pre, &[code], ty);
+                }
+                let val = err_hint.map_or_else(|| code.value(), |h| self.stored(h, &code));
+                self.result(format!("Err({val})"), ty, pre)
+            }
+            "Bytes" => {
+                if args.is_empty() {
+                    self.result("Vec::<u8>::new()".to_string(), ty, Vec::new())
+                } else {
+                    let code = self.expr(&args[0].value);
+                    let pre = code.pre.clone();
+                    let text = match &code.ty {
+                        Type::Str => format!("{}.into_bytes()", code.value()),
+                        Type::StrSlice => format!("{}.as_bytes().to_vec()", code.value()),
+                        Type::Slice { .. } => format!("{}.to_vec()", code.value()),
+                        Type::List(elem) if **elem == Type::U8 => code.value(),
+                        Type::List(_) => format!(
+                            "{}.into_iter().map(|x| x as u8).collect::<Vec<u8>>()",
+                            code.value()
+                        ),
+                        _ => format!("vec![{} as u8]", code.value()),
+                    };
+                    self.result(text, ty, pre)
+                }
+            }
+            "Bytes_from" => {
+                let code = self.expr(&args[0].value);
+                let pre = code.pre.clone();
+                let text = match &code.ty {
+                    Type::Str => format!("{}.into_bytes()", code.value()),
+                    Type::StrSlice => format!("{}.as_bytes().to_vec()", code.value()),
+                    Type::Slice { .. } => format!("{}.to_vec()", code.value()),
+                    Type::List(elem) if **elem == Type::U8 => code.value(),
+                    Type::List(_) => format!(
+                        "{}.into_iter().map(|x| x as u8).collect::<Vec<u8>>()",
+                        code.value()
+                    ),
+                    _ => format!("{}.as_bytes().to_vec()", code.refer()),
+                };
+                self.result(text, ty, pre)
+            }
+            "Bytes_from_static" => {
+                if let ExprKind::Str(lit) = &args[0].value.kind {
+                    return self.result(format!("{lit:?}.as_bytes().to_vec()"), ty, Vec::new());
+                }
+                let code = self.expr(&args[0].value);
+                let pre = code.pre.clone();
+                let text = match &code.ty {
+                    Type::Str => format!("{}.into_bytes()", code.value()),
+                    Type::StrSlice => format!("{}.as_bytes().to_vec()", code.value()),
+                    Type::Slice { .. } | Type::Array { .. } => format!("{}.to_vec()", code.value()),
+                    Type::List(elem) if **elem == Type::U8 => code.value(),
+                    _ => format!("{}.as_bytes().to_vec()", code.refer()),
+                };
+                self.result(text, ty, pre)
+            }
+            "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64"
+            | "u128" | "usize" | "f32" | "f64" => {
+                let [arg] = args else {
+                    unreachable!("у «{name}» один аргумент")
+                };
+                let code = self.expr(&arg.value);
+                let pre = code.pre.clone();
+                if code.ty == Type::Never {
+                    return self.never_code_from(pre, &[code], ty);
+                }
+                let text = match &code.ty {
+                    Type::Str | Type::StrSlice => {
+                        let fail_parse = self.fail_expr_call("UserFail", line, "\"parse error\"");
+                        format!(
+                            "{}.parse::<{name}>().unwrap_or_else(|_| {fail_parse})",
+                            code.place()
+                        )
+                    }
+                    _ => format!("({} as {name})", code.value()),
+                };
+                self.result(text, ty, pre)
             }
             "input" => match args.len() {
                 0 => self.result(
@@ -3291,10 +6718,8 @@ impl<'a> Gen<'a> {
                     return self.never_code_from(pre, &[code], Type::Never);
                 }
                 let temp = self.fresh();
-                pre.push(stmt_line(format!(
-                    "let mut {temp}: () = aoclang::rt::fail({line}, {});",
-                    code.refer()
-                )));
+                let fail_call = self.fail_expr_call("UserFail", line, &code.refer());
+                pre.push(stmt_line(format!("let mut {temp}: () = {fail_call};")));
                 Code {
                     pre,
                     val: Val::Owned(temp),
@@ -3312,26 +6737,31 @@ impl<'a> Gen<'a> {
                 if arg_ty == Type::Never && name == "abs" {
                     return self.never_code_from(pre, &[code], ty);
                 }
-                let text = match name.as_str() {
+                let text = match name {
                     "abs" => self.abs_text(&code, &arg_ty, line),
-                    "str" => format!("aoclang::to_str({})", code.refer()),
+                    "str" => format!("{}::to_str({})", self.io_mod(), code.refer()),
                     "int" => match arg_ty {
-                        Type::Int => code.value(),
-                        Type::Float => format!("({} as i64)", code.value()),
-                        Type::Str => format!("aoclang::rt::parse_int({}, {line})", code.refer()),
+                        t if t.is_int() => format!("({} as i64)", code.value()),
+                        t if t.is_float() => format!("({} as i64)", code.value()),
+                        Type::Str => {
+                            self.call_rt_policy("parse_int", &format!("{}, {line}", code.refer()))
+                        }
                         // символ и другое — через текстовое представление
-                        _ => format!(
-                            "aoclang::rt::parse_int(&aoclang::to_str({}), {line})",
-                            code.refer()
+                        _ => self.call_rt_policy(
+                            "parse_int",
+                            &format!("&{}::to_str({}), {line}", self.io_mod(), code.refer()),
                         ),
                     },
                     _ => match arg_ty {
                         Type::Float => code.value(),
-                        Type::Int => format!("({} as f64)", code.value()),
-                        Type::Str => format!("aoclang::rt::parse_float({}, {line})", code.refer()),
-                        _ => format!(
-                            "aoclang::rt::parse_float(&aoclang::to_str({}), {line})",
-                            code.refer()
+                        Type::F32 => format!("({} as f64)", code.value()),
+                        t if t.is_int() => format!("({} as f64)", code.value()),
+                        Type::Str => {
+                            self.call_rt_policy("parse_float", &format!("{}, {line}", code.refer()))
+                        }
+                        _ => self.call_rt_policy(
+                            "parse_float",
+                            &format!("&{}::to_str({}), {line}", self.io_mod(), code.refer()),
                         ),
                     },
                 };
@@ -3343,7 +6773,7 @@ impl<'a> Gen<'a> {
                     .iter()
                     .map(|arg| {
                         let code = self.expr(&arg.value);
-                        if !matches!(code.ty, Type::Func(..))
+                        if !matches!(code.ty, Type::Func { .. })
                             && ((cb_mut_ctx && self.touches_common_place(&code))
                                 || self.inline_args_mutate_var(args, &arg.value))
                         {
@@ -3370,31 +6800,28 @@ impl<'a> Gen<'a> {
                 if let [code] = values.as_slice()
                     && let Type::List(item) | Type::Set(item) = &code.ty
                 {
+                    let seq = self.alloc_seq_mod();
                     let is_set = matches!(&code.ty, Type::Set(_));
                     if let Some(key_code) = key {
                         let pick = if name == "min" { "min_by" } else { "max_by" };
                         let slice_arg = if is_set {
-                            format!("&aoclang::seq::set_to_vec({})", code.refer())
+                            format!("&{seq}::set_to_vec({})", code.refer())
                         } else {
                             code.refer()
                         };
-                        let text = format!(
-                            "aoclang::seq::{pick}({slice_arg}, {line}, {})",
-                            data::callback(&key_code)
+                        let text = self.call_seq_policy(
+                            pick,
+                            &format!("{slice_arg}, {line}, {}", self.callback(&key_code)),
                         );
                         return self.result(text, (**item).clone(), pre);
                     }
-                    let text = if is_set {
-                        let pick = if name == "min" {
-                            "min_of_set"
-                        } else {
-                            "max_of_set"
-                        };
-                        format!("aoclang::seq::{pick}({}, {line})", code.refer())
-                    } else {
-                        let pick = if name == "min" { "min_of" } else { "max_of" };
-                        format!("aoclang::seq::{pick}({}, {line})", code.refer())
+                    let pick = match (is_set, name == "min") {
+                        (true, true) => "min_of_set",
+                        (true, false) => "max_of_set",
+                        (false, true) => "min_of",
+                        (false, false) => "max_of",
                     };
+                    let text = self.call_seq_policy(pick, &format!("{}, {line}", code.refer()));
                     return self.result(text, (**item).clone(), pre);
                 }
                 // список/множество и число: ограничение каждого элемента
@@ -3409,17 +6836,19 @@ impl<'a> Gen<'a> {
                         (_, Type::Set(item)) => (right, left, item, true),
                         _ => unreachable!("два аргумента min/max — список/множество и число"),
                     };
-                    let item_ty = rust_type(item);
+                    let item_ty = self.rust_type(item);
+                    let alloc_rt = self.alloc_rt_mod();
+                    let seq = self.alloc_seq_mod();
                     let pick = if name == "min" { "min_val" } else { "max_val" };
                     let text = if is_set {
                         format!(
-                            "({}).iter().copied().map(|v_x: {item_ty}| aoclang::rt::{pick}(v_x, {})).collect::<std::collections::BTreeSet<_>>()",
+                            "({}).iter().copied().map(|v_x: {item_ty}| {alloc_rt}::{pick}(v_x, {})).collect::<std::collections::BTreeSet<_>>()",
                             container.place(),
                             scalar.value()
                         )
                     } else {
                         format!(
-                            "aoclang::seq::map({}, |v_x: &{item_ty}| aoclang::rt::{pick}(*v_x, {}))",
+                            "{seq}::map({}, |v_x: &{item_ty}| {alloc_rt}::{pick}(*v_x, {}))",
                             container.refer(),
                             scalar.value()
                         )
@@ -3428,8 +6857,19 @@ impl<'a> Gen<'a> {
                 }
                 let pick = if name == "min" { "min_val" } else { "max_val" };
                 let mut text = values[0].value();
-                for value in &values[1..] {
-                    text = format!("aoclang::rt::{pick}({text}, {})", value.value());
+                if self.is_standalone_core() && !self.opts.alloc {
+                    for value in &values[1..] {
+                        let cmp = if name == "min" { "<" } else { ">" };
+                        text = format!(
+                            "{{ let __a = {text}; let __b = {}; if __a {cmp} __b {{ __a }} else {{ __b }} }}",
+                            value.value()
+                        );
+                    }
+                } else {
+                    let alloc_rt = self.alloc_rt_mod();
+                    for value in &values[1..] {
+                        text = format!("{alloc_rt}::{pick}({text}, {})", value.value());
+                    }
                 }
                 self.result(text, ty, pre)
             }
@@ -3442,10 +6882,88 @@ impl<'a> Gen<'a> {
         }
     }
 
+    pub(super) fn callback_code(&self, code: &Code) -> String {
+        if let Val::Owned(s) = &code.val
+            && s.starts_with('|')
+        {
+            return s.clone();
+        }
+        let Type::Func { tier, params, .. } = &code.ty else {
+            return code.value();
+        };
+        let sig: Vec<String> = params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| format!("__a{i}: &{}", self.rust_type(p)))
+            .collect();
+        let pass: Vec<String> = (0..params.len()).map(|i| format!("__a{i}")).collect();
+        let is_fn_ptr = matches!(tier, FuncTier::FnPtr | FuncTier::ExternC);
+        match &code.val {
+            Val::Place(s) => {
+                if is_fn_ptr {
+                    format!("|{}| ({s})({})", sig.join(", "), pass.join(", "))
+                } else {
+                    format!("|{}| ({s}).call({})", sig.join(", "), pass.join(", "))
+                }
+            }
+            Val::Ref(s) if s.ends_with(".as_ref().unwrap()") => {
+                if is_fn_ptr {
+                    format!("|{}| (*({s}))({})", sig.join(", "), pass.join(", "))
+                } else {
+                    format!("|{}| (*({s})).call({})", sig.join(", "), pass.join(", "))
+                }
+            }
+            Val::Ref(s) => {
+                if is_fn_ptr {
+                    format!(
+                        "{{ let __cb = (*({s})); move |{}| (__cb)({}) }}",
+                        sig.join(", "),
+                        pass.join(", ")
+                    )
+                } else {
+                    format!(
+                        "{{ let __cb = (*({s})).clone(); move |{}| (__cb).call({}) }}",
+                        sig.join(", "),
+                        pass.join(", ")
+                    )
+                }
+            }
+            Val::Owned(s) => {
+                if is_fn_ptr {
+                    format!(
+                        "{{ let __cb = {s}; move |{}| (__cb)({}) }}",
+                        sig.join(", "),
+                        pass.join(", ")
+                    )
+                } else {
+                    format!(
+                        "{{ let __cb = {s}; move |{}| (__cb).call({}) }}",
+                        sig.join(", "),
+                        pass.join(", ")
+                    )
+                }
+            }
+        }
+    }
+
     fn abs_text(&self, code: &Code, arg_ty: &Type, line: u32) -> String {
         let abs = |value: &str, ty: &Type| {
-            if *ty == Type::Int {
-                format!("aoclang::rt::int_abs({value}, {line})")
+            if self.opts.forbid_implicit_panics && ty.is_signed_int() {
+                format!("({value}).wrapping_abs()")
+            } else if *ty == Type::Int {
+                if self.is_standalone_core() {
+                    format!(
+                        "aoclang_rt_core::int_abs_policy({value}, {line}, {})",
+                        self.runtime_policy_expr()
+                    )
+                } else {
+                    format!("aoclang::rt::int_abs({value}, {line})")
+                }
+            } else if ty.is_signed_int() {
+                format!(
+                    "({value}).checked_abs().unwrap_or_else(|| {})",
+                    self.checked_overflow_fail(line, "переполнение при взятии модуля")
+                )
             } else {
                 format!("({value}).abs()")
             }
@@ -3513,6 +7031,10 @@ impl<'a> Gen<'a> {
             raw_codes.push(code);
             keep_place.push(mutable);
         }
+        for arg in args.iter().skip(info.params.len()) {
+            raw_codes.push(self.expr(&arg.value));
+            keep_place.push(false);
+        }
         let (mut pre, codes) = self.materialize_except(raw_codes, &keep_place);
         if codes.iter().any(|c| c.ty == Type::Never) {
             return self.never_code_from(pre, &codes, ty);
@@ -3522,6 +7044,10 @@ impl<'a> Gen<'a> {
         let mut taken: Vec<(String, String)> = Vec::new();
         let mut optional_places = Vec::new();
         for (position, code) in codes.into_iter().enumerate() {
+            if position >= info.params.len() {
+                call_args.push(code.value());
+                continue;
+            }
             let param_ty = &info.params[position];
             let needs_opt_coerce = matches!(param_ty, Type::Opt(_))
                 && (code.ty == Type::Null || !is_optional(&code.ty));
@@ -3574,7 +7100,7 @@ impl<'a> Gen<'a> {
         if let Some(ctx) = self.ctx_argument(key) {
             call_args.push(ctx);
         }
-        let call = format!("{}({})", rust_fn_name(&key.0, &key.1), call_args.join(", "));
+        let call = format!("{}({})", self.call_fn_target(key), call_args.join(", "));
         if taken.is_empty() && optional_places.is_empty() {
             return self.result(call, ty, pre);
         }
@@ -3647,7 +7173,7 @@ impl<'a> Gen<'a> {
             let (pre, codes) = self.materialize(raw);
             return self.never_code_from(pre, &codes, ty);
         }
-        let Type::Func(params, _) = func_ty else {
+        let Type::Func { tier, params, .. } = func_ty else {
             unreachable!("тип функции-значения выведен")
         };
         let direct_lambda = matches!(func.kind, ExprKind::Lambda { .. })
@@ -3682,8 +7208,21 @@ impl<'a> Gen<'a> {
                 .iter()
                 .zip(&arg_hints)
                 .map(|(code, param_ty)| {
-                    if matches!(param_ty, Type::Opt(_))
-                        && (code.ty == Type::Null || !is_optional(&code.ty))
+                    if (matches!(param_ty, Type::Opt(_))
+                        && (code.ty == Type::Null || !is_optional(&code.ty)))
+                        || matches!(
+                            (param_ty, &code.ty),
+                            (
+                                Type::Func {
+                                    tier: FuncTier::Local | FuncTier::Sync,
+                                    ..
+                                },
+                                Type::Func {
+                                    tier: FuncTier::FnPtr,
+                                    ..
+                                }
+                            )
+                        )
                     {
                         format!("&({})", self.stored(param_ty, code))
                     } else {
@@ -3711,8 +7250,21 @@ impl<'a> Gen<'a> {
             .iter()
             .zip(&arg_hints)
             .map(|(code, param_ty)| {
-                if matches!(param_ty, Type::Opt(_))
-                    && (code.ty == Type::Null || !is_optional(&code.ty))
+                if (matches!(param_ty, Type::Opt(_))
+                    && (code.ty == Type::Null || !is_optional(&code.ty)))
+                    || matches!(
+                        (param_ty, &code.ty),
+                        (
+                            Type::Func {
+                                tier: FuncTier::Local | FuncTier::Sync,
+                                ..
+                            },
+                            Type::Func {
+                                tier: FuncTier::FnPtr,
+                                ..
+                            }
+                        )
+                    )
                 {
                     format!("&({})", self.stored(param_ty, code))
                 } else {
@@ -3720,7 +7272,16 @@ impl<'a> Gen<'a> {
                 }
             })
             .collect();
-        let text = format!("({}).call({})", func_code.place(), call_args.join(", "));
+        let text = if matches!(tier, FuncTier::FnPtr | FuncTier::ExternC) {
+            let pass: Vec<String> = if tier == FuncTier::ExternC {
+                codes.iter().map(Code::value).collect()
+            } else {
+                call_args
+            };
+            format!("({})({})", func_code.place(), pass.join(", "))
+        } else {
+            format!("({}).call({})", func_code.place(), call_args.join(", "))
+        };
         self.result(text, ty, pre)
     }
 
@@ -3738,10 +7299,9 @@ impl<'a> Gen<'a> {
         let line = expr.line;
         Code {
             pre,
-            val: Val::Owned(format!(
-                "aoclang::rt::range_vec_at({}, {}, {inclusive}, {line})",
-                s.value(),
-                e.value()
+            val: Val::Owned(self.call_rt_policy(
+                "range_vec_at",
+                &format!("{}, {}, {inclusive}, {line}", s.value(), e.value()),
             )),
             ty,
             deferred_effect,
@@ -3762,7 +7322,7 @@ impl<'a> Gen<'a> {
         } else {
             inner_code.value()
         };
-        let text = format!("aoclang::rt::unwrap_opt({opt_val}, {line})");
+        let text = self.unwrap_opt_call(&opt_val, line);
         self.result(text, ty, pre)
     }
 
@@ -3817,7 +7377,7 @@ impl<'a> Gen<'a> {
         let ty = self.ty(subject);
         match (&subject.kind, &ty) {
             (
-                ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_),
+                ExprKind::Int { .. } | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_),
                 Type::Opt(inner),
             ) => (**inner).clone(),
             _ => ty,
@@ -3904,10 +7464,12 @@ impl<'a> Gen<'a> {
             self.line("}");
             all_exit &= arm_diverges;
         }
-        self.line(&format!(
-            "if !{matched} {{ aoclang::rt::match_failed({}); }}",
-            stmt.line
-        ));
+        if !(self.opts.forbid_implicit_panics
+            && self.match_stmt_is_exhaustive(stmt, &subj_ty, arms))
+        {
+            let mf = self.match_failed_call(stmt.line);
+            self.line(&format!("if !{matched} {{ {mf}; }}"));
+        }
         all_exit
     }
 
@@ -3937,49 +7499,77 @@ impl<'a> Gen<'a> {
         let saved_out = std::mem::take(&mut self.out);
         let saved_indent = self.indent;
         self.indent = 1;
-        for (arm_idx, arm) in arms.iter().enumerate() {
-            let arm_vars = self
-                .analysis
-                .match_expr_vars
-                .get(&(expr.id, arm_idx))
-                .cloned()
-                .unwrap_or_default();
-            let label_ref = &label;
-            let ty_ref = &effective_ty;
-            self.emit_match_pat(
-                &arm.pat,
+        let exhaustive_last_catchall = self.opts.forbid_implicit_panics
+            && !arms.is_empty()
+            && arms.last().is_some_and(|arm| {
+                if arm.guard.is_some() {
+                    return false;
+                }
+                let arm_vars = self
+                    .analysis
+                    .match_expr_vars
+                    .get(&(expr.id, arms.len() - 1))
+                    .cloned()
+                    .unwrap_or_default();
+                is_catchall_pat(&arm.pat, &subj_ty, &arm_vars)
+            });
+        let exhaustive_two_arm = self.opts.forbid_implicit_panics
+            && self.emit_exhaustive_two_arm_match_expr(
+                expr,
                 &target_ref,
                 &subj_ty,
-                &arm_vars,
-                Box::new(move |this| {
-                    let emit_body = |this: &mut Self| {
-                        let body_code = this.expr_as(&arm.body, arm_hint);
-                        this.emit(&body_code);
-                        if *ty_ref == Type::Unit {
-                            if body_code.ty != Type::Unit {
-                                this.line(&format!("let _ = {};", body_code.value()));
-                            }
-                            this.line(&format!("break {label_ref};"));
-                        } else {
-                            let val = this.stored(ty_ref, &body_code);
-                            this.line(&format!("break {label_ref} ({val});"));
-                        }
-                    };
-                    if let Some(guard) = &arm.guard {
-                        let cond = this.truth(guard);
-                        this.emit(&cond);
-                        this.line(&format!("if {} {{", cond.place()));
-                        this.indent += 1;
-                        emit_body(this);
-                        this.indent -= 1;
-                        this.line("}");
-                    } else {
-                        emit_body(this);
-                    }
-                }),
+                arms,
+                &label,
+                &effective_ty,
             );
+        if !exhaustive_two_arm {
+            for (arm_idx, arm) in arms.iter().enumerate() {
+                let arm_vars = self
+                    .analysis
+                    .match_expr_vars
+                    .get(&(expr.id, arm_idx))
+                    .cloned()
+                    .unwrap_or_default();
+                let label_ref = &label;
+                let ty_ref = &effective_ty;
+                self.emit_match_pat(
+                    &arm.pat,
+                    &target_ref,
+                    &subj_ty,
+                    &arm_vars,
+                    Box::new(move |this| {
+                        let emit_body = |this: &mut Self| {
+                            let body_code = this.expr_as(&arm.body, arm_hint);
+                            this.emit(&body_code);
+                            if *ty_ref == Type::Unit {
+                                if body_code.ty != Type::Unit {
+                                    this.line(&format!("let _ = {};", body_code.value()));
+                                }
+                                this.line(&format!("break {label_ref};"));
+                            } else {
+                                let val = this.stored(ty_ref, &body_code);
+                                this.line(&format!("break {label_ref} ({val});"));
+                            }
+                        };
+                        if let Some(guard) = &arm.guard {
+                            let cond = this.truth(guard);
+                            this.emit(&cond);
+                            this.line(&format!("if {} {{", cond.place()));
+                            this.indent += 1;
+                            emit_body(this);
+                            this.indent -= 1;
+                            this.line("}");
+                        } else {
+                            emit_body(this);
+                        }
+                    }),
+                );
+            }
+            if !exhaustive_last_catchall {
+                let mf = self.match_failed_call(expr.line);
+                self.line(&format!("{mf};"));
+            }
         }
-        self.line(&format!("aoclang::rt::match_failed({});", expr.line));
         self.indent = saved_indent;
         let body_buf = std::mem::replace(&mut self.out, saved_out);
         let body_lines = lines_from_buffer(&body_buf);
@@ -4010,14 +7600,33 @@ impl<'a> Gen<'a> {
         result: Option<&Expr>,
         hint: Option<&Type>,
     ) -> Code {
+        self.prefixed_brace_block("", expr, stmts, result, hint)
+    }
+
+    fn prefixed_brace_block(
+        &mut self,
+        prefix: &str,
+        expr: &Expr,
+        stmts: &[Stmt],
+        result: Option<&Expr>,
+        hint: Option<&Type>,
+    ) -> Code {
         let ty = self.ty(expr);
+        let is_async_block = prefix.starts_with("async");
         let effective_ty = if ty == Type::Null {
             hint.cloned().unwrap_or(Type::Null)
+        } else if is_async_block {
+            match &ty {
+                Type::Future(inner) => (**inner).clone(),
+                other => other.clone(),
+            }
         } else {
             ty.clone()
         };
         let saved_out = std::mem::take(&mut self.out);
         let saved_indent = self.indent;
+        let saved_rs_line = self.rs_line;
+        self.in_temp_buf += 1;
         self.indent = 1;
         let diverged = self.stmts(stmts);
         let mut tail_never = false;
@@ -4036,23 +7645,42 @@ impl<'a> Gen<'a> {
             }
         }
         self.indent = saved_indent;
+        self.rs_line = saved_rs_line;
+        self.in_temp_buf -= 1;
         let body_buf = std::mem::replace(&mut self.out, saved_out);
         let body_lines = lines_from_buffer(&body_buf);
 
+        let open = if prefix.is_empty() {
+            "{".to_string()
+        } else {
+            format!("{prefix} {{")
+        };
         let mut pre = Vec::new();
+        if is_async_block {
+            let res = self.fresh();
+            pre.push(stmt_line(format!("let {res} = {open}")));
+            pre.extend(body_lines);
+            pre.push(stmt_line("};"));
+            return Code {
+                pre,
+                val: Val::Owned(res),
+                ty,
+                deferred_effect: false,
+            };
+        }
         if diverged || tail_never || effective_ty == Type::Never {
-            pre.push(stmt_line("{"));
+            pre.push(stmt_line(&open));
             pre.extend(body_lines);
             pre.push(stmt_line("}"));
             self.never_code(pre, effective_ty)
         } else if effective_ty == Type::Unit || result.is_none() {
-            pre.push(stmt_line("{"));
+            pre.push(stmt_line(&open));
             pre.extend(body_lines);
             pre.push(stmt_line("}"));
             Code::unit(pre)
         } else {
             let res = self.fresh();
-            pre.push(stmt_line(format!("let mut {res} = {{")));
+            pre.push(stmt_line(format!("let mut {res} = {open}")));
             pre.extend(body_lines);
             pre.push(stmt_line("};"));
             Code {
@@ -4103,8 +7731,11 @@ impl<'a> Gen<'a> {
                 MatchPat::Int(k) => {
                     if *target_ty == Type::Float {
                         format!("(*({target_expr}) == {}f64)", *k as f64)
+                    } else if *target_ty == Type::F32 {
+                        format!("(*({target_expr}) == {}f32)", *k as f32)
                     } else {
-                        format!("(*({target_expr}) == {k}i64)")
+                        let sfx = rust_int_suffix(target_ty).unwrap_or("i64");
+                        format!("(*({target_expr}) == {k}{sfx})")
                     }
                 }
                 MatchPat::Float(f) => format!("(*({target_expr}) == {})", float_literal(*f)),
@@ -4113,14 +7744,25 @@ impl<'a> Gen<'a> {
                     if *target_ty == Type::Char {
                         let ch = s.chars().next().expect("в символе один знак");
                         format!("(*({target_expr}) == {ch:?})")
+                    } else if *target_ty == Type::StrSlice {
+                        format!("(*({target_expr}) == {s:?})")
                     } else {
                         format!("(({target_expr}).as_str() == {s:?})")
                     }
                 }
                 MatchPat::Range { lo, hi, inclusive } => {
-                    format!(
-                        "aoclang::rt::in_range(*({target_expr}), {lo}i64, {hi}i64, {inclusive})"
-                    )
+                    if self.is_standalone_core() || *target_ty != Type::Int {
+                        let sfx = rust_int_suffix(target_ty).unwrap_or("i64");
+                        if *inclusive {
+                            format!("({lo}{sfx}..={hi}{sfx}).contains({target_expr})")
+                        } else {
+                            format!("({lo}{sfx}..{hi}{sfx}).contains({target_expr})")
+                        }
+                    } else {
+                        format!(
+                            "aoclang::rt::in_range(*({target_expr}), {lo}i64, {hi}i64, {inclusive})"
+                        )
+                    }
                 }
                 MatchPat::Tuple(ps) => {
                     let Type::Tuple(elem_tys) = target_ty else {
@@ -4183,7 +7825,140 @@ impl<'a> Gen<'a> {
                         }
                     }
                 }
-                MatchPat::Name(_) => unreachable!("имя в предикате образца без связываний"),
+                MatchPat::Name(n) => {
+                    if let Type::Enum { id, .. } = target_ty {
+                        let path = self.nominal_rust_path(*id);
+                        format!("matches!(*({target_expr}), {path}::{})", rust_item_ident(n))
+                    } else {
+                        unreachable!("имя в предикате образца без связываний")
+                    }
+                }
+                MatchPat::Variant { path, args } => {
+                    if path.len() == 1 && matches!(path[0].as_str(), "Ok" | "Err") {
+                        let Type::Result(ok_t, err_t) = target_ty else {
+                            return "false".to_string();
+                        };
+                        let pv = self.fresh();
+                        let inner_ty = if path[0] == "Ok" { ok_t } else { err_t };
+                        let sub = self.match_pat_pred(&args[0], &pv, inner_ty);
+                        format!(
+                            "(if let {}(ref {pv}) = *({target_expr}) {{ {sub} }} else {{ false }})",
+                            path[0]
+                        )
+                    } else if let Type::Enum { id, .. } = target_ty {
+                        let vname = path.last().map(String::as_str).unwrap_or("");
+                        let epath = self.nominal_rust_path(*id);
+                        let vident = rust_item_ident(vname);
+                        let v_tys = self
+                            .analysis
+                            .enum_defs
+                            .get(id)
+                            .and_then(|ed| ed.variants.iter().find(|(vn, _)| vn == vname))
+                            .and_then(|(_, vk)| match vk {
+                                EnumVariantInfo::Tuple(ts) => Some(ts.clone()),
+                                EnumVariantInfo::Unit => Some(Vec::new()),
+                                EnumVariantInfo::Struct(_) => None,
+                            })
+                            .unwrap_or_default();
+                        if args.is_empty() {
+                            format!("matches!(*({target_expr}), {epath}::{vident})")
+                        } else {
+                            let pvs: Vec<String> = (0..args.len()).map(|_| self.fresh()).collect();
+                            let bind_pats: Vec<String> =
+                                pvs.iter().map(|v| format!("ref {v}")).collect();
+                            let subs: Vec<String> = args
+                                .iter()
+                                .zip(&pvs)
+                                .zip(&v_tys)
+                                .map(|((p, pv), ft)| self.match_pat_pred(p, pv, ft))
+                                .collect();
+                            format!(
+                                "(if let {epath}::{vident}({}) = *({target_expr}) {{ {} }} else {{ false }})",
+                                bind_pats.join(", "),
+                                subs.join(" && ")
+                            )
+                        }
+                    } else {
+                        "false".to_string()
+                    }
+                }
+                MatchPat::Struct { path, fields } => match target_ty {
+                    Type::Struct { id, .. } => {
+                        let ftypes: HashMap<String, Type> = self
+                            .analysis
+                            .struct_defs
+                            .get(id)
+                            .map(|sd| {
+                                sd.fields
+                                    .iter()
+                                    .map(|(n, _, t)| (n.clone(), t.clone()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let packed = self.is_packed_struct(*id);
+                        let checks: Vec<String> = fields
+                            .iter()
+                            .filter_map(|(fname, fpat)| {
+                                ftypes.get(fname).map(|ft| {
+                                    let field_ref = if packed {
+                                        format!(
+                                            "&(unsafe {{ core::ptr::addr_of!(({target_expr}).{}).read_unaligned() }})",
+                                            rust_item_ident(fname)
+                                        )
+                                    } else {
+                                        format!("&({target_expr}).{}", rust_item_ident(fname))
+                                    };
+                                    self.match_pat_pred(fpat, &field_ref, ft)
+                                })
+                            })
+                            .collect();
+                        if checks.is_empty() {
+                            "true".to_string()
+                        } else {
+                            format!("({})", checks.join(" && "))
+                        }
+                    }
+                    Type::Enum { id, .. } => {
+                        let vname = path.last().map(String::as_str).unwrap_or("");
+                        let epath = self.nominal_rust_path(*id);
+                        let vident = rust_item_ident(vname);
+                        let ftypes: HashMap<String, Type> = self
+                            .analysis
+                            .enum_defs
+                            .get(id)
+                            .and_then(|ed| ed.variants.iter().find(|(vn, _)| vn == vname))
+                            .and_then(|(_, vk)| match vk {
+                                EnumVariantInfo::Struct(fs) => Some(
+                                    fs.iter().map(|(n, _, t)| (n.clone(), t.clone())).collect(),
+                                ),
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        let pvs: Vec<String> = (0..fields.len()).map(|_| self.fresh()).collect();
+                        let bind_fields: Vec<String> = fields
+                            .iter()
+                            .zip(&pvs)
+                            .map(|((fnm, _), pv)| format!("{}: ref {pv}", rust_item_ident(fnm)))
+                            .collect();
+                        let subs: Vec<String> = fields
+                            .iter()
+                            .zip(&pvs)
+                            .filter_map(|((fnm, fp), pv)| {
+                                ftypes.get(fnm).map(|ft| self.match_pat_pred(fp, pv, ft))
+                            })
+                            .collect();
+                        let cond = if subs.is_empty() {
+                            "true".to_string()
+                        } else {
+                            subs.join(" && ")
+                        };
+                        format!(
+                            "(if let {epath}::{vident} {{ {}, .. }} = *({target_expr}) {{ {cond} }} else {{ false }})",
+                            bind_fields.join(", ")
+                        )
+                    }
+                    _ => "false".to_string(),
+                },
             },
         }
     }
@@ -4193,7 +7968,7 @@ impl<'a> Gen<'a> {
         &mut self,
         pat: &'p MatchPat,
         target_expr: &str,
-        target_ty: &'p Type,
+        target_ty: &Type,
         arm_vars: &'p HashMap<String, String>,
         on_match: Box<dyn FnOnce(&mut Self) + 'p>,
     ) {
@@ -4254,15 +8029,29 @@ impl<'a> Gen<'a> {
             _ => match pat {
                 MatchPat::Wild => on_match(self),
                 MatchPat::Name(n) => {
-                    let internal = &arm_vars[n];
-                    let val = if is_copy(target_ty) {
-                        format!("(*({target_expr}))")
+                    if let Type::Enum { id, .. } = target_ty
+                        && !arm_vars.contains_key(n)
+                    {
+                        let epath = self.nominal_rust_path(*id);
+                        self.line(&format!(
+                            "if matches!(*({target_expr}), {epath}::{}) {{",
+                            rust_item_ident(n)
+                        ));
+                        self.indent += 1;
+                        on_match(self);
+                        self.indent -= 1;
+                        self.line("}");
                     } else {
-                        format!("(*({target_expr})).clone()")
-                    };
-                    let val = self.wrap_optional(internal, target_ty, val);
-                    self.line(&format!("{} = {val};", rust_ident(internal)));
-                    on_match(self);
+                        let internal = &arm_vars[n];
+                        let val = if self.is_copy_val(target_ty) {
+                            format!("(*({target_expr}))")
+                        } else {
+                            format!("(*({target_expr})).clone()")
+                        };
+                        let val = self.wrap_optional(internal, target_ty, val);
+                        self.line(&format!("{} = {val};", rust_ident(internal)));
+                        on_match(self);
+                    }
                 }
                 MatchPat::Null
                 | MatchPat::Int(_)
@@ -4359,8 +8148,187 @@ impl<'a> Gen<'a> {
                         }
                     }
                 }
+                MatchPat::Variant { path, args } => {
+                    if path.len() == 1 && matches!(path[0].as_str(), "Ok" | "Err") {
+                        let Type::Result(ok_t, err_t) = target_ty else {
+                            return;
+                        };
+                        let pv = self.fresh();
+                        let inner_ty = if path[0] == "Ok" { ok_t } else { err_t };
+                        self.line(&format!(
+                            "if let {}(ref {pv}) = *({target_expr}) {{",
+                            path[0]
+                        ));
+                        self.indent += 1;
+                        self.emit_match_pat(&args[0], &pv, inner_ty, arm_vars, on_match);
+                        self.indent -= 1;
+                        self.line("}");
+                    } else if let Type::Enum { id, .. } = target_ty {
+                        let vname = path.last().map(String::as_str).unwrap_or("");
+                        let epath = self.nominal_rust_path(*id);
+                        let vident = rust_item_ident(vname);
+                        let v_tys = self
+                            .analysis
+                            .enum_defs
+                            .get(id)
+                            .and_then(|ed| ed.variants.iter().find(|(vn, _)| vn == vname))
+                            .and_then(|(_, vk)| match vk {
+                                EnumVariantInfo::Tuple(ts) => Some(ts.clone()),
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        if args.is_empty() {
+                            self.line(&format!(
+                                "if matches!(*({target_expr}), {epath}::{vident}) {{"
+                            ));
+                            self.indent += 1;
+                            on_match(self);
+                            self.indent -= 1;
+                            self.line("}");
+                        } else {
+                            let pvs: Vec<String> = (0..args.len()).map(|_| self.fresh()).collect();
+                            let bind_pats: Vec<String> =
+                                pvs.iter().map(|v| format!("ref {v}")).collect();
+                            self.line(&format!(
+                                "if let {epath}::{vident}({}) = *({target_expr}) {{",
+                                bind_pats.join(", ")
+                            ));
+                            self.indent += 1;
+                            let items: Vec<(String, Type)> = pvs.into_iter().zip(v_tys).collect();
+                            self.emit_match_slice_pats(args, items, 0, arm_vars, on_match);
+                            self.indent -= 1;
+                            self.line("}");
+                        }
+                    }
+                }
+                MatchPat::Struct { path, fields } => match target_ty {
+                    Type::Struct { id, .. } => {
+                        let ftypes: HashMap<String, Type> = self
+                            .analysis
+                            .struct_defs
+                            .get(id)
+                            .map(|sd| {
+                                sd.fields
+                                    .iter()
+                                    .map(|(n, _, t)| (n.clone(), t.clone()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let packed = self.is_packed_struct(*id);
+                        let pats: Vec<&'p MatchPat> = fields.iter().map(|(_, p)| p).collect();
+                        let items: Vec<(String, Type)> = fields
+                            .iter()
+                            .map(|(fnm, _)| {
+                                let field_ref = if packed {
+                                    let tmp = self.fresh();
+                                    self.line(&format!(
+                                        "let {tmp} = unsafe {{ core::ptr::addr_of!(({target_expr}).{}).read_unaligned() }};",
+                                        rust_item_ident(fnm)
+                                    ));
+                                    format!("&{tmp}")
+                                } else {
+                                    format!("&({target_expr}).{}", rust_item_ident(fnm))
+                                };
+                                (
+                                    field_ref,
+                                    ftypes.get(fnm).cloned().unwrap_or(Type::Error),
+                                )
+                            })
+                            .collect();
+                        self.emit_match_ref_pats(pats, items, 0, arm_vars, on_match);
+                    }
+                    Type::Enum { id, .. } => {
+                        let vname = path.last().map(String::as_str).unwrap_or("");
+                        let epath = self.nominal_rust_path(*id);
+                        let vident = rust_item_ident(vname);
+                        let ftypes: HashMap<String, Type> = self
+                            .analysis
+                            .enum_defs
+                            .get(id)
+                            .and_then(|ed| ed.variants.iter().find(|(vn, _)| vn == vname))
+                            .and_then(|(_, vk)| match vk {
+                                EnumVariantInfo::Struct(fs) => Some(
+                                    fs.iter().map(|(n, _, t)| (n.clone(), t.clone())).collect(),
+                                ),
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        let pvs: Vec<String> = (0..fields.len()).map(|_| self.fresh()).collect();
+                        let bind_fields: Vec<String> = fields
+                            .iter()
+                            .zip(&pvs)
+                            .map(|((fnm, _), pv)| format!("{}: ref {pv}", rust_item_ident(fnm)))
+                            .collect();
+                        self.line(&format!(
+                            "if let {epath}::{vident} {{ {}, .. }} = *({target_expr}) {{",
+                            bind_fields.join(", ")
+                        ));
+                        self.indent += 1;
+                        let pats: Vec<&'p MatchPat> = fields.iter().map(|(_, p)| p).collect();
+                        let items: Vec<(String, Type)> = fields
+                            .iter()
+                            .zip(pvs)
+                            .map(|((fnm, _), pv)| {
+                                (pv, ftypes.get(fnm).cloned().unwrap_or(Type::Error))
+                            })
+                            .collect();
+                        self.emit_match_ref_pats(pats, items, 0, arm_vars, on_match);
+                        self.indent -= 1;
+                        self.line("}");
+                    }
+                    _ => {}
+                },
             },
         }
+    }
+
+    fn emit_match_slice_pats<'p>(
+        &mut self,
+        pats: &'p [MatchPat],
+        items: Vec<(String, Type)>,
+        idx: usize,
+        arm_vars: &'p HashMap<String, String>,
+        on_match: Box<dyn FnOnce(&mut Self) + 'p>,
+    ) {
+        if idx >= pats.len() {
+            on_match(self);
+            return;
+        }
+        let (target_expr, ty) = items[idx].clone();
+        self.emit_match_pat(
+            &pats[idx],
+            &target_expr,
+            &ty,
+            arm_vars,
+            Box::new(move |this| {
+                this.emit_match_slice_pats(pats, items, idx + 1, arm_vars, on_match);
+            }),
+        );
+    }
+
+    fn emit_match_ref_pats<'p>(
+        &mut self,
+        pats: Vec<&'p MatchPat>,
+        items: Vec<(String, Type)>,
+        idx: usize,
+        arm_vars: &'p HashMap<String, String>,
+        on_match: Box<dyn FnOnce(&mut Self) + 'p>,
+    ) {
+        if idx >= pats.len() {
+            on_match(self);
+            return;
+        }
+        let pat = pats[idx];
+        let (target_expr, ty) = items[idx].clone();
+        self.emit_match_pat(
+            pat,
+            &target_expr,
+            &ty,
+            arm_vars,
+            Box::new(move |this| {
+                this.emit_match_ref_pats(pats, items, idx + 1, arm_vars, on_match);
+            }),
+        );
     }
 
     fn emit_match_tuple_elems<'p>(
@@ -4459,161 +8427,740 @@ fn lines_from_buffer(buf: &str) -> Vec<Line> {
         .collect()
 }
 
-/// Текст бинарной операции по типам операндов; `line` — для сообщений во время выполнения.
-fn binary_text(
-    op: BinOp,
-    left: &Code,
-    left_ty: &Type,
-    right: &Code,
-    right_ty: &Type,
-    result: &Type,
-    line: u32,
-) -> String {
-    if dataset::is_dataset(left_ty) || dataset::is_dataset(right_ty) {
-        return dataset::dataset_text(op, left, left_ty, right, right_ty, result, line);
-    }
-    if matches!(left_ty, Type::AABox(_)) || matches!(right_ty, Type::AABox(_)) {
-        return geom::aabox_binary_text(op, left, left_ty, right, right_ty, line);
-    }
-    if matches!(left_ty, Type::Tuple(_)) || matches!(right_ty, Type::Tuple(_)) {
-        return match (op, left_ty, right_ty) {
-            (BinOp::Add | BinOp::Sub, Type::Tuple(a), Type::Tuple(_)) => {
-                let op_str = if op == BinOp::Add { "+" } else { "-" };
-                let lv = left.value();
-                let rv = right.value();
-                match a.len() {
-                    2 => format!(
-                        "{{ let __a = {lv}; let __b = {rv}; (__a.0 {op_str} __b.0, __a.1 {op_str} __b.1) }}"
-                    ),
-                    3 => format!(
-                        "{{ let __a = {lv}; let __b = {rv}; (__a.0 {op_str} __b.0, __a.1 {op_str} __b.1, __a.2 {op_str} __b.2) }}"
-                    ),
-                    _ => unreachable!("кортежная арифметика для пар и троек"),
-                }
-            }
-            (BinOp::Mul, Type::Tuple(a), Type::Int | Type::Float) => {
-                let pv = left.value();
-                let kv = right.value();
-                match a.len() {
-                    2 => {
-                        format!("{{ let __p = {pv}; let __k = {kv}; (__p.0 * __k, __p.1 * __k) }}")
+impl<'a> Gen<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn binary_text(
+        &self,
+        op: BinOp,
+        left: &Code,
+        left_ty: &Type,
+        right: &Code,
+        right_ty: &Type,
+        result: &Type,
+        line: u32,
+    ) -> String {
+        if dataset::is_dataset(left_ty) || dataset::is_dataset(right_ty) {
+            return dataset::dataset_text(self, op, left, left_ty, right, right_ty, result, line);
+        }
+        if matches!(left_ty, Type::AABox(_)) || matches!(right_ty, Type::AABox(_)) {
+            return geom::aabox_binary_text(op, left, left_ty, right, right_ty, line);
+        }
+        if matches!(left_ty, Type::Tuple(_)) || matches!(right_ty, Type::Tuple(_)) {
+            return match (op, left_ty, right_ty) {
+                (BinOp::Add | BinOp::Sub, Type::Tuple(a), Type::Tuple(_)) => {
+                    let op_str = if op == BinOp::Add { "+" } else { "-" };
+                    let lv = left.value();
+                    let rv = right.value();
+                    match a.len() {
+                        2 => format!(
+                            "{{ let __a = {lv}; let __b = {rv}; (__a.0 {op_str} __b.0, __a.1 {op_str} __b.1) }}"
+                        ),
+                        3 => format!(
+                            "{{ let __a = {lv}; let __b = {rv}; (__a.0 {op_str} __b.0, __a.1 {op_str} __b.1, __a.2 {op_str} __b.2) }}"
+                        ),
+                        _ => unreachable!("кортежная арифметика для пар и троек"),
                     }
-                    3 => format!(
-                        "{{ let __p = {pv}; let __k = {kv}; (__p.0 * __k, __p.1 * __k, __p.2 * __k) }}"
-                    ),
-                    _ => unreachable!("кортежная арифметика для пар и троек"),
                 }
-            }
-            (BinOp::Mul, Type::Int | Type::Float, Type::Tuple(b)) => {
-                let kv = left.value();
-                let pv = right.value();
-                match b.len() {
-                    2 => {
-                        format!("{{ let __k = {kv}; let __p = {pv}; (__p.0 * __k, __p.1 * __k) }}")
+                (BinOp::Mul, Type::Tuple(a), t) if t.is_int() || t.is_float() => {
+                    let pv = left.value();
+                    let kv = right.value();
+                    match a.len() {
+                        2 => format!(
+                            "{{ let __p = {pv}; let __k = {kv}; (__p.0 * __k, __p.1 * __k) }}"
+                        ),
+                        3 => format!(
+                            "{{ let __p = {pv}; let __k = {kv}; (__p.0 * __k, __p.1 * __k, __p.2 * __k) }}"
+                        ),
+                        _ => unreachable!("кортежная арифметика для пар и троек"),
                     }
-                    3 => format!(
-                        "{{ let __k = {kv}; let __p = {pv}; (__p.0 * __k, __p.1 * __k, __p.2 * __k) }}"
-                    ),
-                    _ => unreachable!("кортежная арифметика для пар и троек"),
                 }
-            }
-            (BinOp::Div, Type::Tuple(a), Type::Int | Type::Float) => {
-                let pv = left.value();
-                let kv = right.value();
-                let helper = if matches!(a.first(), Some(Type::Float)) {
-                    "fdiv"
-                } else {
-                    "idiv"
-                };
-                match a.len() {
-                    2 => format!(
-                        "{{ let __p = {pv}; let __k = {kv}; (aoclang::rt::{helper}(__p.0, __k, {line}), aoclang::rt::{helper}(__p.1, __k, {line})) }}"
-                    ),
-                    3 => format!(
-                        "{{ let __p = {pv}; let __k = {kv}; (aoclang::rt::{helper}(__p.0, __k, {line}), aoclang::rt::{helper}(__p.1, __k, {line}), aoclang::rt::{helper}(__p.2, __k, {line})) }}"
-                    ),
-                    _ => unreachable!("кортежная арифметика для пар и троек"),
+                (BinOp::Mul, t, Type::Tuple(b)) if t.is_int() || t.is_float() => {
+                    let kv = left.value();
+                    let pv = right.value();
+                    match b.len() {
+                        2 => format!(
+                            "{{ let __k = {kv}; let __p = {pv}; (__p.0 * __k, __p.1 * __k) }}"
+                        ),
+                        3 => format!(
+                            "{{ let __k = {kv}; let __p = {pv}; (__p.0 * __k, __p.1 * __k, __p.2 * __k) }}"
+                        ),
+                        _ => unreachable!("кортежная арифметика для пар и троек"),
+                    }
                 }
+                (BinOp::Div, Type::Tuple(a), t) if t.is_int() || t.is_float() => {
+                    let pv = left.value();
+                    let kv = right.value();
+                    let is_float = a.first().is_some_and(Type::is_float);
+                    let div_call = |elem: &str| {
+                        if is_float {
+                            if self.is_standalone_core() {
+                                if self.opts.profile == CompileProfile::Core {
+                                    self.call_std_policy("fdiv", &format!("{elem}, __k"), line)
+                                } else {
+                                    format!("({elem} / __k)")
+                                }
+                            } else {
+                                format!("aoclang::rt::fdiv({elem}, __k, {line})")
+                            }
+                        } else {
+                            self.call_rt_core_bin("idiv", elem, "__k", line)
+                        }
+                    };
+                    match a.len() {
+                        2 => format!(
+                            "{{ let __p = {pv}; let __k = {kv}; ({}, {}) }}",
+                            div_call("__p.0"),
+                            div_call("__p.1"),
+                        ),
+                        3 => format!(
+                            "{{ let __p = {pv}; let __k = {kv}; ({}, {}, {}) }}",
+                            div_call("__p.0"),
+                            div_call("__p.1"),
+                            div_call("__p.2"),
+                        ),
+                        _ => unreachable!("кортежная арифметика для пар и троек"),
+                    }
+                }
+                _ => unreachable!("кортежная арифметика"),
+            };
+        }
+        let text = matches!(left_ty, Type::Str | Type::Char | Type::StrSlice)
+            || matches!(right_ty, Type::Str | Type::Char | Type::StrSlice);
+        if text {
+            return match op {
+                BinOp::Add | BinOp::Concat => {
+                    let a = if *left_ty == Type::Char {
+                        format!("{}.to_string()", left.value())
+                    } else if *left_ty == Type::StrSlice {
+                        format!("String::from({})", left.value())
+                    } else {
+                        left.value()
+                    };
+                    let b = if *right_ty == Type::Char {
+                        format!("&({}.to_string())", right.value())
+                    } else {
+                        right.refer()
+                    };
+                    if self.is_standalone_core() {
+                        format!("{{ let mut __s = {a}; __s.push_str({b}); __s }}")
+                    } else {
+                        format!("aoclang::rt::str_add({a}, {b})")
+                    }
+                }
+                BinOp::Mul => {
+                    let (text, text_ty, count, count_ty) =
+                        if matches!(left_ty, Type::Str | Type::Char | Type::StrSlice) {
+                            (left.value(), left_ty, right.value(), right_ty)
+                        } else {
+                            (right.value(), right_ty, left.value(), left_ty)
+                        };
+                    let repeated = if *text_ty == Type::Char {
+                        format!("({text}).to_string()")
+                    } else {
+                        text
+                    };
+                    let count_i64 = match count_ty {
+                        Type::Int => count,
+                        Type::U64 | Type::U128 | Type::Usize => {
+                            format!("i64::try_from({count}).unwrap_or(i64::MAX)")
+                        }
+                        Type::I128 => {
+                            format!(
+                                "({count}).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64"
+                            )
+                        }
+                        _ => format!("({count}) as i64"),
+                    };
+                    self.call_rt_policy(
+                        "repeat_str_at",
+                        &format!("&({repeated}), {count_i64}, {line}"),
+                    )
+                }
+                _ => unreachable!("для строк вывод типов допускает только +, ++ и *"),
+            };
+        }
+        let float = result.is_float();
+        let operand = |code: &Code, ty: &Type| {
+            let value = code.value();
+            if float && ty.is_int() {
+                let fty = if *result == Type::F32 { "f32" } else { "f64" };
+                format!("({value} as {fty})")
+            } else {
+                value
             }
-            _ => unreachable!("кортежная арифметика"),
         };
-    }
-    let text =
-        matches!(left_ty, Type::Str | Type::Char) || matches!(right_ty, Type::Str | Type::Char);
-    if text {
-        return match op {
-            BinOp::Add | BinOp::Concat => {
-                // левая часть переходит во владение, правая заимствуется; символы становятся строками
-                // (символ с символом не складывается — вывод типов сообщает об этом раньше)
-                let a = if *left_ty == Type::Char {
-                    format!("{}.to_string()", left.value())
+        let (a, b) = (operand(left, left_ty), operand(right, right_ty));
+        let sfx = rust_int_suffix(result).unwrap_or("i64");
+        match op {
+            BinOp::Add => {
+                if !float && result.is_int() {
+                    match self.opts.overflow {
+                        OverflowPolicy::CargoDefault => format!("({a} + {b})"),
+                        OverflowPolicy::Checked => {
+                            self.call_rt_core_bin(&format!("checked_add_{sfx}"), &a, &b, line)
+                        }
+                        OverflowPolicy::Wrapping => format!("({a}).wrapping_add({b})"),
+                        OverflowPolicy::Saturating => format!("({a}).saturating_add({b})"),
+                    }
                 } else {
-                    left.value()
-                };
-                let b = if *right_ty == Type::Char {
-                    format!("&({}.to_string())", right.value())
+                    format!("({a} + {b})")
+                }
+            }
+            BinOp::Sub => {
+                if !float && result.is_int() {
+                    match self.opts.overflow {
+                        OverflowPolicy::CargoDefault => format!("({a} - {b})"),
+                        OverflowPolicy::Checked => {
+                            self.call_rt_core_bin(&format!("checked_sub_{sfx}"), &a, &b, line)
+                        }
+                        OverflowPolicy::Wrapping => format!("({a}).wrapping_sub({b})"),
+                        OverflowPolicy::Saturating => format!("({a}).saturating_sub({b})"),
+                    }
                 } else {
-                    right.refer()
-                };
-                format!("aoclang::rt::str_add({a}, {b})")
+                    format!("({a} - {b})")
+                }
             }
             BinOp::Mul => {
-                // строка или символ повторяется целое число раз
-                let (text, text_ty, count) = if matches!(left_ty, Type::Str | Type::Char) {
-                    (left.value(), left_ty, right.value())
+                if !float && result.is_int() {
+                    match self.opts.overflow {
+                        OverflowPolicy::CargoDefault => format!("({a} * {b})"),
+                        OverflowPolicy::Checked => {
+                            self.call_rt_core_bin(&format!("checked_mul_{sfx}"), &a, &b, line)
+                        }
+                        OverflowPolicy::Wrapping => format!("({a}).wrapping_mul({b})"),
+                        OverflowPolicy::Saturating => format!("({a}).saturating_mul({b})"),
+                    }
                 } else {
-                    (right.value(), right_ty, left.value())
-                };
-                let repeated = if *text_ty == Type::Char {
-                    format!("({text}).to_string()")
-                } else {
-                    text
-                };
-                format!("aoclang::rt::repeat_str_at(&({repeated}), {count}, {line})")
+                    format!("({a} * {b})")
+                }
             }
-            _ => unreachable!("для строк вывод типов допускает только +, ++ и *"),
-        };
+            BinOp::Div => {
+                let rhs_nonzero = matches!(
+                    right_ty,
+                    Type::ForeignRust { path, .. } if is_nonzero_rust_path(path)
+                );
+                if float {
+                    if *result == Type::F32 {
+                        format!("({a} / {b})")
+                    } else if self.is_standalone_core() {
+                        if self.opts.profile == CompileProfile::Core {
+                            self.call_std_policy("fdiv", &format!("{a}, {b}"), line)
+                        } else {
+                            format!("({a} / {b})")
+                        }
+                    } else {
+                        format!("aoclang::rt::fdiv({a}, {b}, {line})")
+                    }
+                } else if rhs_nonzero {
+                    if result.is_unsigned_int() {
+                        format!("({a} / {b})")
+                    } else {
+                        format!("({a} / ({b}).get())")
+                    }
+                } else if result.is_unsigned_int() {
+                    self.call_rt_core_bin(&format!("udiv_{sfx}"), &a, &b, line)
+                } else if sfx == "i64" {
+                    self.call_rt_core_bin("idiv", &a, &b, line)
+                } else {
+                    self.call_rt_core_bin(&format!("idiv_{sfx}"), &a, &b, line)
+                }
+            }
+            BinOp::Mod => {
+                let rhs_nonzero = matches!(
+                    right_ty,
+                    Type::ForeignRust { path, .. } if is_nonzero_rust_path(path)
+                );
+                if float {
+                    if *result == Type::F32 {
+                        format!("({a} % {b})")
+                    } else if self.is_standalone_core() {
+                        if self.opts.profile == CompileProfile::Core {
+                            self.call_std_policy("fmod", &format!("{a}, {b}"), line)
+                        } else {
+                            format!("({a} % {b})")
+                        }
+                    } else {
+                        format!("aoclang::rt::fmod({a}, {b}, {line})")
+                    }
+                } else if rhs_nonzero {
+                    format!("({a} % ({b}).get())")
+                } else if result.is_unsigned_int() {
+                    self.call_rt_core_bin(&format!("urem_{sfx}"), &a, &b, line)
+                } else if sfx == "i64" {
+                    self.call_rt_core_bin("imod", &a, &b, line)
+                } else {
+                    self.call_rt_core_bin(&format!("imod_{sfx}"), &a, &b, line)
+                }
+            }
+            BinOp::Pow => {
+                if float {
+                    if *result == Type::F32 {
+                        format!("({a}).powf({b})")
+                    } else if self.is_standalone_core() {
+                        if self.opts.profile == CompileProfile::Core {
+                            format!("aoclang_rt_std::fpow({a}, {b})")
+                        } else {
+                            format!("({a}).powf({b})")
+                        }
+                    } else {
+                        format!("aoclang::rt::fpow({a}, {b})")
+                    }
+                } else if sfx == "i64" && self.is_standalone_core() {
+                    self.call_rt_core_bin("ipow", &a, &b, line)
+                } else if sfx != "i64" {
+                    match self.opts.overflow {
+                        OverflowPolicy::Checked => {
+                            format!(
+                                "({a}).checked_pow(({b}) as u32).unwrap_or_else(|| {})",
+                                self.checked_overflow_fail(
+                                    line,
+                                    "переполнение при возведении в степень"
+                                )
+                            )
+                        }
+                        OverflowPolicy::Wrapping => format!("({a}).wrapping_pow(({b}) as u32)"),
+                        OverflowPolicy::Saturating => {
+                            format!("({a}).saturating_pow(({b}) as u32)")
+                        }
+                        OverflowPolicy::CargoDefault => format!("({a}).pow(({b}) as u32)"),
+                    }
+                } else {
+                    format!("aoclang::rt::ipow({a}, {b}, {line})")
+                }
+            }
+            BinOp::Shl => {
+                if sfx == "i64" {
+                    self.call_rt_core_bin("ishl", &a, &b, line)
+                } else {
+                    format!("(({a}) << ({b}))")
+                }
+            }
+            BinOp::Shr => {
+                if sfx == "i64" {
+                    self.call_rt_core_bin("ishr", &a, &b, line)
+                } else {
+                    format!("(({a}) >> ({b}))")
+                }
+            }
+            BinOp::Intersect => format!("({a} & {b})"),
+            BinOp::Union => format!("({a} | {b})"),
+            BinOp::SymDiff => format!("({a} ^ {b})"),
+            _ => unreachable!("операции над наборами — в data"),
+        }
     }
-    let float = matches!(result, Type::Float);
-    let operand = |code: &Code, ty: &Type| {
-        let value = code.value();
-        if float && matches!(ty, Type::Int) {
-            format!("({value} as f64)")
+
+    fn for_slice_or_array_stmt(
+        &mut self,
+        pattern: &Pattern,
+        iter: &Expr,
+        iter_ty: &Type,
+        names: &[String],
+        body: &[Stmt],
+    ) {
+        let elem_ty = match iter_ty {
+            Type::Array { elem, .. } | Type::Slice { elem, .. } => (**elem).clone(),
+            Type::Bytes => Type::U8,
+            _ => return,
+        };
+        let iter_code = self.expr(iter);
+        self.emit(&iter_code);
+        let place = iter_code.place();
+        let bind = |s: &str| {
+            if s == "_" {
+                "_".to_string()
+            } else {
+                rust_ident(s)
+            }
+        };
+        let is_copy = self.is_copy_val(&elem_ty);
+        let method = if is_copy {
+            "iter().copied()"
         } else {
-            value
+            "iter().cloned()"
+        };
+        if matches!(pattern, Pattern::Tuple { parts, .. } if parts.len() == 2) && names.len() == 2 {
+            let idx_bind = bind(&names[0]);
+            let val_bind = bind(&names[1]);
+            self.line(&format!(
+                "for ({idx_bind}, {val_bind}) in ({place}).{method}.enumerate() {{"
+            ));
+        } else {
+            let val_bind = names
+                .first()
+                .map(|s| bind(s))
+                .unwrap_or_else(|| "_".to_string());
+            self.line(&format!("for {val_bind} in ({place}).{method} {{"));
         }
+        self.indent += 1;
+        self.stmts(body);
+        self.indent -= 1;
+        self.line("}");
+    }
+
+    fn match_stmt_is_exhaustive(
+        &self,
+        stmt: &Stmt,
+        subj_ty: &Type,
+        arms: &[crate::ast::MatchStmtArm],
+    ) -> bool {
+        let empty = HashMap::new();
+        if arms.is_empty() {
+            return false;
+        }
+        if arms.last().is_some_and(|arm| {
+            arm.guard.is_none()
+                && is_catchall_pat(
+                    &arm.pat,
+                    subj_ty,
+                    self.analysis
+                        .match_stmt_vars
+                        .get(&(stmt.id, arms.len() - 1))
+                        .unwrap_or(&empty),
+                )
+        }) {
+            return true;
+        }
+        if arms.len() == 2 && arms.iter().all(|a| a.guard.is_none()) {
+            let v0 = self
+                .analysis
+                .match_stmt_vars
+                .get(&(stmt.id, 0))
+                .unwrap_or(&empty);
+            let v1 = self
+                .analysis
+                .match_stmt_vars
+                .get(&(stmt.id, 1))
+                .unwrap_or(&empty);
+            return two_arms_exhaustive(subj_ty, (&arms[0].pat, v0), (&arms[1].pat, v1));
+        }
+        false
+    }
+
+    fn emit_exhaustive_two_arm_match_expr(
+        &mut self,
+        expr: &Expr,
+        target_ref: &str,
+        subj_ty: &Type,
+        arms: &[MatchExprArm],
+        label: &str,
+        effective_ty: &Type,
+    ) -> bool {
+        if arms.len() != 2 || arms.iter().any(|a| a.guard.is_some()) {
+            return false;
+        }
+        let v0 = self
+            .analysis
+            .match_expr_vars
+            .get(&(expr.id, 0))
+            .cloned()
+            .unwrap_or_default();
+        let v1 = self
+            .analysis
+            .match_expr_vars
+            .get(&(expr.id, 1))
+            .cloned()
+            .unwrap_or_default();
+        if !two_arms_exhaustive(subj_ty, (&arms[0].pat, &v0), (&arms[1].pat, &v1)) {
+            return false;
+        }
+        let emit_break = |this: &mut Self, body: &Expr| {
+            let body_code = this.expr_as(body, Some(effective_ty));
+            this.emit(&body_code);
+            if *effective_ty == Type::Unit {
+                if body_code.ty != Type::Unit {
+                    this.line(&format!("let _ = {};", body_code.value()));
+                }
+                this.line(&format!("break {label};"));
+            } else {
+                let val = this.stored(effective_ty, &body_code);
+                this.line(&format!("break {label} ({val});"));
+            }
+        };
+        match subj_ty {
+            Type::Opt(inner) => {
+                let (null_arm, some_arm, some_vars) = if matches!(arms[0].pat, MatchPat::Null) {
+                    (&arms[0], &arms[1], v1)
+                } else {
+                    (&arms[1], &arms[0], v0)
+                };
+                self.line(&format!("match ({target_ref}).as_ref() {{"));
+                self.indent += 1;
+                self.line("None => {");
+                self.indent += 1;
+                emit_break(self, &null_arm.body);
+                self.indent -= 1;
+                self.line("}");
+                let pv = self.fresh();
+                self.line(&format!("Some({pv}) => {{"));
+                self.indent += 1;
+                self.emit_match_pat(
+                    &some_arm.pat,
+                    &pv,
+                    inner,
+                    &some_vars,
+                    Box::new(|this| emit_break(this, &some_arm.body)),
+                );
+                self.indent -= 1;
+                self.line("}");
+                self.indent -= 1;
+                self.line("}");
+                true
+            }
+            Type::Bool => {
+                let (MatchPat::Bool(b0), MatchPat::Bool(b1)) = (&arms[0].pat, &arms[1].pat) else {
+                    return false;
+                };
+                self.line(&format!("match *({target_ref}) {{"));
+                self.indent += 1;
+                self.line(&format!("{b0} => {{"));
+                self.indent += 1;
+                emit_break(self, &arms[0].body);
+                self.indent -= 1;
+                self.line("}");
+                self.line(&format!("{b1} => {{"));
+                self.indent += 1;
+                emit_break(self, &arms[1].body);
+                self.indent -= 1;
+                self.line("}");
+                self.indent -= 1;
+                self.line("}");
+                true
+            }
+            Type::Result(ok_t, err_t) => {
+                let (
+                    MatchPat::Variant { path: p0, args: a0 },
+                    MatchPat::Variant { path: p1, args: a1 },
+                ) = (&arms[0].pat, &arms[1].pat)
+                else {
+                    return false;
+                };
+                let ((ok_pat, ok_arm, ok_vars), (err_pat, err_arm, err_vars)) =
+                    if p0.last().map(String::as_str) == Some("Ok") {
+                        ((&a0[0], &arms[0], v0), (&a1[0], &arms[1], v1))
+                    } else {
+                        let _ = p1;
+                        ((&a1[0], &arms[1], v1), (&a0[0], &arms[0], v0))
+                    };
+                self.line(&format!("match &*({target_ref}) {{"));
+                self.indent += 1;
+                let ok_pv = self.fresh();
+                self.line(&format!("Ok(ref {ok_pv}) => {{"));
+                self.indent += 1;
+                self.emit_match_pat(
+                    ok_pat,
+                    &ok_pv,
+                    ok_t,
+                    &ok_vars,
+                    Box::new(|this| emit_break(this, &ok_arm.body)),
+                );
+                self.indent -= 1;
+                self.line("}");
+                let err_pv = self.fresh();
+                self.line(&format!("Err(ref {err_pv}) => {{"));
+                self.indent += 1;
+                self.emit_match_pat(
+                    err_pat,
+                    &err_pv,
+                    err_t,
+                    &err_vars,
+                    Box::new(|this| emit_break(this, &err_arm.body)),
+                );
+                self.indent -= 1;
+                self.line("}");
+                self.indent -= 1;
+                self.line("}");
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+fn is_nonzero_rust_path(path: &str) -> bool {
+    matches!(
+        path.rsplit("::").next().unwrap_or(path),
+        "NonZeroU8"
+            | "NonZeroU16"
+            | "NonZeroU32"
+            | "NonZeroU64"
+            | "NonZeroU128"
+            | "NonZeroUsize"
+            | "NonZeroI8"
+            | "NonZeroI16"
+            | "NonZeroI32"
+            | "NonZeroI64"
+            | "NonZeroI128"
+            | "NonZeroIsize"
+    )
+}
+
+fn is_catchall_pat(pat: &MatchPat, target_ty: &Type, arm_vars: &HashMap<String, String>) -> bool {
+    match pat {
+        MatchPat::Wild => true,
+        MatchPat::Name(n) => !matches!(target_ty, Type::Enum { .. }) || arm_vars.contains_key(n),
+        MatchPat::Tuple(ps) => match target_ty {
+            Type::Tuple(elem_tys) if ps.len() == elem_tys.len() => ps
+                .iter()
+                .zip(elem_tys)
+                .all(|(p, et)| is_catchall_pat(p, et, arm_vars)),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn two_arms_exhaustive(
+    subj_ty: &Type,
+    arm0: (&MatchPat, &HashMap<String, String>),
+    arm1: (&MatchPat, &HashMap<String, String>),
+) -> bool {
+    match subj_ty {
+        Type::Opt(inner) => {
+            (matches!(arm0.0, MatchPat::Null) && is_catchall_pat(arm1.0, inner, arm1.1))
+                || (matches!(arm1.0, MatchPat::Null) && is_catchall_pat(arm0.0, inner, arm0.1))
+        }
+        Type::Bool => {
+            matches!(
+                (arm0.0, arm1.0),
+                (MatchPat::Bool(true), MatchPat::Bool(false))
+                    | (MatchPat::Bool(false), MatchPat::Bool(true))
+            )
+        }
+        Type::Result(ok_t, err_t) => match (arm0.0, arm1.0) {
+            (
+                MatchPat::Variant { path: p0, args: a0 },
+                MatchPat::Variant { path: p1, args: a1 },
+            ) if a0.len() == 1 && a1.len() == 1 => {
+                let ok_err = p0.last().map(String::as_str) == Some("Ok")
+                    && p1.last().map(String::as_str) == Some("Err")
+                    && is_catchall_pat(&a0[0], ok_t, arm0.1)
+                    && is_catchall_pat(&a1[0], err_t, arm1.1);
+                let err_ok = p0.last().map(String::as_str) == Some("Err")
+                    && p1.last().map(String::as_str) == Some("Ok")
+                    && is_catchall_pat(&a0[0], err_t, arm0.1)
+                    && is_catchall_pat(&a1[0], ok_t, arm1.1);
+                ok_err || err_ok
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn stmt_list_always_returns(stmts: &[Stmt]) -> bool {
+    let Some(last) = stmts.last() else {
+        return false;
     };
-    let (a, b) = (operand(left, left_ty), operand(right, right_ty));
-    match op {
-        BinOp::Add => format!("({a} + {b})"),
-        BinOp::Sub => format!("({a} - {b})"),
-        BinOp::Mul => format!("({a} * {b})"),
-        BinOp::Div => {
-            if float {
-                format!("aoclang::rt::fdiv({a}, {b}, {line})")
-            } else {
-                format!("aoclang::rt::idiv({a}, {b}, {line})")
-            }
+    match &last.kind {
+        StmtKind::Return(_) => true,
+        StmtKind::If {
+            arms,
+            otherwise: Some(else_b),
+        } => {
+            arms.iter().all(|(_, b)| stmt_list_always_returns(b))
+                && stmt_list_always_returns(else_b)
         }
-        BinOp::Mod => {
-            if float {
-                format!("aoclang::rt::fmod({a}, {b}, {line})")
-            } else {
-                format!("aoclang::rt::imod({a}, {b}, {line})")
-            }
+        StmtKind::Match { arms, .. } => {
+            !arms.is_empty() && arms.iter().all(|a| stmt_list_always_returns(&a.body))
         }
-        BinOp::Pow => {
-            if float {
-                format!("aoclang::rt::fpow({a}, {b})")
-            } else {
-                format!("aoclang::rt::ipow({a}, {b}, {line})")
-            }
+        _ => false,
+    }
+}
+
+/// Возвращает `Some(true)` для `&mut ...`, `Some(false)` для `&...` и `None` для передачи по значению.
+fn parse_extern_ref_param(param: &str) -> Option<bool> {
+    let rest = param.trim().strip_prefix('&')?.trim_start();
+    let after_lt = if rest.starts_with('\'') {
+        rest.split_once(char::is_whitespace)
+            .map_or("", |(_, tail)| tail.trim_start())
+    } else {
+        rest
+    };
+    Some(after_lt.starts_with("mut ") || after_lt == "mut")
+}
+
+fn parse_user_rust_ident(tok: &str) -> Option<(String, String)> {
+    if let Some(base) = tok.strip_prefix("v_")
+        && !base.is_empty()
+    {
+        return Some((base.to_string(), base.to_string()));
+    }
+    if let Some(rest) = tok.strip_prefix("scoped_")
+        && let Some((num, base)) = rest.split_once('_')
+        && !num.is_empty()
+        && num.bytes().all(|b| b.is_ascii_digit())
+        && !base.is_empty()
+    {
+        return Some((format!("{base}#{num}"), base.to_string()));
+    }
+    None
+}
+
+fn scan_rust_idents(text: &str, mut on_ident: impl FnMut(usize, usize, &str)) {
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        // Line comment
+        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+            break;
         }
-        BinOp::Shl => format!("aoclang::rt::ishl({a}, {b}, {line})"),
-        BinOp::Shr => format!("aoclang::rt::ishr({a}, {b}, {line})"),
-        BinOp::Intersect => format!("({a} & {b})"),
-        BinOp::Union => format!("({a} | {b})"),
-        BinOp::SymDiff => format!("({a} ^ {b})"),
-        _ => unreachable!("операции над наборами — в data"),
+        // String literal
+        if b[i] == b'"' {
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Char literal (vs lifetime like `'static` / `'a`)
+        if b[i] == b'\'' {
+            if b.get(i + 1) == Some(&b'\\') {
+                i += 2;
+                while i < b.len() {
+                    if b[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if b[i] == b'\'' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            } else if i + 2 < b.len() && b[i + 2] == b'\'' && b[i + 1] != b'\'' {
+                i += 3;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        // Identifier token
+        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            let start = i;
+            i += 1;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            if text.is_char_boundary(start) && text.is_char_boundary(i) {
+                on_ident(start, i, &text[start..i]);
+            }
+            continue;
+        }
+        if b[i].is_ascii_digit() {
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
     }
 }

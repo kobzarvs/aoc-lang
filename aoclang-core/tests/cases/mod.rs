@@ -5,6 +5,7 @@
 
 use crate::support::{Broken, Program};
 
+pub mod aoc_patterns_2026;
 pub mod dec03;
 pub mod pipelines;
 mod ravel;

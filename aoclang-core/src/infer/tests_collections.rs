@@ -347,7 +347,11 @@ fn lambdas_as_callbacks() {
     assert_eq!(var(&a, scope.clone(), "total"), int());
     assert_eq!(
         var(&a, scope.clone(), "f"),
-        Type::Func(vec![int()], Box::new(int()))
+        Type::Func {
+            tier: crate::types::FuncTier::FnPtr,
+            params: vec![int()],
+            ret: Box::new(int()),
+        }
     );
     assert_eq!(
         messages("part1:\n    xs = [1]\n    ys = xs.map(x => x + \"s\")\n"),

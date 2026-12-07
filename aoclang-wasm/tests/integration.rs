@@ -1,7 +1,10 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use aoclang_wasm::{check_program_result, run_program_part_result, run_program_result};
+use aoclang_wasm::{
+    check_program_result, check_project_result, run_program_part_result, run_program_result,
+    run_project_result,
+};
 
 fn examples_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples")
@@ -452,8 +455,15 @@ fn runs_all_docs_playground_presets() {
         let block_name = preset["blockName"].as_str().expect("preset blockName");
         let code = preset["code"].as_str().expect("preset code");
         let input = preset["input"].as_str().expect("preset input");
+        let profile = preset.get("profile").and_then(|v| v.as_str());
+        let files_val = preset.get("files");
+        let files_json = files_val.map(|v| v.to_string()).unwrap_or_default();
 
-        let res = run_program_result(block_name, code, input, 500_000);
+        let res = if profile.is_some() || files_val.is_some() {
+            run_project_result(block_name, code, &files_json, input, 500_000, profile)
+        } else {
+            run_program_result(block_name, code, input, 500_000)
+        };
         assert!(
             res.ok,
             "preset {id} failed: diagnostics={:?} runtime_error={:?}",
@@ -464,33 +474,202 @@ fn runs_all_docs_playground_presets() {
         let p1 = res
             .part1
             .unwrap_or_else(|| panic!("preset {id} missing part1"));
-        let p2 = res
-            .part2
-            .unwrap_or_else(|| panic!("preset {id} missing part2"));
         assert!(
             !p1.output.trim().is_empty(),
             "preset {id} empty part1 output"
-        );
-        assert!(
-            !p2.output.trim().is_empty(),
-            "preset {id} empty part2 output"
         );
 
         let init1 = preset
             .get("initialPart1")
             .and_then(|v| v.as_str())
             .unwrap_or_else(|| panic!("preset {id} missing initialPart1"));
-        let init2 = preset
-            .get("initialPart2")
-            .and_then(|v| v.as_str())
-            .unwrap_or_else(|| panic!("preset {id} missing initialPart2"));
         assert_eq!(p1.output, init1, "preset {id} initialPart1 mismatch");
-        assert_eq!(p2.output, init2, "preset {id} initialPart2 mismatch");
+
+        if let Some(init2) = preset.get("initialPart2").and_then(|v| v.as_str()) {
+            let p2 = res
+                .part2
+                .unwrap_or_else(|| panic!("preset {id} missing part2"));
+            assert!(
+                !p2.output.trim().is_empty(),
+                "preset {id} empty part2 output"
+            );
+            assert_eq!(p2.output, init2, "preset {id} initialPart2 mismatch");
+        }
     }
-    assert_eq!(
-        presets.len(),
-        16,
-        "expected 16 presets in docs/src/data/presets.json"
+    assert!(
+        presets.len() >= 16,
+        "expected at least 16 presets in docs/src/data/presets.json, got {}",
+        presets.len()
+    );
+}
+
+#[test]
+fn runs_all_docs_core_presets_from_presets_ts() {
+    fn decode_ts_single_quoted(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len());
+        let mut chars = raw.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('r') => out.push('\r'),
+                    Some('\'') => out.push('\''),
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => break,
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    fn parse_ts_string_array_join(block: &str, key: &str) -> Option<String> {
+        let pat = format!("{key}: [");
+        let start = block.find(&pat)? + pat.len();
+        let rest = &block[start..];
+        let end = rest.find("].join('\\n')")?;
+        let inner = &rest[..end];
+        let mut lines = Vec::new();
+        let mut chars = inner.char_indices().peekable();
+        while let Some((_, ch)) = chars.next() {
+            if ch == '\'' {
+                let mut raw = String::new();
+                while let Some((_, c)) = chars.next() {
+                    if c == '\\' {
+                        raw.push('\\');
+                        if let Some((_, esc)) = chars.next() {
+                            raw.push(esc);
+                        }
+                    } else if c == '\'' {
+                        break;
+                    } else {
+                        raw.push(c);
+                    }
+                }
+                lines.push(decode_ts_single_quoted(&raw));
+            }
+        }
+        Some(lines.join("\n"))
+    }
+
+    fn parse_ts_single_prop(block: &str, key: &str) -> Option<String> {
+        let pat = format!("{key}: '");
+        let start = block.find(&pat)? + pat.len();
+        let mut chars = block[start..].chars();
+        let mut raw = String::new();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                raw.push('\\');
+                if let Some(esc) = chars.next() {
+                    raw.push(esc);
+                }
+            } else if c == '\'' {
+                break;
+            } else {
+                raw.push(c);
+            }
+        }
+        Some(decode_ts_single_quoted(&raw))
+    }
+
+    let ts_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../docs/src/data/presets.ts");
+    let ts_text = std::fs::read_to_string(&ts_path)
+        .unwrap_or_else(|e| panic!("failed reading {}: {e}", ts_path.display()));
+    let marker = "const CORE_PRESETS: PlaygroundPreset[] = [";
+    let start = ts_text
+        .find(marker)
+        .expect("CORE_PRESETS declaration in presets.ts")
+        + marker.len();
+    let end = ts_text[start..]
+        .find("\n];")
+        .expect("end of CORE_PRESETS array")
+        + start;
+    let body = &ts_text[start..end];
+
+    let mut checked = 0usize;
+    for chunk in body.split("\n  {\n    id: '").skip(1) {
+        let reconstructed = format!("    id: '{chunk}");
+        let id = parse_ts_single_prop(&reconstructed, "id").expect("core preset id");
+        let block_name =
+            parse_ts_single_prop(&reconstructed, "blockName").expect("core preset blockName");
+        let profile = parse_ts_single_prop(&reconstructed, "profile").expect("core preset profile");
+        assert_eq!(profile, "core", "preset {id} must be core");
+        let code = parse_ts_string_array_join(&reconstructed, "code").expect("core preset code");
+        let input = parse_ts_single_prop(&reconstructed, "input").unwrap_or_default();
+        let init1 =
+            parse_ts_single_prop(&reconstructed, "initialPart1").expect("core preset initialPart1");
+
+        let mut files_map = serde_json::Map::new();
+        if let Some(files_idx) = reconstructed.find("files: {") {
+            let files_tail = &reconstructed[files_idx + "files: {".len()..];
+            if let Some(files_end) = files_tail.find("\n    },") {
+                let files_body = &files_tail[..files_end];
+                let mut pos = 0usize;
+                while let Some(rel_q) = files_body[pos..].find('\'') {
+                    let key_start = pos + rel_q + 1;
+                    let key_end_rel = files_body[key_start..]
+                        .find('\'')
+                        .expect("closing quote for file key");
+                    let file_key = &files_body[key_start..key_start + key_end_rel];
+                    let after_key = &files_body[key_start + key_end_rel + 1..];
+                    if let Some(arr_start) = after_key.find('[')
+                        && let Some(arr_end) = after_key[arr_start..].find("].join('\\n')")
+                    {
+                        let snippet =
+                            &after_key[arr_start..arr_start + arr_end + "].join('\\n')".len()];
+                        let content = parse_ts_string_array_join(&format!("f: {snippet}"), "f")
+                            .expect("file content array");
+                        files_map.insert(file_key.to_string(), serde_json::Value::String(content));
+                        pos = key_start
+                            + key_end_rel
+                            + 1
+                            + arr_start
+                            + arr_end
+                            + "].join('\\n')".len();
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        let files_json = serde_json::Value::Object(files_map).to_string();
+
+        let chk = check_project_result(&block_name, &code, &files_json, Some("core"));
+        assert!(
+            chk.ok && chk.diagnostics.is_empty(),
+            "CORE_PRESETS {id} check failed: {:?}",
+            chk.diagnostics
+        );
+        let run = run_project_result(
+            &block_name,
+            &code,
+            &files_json,
+            &input,
+            500_000,
+            Some("core"),
+        );
+        assert!(
+            run.ok && run.runtime_error.is_none(),
+            "CORE_PRESETS {id} run failed: diags={:?} err={:?}",
+            run.diagnostics,
+            run.runtime_error
+        );
+        let p1 = run
+            .part1
+            .unwrap_or_else(|| panic!("preset {id} missing part1"));
+        assert_eq!(p1.output, init1, "CORE_PRESETS {id} initialPart1 mismatch");
+        checked += 1;
+    }
+    assert!(
+        checked >= 2,
+        "expected at least 2 CORE_PRESETS in docs/src/data/presets.ts, got {checked}"
     );
 }
 
@@ -634,11 +813,53 @@ fn extract_jsx_prop(tag: &str, prop: &str) -> Option<String> {
 }
 
 fn extract_fence_attr(info: &str, attr: &str) -> Option<String> {
-    let pat = format!("{attr}=\"");
-    let start = info.find(&pat)?;
-    let rest = &info[start + pat.len()..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
+    for quote in ['"', '\''] {
+        let pat = format!("{attr}={quote}");
+        if let Some(start) = info.find(&pat) {
+            let rest = &info[start + pat.len()..];
+            if let Some(end) = rest.find(quote) {
+                return Some(rest[..end].to_string());
+            }
+        }
+    }
+    None
+}
+
+fn check_doc_fence_with_profile(
+    name: &str,
+    source: &str,
+    profile_attr: Option<&str>,
+    check_only: bool,
+) -> Result<(), Vec<String>> {
+    if let Some(raw_profile) = profile_attr {
+        let profile = match raw_profile.trim() {
+            "aoc" => aoclang_core::CompileProfile::Aoc,
+            "core" => aoclang_core::CompileProfile::Core,
+            "no_std" => aoclang_core::CompileProfile::NoStd,
+            other => {
+                return Err(vec![format!("unknown profile attribute {other:?}")]);
+            }
+        };
+        let opts = aoclang_core::CompileOptions::for_profile(profile);
+        return aoclang_core::compile_with_options(name, source, &opts)
+            .map(|_| ())
+            .map_err(|errs| errs.into_iter().map(|e| e.message).collect());
+    }
+    if check_only {
+        return aoclang_core::compile_with_options(
+            name,
+            source,
+            &aoclang_core::CompileOptions::default(),
+        )
+        .map(|_| ())
+        .map_err(|errs| errs.into_iter().map(|e| e.message).collect());
+    }
+    let chk = check_program_result(name, source);
+    if chk.ok {
+        Ok(())
+    } else {
+        Err(chk.diagnostics.into_iter().map(|d| d.message).collect())
+    }
 }
 
 fn indent_block(body: &str, spaces: usize) -> String {
@@ -710,54 +931,69 @@ fn docs_mdx_code_blocks_and_try_in_playground_compile() {
                     let words: Vec<&str> = f_info.split_whitespace().collect();
                     let lang = words.first().copied().unwrap_or("");
                     if matches!(lang, "aoclang" | "aoc") {
+                        let profile_attr = extract_fence_attr(&f_info, "profile");
+                        let check_only = words.contains(&"check-only");
                         if words.contains(&"snippet") {
                             skipped_snippets += 1;
                         } else if words.contains(&"compile-error") {
                             checked_compile_errors += 1;
-                            let chk = check_program_result("doc_err", &dedented);
                             let expected = extract_fence_attr(&f_info, "expect");
-                            if chk.ok || chk.diagnostics.is_empty() {
-                                failures.push(format!(
-                                    "{rel}:{f_start}: `aoclang compile-error` block unexpectedly compiled!\n{dedented}"
-                                ));
-                            } else {
-                                let joined = chk
-                                    .diagnostics
-                                    .iter()
-                                    .map(|d| d.message.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join(" | ");
-                                if let Some(exp) = expected.as_deref()
-                                    && !joined.contains(exp)
-                                {
+                            let chk_res = check_doc_fence_with_profile(
+                                "doc_err",
+                                &dedented,
+                                profile_attr.as_deref(),
+                                check_only,
+                            );
+                            match chk_res {
+                                Ok(()) => {
                                     failures.push(format!(
-                                        "{rel}:{f_start}: `aoclang compile-error` expected diagnostic containing {exp:?}, got: {joined:?}"
+                                        "{rel}:{f_start}: `aoclang compile-error` block unexpectedly compiled!\n{dedented}"
                                     ));
                                 }
-                                let allow_section = expected
-                                    .as_deref()
-                                    .is_some_and(|e| e.contains("ожидается секция"));
-                                let allow_unknown =
-                                    expected.as_deref().is_some_and(|e| e.contains("неизвестн"));
-                                if !allow_section && joined.contains("ожидается секция")
-                                {
+                                Err(errs) if errs.is_empty() => {
                                     failures.push(format!(
-                                        "{rel}:{f_start}: `aoclang compile-error` failed accidentally with missing section: {joined:?}"
+                                        "{rel}:{f_start}: `aoclang compile-error` block unexpectedly compiled!\n{dedented}"
                                     ));
                                 }
-                                if !allow_unknown && joined.contains("неизвестн") {
-                                    failures.push(format!(
-                                        "{rel}:{f_start}: `aoclang compile-error` failed accidentally with unknown identifier: {joined:?}"
-                                    ));
+                                Err(errs) => {
+                                    let joined = errs.join(" | ");
+                                    if let Some(exp) = expected.as_deref()
+                                        && !joined.contains(exp)
+                                    {
+                                        failures.push(format!(
+                                            "{rel}:{f_start}: `aoclang compile-error` expected diagnostic containing {exp:?}, got: {joined:?}"
+                                        ));
+                                    }
+                                    let allow_section = expected
+                                        .as_deref()
+                                        .is_some_and(|e| e.contains("ожидается секция"));
+                                    let allow_unknown = expected
+                                        .as_deref()
+                                        .is_some_and(|e| e.contains("неизвестн"));
+                                    if !allow_section && joined.contains("ожидается секция")
+                                    {
+                                        failures.push(format!(
+                                            "{rel}:{f_start}: `aoclang compile-error` failed accidentally with missing section: {joined:?}"
+                                        ));
+                                    }
+                                    if !allow_unknown && joined.contains("неизвестн") {
+                                        failures.push(format!(
+                                            "{rel}:{f_start}: `aoclang compile-error` failed accidentally with unknown identifier: {joined:?}"
+                                        ));
+                                    }
                                 }
                             }
                         } else {
                             checked_aoc_blocks += 1;
-                            let chk = check_program_result("doc_block", &dedented);
-                            if !chk.ok {
+                            if let Err(diags) = check_doc_fence_with_profile(
+                                "doc_block",
+                                &dedented,
+                                profile_attr.as_deref(),
+                                check_only,
+                            ) {
                                 failures.push(format!(
                                     "{rel}:{f_start}: `aoclang` block failed to compile: {:?}",
-                                    chk.diagnostics
+                                    diags
                                 ));
                             }
                         }
@@ -816,7 +1052,12 @@ fn docs_mdx_code_blocks_and_try_in_playground_compile() {
                 if let Some(inline_code) = extract_jsx_prop(&tag_buf, "code") {
                     let block_name = extract_jsx_prop(&tag_buf, "name")
                         .unwrap_or_else(|| "try_inline".to_string());
-                    let chk = check_program_result(&block_name, &inline_code);
+                    let try_profile = extract_jsx_prop(&tag_buf, "profile");
+                    let chk = if let Some(prof) = try_profile.as_deref() {
+                        check_project_result(&block_name, &inline_code, "{}", Some(prof))
+                    } else {
+                        check_program_result(&block_name, &inline_code)
+                    };
                     if !chk.ok {
                         failures.push(format!(
                             "{rel}:{start_ln}: <TryInPlayground name={block_name:?}> code failed check: {:?}",
@@ -824,8 +1065,18 @@ fn docs_mdx_code_blocks_and_try_in_playground_compile() {
                         ));
                     } else if let Some(inline_input) = extract_jsx_prop(&tag_buf, "input") {
                         executed_try_inline += 1;
-                        let run =
-                            run_program_result(&block_name, &inline_code, &inline_input, 5_000_000);
+                        let run = if let Some(prof) = try_profile.as_deref() {
+                            run_project_result(
+                                &block_name,
+                                &inline_code,
+                                "{}",
+                                &inline_input,
+                                5_000_000,
+                                Some(prof),
+                            )
+                        } else {
+                            run_program_result(&block_name, &inline_code, &inline_input, 5_000_000)
+                        };
                         if !run.ok {
                             failures.push(format!(
                                 "{rel}:{start_ln}: <TryInPlayground name={block_name:?}> failed at runtime: {:?}",

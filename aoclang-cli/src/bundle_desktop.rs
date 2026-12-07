@@ -1,0 +1,524 @@
+//! Генерация десктопных бандлов и манифестов упаковки ОС (4B):
+//! - macOS: `<App>.app/Contents/Info.plist`, `Contents/MacOS/`, `Contents/Resources/`, `package_dmg.sh` + `dmg_manifest.json`
+//! - Windows: `<app>.rc`, `<app>.exe.manifest` (PerMonitorV2 DPI), `<app>.wxs` (WiX MSI)
+//! - Linux: `<app>.AppDir/<app>.desktop`, `AppRun`, `usr/bin/`, `usr/lib/`, `appimage.json`
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::manifest::AocManifest;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesktopTarget {
+    Macos,
+    Windows,
+    Linux,
+    All,
+}
+
+impl DesktopTarget {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "macos" | "darwin" | "mac" => Ok(Self::Macos),
+            "windows" | "win" => Ok(Self::Windows),
+            "linux" => Ok(Self::Linux),
+            "all" => Ok(Self::All),
+            other => Err(format!(
+                "неизвестный таргет для bundle: «{other}» (ожидается macos, windows, linux или all)"
+            )),
+        }
+    }
+
+    pub fn host_default() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::Macos
+        } else if cfg!(target_os = "windows") {
+            Self::Windows
+        } else {
+            Self::Linux
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BundleOpts {
+    pub project: String,
+    pub target: DesktopTarget,
+    pub out: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BundleReport {
+    pub app_name: String,
+    pub version: String,
+    pub out_dir: PathBuf,
+    pub generated_files: Vec<PathBuf>,
+}
+
+pub fn synthesize_desktop_bundles(
+    project_root: &Path,
+    manifest: Option<&AocManifest>,
+    target: DesktopTarget,
+    out_dir: &Path,
+) -> Result<BundleReport, String> {
+    let raw_name = manifest
+        .and_then(AocManifest::package_name)
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            project_root
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("AocApp")
+                .to_string()
+        });
+    let version = manifest
+        .map(AocManifest::package_version)
+        .unwrap_or("0.1.0")
+        .to_string();
+    let bin_name = sanitize_bin_name(&raw_name);
+    let display_name = raw_name.clone();
+
+    fs::create_dir_all(out_dir)
+        .map_err(|e| format!("не удалось создать {}: {e}", out_dir.display()))?;
+
+    let mut generated = Vec::new();
+
+    if matches!(target, DesktopTarget::Macos | DesktopTarget::All) {
+        synthesize_macos(
+            out_dir,
+            &display_name,
+            &bin_name,
+            &version,
+            manifest,
+            &mut generated,
+        )?;
+    }
+    if matches!(target, DesktopTarget::Windows | DesktopTarget::All) {
+        synthesize_windows(
+            out_dir,
+            &display_name,
+            &bin_name,
+            &version,
+            manifest,
+            &mut generated,
+        )?;
+    }
+    if matches!(target, DesktopTarget::Linux | DesktopTarget::All) {
+        synthesize_linux(
+            out_dir,
+            &display_name,
+            &bin_name,
+            &version,
+            manifest,
+            &mut generated,
+        )?;
+    }
+
+    Ok(BundleReport {
+        app_name: display_name,
+        version,
+        out_dir: out_dir.to_path_buf(),
+        generated_files: generated,
+    })
+}
+
+fn sanitize_bin_name(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if s.is_empty() {
+        "aoc_app".to_string()
+    } else {
+        s
+    }
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn synthesize_macos(
+    out_dir: &Path,
+    display_name: &str,
+    bin_name: &str,
+    version: &str,
+    manifest: Option<&AocManifest>,
+    generated: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let mac_cfg = manifest.and_then(|m| {
+        m.target_config("macos")
+            .or_else(|| m.target_config("aarch64-apple-darwin"))
+            .or_else(|| m.target_config("x86_64-apple-darwin"))
+    });
+    let bundle_id = mac_cfg
+        .as_ref()
+        .and_then(|c| c.bundle_id.clone())
+        .unwrap_or_else(|| format!("dev.aoclang.{}", bin_name.replace('-', "")));
+    let high_dpi = mac_cfg.as_ref().and_then(|c| c.high_dpi).unwrap_or(true);
+    let icon_name = mac_cfg
+        .as_ref()
+        .and_then(|c| c.icon.clone())
+        .unwrap_or_else(|| format!("{bin_name}.icns"));
+
+    let mac_root = out_dir.join("macos");
+    let app_dir = mac_root.join(format!("{display_name}.app"));
+    let contents_dir = app_dir.join("Contents");
+    let macos_bin_dir = contents_dir.join("MacOS");
+    let res_dir = contents_dir.join("Resources");
+    fs::create_dir_all(&macos_bin_dir)
+        .map_err(|e| format!("не удалось создать {}: {e}", macos_bin_dir.display()))?;
+    fs::create_dir_all(&res_dir)
+        .map_err(|e| format!("не удалось создать {}: {e}", res_dir.display()))?;
+
+    let plist_path = contents_dir.join("Info.plist");
+    let plist = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n\
+         <dict>\n\
+           <key>CFBundleDevelopmentRegion</key>\n\
+           <string>en</string>\n\
+           <key>CFBundleExecutable</key>\n\
+           <string>{}</string>\n\
+           <key>CFBundleIconFile</key>\n\
+           <string>{}</string>\n\
+           <key>CFBundleIdentifier</key>\n\
+           <string>{}</string>\n\
+           <key>CFBundleInfoDictionaryVersion</key>\n\
+           <string>6.0</string>\n\
+           <key>CFBundleName</key>\n\
+           <string>{}</string>\n\
+           <key>CFBundleDisplayName</key>\n\
+           <string>{}</string>\n\
+           <key>CFBundlePackageType</key>\n\
+           <string>APPL</string>\n\
+           <key>CFBundleShortVersionString</key>\n\
+           <string>{}</string>\n\
+           <key>CFBundleVersion</key>\n\
+           <string>{}</string>\n\
+           <key>LSMinimumSystemVersion</key>\n\
+           <string>12.0</string>\n\
+           <key>NSHighResolutionCapable</key>\n\
+           <{}/>\n\
+         </dict>\n\
+         </plist>\n",
+        xml_escape(bin_name),
+        xml_escape(&icon_name),
+        xml_escape(&bundle_id),
+        xml_escape(display_name),
+        xml_escape(display_name),
+        xml_escape(version),
+        xml_escape(version),
+        if high_dpi { "true" } else { "false" }
+    );
+    fs::write(&plist_path, plist)
+        .map_err(|e| format!("не удалось записать {}: {e}", plist_path.display()))?;
+    generated.push(plist_path);
+
+    let dmg_script_path = mac_root.join("package_dmg.sh");
+    let dmg_script = format!(
+        "#!/usr/bin/env bash\n\
+         set -euo pipefail\n\
+         # AUTO-GENERATED BY aoclangc bundle\n\
+         APP_BUNDLE=\"{display_name}.app\"\n\
+         DMG_NAME=\"{bin_name}-{version}.dmg\"\n\
+         if command -v codesign >/dev/null 2>&1 && [[ -n \"${{APPLE_SIGN_IDENTITY:-}}\" ]]; then\n\
+           codesign --force --deep --options runtime --sign \"$APPLE_SIGN_IDENTITY\" \"$APP_BUNDLE\"\n\
+         fi\n\
+         hdiutil create -volname \"{display_name}\" -srcfolder \"$APP_BUNDLE\" -ov -format UDZO \"$DMG_NAME\"\n"
+    );
+    fs::write(&dmg_script_path, dmg_script)
+        .map_err(|e| format!("не удалось записать {}: {e}", dmg_script_path.display()))?;
+    set_executable_if_unix(&dmg_script_path);
+    generated.push(dmg_script_path);
+
+    let dmg_manifest_path = mac_root.join("dmg_manifest.json");
+    let dmg_manifest = format!(
+        "{{\n  \"app_bundle\": \"{display_name}.app\",\n  \"bundle_id\": \"{bundle_id}\",\n  \"executable\": \"{bin_name}\",\n  \"version\": \"{version}\",\n  \"dmg_file\": \"{bin_name}-{version}.dmg\",\n  \"high_dpi\": {high_dpi}\n}}\n"
+    );
+    fs::write(&dmg_manifest_path, dmg_manifest)
+        .map_err(|e| format!("не удалось записать {}: {e}", dmg_manifest_path.display()))?;
+    generated.push(dmg_manifest_path);
+
+    Ok(())
+}
+
+fn synthesize_windows(
+    out_dir: &Path,
+    display_name: &str,
+    bin_name: &str,
+    version: &str,
+    manifest: Option<&AocManifest>,
+    generated: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let win_cfg = manifest.and_then(|m| {
+        m.target_config("x86_64-pc-windows-msvc")
+            .or_else(|| m.target_config("aarch64-pc-windows-msvc"))
+            .or_else(|| m.target_config("windows"))
+    });
+    let publisher = win_cfg
+        .as_ref()
+        .and_then(|c| c.publisher.clone())
+        .unwrap_or_else(|| "aoclang".to_string());
+    let icon_path = win_cfg
+        .as_ref()
+        .and_then(|c| c.icon.clone())
+        .unwrap_or_else(|| format!("{bin_name}.ico"));
+    let subsystem = win_cfg
+        .as_ref()
+        .and_then(|c| c.subsystem.clone())
+        .or_else(|| manifest.and_then(AocManifest::windows_subsystem_policy))
+        .unwrap_or_else(|| "windows".to_string());
+
+    let win_root = out_dir.join("windows");
+    fs::create_dir_all(&win_root)
+        .map_err(|e| format!("не удалось создать {}: {e}", win_root.display()))?;
+
+    let ver_parts: Vec<&str> = version.split('.').collect();
+    let v_maj = ver_parts.first().copied().unwrap_or("0");
+    let v_min = ver_parts.get(1).copied().unwrap_or("1");
+    let v_pat = ver_parts
+        .get(2)
+        .and_then(|s| s.split('-').next())
+        .unwrap_or("0");
+
+    let rc_path = win_root.join(format!("{bin_name}.rc"));
+    let rc = format!(
+        "// AUTO-GENERATED BY aoclangc bundle\n\
+         #define RT_MANIFEST 24\n\
+         1 RT_MANIFEST \"{bin_name}.exe.manifest\"\n\
+         IDI_ICON1 ICON \"{icon_path}\"\n\
+         1 VERSIONINFO\n\
+         FILEVERSION {v_maj},{v_min},{v_pat},0\n\
+         PRODUCTVERSION {v_maj},{v_min},{v_pat},0\n\
+         BEGIN\n\
+           BLOCK \"StringFileInfo\"\n\
+           BEGIN\n\
+             BLOCK \"040904B0\"\n\
+             BEGIN\n\
+               VALUE \"CompanyName\", \"{publisher}\"\n\
+               VALUE \"FileDescription\", \"{display_name}\"\n\
+               VALUE \"FileVersion\", \"{version}\"\n\
+               VALUE \"OriginalFilename\", \"{bin_name}.exe\"\n\
+               VALUE \"ProductName\", \"{display_name}\"\n\
+               VALUE \"ProductVersion\", \"{version}\"\n\
+               VALUE \"Subsystem\", \"{subsystem}\"\n\
+             END\n\
+           END\n\
+           BLOCK \"VarFileInfo\"\n\
+           BEGIN\n\
+             VALUE \"Translation\", 0x0409, 1200\n\
+           END\n\
+         END\n"
+    );
+    fs::write(&rc_path, rc)
+        .map_err(|e| format!("не удалось записать {}: {e}", rc_path.display()))?;
+    generated.push(rc_path);
+
+    let exe_manifest_path = win_root.join(format!("{bin_name}.exe.manifest"));
+    let exe_manifest = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+         <assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\n\
+           <assemblyIdentity version=\"{v_maj}.{v_min}.{v_pat}.0\" processorArchitecture=\"*\" name=\"{}\" type=\"win32\"/>\n\
+           <application xmlns=\"urn:schemas-microsoft-com:asm.v3\">\n\
+             <windowsSettings>\n\
+               <dpiAwareness xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">PerMonitorV2</dpiAwareness>\n\
+             </windowsSettings>\n\
+           </application>\n\
+         </assembly>\n",
+        xml_escape(bin_name)
+    );
+    fs::write(&exe_manifest_path, exe_manifest)
+        .map_err(|e| format!("не удалось записать {}: {e}", exe_manifest_path.display()))?;
+    generated.push(exe_manifest_path);
+
+    let wxs_path = win_root.join(format!("{bin_name}.wxs"));
+    let wxs = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <Wix xmlns=\"http://schemas.microsoft.com/wix/2006/wi\">\n\
+           <Product Id=\"*\" Name=\"{}\" Language=\"1033\" Version=\"{v_maj}.{v_min}.{v_pat}.0\" Manufacturer=\"{}\" UpgradeCode=\"7A8C61C0-5E10-4D3E-8E3B-000000000001\">\n\
+             <Package InstallerVersion=\"500\" Compressed=\"yes\" InstallScope=\"perMachine\"/>\n\
+             <MajorUpgrade DowngradeErrorMessage=\"A newer version of [ProductName] is already installed.\"/>\n\
+             <MediaTemplate EmbedCab=\"yes\"/>\n\
+             <Directory Id=\"TARGETDIR\" Name=\"SourceDir\">\n\
+               <Directory Id=\"ProgramFiles64Folder\">\n\
+                 <Directory Id=\"INSTALLFOLDER\" Name=\"{}\"/>\n\
+               </Directory>\n\
+             </Directory>\n\
+             <DirectoryRef Id=\"INSTALLFOLDER\">\n\
+               <Component Id=\"MainExecutable\" Guid=\"*\">\n\
+                 <File Id=\"AppExe\" Source=\"{}.exe\" KeyPath=\"yes\"/>\n\
+               </Component>\n\
+             </DirectoryRef>\n\
+             <Feature Id=\"MainFeature\" Title=\"{}\" Level=\"1\">\n\
+               <ComponentRef Id=\"MainExecutable\"/>\n\
+             </Feature>\n\
+           </Product>\n\
+         </Wix>\n",
+        xml_escape(display_name),
+        xml_escape(&publisher),
+        xml_escape(display_name),
+        xml_escape(bin_name),
+        xml_escape(display_name),
+    );
+    fs::write(&wxs_path, wxs)
+        .map_err(|e| format!("не удалось записать {}: {e}", wxs_path.display()))?;
+    generated.push(wxs_path);
+
+    Ok(())
+}
+
+fn synthesize_linux(
+    out_dir: &Path,
+    display_name: &str,
+    bin_name: &str,
+    version: &str,
+    manifest: Option<&AocManifest>,
+    generated: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let linux_cfg = manifest.and_then(|m| {
+        m.target_config("linux")
+            .or_else(|| m.target_config("x86_64-unknown-linux-gnu"))
+    });
+    let categories = linux_cfg
+        .as_ref()
+        .and_then(|c| c.categories.clone())
+        .unwrap_or_else(|| "Utility;".to_string());
+    let comment = linux_cfg
+        .as_ref()
+        .and_then(|c| c.comment.clone())
+        .unwrap_or_else(|| format!("{display_name} application"));
+
+    let linux_root = out_dir.join("linux");
+    let app_dir = linux_root.join(format!("{display_name}.AppDir"));
+    let usr_bin = app_dir.join("usr").join("bin");
+    let usr_lib = app_dir.join("usr").join("lib");
+    fs::create_dir_all(&usr_bin)
+        .map_err(|e| format!("не удалось создать {}: {e}", usr_bin.display()))?;
+    fs::create_dir_all(&usr_lib)
+        .map_err(|e| format!("не удалось создать {}: {e}", usr_lib.display()))?;
+
+    let desktop_path = app_dir.join(format!("{bin_name}.desktop"));
+    let desktop = format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name={display_name}\n\
+         Comment={comment}\n\
+         Exec={bin_name}\n\
+         Icon={bin_name}\n\
+         Categories={categories}\n\
+         Terminal=false\n\
+         X-AppImage-Version={version}\n"
+    );
+    fs::write(&desktop_path, desktop)
+        .map_err(|e| format!("не удалось записать {}: {e}", desktop_path.display()))?;
+    generated.push(desktop_path);
+
+    let apprun_path = app_dir.join("AppRun");
+    let apprun = format!(
+        "#!/bin/sh\n\
+         set -eu\n\
+         HERE=\"$(dirname \"$(readlink -f \"$0\")\")\"\n\
+         export LD_LIBRARY_PATH=\"${{HERE}}/usr/lib:${{LD_LIBRARY_PATH:-}}\"\n\
+         exec \"${{HERE}}/usr/bin/{bin_name}\" \"$@\"\n"
+    );
+    fs::write(&apprun_path, apprun)
+        .map_err(|e| format!("не удалось записать {}: {e}", apprun_path.display()))?;
+    set_executable_if_unix(&apprun_path);
+    generated.push(apprun_path);
+
+    let appimage_manifest_path = linux_root.join("appimage.json");
+    let appimage_manifest = format!(
+        "{{\n  \"app_dir\": \"{display_name}.AppDir\",\n  \"desktop_entry\": \"{bin_name}.desktop\",\n  \"executable\": \"usr/bin/{bin_name}\",\n  \"version\": \"{version}\",\n  \"output\": \"{bin_name}-{version}.AppImage\"\n}}\n"
+    );
+    fs::write(&appimage_manifest_path, appimage_manifest).map_err(|e| {
+        format!(
+            "не удалось записать {}: {e}",
+            appimage_manifest_path.display()
+        )
+    })?;
+    generated.push(appimage_manifest_path);
+
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_executable_if_unix(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::metadata(path) {
+        let mut perms = meta.permissions();
+        perms.set_mode(0o755);
+        let _ = fs::set_permissions(path, perms);
+    }
+}
+
+#[cfg(not(unix))]
+fn set_executable_if_unix(_path: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synthesizes_all_desktop_bundle_manifests() {
+        let dir = std::env::temp_dir().join(format!(
+            "aoclang_bundle_desktop_unit_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mf: AocManifest = toml::from_str(
+            "\
+[package]
+name = \"TraceViewer\"
+version = \"1.2.3\"
+profile = \"core\"
+
+[targets.macos]
+bundle_id = \"dev.aoclang.traceviewer\"
+high_dpi = true
+
+[targets.x86_64-pc-windows-msvc]
+subsystem = \"windows\"
+publisher = \"AocLang Team\"
+",
+        )
+        .unwrap();
+
+        let out = dir.join("dist");
+        let report = synthesize_desktop_bundles(&dir, Some(&mf), DesktopTarget::All, &out).unwrap();
+        assert_eq!(report.app_name, "TraceViewer");
+
+        let plist =
+            fs::read_to_string(out.join("macos/TraceViewer.app/Contents/Info.plist")).unwrap();
+        assert!(plist.contains("dev.aoclang.traceviewer"), "{plist}");
+        assert!(plist.contains("NSHighResolutionCapable"), "{plist}");
+        assert!(out.join("macos/package_dmg.sh").is_file());
+
+        let rc = fs::read_to_string(out.join("windows/TraceViewer.rc")).unwrap();
+        assert!(rc.contains("FILEVERSION 1,2,3,0"), "{rc}");
+        assert!(rc.contains("AocLang Team"), "{rc}");
+        let wxs = fs::read_to_string(out.join("windows/TraceViewer.wxs")).unwrap();
+        assert!(wxs.contains("<Wix"), "{wxs}");
+        assert!(out.join("windows/TraceViewer.exe.manifest").is_file());
+
+        let desktop =
+            fs::read_to_string(out.join("linux/TraceViewer.AppDir/TraceViewer.desktop")).unwrap();
+        assert!(desktop.contains("[Desktop Entry]"), "{desktop}");
+        let apprun = fs::read_to_string(out.join("linux/TraceViewer.AppDir/AppRun")).unwrap();
+        assert!(apprun.contains("usr/bin/TraceViewer"), "{apprun}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

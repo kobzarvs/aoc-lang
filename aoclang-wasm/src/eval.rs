@@ -9,9 +9,11 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDequ
 use std::rc::Rc;
 
 use aoclang_core::ast::*;
-use aoclang_core::infer::{Analysis, ParamMode, Scope};
+use aoclang_core::infer::{Analysis, ParamMode, ROOT_MODULE_ID, ResolvedRef, Scope};
+use aoclang_core::module_graph::LoadedModule;
 use aoclang_core::template::TemplatePart;
-use aoclang_core::types::Type;
+use aoclang_core::types::{Type, TypeId};
+use aoclang_core::{CompileOptions, CompileProfile, OverflowPolicy};
 
 use crate::geom::GeomValue;
 use crate::rect::{
@@ -22,7 +24,8 @@ use crate::stdlib;
 use crate::template::{parse_template_value, scan_template_values};
 use crate::value::{
     Closure, DIRS4, DIRS8, EvalError, EvalResult, Grid, MAX_CALL_DEPTH, MAX_PART_ALLOC_BYTES,
-    OrdValue, SharedEnv, Value, check_single_alloc, pair_val, push_char_bounded, push_str_bounded,
+    OrdValue, SharedEnv, SizedIntKind, SizedIntVal, Value, check_single_alloc, pair_val,
+    push_char_bounded, push_str_bounded,
 };
 
 const DEFAULT_MAX_STEPS: u32 = 5_000_000;
@@ -32,10 +35,38 @@ const BTREE_MAP_ENTRY_BYTES: usize = 64;
 #[derive(Clone, Debug)]
 struct FnDefEntry {
     owner_section: SectionKind,
+    module_id: Option<usize>,
+    analysis_key: (Scope, String),
     name: String,
     def_line: u32,
     params: Vec<String>,
+    explicit_muts: Vec<bool>,
     body: Vec<Stmt>,
+}
+
+impl FnDefEntry {
+    fn from_fn_sigs(prog: &Program, stmt_id: usize) -> Vec<bool> {
+        prog.fn_sigs
+            .get(&stmt_id)
+            .map(|sig| {
+                sig.params
+                    .iter()
+                    .map(|p| p.ownership == OwnershipMode::Mut)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn is_param_mutate(&self, analysis: &Analysis, idx: usize) -> bool {
+        if self.explicit_muts.get(idx).copied().unwrap_or(false) {
+            return true;
+        }
+        analysis
+            .param_modes
+            .get(&self.analysis_key)
+            .and_then(|ms| ms.get(idx).copied())
+            .is_some_and(|m| m == ParamMode::Mutate)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -49,6 +80,7 @@ enum Control {
 #[derive(Clone, Debug)]
 struct CallFrame {
     owner_section: SectionKind,
+    module_id: Option<usize>,
     is_function: bool,
     scopes: Vec<HashMap<String, Value>>,
     /// Direct free variables captured by a stored lambda (not inherited across `call_user_fn`).
@@ -80,6 +112,7 @@ enum PlaceRoot {
 #[derive(Clone, Debug)]
 enum PlaceStep {
     Index(Value, u32),
+    Attr(String, u32),
     Unwrap(u32),
 }
 
@@ -142,14 +175,21 @@ pub struct RunOutcome {
 pub struct Evaluator<'a> {
     analysis: &'a Analysis,
     has_lowered: bool,
+    profile: CompileProfile,
+    overflow: OverflowPolicy,
     input_text: &'a str,
     max_steps: u32,
     steps: u32,
     alloc_bytes: usize,
     call_depth: u32,
     const_vars: HashMap<String, Value>,
+    module_consts: HashMap<(usize, String), Value>,
     common_vars: HashMap<String, Value>,
     functions: HashMap<(SectionKind, String), Rc<FnDefEntry>>,
+    scoped_fns: HashMap<(Scope, String), Rc<FnDefEntry>>,
+    impl_methods: HashMap<(usize, String, String), Rc<FnDefEntry>>,
+    enum_names: HashMap<TypeId, (usize, String)>,
+    struct_names: HashMap<TypeId, (usize, String)>,
     lambda_cache: HashMap<usize, (Rc<[String]>, Rc<Expr>)>,
     frames: Vec<CallFrame>,
     scope_pool: Vec<HashMap<String, Value>>,
@@ -172,10 +212,66 @@ impl<'a> Evaluator<'a> {
         max_steps: u32,
         now_ms: impl Fn() -> f64,
     ) -> RunOutcome {
+        Self::execute_project(
+            program,
+            &[],
+            analysis,
+            prog_name,
+            line_offset,
+            input_text,
+            part_filter,
+            max_steps,
+            now_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_project(
+        program: &'a Program,
+        modules: &'a [LoadedModule],
+        analysis: &'a Analysis,
+        prog_name: &str,
+        line_offset: u32,
+        input_text: &'a str,
+        part_filter: Option<u8>,
+        max_steps: u32,
+        now_ms: impl Fn() -> f64,
+    ) -> RunOutcome {
+        let overflow = CompileOptions::for_profile(analysis.profile).overflow;
+        Self::execute_project_with_overflow(
+            program,
+            modules,
+            analysis,
+            prog_name,
+            line_offset,
+            input_text,
+            part_filter,
+            max_steps,
+            overflow,
+            now_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_project_with_overflow(
+        program: &'a Program,
+        modules: &'a [LoadedModule],
+        analysis: &'a Analysis,
+        prog_name: &str,
+        line_offset: u32,
+        input_text: &'a str,
+        part_filter: Option<u8>,
+        max_steps: u32,
+        overflow: OverflowPolicy,
+        now_ms: impl Fn() -> f64,
+    ) -> RunOutcome {
         let input_text = input_text.strip_prefix('\u{feff}').unwrap_or(input_text);
+        let profile = analysis.profile;
         let mut ev = Evaluator {
             analysis,
             has_lowered: !analysis.lowered.is_empty(),
+            profile,
+            overflow,
             input_text,
             max_steps: if max_steps == 0 {
                 DEFAULT_MAX_STEPS
@@ -186,8 +282,13 @@ impl<'a> Evaluator<'a> {
             alloc_bytes: 0,
             call_depth: 0,
             const_vars: HashMap::new(),
+            module_consts: HashMap::new(),
             common_vars: HashMap::new(),
             functions: HashMap::new(),
+            scoped_fns: HashMap::new(),
+            impl_methods: HashMap::new(),
+            enum_names: HashMap::new(),
+            struct_names: HashMap::new(),
             lambda_cache: HashMap::new(),
             frames: Vec::new(),
             scope_pool: Vec::new(),
@@ -198,30 +299,232 @@ impl<'a> Evaluator<'a> {
             stdout: String::new(),
         };
 
+        for (id, info) in &analysis.struct_defs {
+            ev.struct_names
+                .insert(*id, (info.module_id, info.name.clone()));
+        }
+        for (id, info) in &analysis.enum_defs {
+            ev.enum_names
+                .insert(*id, (info.module_id, info.name.clone()));
+        }
+
+        let register_module_program =
+            |ev: &mut Evaluator<'a>, mod_id: usize, prog: &'a Program, is_root: bool| {
+                for item in &prog.items {
+                    match item {
+                        TopItem::Fn { stmt, .. } => {
+                            if let StmtKind::FnDef { name, params, body } = &stmt.kind {
+                                let scope_key = (Scope::Module(mod_id), name.clone());
+                                let entry = Rc::new(FnDefEntry {
+                                    owner_section: SectionKind::Common,
+                                    module_id: Some(mod_id),
+                                    analysis_key: scope_key.clone(),
+                                    name: name.clone(),
+                                    def_line: stmt.line,
+                                    params: params.clone(),
+                                    explicit_muts: FnDefEntry::from_fn_sigs(prog, stmt.id),
+                                    body: body.clone(),
+                                });
+                                ev.scoped_fns.insert(scope_key, Rc::clone(&entry));
+                                if is_root {
+                                    ev.functions
+                                        .insert((SectionKind::Common, name.clone()), entry);
+                                }
+                            }
+                        }
+                        TopItem::Impl(imp) => {
+                            let target = imp.target.clone();
+                            for (_, m) in &imp.methods {
+                                if let StmtKind::FnDef { name, params, body } = &m.kind {
+                                    // Match exact `(Scope::Module(mod_id), "__impl_<id>_<name>")` key in analysis.
+                                    let matched_key = analysis
+                                        .impl_methods
+                                        .iter()
+                                        .find(|((tid, mn), (sc, _))| {
+                                            mn == name
+                                                && *sc == Scope::Module(mod_id)
+                                                && analysis
+                                                    .type_names
+                                                    .get(tid)
+                                                    .is_none_or(|tn| tn == &target)
+                                        })
+                                        .map(|(_, k)| k.clone())
+                                        .unwrap_or_else(|| (Scope::Module(mod_id), name.clone()));
+                                    let entry = Rc::new(FnDefEntry {
+                                        owner_section: SectionKind::Common,
+                                        module_id: Some(mod_id),
+                                        analysis_key: matched_key.clone(),
+                                        name: name.clone(),
+                                        def_line: m.line,
+                                        params: params.clone(),
+                                        explicit_muts: FnDefEntry::from_fn_sigs(prog, m.id),
+                                        body: body.clone(),
+                                    });
+                                    ev.scoped_fns.insert(matched_key, Rc::clone(&entry));
+                                    ev.impl_methods
+                                        .insert((mod_id, target.clone(), name.clone()), entry);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            };
+
+        for m in modules {
+            register_module_program(&mut ev, m.id, &m.program, false);
+        }
+        register_module_program(&mut ev, ROOT_MODULE_ID, program, true);
+
         // Register all user function definitions by section (wrapped in Rc to avoid AST clones).
         for section in &program.sections {
             for stmt in &section.body {
                 if let StmtKind::FnDef { name, params, body } = &stmt.kind {
-                    ev.functions.insert(
-                        (section.kind, name.clone()),
-                        Rc::new(FnDefEntry {
-                            owner_section: section.kind,
-                            name: name.clone(),
-                            def_line: stmt.line,
-                            params: params.clone(),
-                            body: body.clone(),
-                        }),
+                    let scope_key = (
+                        match section.kind {
+                            SectionKind::Const | SectionKind::Common => Scope::Common,
+                            other => Scope::Part(other),
+                        },
+                        name.clone(),
                     );
+                    let entry = Rc::new(FnDefEntry {
+                        owner_section: section.kind,
+                        module_id: None,
+                        analysis_key: scope_key.clone(),
+                        name: name.clone(),
+                        def_line: stmt.line,
+                        params: params.clone(),
+                        explicit_muts: FnDefEntry::from_fn_sigs(program, stmt.id),
+                        body: body.clone(),
+                    });
+                    ev.scoped_fns.insert(scope_key, Rc::clone(&entry));
+                    ev.functions.insert((section.kind, name.clone()), entry);
                 }
             }
         }
 
         let setup_t0 = now_ms();
 
+        // Evaluate top-level `const NAME = expr` declarations across imported modules and root.
+        for (mod_id, prog) in modules
+            .iter()
+            .map(|m| (m.id, &m.program))
+            .chain(std::iter::once((ROOT_MODULE_ID, program)))
+        {
+            ev.frames.push(CallFrame {
+                owner_section: SectionKind::Const,
+                module_id: Some(mod_id),
+                is_function: false,
+                scopes: vec![HashMap::new()],
+                captured_locals: None,
+                captured_common: None,
+            });
+            for item in &prog.items {
+                if let TopItem::Const(c) = item {
+                    match ev.eval_expr(&c.value) {
+                        Ok(val) => {
+                            ev.module_consts
+                                .insert((mod_id, c.name.clone()), val.clone());
+                            if let Some(frame) = ev.frames.last_mut() {
+                                frame.scopes[0].insert(c.name.clone(), val);
+                            }
+                        }
+                        Err(err) => {
+                            let setup_ms = (now_ms() - setup_t0).max(0.0);
+                            let setup_output =
+                                (!ev.stdout.is_empty()).then(|| std::mem::take(&mut ev.stdout));
+                            return RunOutcome {
+                                setup_ms,
+                                setup_output,
+                                part1: None,
+                                part2: None,
+                                runtime_error: Some(err.format_with_name(prog_name, line_offset)),
+                                runtime_error_line: err.adjusted_line(line_offset),
+                            };
+                        }
+                    }
+                }
+            }
+            ev.frames.pop();
+        }
+
+        if profile != CompileProfile::Aoc {
+            let setup_ms = (now_ms() - setup_t0).max(0.0);
+            ev.steps = 0;
+            ev.alloc_bytes = 0;
+            ev.call_depth = 0;
+            ev.stdout.clear();
+            ev.frames.clear();
+            ev.loop_watchers.clear();
+
+            let t0 = now_ms();
+            let main_key = (Scope::Module(ROOT_MODULE_ID), "main".to_string());
+            let exec_res: EvalResult<()> =
+                if let Some(main_def) = ev.scoped_fns.get(&main_key).cloned() {
+                    ev.call_user_fn(main_def, &[], 1).map(|_| ())
+                } else {
+                    // Optional `test "...": ...` execution when `fn main()` is absent.
+                    let mut test_res = Ok(());
+                    for item in &program.items {
+                        if let TopItem::Test(t) = item {
+                            ev.frames.push(CallFrame {
+                                owner_section: SectionKind::Common,
+                                module_id: Some(ROOT_MODULE_ID),
+                                is_function: true,
+                                scopes: vec![HashMap::new()],
+                                captured_locals: None,
+                                captured_common: None,
+                            });
+                            let res = ev.exec_stmts(&t.body);
+                            ev.frames.pop();
+                            if let Err(err) = res {
+                                test_res = Err(err);
+                                break;
+                            }
+                        }
+                    }
+                    test_res
+                };
+            let elapsed = (now_ms() - t0).max(0.0);
+            ev.frames.clear();
+            ev.loop_watchers.clear();
+
+            return match exec_res {
+                Ok(()) => RunOutcome {
+                    setup_ms,
+                    setup_output: None,
+                    part1: Some(PartRun {
+                        output: std::mem::take(&mut ev.stdout),
+                        ms: elapsed,
+                        interrupted: false,
+                    }),
+                    part2: None,
+                    runtime_error: None,
+                    runtime_error_line: None,
+                },
+                Err(err) => {
+                    let partial = (!ev.stdout.is_empty()).then(|| PartRun {
+                        output: std::mem::take(&mut ev.stdout),
+                        ms: elapsed,
+                        interrupted: true,
+                    });
+                    RunOutcome {
+                        setup_ms,
+                        setup_output: None,
+                        part1: partial,
+                        part2: None,
+                        runtime_error: Some(err.format_with_name(prog_name, line_offset)),
+                        runtime_error_line: err.adjusted_line(line_offset),
+                    }
+                }
+            };
+        }
+
         // Run `const` section once (stays in `scopes[0]` during init so const container init works).
         if let Some(consts) = program.section(SectionKind::Const) {
             ev.frames.push(CallFrame {
                 owner_section: SectionKind::Const,
+                module_id: None,
                 is_function: false,
                 scopes: vec![HashMap::new()],
                 captured_locals: None,
@@ -248,6 +551,7 @@ impl<'a> Evaluator<'a> {
         if let Some(common) = program.section(SectionKind::Common) {
             ev.frames.push(CallFrame {
                 owner_section: SectionKind::Common,
+                module_id: None,
                 is_function: false,
                 scopes: vec![HashMap::new()],
                 captured_locals: None,
@@ -310,6 +614,7 @@ impl<'a> Evaluator<'a> {
             ev.loop_watchers.clear();
             ev.frames.push(CallFrame {
                 owner_section: kind,
+                module_id: None,
                 is_function: false,
                 scopes: vec![HashMap::new()],
                 captured_locals: None,
@@ -468,6 +773,16 @@ impl<'a> Evaluator<'a> {
         ty
     }
 
+    #[inline]
+    fn frame_is_root(frame: &CallFrame) -> bool {
+        matches!(frame.module_id, None | Some(ROOT_MODULE_ID))
+    }
+
+    #[inline]
+    fn current_frame_is_root(&self) -> bool {
+        self.frames.last().is_none_or(Self::frame_is_root)
+    }
+
     fn current_owner_section(&self) -> SectionKind {
         self.frames
             .last()
@@ -476,6 +791,7 @@ impl<'a> Evaluator<'a> {
     }
 
     fn lookup_var(&self, name: &str, line: u32) -> EvalResult<Value> {
+        let is_root = self.current_frame_is_root();
         if let Some(frame) = self.frames.last() {
             for scope in frame.scopes.iter().rev() {
                 if let Some(val) = scope.get(name) {
@@ -487,17 +803,24 @@ impl<'a> Evaluator<'a> {
             {
                 return Ok(val);
             }
-            if let Some(common_rc) = &frame.captured_common {
-                if let Some(val) = common_rc.borrow().get(name).cloned() {
-                    return Ok(val);
+            if is_root {
+                if let Some(common_rc) = &frame.captured_common {
+                    if let Some(val) = common_rc.borrow().get(name).cloned() {
+                        return Ok(val);
+                    }
+                } else if let Some(val) = self.common_vars.get(name) {
+                    return Ok(val.clone());
                 }
-            } else if let Some(val) = self.common_vars.get(name) {
-                return Ok(val.clone());
             }
         } else if let Some(val) = self.common_vars.get(name) {
             return Ok(val.clone());
         }
-        if let Some(val) = self.const_vars.get(name) {
+        if let Some(mod_id) = self.frames.last().and_then(|f| f.module_id)
+            && let Some(val) = self.module_consts.get(&(mod_id, name.to_string()))
+        {
+            return Ok(val.clone());
+        }
+        if is_root && let Some(val) = self.const_vars.get(name) {
             return Ok(val.clone());
         }
         if let Some(val) = builtin_const(name) {
@@ -510,6 +833,7 @@ impl<'a> Evaluator<'a> {
     }
 
     fn try_lookup_non_const_var(&self, name: &str) -> Option<Value> {
+        let is_root = self.current_frame_is_root();
         if let Some(frame) = self.frames.last() {
             for scope in frame.scopes.iter().rev() {
                 if let Some(val) = scope.get(name) {
@@ -521,14 +845,18 @@ impl<'a> Evaluator<'a> {
             {
                 return Some(val);
             }
-            if let Some(common_rc) = &frame.captured_common {
+            if is_root && let Some(common_rc) = &frame.captured_common {
                 if let Some(val) = common_rc.borrow().get(name).cloned() {
                     return Some(val);
                 }
                 return None;
             }
         }
-        self.common_vars.get(name).cloned()
+        if is_root {
+            self.common_vars.get(name).cloned()
+        } else {
+            None
+        }
     }
 
     /// Collects free variables directly referenced in a stored lambda's body and determines
@@ -562,7 +890,7 @@ impl<'a> Evaluator<'a> {
             Some(Rc::new(RefCell::new(locals_map)))
         };
 
-        let captured_common = if uses_common_fn {
+        let captured_common = if uses_common_fn && self.current_frame_is_root() {
             let active_common = if let Some(frame) = self.frames.last()
                 && let Some(cc) = &frame.captured_common
             {
@@ -682,7 +1010,8 @@ impl<'a> Evaluator<'a> {
                 );
             }
             ExprKind::Call { func, args } => {
-                if let ExprKind::Name(fn_name) = &func.kind
+                if self.current_frame_is_root()
+                    && let ExprKind::Name(fn_name) = &func.kind
                     && !bound.contains(fn_name)
                     && !self.analysis.names.contains_key(&func.id)
                     && let Some(def) = self.resolve_user_fn_in(owner_section, fn_name)
@@ -836,7 +1165,9 @@ impl<'a> Evaluator<'a> {
                 self.walk_free_captures(&pb.body, owner_section, bound, free_names, uses_common_fn);
                 bound.truncate(saved);
             }
-            ExprKind::DoBlock { stmts, result } => {
+            ExprKind::DoBlock { stmts, result }
+            | ExprKind::UnsafeBlock { stmts, result }
+            | ExprKind::AsyncBlock { stmts, result, .. } => {
                 let saved = bound.len();
                 if let Some(locals) = self.analysis.do_local_names.get(&expr.id) {
                     bound.extend(locals.iter().cloned());
@@ -853,13 +1184,23 @@ impl<'a> Evaluator<'a> {
                 }
                 bound.truncate(saved);
             }
-            ExprKind::Int(_)
+            ExprKind::StructLit { fields, .. } => {
+                for (_, v) in fields {
+                    self.walk_free_captures(v, owner_section, bound, free_names, uses_common_fn);
+                }
+            }
+            ExprKind::Try(inner) | ExprKind::Await(inner) | ExprKind::Cast { expr: inner, .. } => {
+                self.walk_free_captures(inner, owner_section, bound, free_names, uses_common_fn);
+            }
+            ExprKind::Int { .. }
             | ExprKind::Float(_)
             | ExprKind::Str(_)
             | ExprKind::Bool(_)
             | ExprKind::Null
             | ExprKind::It
-            | ExprKind::Pipe { .. } => {}
+            | ExprKind::Path(_)
+            | ExprKind::Pipe { .. }
+            | ExprKind::MacroCall { .. } => {}
         }
     }
 
@@ -883,6 +1224,16 @@ impl<'a> Evaluator<'a> {
                             uses_common_fn,
                         );
                     }
+                    self.walk_free_captures(
+                        value,
+                        owner_section,
+                        bound,
+                        free_names,
+                        uses_common_fn,
+                    );
+                }
+                StmtKind::TypedAssign { name, value, .. } => {
+                    let _ = name;
                     self.walk_free_captures(
                         value,
                         owner_section,
@@ -1021,6 +1372,35 @@ impl<'a> Evaluator<'a> {
                     );
                     bound.truncate(saved);
                 }
+                StmtKind::Unsafe { body } => {
+                    self.walk_free_captures_stmts(
+                        body,
+                        owner_section,
+                        bound,
+                        free_names,
+                        uses_common_fn,
+                    );
+                }
+                StmtKind::When {
+                    body, otherwise, ..
+                } => {
+                    self.walk_free_captures_stmts(
+                        body,
+                        owner_section,
+                        bound,
+                        free_names,
+                        uses_common_fn,
+                    );
+                    if let Some(alt) = otherwise {
+                        self.walk_free_captures_stmts(
+                            alt,
+                            owner_section,
+                            bound,
+                            free_names,
+                            uses_common_fn,
+                        );
+                    }
+                }
                 StmtKind::FnDef { .. } | StmtKind::Break | StmtKind::Continue | StmtKind::Pass => {}
             }
         }
@@ -1069,7 +1449,8 @@ impl<'a> Evaluator<'a> {
         //    already exists in `common_vars` and not in part's base scope, write to `common_vars`.
         let is_fn = self.frames[frame_idx].is_function;
         let owner = self.frames[frame_idx].owner_section;
-        if !is_fn
+        if Self::frame_is_root(&self.frames[frame_idx])
+            && !is_fn
             && (owner == SectionKind::Common
                 || (matches!(owner, SectionKind::Part1 | SectionKind::Part2)
                     && !self.frames[frame_idx].scopes[0].contains_key(name)
@@ -1104,17 +1485,19 @@ impl<'a> Evaluator<'a> {
                 name: name.to_string(),
             });
         }
-        if let Some(common_rc) = &frame.captured_common {
-            if common_rc.borrow().contains_key(name) {
-                return Ok(PlaceRoot::CapturedCommon {
-                    frame_idx,
+        if Self::frame_is_root(frame) {
+            if let Some(common_rc) = &frame.captured_common {
+                if common_rc.borrow().contains_key(name) {
+                    return Ok(PlaceRoot::CapturedCommon {
+                        frame_idx,
+                        name: name.to_string(),
+                    });
+                }
+            } else if self.common_vars.contains_key(name) {
+                return Ok(PlaceRoot::Common {
                     name: name.to_string(),
                 });
             }
-        } else if self.common_vars.contains_key(name) {
-            return Ok(PlaceRoot::Common {
-                name: name.to_string(),
-            });
         }
         Err(EvalError::runtime(
             line,
@@ -1137,6 +1520,13 @@ impl<'a> Evaluator<'a> {
                 };
                 let idx_val = self.eval_expr(index)?;
                 base.steps.push(PlaceStep::Index(idx_val, expr.line));
+                Ok(Some(base))
+            }
+            ExprKind::Attr { recv, name } => {
+                let Some(mut base) = self.resolve_place(recv)? else {
+                    return Ok(None);
+                };
+                base.steps.push(PlaceStep::Attr(name.clone(), expr.line));
                 Ok(Some(base))
             }
             ExprKind::Unwrap(inner) => {
@@ -1188,6 +1578,41 @@ impl<'a> Evaluator<'a> {
                 PlaceStep::Index(idx_val, line) => {
                     cur = self.eval_index(cur, idx_val.clone(), *line)?;
                 }
+                PlaceStep::Attr(field, line) => match cur {
+                    Value::Struct(s) => {
+                        cur = s
+                            .fields
+                            .iter()
+                            .find(|(k, _)| k == field)
+                            .map(|(_, v)| v.clone())
+                            .ok_or_else(|| {
+                                EvalError::runtime(*line, format!("неизвестное поле «{field}»"))
+                            })?;
+                    }
+                    Value::Grid(g) => {
+                        cur = match field.as_str() {
+                            "w" => Value::Int(g.w as i64),
+                            "h" => Value::Int(g.h as i64),
+                            "rows" => Value::list(g.rows().into_iter().map(Value::str).collect()),
+                            "cols" => Value::list(g.cols().into_iter().map(Value::str).collect()),
+                            _ => {
+                                return Err(EvalError::runtime(
+                                    *line,
+                                    format!("неизвестное поле «{field}»"),
+                                ));
+                            }
+                        };
+                    }
+                    Value::Geom(g) => {
+                        cur = crate::geom::eval_geom_attr(&g, field, *line)?;
+                    }
+                    _ => {
+                        return Err(EvalError::runtime(
+                            *line,
+                            format!("неизвестное поле «{field}»"),
+                        ));
+                    }
+                },
             }
         }
         Ok(cur)
@@ -1287,6 +1712,16 @@ impl<'a> Evaluator<'a> {
                     Rc::make_mut(rc).cells[cell_idx] = ch;
                     Ok(())
                 }
+                Value::Bytes(rc) => {
+                    let pos = stdlib::bytes_at(rc.len(), idx.as_int(line)?, line)?;
+                    let byte = match &value {
+                        Value::SizedInt(s) => s.to_i128_lossy() as u8,
+                        Value::Int(n) => *n as u8,
+                        _ => value.as_int(line)? as u8,
+                    };
+                    Rc::make_mut(rc)[pos] = byte;
+                    Ok(())
+                }
                 _ => Err(EvalError::runtime(
                     line,
                     "запись по индексу не поддерживается",
@@ -1296,6 +1731,32 @@ impl<'a> Evaluator<'a> {
                 self.reserve_bytes(BTREE_MAP_ENTRY_BYTES, "dict", line)?;
             }
             return Ok(());
+        }
+        if let Some((PlaceStep::Attr(field, line), parent_steps)) = place.steps.split_last() {
+            let parent = ResolvedPlace {
+                root: place.root.clone(),
+                steps: parent_steps.to_vec(),
+            };
+            let field = field.clone();
+            let line = *line;
+            return self.with_place_mut(&parent, |container| match container {
+                Value::Struct(rc) => {
+                    let sv = Rc::make_mut(rc);
+                    if let Some((_, slot)) = sv.fields.iter_mut().find(|(k, _)| k == &field) {
+                        *slot = value;
+                        Ok(())
+                    } else {
+                        Err(EvalError::runtime(
+                            line,
+                            format!("неизвестное поле «{field}»"),
+                        ))
+                    }
+                }
+                _ => Err(EvalError::runtime(
+                    line,
+                    format!("запись в поле «{field}» не поддерживается"),
+                )),
+            });
         }
         self.with_place_mut(place, |slot| {
             *slot = value;
@@ -1343,6 +1804,11 @@ impl<'a> Evaluator<'a> {
             }),
             StmtKind::Expr(expr) => self.eval_expr(expr).map(|_| Control::None),
             StmtKind::Assign { targets, value } => self.exec_assign(targets, value, stmt.line),
+            StmtKind::TypedAssign { name, value, .. } => {
+                let val = self.eval_expr(value)?;
+                self.assign_var(name, val);
+                Ok(Control::None)
+            }
             StmtKind::AugAssign { target, op, value } => self
                 .exec_aug_assign(target, *op, value, stmt.line)
                 .map(|_| Control::None),
@@ -1355,6 +1821,38 @@ impl<'a> Evaluator<'a> {
             } => self.exec_for(stmt, pattern, iter, body),
             StmtKind::Match { subject, arms } => self.exec_match_stmt(stmt.line, subject, arms),
             StmtKind::Assert(expr) => self.exec_assert(expr, stmt.line).map(|_| Control::None),
+            StmtKind::Unsafe { .. } => Self::exec_unsafe_err(stmt.line),
+            StmtKind::When {
+                cond,
+                body,
+                otherwise,
+                ..
+            } => self.exec_when(cond, body, otherwise.as_deref()),
+        }
+    }
+
+    #[inline(never)]
+    fn exec_unsafe_err(line: u32) -> EvalResult<Control> {
+        Err(EvalError::runtime(
+            line,
+            "E_WASM_NATIVE_FFI: блок unsafe недоступен в WASM — используйте нативную компиляцию (aoclangc)",
+        ))
+    }
+
+    #[inline(never)]
+    fn exec_when(
+        &mut self,
+        cond: &WhenCond,
+        body: &[Stmt],
+        otherwise: Option<&[Stmt]>,
+    ) -> EvalResult<Control> {
+        let opts = aoclang_core::CompileOptions::for_profile(self.profile);
+        if aoclang_core::module_graph::eval_when_cond(cond, &opts) {
+            self.exec_stmts(body)
+        } else if let Some(alt) = otherwise {
+            self.exec_stmts(alt)
+        } else {
+            Ok(Control::None)
         }
     }
 
@@ -1669,7 +2167,7 @@ impl<'a> Evaluator<'a> {
                 Ok(())
             }
             ExprKind::Tuple(parts) => self.assign_tuple_targets(parts, value, line),
-            ExprKind::Index { .. } | ExprKind::Unwrap(_) => {
+            ExprKind::Index { .. } | ExprKind::Attr { .. } | ExprKind::Unwrap(_) => {
                 let place = self
                     .resolve_place(target)?
                     .ok_or_else(|| EvalError::runtime(line, "недопустимая цель присваивания"))?;
@@ -1811,6 +2309,29 @@ impl<'a> Evaluator<'a> {
             return Ok(());
         }
 
+        if let ExprKind::Attr { recv, name } = &target.kind {
+            let recv_val = self.eval_expr(recv)?;
+            let cur_val = match &recv_val {
+                Value::Struct(s) => s
+                    .fields
+                    .iter()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| v.clone())
+                    .ok_or_else(|| {
+                        EvalError::runtime(line, format!("неизвестное поле «{name}»"))
+                    })?,
+                _ => {
+                    return Err(EvalError::runtime(
+                        line,
+                        format!("неизвестное поле «{name}»"),
+                    ));
+                }
+            };
+            let rhs_val = self.eval_expr(value)?;
+            let _new_val = self.apply_binop(op, cur_val, rhs_val, &res_ty, line)?;
+            return Ok(());
+        }
+
         Err(EvalError::runtime(line, "недопустимая цель присваивания"))
     }
 
@@ -1906,7 +2427,7 @@ impl<'a> Evaluator<'a> {
                             break;
                         }
                     }
-                    if root.is_none() {
+                    if root.is_none() && Self::frame_is_root(frame) {
                         if let Some(cc) = &frame.captured_common {
                             if cc.borrow().contains_key(name) {
                                 root = Some(LiveLoopRoot::CapturedCommon);
@@ -2114,11 +2635,11 @@ impl<'a> Evaluator<'a> {
     fn eval_expr(&mut self, expr: &Expr) -> EvalResult<Value> {
         let line = expr.line;
         match &expr.kind {
-            ExprKind::Int(n) => Ok(self.eval_int_lit(expr.id, *n)),
-            ExprKind::Float(x) => Ok(Value::Float(*x)),
+            ExprKind::Int { neg, mag } => Ok(self.eval_int_lit(expr.id, *neg, *mag)),
+            ExprKind::Float(x) => Ok(self.eval_float_lit(expr.id, *x)),
             ExprKind::Bool(b) => Ok(Value::Bool(*b)),
             ExprKind::Null => Ok(Value::Null),
-            ExprKind::Name(name) => self.lookup_var(name, line),
+            ExprKind::Name(name) => self.eval_name_expr(expr.id, name, line),
             ExprKind::Not(operand) => self.eval_truth(operand).map(|b| Value::Bool(!b)),
             ExprKind::Boolean { op, operands } => self.eval_boolean(*op, operands),
             ExprKind::Binary { op, lhs, rhs } => self.eval_binary(expr, *op, lhs, rhs),
@@ -2137,16 +2658,89 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn eval_int_lit(&self, expr_id: usize, n: i64) -> Value {
-        if let Some(raw_ty) = self.analysis.expr_types.get(&expr_id) {
-            let ty = self.analysis.table.resolve_default(raw_ty);
-            if matches!(ty, Type::Float)
-                || matches!(&ty, Type::Opt(inner) if **inner == Type::Float)
-            {
-                return Value::Float(n as f64);
+    #[inline(never)]
+    fn eval_float_lit(&self, expr_id: usize, x: f64) -> Value {
+        let ty = self
+            .analysis
+            .expr_types
+            .get(&expr_id)
+            .map(|raw| self.analysis.table.resolve_default(raw));
+        if matches!(ty, Some(Type::F32))
+            || matches!(&ty, Some(Type::Opt(inner)) if **inner == Type::F32)
+        {
+            Value::F32(x as f32)
+        } else {
+            Value::Float(x)
+        }
+    }
+
+    #[inline(never)]
+    fn eval_name_expr(&self, expr_id: usize, name: &str, line: u32) -> EvalResult<Value> {
+        if let Some(ResolvedRef::ModConst {
+            module_id,
+            name: cname,
+        }) = self.analysis.resolved_refs.get(&expr_id)
+        {
+            return self
+                .module_consts
+                .get(&(*module_id, cname.clone()))
+                .cloned()
+                .ok_or_else(|| {
+                    EvalError::runtime(line, format!("неизвестная константа «{cname}»"))
+                });
+        }
+        self.lookup_var(name, line)
+    }
+
+    #[inline(never)]
+    fn eval_int_lit(&self, expr_id: usize, neg: bool, mag: u128) -> Value {
+        let ty = self
+            .analysis
+            .expr_types
+            .get(&expr_id)
+            .map(|raw| self.analysis.table.resolve_default(raw));
+        let inner_ty = match &ty {
+            Some(Type::Opt(inner)) => Some(inner.as_ref()),
+            Some(other) => Some(other),
+            None => None,
+        };
+        match inner_ty {
+            Some(Type::Float) => {
+                let f = if neg { -(mag as f64) } else { mag as f64 };
+                Value::Float(f)
+            }
+            Some(Type::F32) => {
+                let f = if neg { -(mag as f64) } else { mag as f64 };
+                Value::F32(f as f32)
+            }
+            Some(Type::I8) => Value::sized_int(SizedIntVal::from_lit(SizedIntKind::I8, neg, mag)),
+            Some(Type::I16) => Value::sized_int(SizedIntVal::from_lit(SizedIntKind::I16, neg, mag)),
+            Some(Type::I32) => Value::sized_int(SizedIntVal::from_lit(SizedIntKind::I32, neg, mag)),
+            Some(Type::I128) => {
+                Value::sized_int(SizedIntVal::from_lit(SizedIntKind::I128, neg, mag))
+            }
+            Some(Type::Isize) => {
+                Value::sized_int(SizedIntVal::from_lit(SizedIntKind::Isize, neg, mag))
+            }
+            Some(Type::U8) => Value::sized_int(SizedIntVal::from_lit(SizedIntKind::U8, neg, mag)),
+            Some(Type::U16) => Value::sized_int(SizedIntVal::from_lit(SizedIntKind::U16, neg, mag)),
+            Some(Type::U32) => Value::sized_int(SizedIntVal::from_lit(SizedIntKind::U32, neg, mag)),
+            Some(Type::U64) => Value::sized_int(SizedIntVal::from_lit(SizedIntKind::U64, neg, mag)),
+            Some(Type::U128) => {
+                Value::sized_int(SizedIntVal::from_lit(SizedIntKind::U128, neg, mag))
+            }
+            Some(Type::Usize) => {
+                Value::sized_int(SizedIntVal::from_lit(SizedIntKind::Usize, neg, mag))
+            }
+            _ => {
+                let signed = if neg {
+                    (mag as u64).wrapping_neg() as i64
+                } else {
+                    mag as i64
+                };
+                Value::Int(signed)
             }
         }
-        Value::Int(n)
     }
 
     #[inline(never)]
@@ -2241,6 +2835,14 @@ impl<'a> Evaluator<'a> {
                         Ok(Value::list(g.cols().into_iter().map(Value::str).collect()))
                     }
                     (Value::Geom(g), field) => crate::geom::eval_geom_attr(g, field, line),
+                    (Value::Struct(s), field) => s
+                        .fields
+                        .iter()
+                        .find(|(k, _)| k == field)
+                        .map(|(_, v)| v.clone())
+                        .ok_or_else(|| {
+                            EvalError::runtime(line, format!("неизвестное поле «{name}»"))
+                        }),
                     _ => Err(EvalError::runtime(
                         line,
                         format!("неизвестное поле «{name}»"),
@@ -2292,16 +2894,31 @@ impl<'a> Evaluator<'a> {
                 op: UnOp::Neg,
                 operand,
             } => {
+                if let ExprKind::Int { neg: false, mag } = &operand.kind {
+                    return Ok(self.eval_int_lit(expr.id, true, *mag));
+                }
                 let v = self.eval_expr(operand)?;
                 match v {
-                    Value::Int(n) => Ok(Value::Int(n.wrapping_neg())),
+                    Value::Int(n) => {
+                        let neg = if self.overflow == OverflowPolicy::Checked {
+                            n.checked_neg().ok_or_else(|| {
+                                EvalError::runtime(line, "переполнение при отрицании")
+                            })?
+                        } else {
+                            n.wrapping_neg()
+                        };
+                        Ok(Value::Int(neg))
+                    }
+                    Value::SizedInt(s) => stdlib::sized_int_neg(&s, self.overflow, line),
                     Value::Float(x) => Ok(Value::Float(-x)),
+                    Value::F32(x) => Ok(Value::F32(-x)),
                     Value::Tuple(xs) if xs.len() == 2 || xs.len() == 3 => {
                         let mut out = Vec::with_capacity(xs.len());
                         for item in xs.iter() {
                             match item {
                                 Value::Int(n) => out.push(Value::Int(n.wrapping_neg())),
                                 Value::Float(x) => out.push(Value::Float(-x)),
+                                Value::F32(x) => out.push(Value::F32(-x)),
                                 _ => {
                                     return Err(EvalError::runtime(
                                         line,
@@ -2323,6 +2940,7 @@ impl<'a> Evaluator<'a> {
                             match item {
                                 Value::Int(n) => out.push(Value::Int(n.wrapping_neg())),
                                 Value::Float(x) => out.push(Value::Float(-x)),
+                                Value::F32(x) => out.push(Value::F32(-x)),
                                 _ => {
                                     return Err(EvalError::runtime(
                                         line,
@@ -2407,7 +3025,9 @@ impl<'a> Evaluator<'a> {
                             self.reserve_bytes(bytes, "slice", line)?;
                             let mut out = Vec::with_capacity(count);
                             for _ in 0..count {
-                                out.push(xs[cur as usize].clone().fork_if_shared());
+                                let idx = usize::try_from(cur)
+                                    .expect("индекс пошагового среза помещается в usize");
+                                out.push(xs[idx].clone().fork_if_shared());
                                 cur += stride;
                             }
                             Ok(Value::list(out))
@@ -2432,7 +3052,9 @@ impl<'a> Evaluator<'a> {
                                 )?;
                                 let mut sliced = String::with_capacity(count);
                                 for _ in 0..count {
-                                    sliced.push(chars[cur as usize]);
+                                    let idx = usize::try_from(cur)
+                                        .expect("индекс пошагового среза помещается в usize");
+                                    sliced.push(chars[idx]);
                                     cur += stride;
                                 }
                                 check_single_alloc(sliced.len(), "slice", line)?;
@@ -2441,6 +3063,27 @@ impl<'a> Evaluator<'a> {
                             }
                         }
                     }
+                    Value::Bytes(bs) => match st {
+                        None | Some(1) => {
+                            let range = stdlib::slice_range(bs.len(), s, e);
+                            self.reserve_bytes(range.len(), "slice", line)?;
+                            Ok(Value::bytes(bs[range].to_vec()))
+                        }
+                        Some(step_val) => {
+                            let (mut cur, stride, count) =
+                                stdlib::stepped_slice_bounds(bs.len(), s, e, step_val, line)?;
+                            check_single_alloc(count, "slice", line)?;
+                            self.reserve_bytes(count, "slice", line)?;
+                            let mut out = Vec::with_capacity(count);
+                            for _ in 0..count {
+                                let idx = usize::try_from(cur)
+                                    .expect("индекс пошагового среза помещается в usize");
+                                out.push(bs[idx]);
+                                cur += stride;
+                            }
+                            Ok(Value::bytes(out))
+                        }
+                    },
                     _ => Err(EvalError::runtime(
                         line,
                         "срез возможен только для списка или строки",
@@ -2473,6 +3116,7 @@ impl<'a> Evaluator<'a> {
                     captured_locals,
                     captured_common,
                     owner_section,
+                    module_id: self.frames.last().and_then(|f| f.module_id),
                 }))
             }
             ExprKind::Match { subject, arms } => {
@@ -2535,10 +3179,98 @@ impl<'a> Evaluator<'a> {
                 let low = Self::resolve_lowered(self.analysis, expr);
                 self.eval_expr(low)
             }
+            ExprKind::StructLit { path, fields } => {
+                let resolved = self.analysis.resolved_refs.get(&expr.id).cloned();
+                let mut evaluated = Vec::with_capacity(fields.len());
+                for (fname, fexpr) in fields {
+                    evaluated.push((fname.clone(), self.eval_expr(fexpr)?.fork_if_shared()));
+                }
+                if let Some(ResolvedRef::EnumVariant { type_id, variant }) = resolved {
+                    let (mod_id, type_name) =
+                        self.enum_names.get(&type_id).cloned().unwrap_or_else(|| {
+                            (ROOT_MODULE_ID, path.first().cloned().unwrap_or_default())
+                        });
+                    return Ok(Value::enum_struct_val(
+                        mod_id, type_name, variant, evaluated,
+                    ));
+                }
+                let (mod_id, name) = match resolved {
+                    Some(ResolvedRef::StructCtor { type_id }) => {
+                        self.struct_names.get(&type_id).cloned().unwrap_or_else(|| {
+                            (ROOT_MODULE_ID, path.last().cloned().unwrap_or_default())
+                        })
+                    }
+                    _ => (
+                        self.frames
+                            .last()
+                            .and_then(|f| f.module_id)
+                            .unwrap_or(ROOT_MODULE_ID),
+                        path.last().cloned().unwrap_or_default(),
+                    ),
+                };
+                Ok(Value::struct_val(mod_id, name, evaluated))
+            }
+            ExprKind::Try(inner) => {
+                let v = self.eval_expr(inner)?;
+                match v {
+                    Value::Result(res) => match res.as_ref() {
+                        Ok(ok_val) => Ok(ok_val.clone()),
+                        Err(err_val) => {
+                            self.pending_return =
+                                Some((Some(Value::result_val(Err(err_val.clone()))), line));
+                            Err(EvalError::ReturnSignal)
+                        }
+                    },
+                    Value::Null => {
+                        self.pending_return = Some((Some(Value::Null), line));
+                        Err(EvalError::ReturnSignal)
+                    }
+                    other => Ok(other),
+                }
+            }
+            ExprKind::Path(segs) => self.eval_path(expr.id, segs, expr.line),
+            ExprKind::UnsafeBlock { .. } => Err(EvalError::runtime(
+                line,
+                "E_WASM_NATIVE_FFI: блок unsafe недоступен в WASM — используйте нативную компиляцию (aoclangc)",
+            )),
+            ExprKind::AsyncBlock { .. } => Err(EvalError::runtime(
+                line,
+                "блоки async не поддерживаются интерпретатором WASM — используйте нативную компиляцию (aoclangc)",
+            )),
+            ExprKind::Await(_) => Err(EvalError::runtime(
+                line,
+                "операция .await не поддерживается интерпретатором WASM — используйте нативную компиляцию (aoclangc)",
+            )),
+            ExprKind::Cast { expr: inner, .. } => {
+                let target_ty = self.expr_type(expr);
+                let val = self.eval_expr(inner)?;
+                stdlib::cast_value(val, &target_ty, line)
+            }
+            ExprKind::MacroCall { path, .. } => Err(EvalError::runtime(
+                line,
+                format!(
+                    "E_WASM_NATIVE_FFI: вызов Rust-макроса «{}!» доступен только при нативной компиляции (aoclangc)",
+                    path.join("::")
+                ),
+            )),
             ExprKind::It => {
                 unreachable!("it должен быть понижен при проверке типов")
             }
-            _ => unreachable!(),
+            ExprKind::Int { .. }
+            | ExprKind::Float(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Null
+            | ExprKind::Name(_)
+            | ExprKind::Not(_)
+            | ExprKind::Boolean { .. }
+            | ExprKind::Binary { .. }
+            | ExprKind::Compare { .. }
+            | ExprKind::Unwrap(_)
+            | ExprKind::Coalesce { .. }
+            | ExprKind::IfExp { .. }
+            | ExprKind::Index { .. }
+            | ExprKind::Call { .. }
+            | ExprKind::Method { .. } => unreachable!("выражение обработано в eval_expr"),
         }
     }
 
@@ -3261,6 +3993,36 @@ impl<'a> Evaluator<'a> {
         self.apply_scalar_binop(op, left, right, line)
     }
 
+    fn i64_add_overflow(&self, a: i64, b: i64, line: u32) -> EvalResult<i64> {
+        match self.overflow {
+            OverflowPolicy::Checked => a
+                .checked_add(b)
+                .ok_or_else(|| EvalError::runtime(line, "переполнение целого числа")),
+            OverflowPolicy::Saturating => Ok(a.saturating_add(b)),
+            OverflowPolicy::Wrapping | OverflowPolicy::CargoDefault => Ok(a.wrapping_add(b)),
+        }
+    }
+
+    fn i64_sub_overflow(&self, a: i64, b: i64, line: u32) -> EvalResult<i64> {
+        match self.overflow {
+            OverflowPolicy::Checked => a
+                .checked_sub(b)
+                .ok_or_else(|| EvalError::runtime(line, "переполнение целого числа")),
+            OverflowPolicy::Saturating => Ok(a.saturating_sub(b)),
+            OverflowPolicy::Wrapping | OverflowPolicy::CargoDefault => Ok(a.wrapping_sub(b)),
+        }
+    }
+
+    fn i64_mul_overflow(&self, a: i64, b: i64, line: u32) -> EvalResult<i64> {
+        match self.overflow {
+            OverflowPolicy::Checked => a
+                .checked_mul(b)
+                .ok_or_else(|| EvalError::runtime(line, "переполнение целого числа")),
+            OverflowPolicy::Saturating => Ok(a.saturating_mul(b)),
+            OverflowPolicy::Wrapping | OverflowPolicy::CargoDefault => Ok(a.wrapping_mul(b)),
+        }
+    }
+
     fn apply_scalar_binop(
         &self,
         op: BinOp,
@@ -3271,9 +4033,9 @@ impl<'a> Evaluator<'a> {
         match (left, right) {
             (Value::Int(a), Value::Int(b)) => {
                 let v = match op {
-                    BinOp::Add => a.wrapping_add(b),
-                    BinOp::Sub => a.wrapping_sub(b),
-                    BinOp::Mul => a.wrapping_mul(b),
+                    BinOp::Add => self.i64_add_overflow(a, b, line)?,
+                    BinOp::Sub => self.i64_sub_overflow(a, b, line)?,
+                    BinOp::Mul => self.i64_mul_overflow(a, b, line)?,
                     BinOp::Div => stdlib::idiv(a, b, line)?,
                     BinOp::Mod => stdlib::imod(a, b, line)?,
                     BinOp::Pow => stdlib::ipow(a, b, line)?,
@@ -3286,7 +4048,15 @@ impl<'a> Evaluator<'a> {
                 };
                 Ok(Value::Int(v))
             }
+            (Value::SizedInt(a), Value::SizedInt(b)) => {
+                stdlib::sized_int_binop_with_policy(op, &a, &b, self.overflow, line)
+            }
             (Value::Float(a), Value::Float(b)) => self.apply_float_binop(op, a, b, line),
+            (Value::F32(a), Value::F32(b)) => self.apply_f32_binop(op, a, b, line),
+            (Value::F32(a), Value::Float(b)) => self.apply_float_binop(op, f64::from(a), b, line),
+            (Value::Float(a), Value::F32(b)) => self.apply_float_binop(op, a, f64::from(b), line),
+            (Value::Int(a), Value::F32(b)) => self.apply_f32_binop(op, a as f32, b, line),
+            (Value::F32(a), Value::Int(b)) => self.apply_f32_binop(op, a, b as f32, line),
             (Value::Int(a), Value::Float(b)) => self.apply_float_binop(op, a as f64, b, line),
             (Value::Float(a), Value::Int(b)) => self.apply_float_binop(op, a, b as f64, line),
             _ => Err(EvalError::runtime(line, "несовместимые типы в операции")),
@@ -3309,6 +4079,34 @@ impl<'a> Evaluator<'a> {
             }
         };
         Ok(Value::Float(v))
+    }
+
+    fn apply_f32_binop(&self, op: BinOp, a: f32, b: f32, line: u32) -> EvalResult<Value> {
+        let v = match op {
+            BinOp::Add => a + b,
+            BinOp::Sub => a - b,
+            BinOp::Mul => a * b,
+            BinOp::Div => {
+                if b == 0.0 {
+                    return Err(EvalError::runtime(line, "деление на ноль"));
+                }
+                a / b
+            }
+            BinOp::Mod => {
+                if b == 0.0 {
+                    return Err(EvalError::runtime(line, "деление на ноль"));
+                }
+                stdlib::fmod(f64::from(a), f64::from(b), line)? as f32
+            }
+            BinOp::Pow => a.powf(b),
+            _ => {
+                return Err(EvalError::runtime(
+                    line,
+                    "недопустимая операция для дробных",
+                ));
+            }
+        };
+        Ok(Value::F32(v))
     }
 
     #[inline(never)]
@@ -3495,6 +4293,13 @@ impl<'a> Evaluator<'a> {
                 _ => Err(EvalError::runtime(line, "недопустимый индекс списка")),
             },
             Value::Str(s) => Ok(Value::Char(stdlib::char_at(&s, index.as_int(line)?, line)?)),
+            Value::Bytes(bs) => {
+                let pos = stdlib::bytes_at(bs.len(), index.as_int(line)?, line)?;
+                Ok(Value::sized_int(SizedIntVal::Unsigned(
+                    SizedIntKind::U8,
+                    u128::from(bs[pos]),
+                )))
+            }
             Value::Dict(map) => {
                 let key = OrdValue(index);
                 map.get(&key).cloned().ok_or_else(|| {
@@ -3546,12 +4351,14 @@ impl<'a> Evaluator<'a> {
             }
             MatchPat::Int(k) => match val {
                 Value::Int(n) => Ok(*n == *k),
+                Value::SizedInt(s) => Ok(s.to_i128_lossy() == i128::from(*k)),
                 Value::Float(x) => Ok(*x == (*k as f64)),
                 _ => Ok(false),
             },
             MatchPat::Float(f) => match val {
                 Value::Float(x) => Ok(*x == *f),
                 Value::Int(n) => Ok((*n as f64) == *f),
+                Value::SizedInt(s) => Ok(s.to_f64() == *f),
                 _ => Ok(false),
             },
             MatchPat::Bool(b) => Ok(matches!(val, Value::Bool(v) if v == b)),
@@ -3562,6 +4369,8 @@ impl<'a> Evaluator<'a> {
             },
             MatchPat::Range { lo, hi, inclusive } => match val {
                 Value::Int(n) => Ok(stdlib::in_range(*n, *lo, *hi, *inclusive)),
+                Value::SizedInt(s) => Ok(i64::try_from(s.to_i128_lossy())
+                    .is_ok_and(|n| stdlib::in_range(n, *lo, *hi, *inclusive))),
                 _ => Ok(false),
             },
             MatchPat::Tuple(pats) => match val {
@@ -3616,6 +4425,67 @@ impl<'a> Evaluator<'a> {
                 match inner {
                     None => Ok(true),
                     Some(inner_pat) => self.match_pat(inner_pat, &parsed, bindings, line),
+                }
+            }
+            MatchPat::Variant { path, args } => {
+                let vname = path.last().map(String::as_str).unwrap_or("");
+                match val {
+                    Value::Result(res) => match (vname, res.as_ref()) {
+                        ("Ok", Ok(inner)) if args.len() == 1 => {
+                            self.match_pat(&args[0], inner, bindings, line)
+                        }
+                        ("Err", Err(inner)) if args.len() == 1 => {
+                            self.match_pat(&args[0], inner, bindings, line)
+                        }
+                        _ => Ok(false),
+                    },
+                    Value::Enum(ev)
+                        if ev.variant == vname
+                            && ev.args.len() == args.len()
+                            && ev.fields.is_empty() =>
+                    {
+                        for (p, a) in args.iter().zip(ev.args.iter()) {
+                            if !self.match_pat(p, a, bindings, line)? {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    }
+                    _ => Ok(false),
+                }
+            }
+            MatchPat::Struct { path, fields, .. } => {
+                let sname = path.last().map(String::as_str).unwrap_or("");
+                match val {
+                    Value::Struct(sv) => {
+                        if !sname.is_empty() && sv.name != sname {
+                            return Ok(false);
+                        }
+                        for (fname, fpat) in fields {
+                            let Some((_, fval)) = sv.fields.iter().find(|(k, _)| k == fname) else {
+                                return Ok(false);
+                            };
+                            if !self.match_pat(fpat, fval, bindings, line)? {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    }
+                    Value::Enum(ev) => {
+                        if ev.variant != sname && ev.type_name != sname {
+                            return Ok(false);
+                        }
+                        for (fname, fpat) in fields {
+                            let Some((_, fval)) = ev.fields.iter().find(|(k, _)| k == fname) else {
+                                return Ok(false);
+                            };
+                            if !self.match_pat(fpat, fval, bindings, line)? {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    }
+                    _ => Ok(false),
                 }
             }
         }
@@ -3682,6 +4552,7 @@ impl<'a> Evaluator<'a> {
         if closure.is_stored {
             self.frames.push(CallFrame {
                 owner_section: closure.owner_section,
+                module_id: closure.module_id,
                 is_function: true,
                 scopes: vec![param_scope],
                 captured_locals: closure.captured_locals.as_ref().map(Rc::clone),
@@ -3689,6 +4560,16 @@ impl<'a> Evaluator<'a> {
             });
         } else {
             self.frames.last_mut().unwrap().scopes.push(param_scope);
+        }
+    }
+
+    #[inline(never)]
+    fn catch_closure_return(&mut self, res: EvalResult<Value>) -> EvalResult<Value> {
+        if let Err(EvalError::ReturnSignal) = res {
+            let (val, _ret_line) = self.pending_return.take().unwrap_or((None, 0));
+            Ok(val.unwrap_or(Value::Unit))
+        } else {
+            res
         }
     }
 
@@ -3704,7 +4585,7 @@ impl<'a> Evaluator<'a> {
         let is_stored = closure.is_stored;
         self.push_closure_frame(closure, args);
         self.call_depth += 1;
-        let res = self.eval_expr(&closure.body);
+        let raw_res = self.eval_expr(&closure.body);
         self.call_depth -= 1;
         let popped = if is_stored {
             self.frames.pop().and_then(|mut f| f.scopes.pop())
@@ -3714,7 +4595,11 @@ impl<'a> Evaluator<'a> {
         if let Some(s) = popped {
             self.recycle_scope(s);
         }
-        res
+        if matches!(raw_res, Err(EvalError::ReturnSignal)) {
+            self.catch_closure_return(raw_res)
+        } else {
+            raw_res
+        }
     }
 
     fn resolve_user_fn_in(&self, owner: SectionKind, name: &str) -> Option<Rc<FnDefEntry>> {
@@ -3730,6 +4615,9 @@ impl<'a> Evaluator<'a> {
     }
 
     fn resolve_user_fn(&self, name: &str) -> Option<Rc<FnDefEntry>> {
+        if !self.current_frame_is_root() {
+            return None;
+        }
         self.resolve_user_fn_in(self.current_owner_section(), name)
     }
 
@@ -3739,12 +4627,6 @@ impl<'a> Evaluator<'a> {
         def: &FnDefEntry,
         args: &[Arg],
     ) -> EvalResult<(CallFrame, Vec<(String, ResolvedPlace)>)> {
-        let scope_key = match def.owner_section {
-            SectionKind::Const | SectionKind::Common => Scope::Common,
-            other => Scope::Part(other),
-        };
-        let fn_lookup_key = (scope_key, def.name.clone());
-
         enum PreparedArg {
             Value(Value),
             MutatePlace(ResolvedPlace),
@@ -3757,13 +4639,7 @@ impl<'a> Evaluator<'a> {
         let mut writebacks: Vec<(String, ResolvedPlace)> = Vec::new();
 
         for (i, arg) in args.iter().enumerate() {
-            let mode = self
-                .analysis
-                .param_modes
-                .get(&fn_lookup_key)
-                .and_then(|ms| ms.get(i).copied())
-                .unwrap_or(ParamMode::Value);
-            if mode == ParamMode::Mutate
+            if def.is_param_mutate(self.analysis, i)
                 && let Some(place) = self.resolve_place(&arg.value)?
             {
                 if let Some(pname) = def.params.get(i) {
@@ -3772,7 +4648,7 @@ impl<'a> Evaluator<'a> {
                 prepared.push(PreparedArg::MutatePlace(place));
                 continue;
             }
-            prepared.push(PreparedArg::Value(self.eval_expr(&arg.value)?));
+            prepared.push(PreparedArg::Value(self.eval_arg_expr(&arg.value)?));
         }
 
         // Pass 2: read resolved mutate places after all argument expressions finish.
@@ -3811,13 +4687,18 @@ impl<'a> Evaluator<'a> {
             }
         }
 
-        let inherited_common = self
-            .frames
-            .last()
-            .and_then(|f| f.captured_common.as_ref().map(Rc::clone));
+        let inherited_common = if matches!(def.module_id, None | Some(ROOT_MODULE_ID)) {
+            self.frames
+                .last()
+                .filter(|f| Self::frame_is_root(f))
+                .and_then(|f| f.captured_common.as_ref().map(Rc::clone))
+        } else {
+            None
+        };
 
         let frame = CallFrame {
             owner_section: def.owner_section,
+            module_id: def.module_id,
             is_function: true,
             scopes: vec![base_scope],
             captured_locals: None,
@@ -3827,15 +4708,15 @@ impl<'a> Evaluator<'a> {
     }
 
     fn fn_returns_value(&self, def: &FnDefEntry) -> bool {
-        let scope_key = match def.owner_section {
-            SectionKind::Const | SectionKind::Common => Scope::Common,
-            other => Scope::Part(other),
-        };
         self.analysis
             .functions
-            .get(&(scope_key, def.name.clone()))
+            .get(&def.analysis_key)
             .is_some_and(|f| {
-                f.may_return_null || self.analysis.table.resolve_default(&f.ret) != Type::Unit
+                f.may_return_null
+                    || !matches!(
+                        self.analysis.table.resolve_default(&f.ret),
+                        Type::Unit | Type::Var(_)
+                    )
             })
     }
 
@@ -3922,16 +4803,172 @@ impl<'a> Evaluator<'a> {
         self.finish_user_fn_call(&def, popped, writebacks, exec_res)
     }
 
+    #[inline(never)]
+    fn call_user_method(
+        &mut self,
+        def: Rc<FnDefEntry>,
+        recv: &Expr,
+        args: &[Arg],
+        line: u32,
+    ) -> EvalResult<Value> {
+        self.tick()?;
+        if self.call_depth >= MAX_CALL_DEPTH {
+            return Err(EvalError::runtime(
+                line,
+                format!("превышена максимальная глубина вызовов ({MAX_CALL_DEPTH})"),
+            ));
+        }
+        enum PreparedArg {
+            Value(Value),
+            MutatePlace(ResolvedPlace),
+        }
+
+        let mut prepared = Vec::with_capacity(args.len() + 1);
+        let mut writebacks: Vec<(String, ResolvedPlace)> = Vec::new();
+
+        if def.is_param_mutate(self.analysis, 0)
+            && let Some(place) = self.resolve_place(recv)?
+        {
+            if let Some(pname) = def.params.first() {
+                writebacks.push((pname.clone(), place.clone()));
+            }
+            prepared.push(PreparedArg::MutatePlace(place));
+        } else {
+            prepared.push(PreparedArg::Value(self.eval_expr(recv)?));
+        }
+
+        for (i, arg) in args.iter().enumerate() {
+            if def.is_param_mutate(self.analysis, i + 1)
+                && let Some(place) = self.resolve_place(&arg.value)?
+            {
+                if let Some(pname) = def.params.get(i + 1) {
+                    writebacks.push((pname.clone(), place.clone()));
+                }
+                prepared.push(PreparedArg::MutatePlace(place));
+                continue;
+            }
+            prepared.push(PreparedArg::Value(self.eval_arg_expr(&arg.value)?));
+        }
+
+        let mut arg_vals = Vec::with_capacity(prepared.len());
+        for item in prepared {
+            match item {
+                PreparedArg::Value(v) => arg_vals.push(v),
+                PreparedArg::MutatePlace(place) => arg_vals.push(self.read_place(&place)?),
+            }
+        }
+
+        let scope = self.take_pooled_scope(&def.params, &arg_vals);
+
+        for (_, place) in &writebacks {
+            if place.steps.is_empty()
+                && let PlaceRoot::FrameScope {
+                    frame_idx,
+                    scope_idx,
+                    name,
+                } = &place.root
+            {
+                let count = writebacks
+                    .iter()
+                    .filter(|(_, p)| p.steps.is_empty() && p.root == place.root)
+                    .count();
+                if count == 1
+                    && let Some(slot) = self.frames[*frame_idx].scopes[*scope_idx].get_mut(name)
+                {
+                    *slot = Value::Unit;
+                }
+            }
+        }
+
+        let inherited_common = if matches!(def.module_id, None | Some(ROOT_MODULE_ID)) {
+            self.frames
+                .last()
+                .filter(|f| Self::frame_is_root(f))
+                .and_then(|f| f.captured_common.as_ref().map(Rc::clone))
+        } else {
+            None
+        };
+        let frame = CallFrame {
+            owner_section: def.owner_section,
+            module_id: def.module_id,
+            is_function: true,
+            scopes: vec![scope],
+            captured_locals: None,
+            captured_common: inherited_common,
+        };
+        self.call_depth += 1;
+        self.frames.push(frame);
+        let exec_res = self.exec_stmts(&def.body);
+        let popped = self.frames.pop().expect("pushed frame");
+        self.call_depth -= 1;
+        self.finish_user_fn_call(&def, popped, writebacks, exec_res)
+    }
+
+    #[inline(never)]
+    fn call_user_method_vals(
+        &mut self,
+        def: Rc<FnDefEntry>,
+        recv_val: Value,
+        pos: Vec<Value>,
+        line: u32,
+    ) -> EvalResult<Value> {
+        self.tick()?;
+        if self.call_depth >= MAX_CALL_DEPTH {
+            return Err(EvalError::runtime(
+                line,
+                format!("превышена максимальная глубина вызовов ({MAX_CALL_DEPTH})"),
+            ));
+        }
+        let mut all_vals = Vec::with_capacity(pos.len() + 1);
+        all_vals.push(recv_val);
+        all_vals.extend(pos);
+        let scope = self.take_pooled_scope(&def.params, &all_vals);
+        let inherited_common = if matches!(def.module_id, None | Some(ROOT_MODULE_ID)) {
+            self.frames
+                .last()
+                .filter(|f| Self::frame_is_root(f))
+                .and_then(|f| f.captured_common.as_ref().map(Rc::clone))
+        } else {
+            None
+        };
+        let frame = CallFrame {
+            owner_section: def.owner_section,
+            module_id: def.module_id,
+            is_function: true,
+            scopes: vec![scope],
+            captured_locals: None,
+            captured_common: inherited_common,
+        };
+        self.call_depth += 1;
+        self.frames.push(frame);
+        let exec_res = self.exec_stmts(&def.body);
+        let popped = self.frames.pop().expect("pushed frame");
+        self.call_depth -= 1;
+        self.finish_user_fn_call(&def, popped, Vec::new(), exec_res)
+    }
+
     // -----------------------------------------------------------------------
     // Function calls (built-in & user & closure values)
     // -----------------------------------------------------------------------
 
-    fn eval_call(&mut self, expr: &Expr, func: &Expr, args: &[Arg]) -> EvalResult<Value> {
+    #[inline(never)]
+    fn resolve_direct_call_fn(&self, func: &Expr) -> Option<Rc<FnDefEntry>> {
+        if let Some(target_key) = self.analysis.resolved_call_targets.get(&func.id)
+            && let Some(def) = self.scoped_fns.get(target_key)
+        {
+            return Some(Rc::clone(def));
+        }
         if let ExprKind::Name(name) = &func.kind
             && !(self.analysis.names.contains_key(&func.id)
-                && matches!(self.effective_type(func), Type::Func(..)))
-            && let Some(def) = self.resolve_user_fn(name)
+                && matches!(self.effective_type(func), Type::Func { .. }))
         {
+            return self.resolve_user_fn(name);
+        }
+        None
+    }
+
+    fn eval_call(&mut self, expr: &Expr, func: &Expr, args: &[Arg]) -> EvalResult<Value> {
+        if let Some(def) = self.resolve_direct_call_fn(func) {
             return self.call_user_fn(def, args, expr.line);
         }
         self.eval_non_user_call(expr, func, args)
@@ -3941,6 +4978,49 @@ impl<'a> Evaluator<'a> {
     fn eval_non_user_call(&mut self, expr: &Expr, func: &Expr, args: &[Arg]) -> EvalResult<Value> {
         let line = expr.line;
 
+        match self.analysis.resolved_refs.get(&func.id) {
+            Some(ResolvedRef::Builtin(canonical)) => {
+                return self.eval_resolved_builtin_call(expr, canonical, args);
+            }
+            Some(ResolvedRef::EnumVariant { type_id, variant }) => {
+                let (mod_id, tname) = self
+                    .enum_names
+                    .get(type_id)
+                    .cloned()
+                    .unwrap_or_else(|| (ROOT_MODULE_ID, "Enum".to_string()));
+                let vname = variant.clone();
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    vals.push(self.eval_arg_expr(&a.value)?);
+                }
+                if tname == "Result" {
+                    return match (vname.as_str(), vals.into_iter().next()) {
+                        ("Ok", Some(v)) => Ok(Value::result_val(Ok(v))),
+                        ("Err", Some(e)) => Ok(Value::result_val(Err(e))),
+                        _ => Err(EvalError::runtime(line, "некорректный вызов Result")),
+                    };
+                }
+                return Ok(Value::enum_val(mod_id, tname, vname, vals));
+            }
+            Some(ResolvedRef::TypeMethod {
+                type_id,
+                name: mname,
+            }) => {
+                if let Some((mod_id, tname)) = self
+                    .struct_names
+                    .get(type_id)
+                    .or_else(|| self.enum_names.get(type_id))
+                    .cloned()
+                    && let Some(def) = self
+                        .impl_methods
+                        .get(&(mod_id, tname, mname.clone()))
+                        .cloned()
+                {
+                    return self.call_user_fn(def, args, line);
+                }
+            }
+            _ => {}
+        }
         let ExprKind::Name(name) = &func.kind else {
             let callee = self.eval_expr(func)?;
             let mut vals = Vec::with_capacity(args.len());
@@ -3954,7 +5034,7 @@ impl<'a> Evaluator<'a> {
         };
 
         // Variable holding a stored lambda
-        if matches!(self.effective_type(func), Type::Func(..)) {
+        if matches!(self.effective_type(func), Type::Func { .. }) {
             let callee = self.lookup_var(name, line)?;
             let mut vals = Vec::with_capacity(args.len());
             for a in args {
@@ -3966,8 +5046,53 @@ impl<'a> Evaluator<'a> {
             };
         }
 
+        self.eval_builtin_call_named(expr, name, args)
+    }
+
+    #[inline(never)]
+    fn eval_path(&self, expr_id: usize, segs: &[String], line: u32) -> EvalResult<Value> {
+        match self.analysis.resolved_refs.get(&expr_id) {
+            Some(ResolvedRef::AxisConst(v)) => Ok(Value::Int(*v)),
+            Some(ResolvedRef::Builtin(bname)) => self.lookup_var(bname, line),
+            Some(ResolvedRef::ModConst { module_id, name }) => self
+                .module_consts
+                .get(&(*module_id, name.clone()))
+                .cloned()
+                .ok_or_else(|| EvalError::runtime(line, format!("неизвестная константа «{name}»"))),
+            Some(ResolvedRef::EnumVariant { type_id, variant }) => {
+                let (mod_id, tname) = self
+                    .enum_names
+                    .get(type_id)
+                    .cloned()
+                    .unwrap_or_else(|| (ROOT_MODULE_ID, "Enum".to_string()));
+                Ok(Value::enum_val(mod_id, tname, variant.clone(), Vec::new()))
+            }
+            _ => Err(EvalError::runtime(
+                line,
+                format!("путь «{}» не поддерживается в WASM", segs.join("::")),
+            )),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_resolved_builtin_call(
+        &mut self,
+        expr: &Expr,
+        canonical: &str,
+        args: &[Arg],
+    ) -> EvalResult<Value> {
+        self.eval_builtin_call_named(expr, canonical, args)
+    }
+
+    fn eval_builtin_call_named(
+        &mut self,
+        expr: &Expr,
+        builtin_name: &str,
+        args: &[Arg],
+    ) -> EvalResult<Value> {
+        let line = expr.line;
         // Mutating built-in functions (`rotate!`, `roll!`, `rotate_to!`, `roll_to!`, `sorted!`) and `tap`
-        match name.as_str() {
+        match builtin_name {
             "rotate!" | "roll!" => return self.eval_mut_rotate(args, line, false),
             "rotate_to!" | "roll_to!" => return self.eval_mut_rotate(args, line, true),
             "sorted!" => return self.eval_mut_sorted(args, line),
@@ -3988,7 +5113,7 @@ impl<'a> Evaluator<'a> {
             }
         }
 
-        self.eval_builtin(name, pos, named, expr)
+        self.eval_builtin(builtin_name, pos, named, expr)
     }
 
     #[inline(never)]
@@ -4170,6 +5295,14 @@ impl<'a> Evaluator<'a> {
                     Ok(Value::str(out))
                 }
             }
+            "Ok" => Ok(Value::result_val(Ok(pos
+                .into_iter()
+                .next()
+                .unwrap_or(Value::Unit)))),
+            "Err" => Ok(Value::result_val(Err(pos
+                .into_iter()
+                .next()
+                .unwrap_or(Value::Unit)))),
             "input" => Ok(Value::str(self.input_text)),
             "fail" => {
                 let msg = match pos.first() {
@@ -4181,7 +5314,9 @@ impl<'a> Evaluator<'a> {
             "str" => Ok(Value::str(pos[0].try_to_str(line)?)),
             "int" => match &pos[0] {
                 Value::Int(n) => Ok(Value::Int(*n)),
+                Value::SizedInt(s) => Ok(Value::Int(s.to_i128_lossy() as i64)),
                 Value::Float(x) => Ok(Value::Int(*x as i64)),
+                Value::F32(x) => Ok(Value::Int(*x as i64)),
                 Value::Str(s) => Ok(Value::Int(stdlib::parse_int(s, line)?)),
                 other => Ok(Value::Int(stdlib::parse_int(
                     &other.try_to_str(line)?,
@@ -4190,12 +5325,103 @@ impl<'a> Evaluator<'a> {
             },
             "float" => match &pos[0] {
                 Value::Float(x) => Ok(Value::Float(*x)),
+                Value::F32(x) => Ok(Value::Float(f64::from(*x))),
                 Value::Int(n) => Ok(Value::Float(*n as f64)),
+                Value::SizedInt(s) => Ok(Value::Float(s.to_f64())),
                 Value::Str(s) => Ok(Value::Float(stdlib::parse_float(s, line)?)),
                 other => Ok(Value::Float(stdlib::parse_float(
                     &other.try_to_str(line)?,
                     line,
                 )?)),
+            },
+            "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64"
+            | "u128" | "usize" | "f32" | "f64" => match &pos[0] {
+                Value::Str(s) => stdlib::parse_sized_num(name, s, line),
+                other => {
+                    let target = match name {
+                        "i8" => Type::I8,
+                        "i16" => Type::I16,
+                        "i32" => Type::I32,
+                        "i64" => Type::Int,
+                        "i128" => Type::I128,
+                        "isize" => Type::Isize,
+                        "u8" => Type::U8,
+                        "u16" => Type::U16,
+                        "u32" => Type::U32,
+                        "u64" => Type::U64,
+                        "u128" => Type::U128,
+                        "usize" => Type::Usize,
+                        "f32" => Type::F32,
+                        "f64" => Type::Float,
+                        _ => unreachable!(),
+                    };
+                    stdlib::cast_value(other.clone(), &target, line)
+                }
+            },
+            "Bytes" => {
+                if pos.is_empty() {
+                    Ok(Value::bytes(Vec::new()))
+                } else {
+                    match &pos[0] {
+                        Value::Bytes(bs) => Ok(Value::Bytes(bs.clone())),
+                        Value::Str(s) => {
+                            let bytes = s.as_bytes().to_vec();
+                            self.reserve_bytes(bytes.len(), "Bytes", line)?;
+                            Ok(Value::bytes(bytes))
+                        }
+                        Value::List(xs) => {
+                            let mut bytes = Vec::with_capacity(xs.len());
+                            for item in xs.iter() {
+                                let b = match item {
+                                    Value::SizedInt(s) => s.to_i128_lossy() as u8,
+                                    Value::Int(n) => *n as u8,
+                                    other => other.as_int(line)? as u8,
+                                };
+                                bytes.push(b);
+                            }
+                            self.reserve_bytes(bytes.len(), "Bytes", line)?;
+                            Ok(Value::bytes(bytes))
+                        }
+                        _ => Err(EvalError::runtime(line, "недопустимый аргумент для Bytes")),
+                    }
+                }
+            }
+            "Bytes_from" => match &pos[0] {
+                Value::Bytes(bs) => Ok(Value::Bytes(bs.clone())),
+                Value::Str(s) => {
+                    let bytes = s.as_bytes().to_vec();
+                    self.reserve_bytes(bytes.len(), "Bytes::from", line)?;
+                    Ok(Value::bytes(bytes))
+                }
+                Value::List(xs) => {
+                    let mut bytes = Vec::with_capacity(xs.len());
+                    for item in xs.iter() {
+                        let b = match item {
+                            Value::SizedInt(s) => s.to_i128_lossy() as u8,
+                            Value::Int(n) => *n as u8,
+                            other => other.as_int(line)? as u8,
+                        };
+                        bytes.push(b);
+                    }
+                    self.reserve_bytes(bytes.len(), "Bytes::from", line)?;
+                    Ok(Value::bytes(bytes))
+                }
+                _ => Err(EvalError::runtime(
+                    line,
+                    "Bytes::from ожидает строку, список u8 или Bytes",
+                )),
+            },
+            "Bytes_from_static" => match &pos[0] {
+                Value::Bytes(bs) => Ok(Value::Bytes(bs.clone())),
+                Value::Str(s) => {
+                    let bytes = s.as_bytes().to_vec();
+                    self.reserve_bytes(bytes.len(), "Bytes::from_static", line)?;
+                    Ok(Value::bytes(bytes))
+                }
+                _ => Err(EvalError::runtime(
+                    line,
+                    "Bytes::from_static ожидает строковый литерал",
+                )),
             },
             "range" => match pos.as_slice() {
                 [stop] => self.materialize_range(0, stop.as_int(line)?, false, line),
@@ -4216,6 +5442,7 @@ impl<'a> Evaluator<'a> {
             "len" => match &pos[0] {
                 Value::List(xs) => Ok(Value::Int(xs.len() as i64)),
                 Value::Str(s) => Ok(Value::Int(s.chars().count() as i64)),
+                Value::Bytes(bs) => Ok(Value::Int(bs.len() as i64)),
                 Value::Dict(m) => Ok(Value::Int(m.len() as i64)),
                 Value::Set(s) => Ok(Value::Int(s.len() as i64)),
                 Value::Grid(g) => Ok(Value::Int((g.w * g.h) as i64)),
@@ -4232,12 +5459,62 @@ impl<'a> Evaluator<'a> {
                 self.eval_math_unary(name, &pos[0], line)
             }
             "sum" => {
+                let ty = self.expr_type(expr);
+                let sized_kind = type_to_sized_int_kind(&ty);
                 if let Value::Set(s) = &pos[0] {
+                    let first = s.iter().next().map(|o| &o.0);
+                    if ty == Type::F32
+                        || (ty != Type::Float && matches!(first, Some(Value::F32(_))))
+                    {
+                        let mut total = 0.0f32;
+                        for item in s.iter() {
+                            total += match &item.0 {
+                                Value::F32(f) => *f,
+                                other => other.as_float(line)? as f32,
+                            };
+                        }
+                        return Ok(Value::F32(total));
+                    }
+                    if ty == Type::Float || matches!(first, Some(Value::Float(_))) {
+                        let mut total = 0.0f64;
+                        for item in s.iter() {
+                            total += item.0.as_float(line)?;
+                        }
+                        return Ok(Value::Float(total));
+                    }
+                    if let Some(kind) = sized_kind.or_else(|| match first {
+                        Some(Value::SizedInt(sv)) => Some(sv.kind()),
+                        _ => None,
+                    }) {
+                        let mut acc = SizedIntVal::zero(kind);
+                        for item in s.iter() {
+                            let Value::SizedInt(sv) = &item.0 else {
+                                return Err(EvalError::runtime(
+                                    line,
+                                    "sum ожидает числа или маски",
+                                ));
+                            };
+                            let Value::SizedInt(next) = stdlib::sized_int_binop_with_policy(
+                                BinOp::Add,
+                                &acc,
+                                sv,
+                                self.overflow,
+                                line,
+                            )?
+                            else {
+                                unreachable!()
+                            };
+                            acc = (*next).clone();
+                        }
+                        return Ok(Value::sized_int(acc));
+                    }
                     let mut total = 0i64;
                     for item in s.iter() {
                         match &item.0 {
-                            Value::Int(n) => total = total.wrapping_add(*n),
-                            Value::Bool(b) => total += i64::from(*b),
+                            Value::Int(n) => total = self.i64_add_overflow(total, *n, line)?,
+                            Value::Bool(b) => {
+                                total = self.i64_add_overflow(total, i64::from(*b), line)?;
+                            }
                             _ => {
                                 return Err(EvalError::runtime(
                                     line,
@@ -4249,19 +5526,52 @@ impl<'a> Evaluator<'a> {
                     return Ok(Value::Int(total));
                 }
                 let xs = expect_list_ref(&pos[0], line)?;
-                let ty = self.expr_type(expr);
-                if ty == Type::Float {
+                let first = xs.first();
+                if ty == Type::F32 || (ty != Type::Float && matches!(first, Some(Value::F32(_)))) {
+                    let mut total = 0.0f32;
+                    for x in xs {
+                        total += match x {
+                            Value::F32(f) => *f,
+                            other => other.as_float(line)? as f32,
+                        };
+                    }
+                    Ok(Value::F32(total))
+                } else if ty == Type::Float || matches!(first, Some(Value::Float(_))) {
                     let mut total = 0.0f64;
                     for x in xs {
                         total += x.as_float(line)?;
                     }
                     Ok(Value::Float(total))
+                } else if let Some(kind) = sized_kind.or_else(|| match first {
+                    Some(Value::SizedInt(sv)) => Some(sv.kind()),
+                    _ => None,
+                }) {
+                    let mut acc = SizedIntVal::zero(kind);
+                    for x in xs {
+                        let Value::SizedInt(sv) = x else {
+                            return Err(EvalError::runtime(line, "sum ожидает числа или маски"));
+                        };
+                        let Value::SizedInt(next) = stdlib::sized_int_binop_with_policy(
+                            BinOp::Add,
+                            &acc,
+                            sv,
+                            self.overflow,
+                            line,
+                        )?
+                        else {
+                            unreachable!()
+                        };
+                        acc = (*next).clone();
+                    }
+                    Ok(Value::sized_int(acc))
                 } else {
                     let mut total = 0i64;
                     for x in xs {
                         match x {
-                            Value::Int(n) => total = total.wrapping_add(*n),
-                            Value::Bool(b) => total += i64::from(*b),
+                            Value::Int(n) => total = self.i64_add_overflow(total, *n, line)?,
+                            Value::Bool(b) => {
+                                total = self.i64_add_overflow(total, i64::from(*b), line)?;
+                            }
                             Value::Float(f) => {
                                 return Ok(Value::Float(total as f64 + *f));
                             }
@@ -4277,25 +5587,96 @@ impl<'a> Evaluator<'a> {
                 }
             }
             "prod" => {
+                let ty = self.expr_type(expr);
+                let sized_kind = type_to_sized_int_kind(&ty);
                 if let Value::Set(s) = &pos[0] {
+                    let first = s.iter().next().map(|o| &o.0);
+                    if ty == Type::F32 || matches!(first, Some(Value::F32(_))) {
+                        let mut total = 1.0f32;
+                        for item in s.iter() {
+                            total *= item.0.as_float(line)? as f32;
+                        }
+                        return Ok(Value::F32(total));
+                    }
+                    if ty == Type::Float || matches!(first, Some(Value::Float(_))) {
+                        let mut total = 1.0f64;
+                        for item in s.iter() {
+                            total *= item.0.as_float(line)?;
+                        }
+                        return Ok(Value::Float(total));
+                    }
+                    if let Some(kind) = sized_kind.or_else(|| match first {
+                        Some(Value::SizedInt(sv)) => Some(sv.kind()),
+                        _ => None,
+                    }) {
+                        let mut acc = SizedIntVal::one(kind);
+                        for item in s.iter() {
+                            let Value::SizedInt(sv) = &item.0 else {
+                                return Err(EvalError::runtime(line, "prod ожидает числа"));
+                            };
+                            let Value::SizedInt(next) = stdlib::sized_int_binop_with_policy(
+                                BinOp::Mul,
+                                &acc,
+                                sv,
+                                self.overflow,
+                                line,
+                            )?
+                            else {
+                                unreachable!()
+                            };
+                            acc = (*next).clone();
+                        }
+                        return Ok(Value::sized_int(acc));
+                    }
                     let mut total = 1i64;
                     for item in s.iter() {
-                        total = total.wrapping_mul(item.0.as_int(line)?);
+                        total = self.i64_mul_overflow(total, item.0.as_int(line)?, line)?;
                     }
                     return Ok(Value::Int(total));
                 }
                 let xs = expect_list_ref(&pos[0], line)?;
-                let ty = self.expr_type(expr);
-                if ty == Type::Float {
+                let first = xs.first();
+                if ty == Type::F32 || (ty != Type::Float && matches!(first, Some(Value::F32(_)))) {
+                    let mut total = 1.0f32;
+                    for x in xs {
+                        total *= match x {
+                            Value::F32(f) => *f,
+                            other => other.as_float(line)? as f32,
+                        };
+                    }
+                    Ok(Value::F32(total))
+                } else if ty == Type::Float || matches!(first, Some(Value::Float(_))) {
                     let mut total = 1.0f64;
                     for x in xs {
                         total *= x.as_float(line)?;
                     }
                     Ok(Value::Float(total))
+                } else if let Some(kind) = sized_kind.or_else(|| match first {
+                    Some(Value::SizedInt(sv)) => Some(sv.kind()),
+                    _ => None,
+                }) {
+                    let mut acc = SizedIntVal::one(kind);
+                    for x in xs {
+                        let Value::SizedInt(sv) = x else {
+                            return Err(EvalError::runtime(line, "prod ожидает числа"));
+                        };
+                        let Value::SizedInt(next) = stdlib::sized_int_binop_with_policy(
+                            BinOp::Mul,
+                            &acc,
+                            sv,
+                            self.overflow,
+                            line,
+                        )?
+                        else {
+                            unreachable!()
+                        };
+                        acc = (*next).clone();
+                    }
+                    Ok(Value::sized_int(acc))
                 } else {
                     let mut total = 1i64;
                     for x in xs {
-                        total = total.wrapping_mul(x.as_int(line)?);
+                        total = self.i64_mul_overflow(total, x.as_int(line)?, line)?;
                     }
                     Ok(Value::Int(total))
                 }
@@ -4306,7 +5687,7 @@ impl<'a> Evaluator<'a> {
                 if xs.is_empty() {
                     return Err(EvalError::runtime(line, "среднее пустого списка"));
                 }
-                if matches!(xs[0], Value::Float(_)) {
+                if matches!(xs[0], Value::Float(_) | Value::F32(_) | Value::SizedInt(_)) {
                     let mut total = 0.0f64;
                     for x in xs {
                         total += x.as_float(line)?;
@@ -4326,7 +5707,22 @@ impl<'a> Evaluator<'a> {
                 if xs.is_empty() {
                     return Err(EvalError::runtime(line, "медиана пустого списка"));
                 }
-                if matches!(xs[0], Value::Float(_)) {
+                if matches!(xs[0], Value::F32(_)) {
+                    let mut fs: Vec<f32> = xs
+                        .iter()
+                        .map(|v| match v {
+                            Value::F32(f) => Ok(*f),
+                            other => other.as_float(line).map(|f| f as f32),
+                        })
+                        .collect::<EvalResult<_>>()?;
+                    fs.sort_by(f32::total_cmp);
+                    let n = fs.len();
+                    if n % 2 == 1 {
+                        Ok(Value::F32(fs[n / 2]))
+                    } else {
+                        Ok(Value::F32((fs[n / 2 - 1] + fs[n / 2]) / 2.0))
+                    }
+                } else if matches!(xs[0], Value::Float(_)) {
                     let mut fs: Vec<f64> = xs
                         .iter()
                         .map(|v| v.as_float(line))
@@ -4348,26 +5744,64 @@ impl<'a> Evaluator<'a> {
                 let xs_cow = expect_seq_cow(&pos[0], line)?;
                 let xs = xs_cow.as_ref();
                 self.reserve_bytes(xs.len().saturating_mul(size_of::<Value>()), "cumsum", line)?;
-                if matches!(xs.first(), Some(Value::Float(_))) {
-                    let mut total = 0.0;
-                    Ok(Value::list(
-                        xs.iter()
-                            .map(|v| {
-                                total += v.as_float(line)?;
-                                Ok(Value::Float(total))
-                            })
-                            .collect::<EvalResult<_>>()?,
-                    ))
-                } else {
-                    let mut total = 0i64;
-                    Ok(Value::list(
-                        xs.iter()
-                            .map(|v| {
-                                total = total.wrapping_add(v.as_int(line)?);
-                                Ok(Value::Int(total))
-                            })
-                            .collect::<EvalResult<_>>()?,
-                    ))
+                match xs.first() {
+                    None => Ok(Value::list(Vec::new())),
+                    Some(Value::F32(_)) => {
+                        let mut total = 0.0f32;
+                        Ok(Value::list(
+                            xs.iter()
+                                .map(|v| {
+                                    total += match v {
+                                        Value::F32(f) => *f,
+                                        other => other.as_float(line)? as f32,
+                                    };
+                                    Ok(Value::F32(total))
+                                })
+                                .collect::<EvalResult<_>>()?,
+                        ))
+                    }
+                    Some(Value::Float(_)) => {
+                        let mut total = 0.0;
+                        Ok(Value::list(
+                            xs.iter()
+                                .map(|v| {
+                                    total += v.as_float(line)?;
+                                    Ok(Value::Float(total))
+                                })
+                                .collect::<EvalResult<_>>()?,
+                        ))
+                    }
+                    Some(Value::SizedInt(first)) => {
+                        let mut acc = SizedIntVal::zero(first.kind());
+                        let mut out = Vec::with_capacity(xs.len());
+                        for v in xs {
+                            let Value::SizedInt(sv) = v else {
+                                return Err(EvalError::runtime(line, "cumsum ожидает числа"));
+                            };
+                            let Value::SizedInt(next) = stdlib::sized_int_binop_with_policy(
+                                BinOp::Add,
+                                &acc,
+                                sv,
+                                self.overflow,
+                                line,
+                            )?
+                            else {
+                                unreachable!()
+                            };
+                            acc = (*next).clone();
+                            out.push(Value::SizedInt(next));
+                        }
+                        Ok(Value::list(out))
+                    }
+                    _ => {
+                        let mut total = 0i64;
+                        let mut out = Vec::with_capacity(xs.len());
+                        for v in xs {
+                            total = self.i64_add_overflow(total, v.as_int(line)?, line)?;
+                            out.push(Value::Int(total));
+                        }
+                        Ok(Value::list(out))
+                    }
                 }
             }
             "diff" => {
@@ -4381,20 +5815,54 @@ impl<'a> Evaluator<'a> {
                     "diff",
                     line,
                 )?;
-                if matches!(xs[0], Value::Float(_)) {
-                    let mut out = Vec::with_capacity(xs.len() - 1);
-                    for w in xs.windows(2) {
-                        out.push(Value::Float(w[1].as_float(line)? - w[0].as_float(line)?));
+                match &xs[0] {
+                    Value::F32(_) => {
+                        let mut out = Vec::with_capacity(xs.len() - 1);
+                        for w in xs.windows(2) {
+                            let a = match &w[0] {
+                                Value::F32(f) => *f,
+                                other => other.as_float(line)? as f32,
+                            };
+                            let b = match &w[1] {
+                                Value::F32(f) => *f,
+                                other => other.as_float(line)? as f32,
+                            };
+                            out.push(Value::F32(b - a));
+                        }
+                        Ok(Value::list(out))
                     }
-                    Ok(Value::list(out))
-                } else {
-                    let mut out = Vec::with_capacity(xs.len() - 1);
-                    for w in xs.windows(2) {
-                        out.push(Value::Int(
-                            w[1].as_int(line)?.wrapping_sub(w[0].as_int(line)?),
-                        ));
+                    Value::Float(_) => {
+                        let mut out = Vec::with_capacity(xs.len() - 1);
+                        for w in xs.windows(2) {
+                            out.push(Value::Float(w[1].as_float(line)? - w[0].as_float(line)?));
+                        }
+                        Ok(Value::list(out))
                     }
-                    Ok(Value::list(out))
+                    Value::SizedInt(_) => {
+                        let mut out = Vec::with_capacity(xs.len() - 1);
+                        for w in xs.windows(2) {
+                            let (Value::SizedInt(a), Value::SizedInt(b)) = (&w[0], &w[1]) else {
+                                return Err(EvalError::runtime(line, "diff ожидает числа"));
+                            };
+                            out.push(stdlib::sized_int_binop_with_policy(
+                                BinOp::Sub,
+                                b,
+                                a,
+                                self.overflow,
+                                line,
+                            )?);
+                        }
+                        Ok(Value::list(out))
+                    }
+                    _ => {
+                        let mut out = Vec::with_capacity(xs.len() - 1);
+                        for w in xs.windows(2) {
+                            let b = w[1].as_int(line)?;
+                            let a = w[0].as_int(line)?;
+                            out.push(Value::Int(self.i64_sub_overflow(b, a, line)?));
+                        }
+                        Ok(Value::list(out))
+                    }
                 }
             }
             "min" | "max" => {
@@ -5296,13 +6764,38 @@ impl<'a> Evaluator<'a> {
             }
             "clamp" => {
                 let ty = self.expr_type(expr);
-                if ty == Type::Float {
+                if ty == Type::F32 || (ty != Type::Float && matches!(pos[0], Value::F32(_))) {
+                    let as_f32 = |v: &Value| -> EvalResult<f32> {
+                        match v {
+                            Value::F32(f) => Ok(*f),
+                            other => other.as_float(line).map(|f| f as f32),
+                        }
+                    };
+                    Ok(Value::F32(stdlib::clamp_f32(
+                        as_f32(&pos[0])?,
+                        as_f32(&pos[1])?,
+                        as_f32(&pos[2])?,
+                        line,
+                    )?))
+                } else if ty == Type::Float || matches!(pos[0], Value::Float(_)) {
                     Ok(Value::Float(stdlib::clamp_float(
                         pos[0].as_float(line)?,
                         pos[1].as_float(line)?,
                         pos[2].as_float(line)?,
                         line,
                     )?))
+                } else if type_to_sized_int_kind(&ty).is_some()
+                    || matches!(pos[0], Value::SizedInt(_))
+                {
+                    let (Value::SizedInt(x), Value::SizedInt(lo), Value::SizedInt(hi)) =
+                        (&pos[0], &pos[1], &pos[2])
+                    else {
+                        return Err(EvalError::runtime(
+                            line,
+                            "ожидалось целое число того же типа",
+                        ));
+                    };
+                    stdlib::clamp_sized_int(x, lo, hi, line)
                 } else {
                     Ok(Value::Int(stdlib::clamp_int(
                         pos[0].as_int(line)?,
@@ -6050,17 +7543,43 @@ impl<'a> Evaluator<'a> {
         let apply_scalar = |v: &Value| -> EvalResult<Value> {
             match (name, v) {
                 ("abs", Value::Int(n)) => Ok(Value::Int(stdlib::int_abs(*n, line)?)),
+                ("abs", Value::SizedInt(s)) => stdlib::sized_int_abs(s, line),
                 ("abs", Value::Float(x)) => Ok(Value::Float(x.abs())),
+                ("abs", Value::F32(x)) => Ok(Value::F32(x.abs())),
                 ("sign", Value::Int(n)) => Ok(Value::Int(n.signum())),
+                ("sign", Value::SizedInt(s)) => {
+                    let res = match s.as_ref() {
+                        SizedIntVal::Signed(kind, v) => SizedIntVal::wrap_signed(*kind, v.signum()),
+                        SizedIntVal::Unsigned(kind, v) => {
+                            SizedIntVal::wrap_unsigned(*kind, u128::from(*v > 0))
+                        }
+                    };
+                    Ok(Value::sized_int(res))
+                }
                 ("sign", Value::Float(x)) => Ok(Value::Int(stdlib::sign_float(*x))),
+                ("sign", Value::F32(x)) => Ok(Value::Int(stdlib::sign_float(f64::from(*x)))),
                 ("sqrt", Value::Int(n)) => Ok(Value::Float((*n as f64).sqrt())),
+                ("sqrt", Value::SizedInt(s)) => Ok(Value::Float(s.to_f64().sqrt())),
                 ("sqrt", Value::Float(x)) => Ok(Value::Float(x.sqrt())),
+                ("sqrt", Value::F32(x)) => Ok(Value::Float(f64::from(*x).sqrt())),
                 ("floor", Value::Int(n)) => Ok(Value::Int(*n)),
+                ("floor", Value::SizedInt(s)) => Ok(Value::SizedInt(Rc::clone(s))),
                 ("floor", Value::Float(x)) => Ok(Value::Int(stdlib::rounded_int(x.floor(), line)?)),
+                ("floor", Value::F32(x)) => {
+                    Ok(Value::Int(stdlib::rounded_int(f64::from(x.floor()), line)?))
+                }
                 ("ceil", Value::Int(n)) => Ok(Value::Int(*n)),
+                ("ceil", Value::SizedInt(s)) => Ok(Value::SizedInt(Rc::clone(s))),
                 ("ceil", Value::Float(x)) => Ok(Value::Int(stdlib::rounded_int(x.ceil(), line)?)),
+                ("ceil", Value::F32(x)) => {
+                    Ok(Value::Int(stdlib::rounded_int(f64::from(x.ceil()), line)?))
+                }
                 ("round", Value::Int(n)) => Ok(Value::Int(*n)),
+                ("round", Value::SizedInt(s)) => Ok(Value::SizedInt(Rc::clone(s))),
                 ("round", Value::Float(x)) => Ok(Value::Int(stdlib::rounded_int(x.round(), line)?)),
+                ("round", Value::F32(x)) => {
+                    Ok(Value::Int(stdlib::rounded_int(f64::from(x.round()), line)?))
+                }
                 _ => Err(EvalError::runtime(
                     line,
                     format!("{name} требует число или список чисел"),
@@ -6298,9 +7817,16 @@ impl<'a> Evaluator<'a> {
             let b = self.eval_expr(&args[1].value)?;
             return crate::geom::eval_ray_through_values(&a, &b, line);
         }
+        if let Some(target_key) = self.analysis.resolved_call_targets.get(&expr.id)
+            && let Some(def) = self.scoped_fns.get(target_key).cloned()
+        {
+            return self.call_user_method(def, recv, args, line);
+        }
         if matches!(
             name,
             "append"
+                | "push"
+                | "clear"
                 | "extend"
                 | "pop"
                 | "insert"
@@ -6320,17 +7846,6 @@ impl<'a> Evaluator<'a> {
         }
 
         let r = self.eval_expr(recv)?;
-        let mut pos = Vec::with_capacity(args.len());
-        let mut named: HashMap<String, Value> = HashMap::new();
-        for a in args {
-            let v = self.eval_arg_expr(&a.value)?;
-            match &a.name {
-                None => pos.push(v),
-                Some(k) => {
-                    named.insert(k.clone(), v);
-                }
-            }
-        }
         if matches!(
             (&r, name),
             (
@@ -6350,8 +7865,25 @@ impl<'a> Evaluator<'a> {
                     | "count_distinct_by"
             )
         ) {
+            let mut pos = Vec::with_capacity(args.len());
+            for a in args {
+                if a.name.is_none() {
+                    pos.push(self.eval_arg_expr(&a.value)?);
+                }
+            }
             let Value::List(xs) = r else { unreachable!() };
             return self.eval_list_hof_method(xs, name, pos, line);
+        }
+        let mut pos = Vec::with_capacity(args.len());
+        let mut named: HashMap<String, Value> = HashMap::new();
+        for a in args {
+            let v = self.eval_arg_expr(&a.value)?;
+            match &a.name {
+                None => pos.push(v),
+                Some(k) => {
+                    named.insert(k.clone(), v);
+                }
+            }
         }
         self.eval_non_hof_method(expr, r, name, pos, named, line)
     }
@@ -6510,6 +8042,127 @@ impl<'a> Evaluator<'a> {
                 self.eval_join(&xs, &sep, line)
             }
             (Value::Str(s), "code") => Ok(Value::Int(stdlib::code_str(&s, line)?)),
+            (Value::Str(s), "as_bytes") => {
+                let bytes = s.as_bytes().to_vec();
+                self.reserve_bytes(bytes.len(), "as_bytes", line)?;
+                Ok(Value::bytes(bytes))
+            }
+            (Value::Str(s), "as_str") => Ok(Value::Str(s)),
+            // ---- Bytes methods
+            (Value::Bytes(bs), "len") => Ok(Value::sized_int(SizedIntVal::Unsigned(
+                SizedIntKind::Usize,
+                bs.len() as u128,
+            ))),
+            (Value::Bytes(bs), "is_empty") => Ok(Value::Bool(bs.is_empty())),
+            (Value::Bytes(bs), "as_bytes" | "as_slice" | "to_bytes") => Ok(Value::Bytes(bs)),
+            (Value::Bytes(bs), "get") => {
+                let idx = pos[0].as_int(line)?;
+                if let Ok(u) = usize::try_from(idx)
+                    && let Some(&b) = bs.get(u)
+                {
+                    Ok(Value::sized_int(SizedIntVal::Unsigned(
+                        SizedIntKind::U8,
+                        u128::from(b),
+                    )))
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            (Value::Bytes(bs), "split_at_checked") => {
+                let mid = pos[0].as_int(line)?;
+                if let Ok(u) = usize::try_from(mid)
+                    && u <= bs.len()
+                {
+                    let (a, b) = bs.split_at(u);
+                    self.reserve_bytes(bs.len(), "split_at_checked", line)?;
+                    Ok(Value::tuple(vec![
+                        Value::bytes(a.to_vec()),
+                        Value::bytes(b.to_vec()),
+                    ]))
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            (Value::Bytes(bs), "to_list") => {
+                self.reserve_bytes(bs.len().saturating_mul(size_of::<Value>()), "to_list", line)?;
+                Ok(Value::list(
+                    bs.iter()
+                        .map(|b| {
+                            Value::sized_int(SizedIntVal::Unsigned(
+                                SizedIntKind::U8,
+                                u128::from(*b),
+                            ))
+                        })
+                        .collect(),
+                ))
+            }
+            (Value::Bytes(bs), "to_str" | "decode") => match std::str::from_utf8(&bs) {
+                Ok(text) => Ok(Value::result_val(Ok(Value::str(text)))),
+                Err(err) => Ok(Value::result_val(Err(Value::str(err.to_string())))),
+            },
+            // ---- Result<T, E> methods
+            (Value::Result(res), "is_ok") => Ok(Value::Bool(res.is_ok())),
+            (Value::Result(res), "is_err") => Ok(Value::Bool(res.is_err())),
+            (Value::Result(res), "unwrap") => match res.as_ref() {
+                Ok(v) => Ok(v.clone()),
+                Err(e) => Err(EvalError::runtime(
+                    line,
+                    format!("unwrap для Err({})", e.to_debug_key()),
+                )),
+            },
+            (Value::Result(res), "expect") => match res.as_ref() {
+                Ok(v) => Ok(v.clone()),
+                Err(e) => {
+                    let msg = pos
+                        .first()
+                        .map(|v| v.try_to_str(line))
+                        .transpose()?
+                        .unwrap_or_default();
+                    Err(EvalError::runtime(
+                        line,
+                        format!("{msg}: {}", e.to_debug_key()),
+                    ))
+                }
+            },
+            (Value::Result(res), "unwrap_or") => match res.as_ref() {
+                Ok(v) => Ok(v.clone()),
+                Err(_) => Ok(pos.into_iter().next().unwrap_or(Value::Unit)),
+            },
+            (Value::Result(res), "unwrap_or_else") => match res.as_ref() {
+                Ok(v) => Ok(v.clone()),
+                Err(e) => {
+                    let cl = expect_closure(pos[0].clone(), line)?;
+                    self.call_closure(&cl, std::slice::from_ref(e), line)
+                }
+            },
+            (Value::Result(res), "ok") => match res.as_ref() {
+                Ok(v) => Ok(v.clone()),
+                Err(_) => Ok(Value::Null),
+            },
+            (Value::Result(res), "err") => match res.as_ref() {
+                Ok(_) => Ok(Value::Null),
+                Err(e) => Ok(e.clone()),
+            },
+            (Value::Result(res), "map") => {
+                let cl = expect_closure(pos[0].clone(), line)?;
+                match res.as_ref() {
+                    Ok(v) => {
+                        let mapped = self.call_closure(&cl, std::slice::from_ref(v), line)?;
+                        Ok(Value::result_val(Ok(mapped)))
+                    }
+                    Err(e) => Ok(Value::result_val(Err(e.clone()))),
+                }
+            }
+            (Value::Result(res), "map_err") => {
+                let cl = expect_closure(pos[0].clone(), line)?;
+                match res.as_ref() {
+                    Ok(v) => Ok(Value::result_val(Ok(v.clone()))),
+                    Err(e) => {
+                        let mapped = self.call_closure(&cl, std::slice::from_ref(e), line)?;
+                        Ok(Value::result_val(Err(mapped)))
+                    }
+                }
+            }
             (s @ Value::Str(_), "repeat_to") => {
                 let n = pos[0].as_int(line)?;
                 self.eval_repeat_to(&s, n, line)
@@ -6571,6 +8224,85 @@ impl<'a> Evaluator<'a> {
             // ---- Char / Int methods
             (Value::Char(c), "code") => Ok(Value::Int(c as u32 as i64)),
             (Value::Int(n), "chr") => Ok(Value::Char(stdlib::chr(n, line)?)),
+            (Value::Int(n), "abs") => Ok(Value::Int(stdlib::int_abs(n, line)?)),
+            (Value::SizedInt(a), "abs") => stdlib::sized_int_abs(&a, line),
+            (
+                Value::Int(a),
+                mname @ ("wrapping_add" | "wrapping_sub" | "wrapping_mul" | "saturating_add"
+                | "saturating_sub" | "saturating_mul" | "checked_add" | "checked_sub"
+                | "checked_mul" | "checked_div" | "checked_rem"),
+            ) => {
+                let b = pos[0].as_int(line)?;
+                stdlib::int64_method(mname, a, b, line)
+            }
+            (
+                Value::SizedInt(a),
+                mname @ ("wrapping_add" | "wrapping_sub" | "wrapping_mul" | "saturating_add"
+                | "saturating_sub" | "saturating_mul" | "checked_add" | "checked_sub"
+                | "checked_mul" | "checked_div" | "checked_rem"),
+            ) => {
+                let Value::SizedInt(b) = &pos[0] else {
+                    return Err(EvalError::runtime(
+                        line,
+                        "ожидалось целое число того же типа",
+                    ));
+                };
+                stdlib::sized_int_method(mname, &a, b, line)
+            }
+            (Value::Int(a), "div_trunc") => {
+                let b = pos[0].as_int(line)?;
+                Ok(Value::Int(stdlib::div_trunc_i64(a, b, line)?))
+            }
+            (Value::Int(a), "rem_trunc") => {
+                let b = pos[0].as_int(line)?;
+                Ok(Value::Int(stdlib::rem_trunc_i64(a, b, line)?))
+            }
+            (Value::SizedInt(a), "div_trunc") => {
+                let Value::SizedInt(b) = &pos[0] else {
+                    return Err(EvalError::runtime(
+                        line,
+                        "ожидалось целое число того же типа",
+                    ));
+                };
+                stdlib::sized_int_div_trunc(&a, b, line)
+            }
+            (Value::SizedInt(a), "rem_trunc") => {
+                let Value::SizedInt(b) = &pos[0] else {
+                    return Err(EvalError::runtime(
+                        line,
+                        "ожидалось целое число того же типа",
+                    ));
+                };
+                stdlib::sized_int_rem_trunc(&a, b, line)
+            }
+            (Value::Struct(s), mname) => {
+                if let Some(def) = self
+                    .impl_methods
+                    .get(&(s.module_id, s.name.clone(), mname.to_string()))
+                    .cloned()
+                {
+                    self.call_user_method_vals(def, Value::Struct(s), pos, line)
+                } else {
+                    Err(EvalError::runtime(
+                        line,
+                        format!("неизвестный метод «{mname}»"),
+                    ))
+                }
+            }
+            (Value::Enum(e), mname) => {
+                if let Some(def) = self
+                    .impl_methods
+                    .get(&(e.module_id, e.type_name.clone(), mname.to_string()))
+                    .cloned()
+                {
+                    self.call_user_method_vals(def, Value::Enum(e), pos, line)
+                } else {
+                    Err(EvalError::runtime(
+                        line,
+                        format!("неизвестный метод «{mname}»"),
+                    ))
+                }
+            }
             // ---- List methods (non-mutating)
             (Value::List(xs), "nums") => {
                 let mut total_bytes = xs.len();
@@ -7091,7 +8823,9 @@ impl<'a> Evaluator<'a> {
                 let n_u = n as u128;
                 let char_len_u = char_len as u128;
                 let full_u = n_u / char_len_u;
-                let rem = (n_u % char_len_u) as usize;
+                let rem = usize::try_from(n_u % char_len_u).map_err(|_| {
+                    EvalError::runtime(line, "repeat_to: превышен лимит памяти (1 ГиБ)")
+                })?;
                 let rem_bytes = if rem == 0 {
                     0
                 } else {
@@ -7750,6 +9484,24 @@ fn traverse_steps_mut<'v>(
                     ));
                 }
             },
+            PlaceStep::Attr(field, line) => match cur {
+                Value::Struct(rc) => {
+                    cur = Rc::make_mut(rc)
+                        .fields
+                        .iter_mut()
+                        .find(|(k, _)| k == field)
+                        .map(|(_, v)| v)
+                        .ok_or_else(|| {
+                            EvalError::runtime(*line, format!("неизвестное поле «{field}»"))
+                        })?;
+                }
+                _ => {
+                    return Err(EvalError::runtime(
+                        *line,
+                        format!("поле «{field}» недоступно для записи"),
+                    ));
+                }
+            },
         }
     }
     Ok(cur)
@@ -7809,6 +9561,26 @@ fn apply_mut_method_direct(
     }
 
     match (val, name) {
+        (Value::Bytes(rc), "push" | "append") => {
+            let new_bytes = rc.len().saturating_add(1);
+            check_single_alloc(new_bytes, name, line)?;
+            *added_bytes = if Rc::strong_count(rc) == 1 {
+                1
+            } else {
+                new_bytes
+            };
+            let byte = match &pos[0] {
+                Value::SizedInt(s) => s.to_i128_lossy() as u8,
+                Value::Int(n) => *n as u8,
+                other => other.as_int(line)? as u8,
+            };
+            Rc::make_mut(rc).push(byte);
+            Ok(Value::Unit)
+        }
+        (Value::Bytes(rc), "clear") => {
+            Rc::make_mut(rc).clear();
+            Ok(Value::Unit)
+        }
         (Value::List(rc), "append") => {
             let new_bytes = rc
                 .len()
@@ -8001,6 +9773,16 @@ fn collect_match_pat_names(pat: &MatchPat, bound: &mut Vec<String>) {
         MatchPat::Parse { inner: Some(p), .. } => {
             collect_match_pat_names(p, bound);
         }
+        MatchPat::Variant { args, .. } => {
+            for p in args {
+                collect_match_pat_names(p, bound);
+            }
+        }
+        MatchPat::Struct { fields, .. } => {
+            for (_, p) in fields {
+                collect_match_pat_names(p, bound);
+            }
+        }
         MatchPat::Wild
         | MatchPat::Null
         | MatchPat::Int(_)
@@ -8034,6 +9816,15 @@ fn collect_iter_items(iter_val: Value, line: u32) -> EvalResult<Vec<IterItem>> {
             }
         }
         Value::Str(s) => Ok(s.chars().map(|c| IterItem::Elem(Value::Char(c))).collect()),
+        Value::Bytes(bs) => Ok(bs
+            .iter()
+            .map(|b| {
+                IterItem::Elem(Value::sized_int(SizedIntVal::Unsigned(
+                    SizedIntKind::U8,
+                    u128::from(*b),
+                )))
+            })
+            .collect()),
         Value::Set(rc) => Ok(rc.iter().map(|o| IterItem::Elem(o.0.clone())).collect()),
         Value::Dict(rc) => Ok(rc
             .iter()
@@ -8201,6 +9992,23 @@ fn bind_elem_pattern(
     }
 }
 
+fn type_to_sized_int_kind(ty: &Type) -> Option<SizedIntKind> {
+    match ty {
+        Type::I8 => Some(SizedIntKind::I8),
+        Type::I16 => Some(SizedIntKind::I16),
+        Type::I32 => Some(SizedIntKind::I32),
+        Type::I128 => Some(SizedIntKind::I128),
+        Type::Isize => Some(SizedIntKind::Isize),
+        Type::U8 => Some(SizedIntKind::U8),
+        Type::U16 => Some(SizedIntKind::U16),
+        Type::U32 => Some(SizedIntKind::U32),
+        Type::U64 => Some(SizedIntKind::U64),
+        Type::U128 => Some(SizedIntKind::U128),
+        Type::Usize => Some(SizedIntKind::Usize),
+        _ => None,
+    }
+}
+
 fn builtin_const(name: &str) -> Option<Value> {
     match name {
         "NORTH" => Some(pair_val(0, -1)),
@@ -8309,4 +10117,142 @@ fn list_rle(xs: &[Value]) -> Vec<Value> {
     out.into_iter()
         .map(|(v, c)| Value::tuple(vec![v, Value::Int(c)]))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aoclang_core::{CompileOptions, CompileProfile, infer, lexer, module_graph, parser};
+
+    fn rewrite_lambda_body_with_try(stmt: &mut Stmt) -> bool {
+        fn visit_expr(e: &mut Expr) -> bool {
+            match &mut e.kind {
+                ExprKind::Lambda { body, .. } => {
+                    let line = body.line;
+                    let col = body.col;
+                    let inner = (**body).clone();
+                    let try_expr = Expr {
+                        id: 900_001,
+                        line,
+                        col,
+                        kind: ExprKind::Try(Box::new(inner)),
+                    };
+                    let one_expr = Expr {
+                        id: 900_002,
+                        line,
+                        col,
+                        kind: ExprKind::Int { neg: false, mag: 1 },
+                    };
+                    let add_expr = Expr {
+                        id: 900_003,
+                        line,
+                        col,
+                        kind: ExprKind::Binary {
+                            op: BinOp::Add,
+                            lhs: Box::new(try_expr),
+                            rhs: Box::new(one_expr),
+                        },
+                    };
+                    let ok_fn = Expr {
+                        id: 900_004,
+                        line,
+                        col,
+                        kind: ExprKind::Name("Ok".to_string()),
+                    };
+                    **body = Expr {
+                        id: 900_005,
+                        line,
+                        col,
+                        kind: ExprKind::Call {
+                            func: Box::new(ok_fn),
+                            args: vec![Arg {
+                                name: None,
+                                value: add_expr,
+                            }],
+                        },
+                    };
+                    true
+                }
+                ExprKind::Method { recv, args, .. } => {
+                    if visit_expr(recv) {
+                        return true;
+                    }
+                    args.iter_mut().any(|a| visit_expr(&mut a.value))
+                }
+                ExprKind::Call { func, args } => {
+                    if visit_expr(func) {
+                        return true;
+                    }
+                    args.iter_mut().any(|a| visit_expr(&mut a.value))
+                }
+                _ => false,
+            }
+        }
+        match &mut stmt.kind {
+            StmtKind::Assign { value, .. } | StmtKind::TypedAssign { value, .. } => {
+                visit_expr(value)
+            }
+            StmtKind::Expr(e) => visit_expr(e),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn call_closure_catches_return_signal_from_try_cleanly() {
+        let src = r#"
+fn parse_pos(n: int) -> Result<int, str>:
+    if n < 0:
+        return Err("neg")
+    return Ok(n * 2)
+
+fn main():
+    let items = [3, -1, 4]
+    let mapped = items.map(n => parse_pos(n))
+    print(mapped)
+"#;
+        let opts = CompileOptions::for_profile(CompileProfile::Core);
+        let tokens = lexer::lex_with_profile(src, opts.profile).unwrap();
+        let mut program = parser::parse_with_profile(&tokens, opts.profile).unwrap();
+        let graph =
+            module_graph::load_module_graph_with_options(&mut program, &opts, None).unwrap();
+        let analysis = infer::analyze_with_options(&program, &opts, &graph).unwrap();
+
+        let mut patched = false;
+        for item in &mut program.items {
+            if let TopItem::Fn { stmt, .. } = item
+                && let StmtKind::FnDef { name, body, .. } = &mut stmt.kind
+                && name == "main"
+            {
+                for s in body {
+                    if rewrite_lambda_body_with_try(s) {
+                        patched = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(patched, "expected lambda inside main()");
+
+        let outcome = Evaluator::execute_project_with_overflow(
+            &program,
+            &graph.modules,
+            &analysis,
+            "main",
+            0,
+            "",
+            None,
+            100_000,
+            opts.overflow,
+            || 0.0,
+        );
+        assert!(
+            outcome.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            outcome.runtime_error
+        );
+        assert_eq!(
+            outcome.part1.as_ref().map(|p| p.output.as_str()),
+            Some("[Ok(7), Err(\"neg\"), Ok(9)]\n")
+        );
+    }
 }

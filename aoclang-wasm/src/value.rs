@@ -21,7 +21,7 @@ const MAX_DEBUG_KEY_BYTES: usize = 512;
 
 #[derive(Clone, Debug)]
 pub enum EvalError {
-    Runtime { line: u32, message: String },
+    Runtime(Box<(u32, String)>),
     StepLimit { max_steps: u32 },
     BreakSignal,
     ContinueSignal,
@@ -30,22 +30,20 @@ pub enum EvalError {
 
 impl EvalError {
     pub fn runtime(line: u32, message: impl Into<String>) -> Self {
-        Self::Runtime {
-            line,
-            message: message.into(),
-        }
+        Self::Runtime(Box::new((line, message.into())))
     }
 
     pub fn adjusted_line(&self, line_offset: u32) -> Option<u32> {
         match self {
-            Self::Runtime { line, .. } if *line > 0 => Some(line + line_offset),
+            Self::Runtime(inner) if inner.0 > 0 => Some(inner.0 + line_offset),
             _ => None,
         }
     }
 
     pub fn format_with_name(&self, name: &str, line_offset: u32) -> String {
         match self {
-            Self::Runtime { line, message } => {
+            Self::Runtime(inner) => {
+                let (line, message) = &**inner;
                 let adj = if *line > 0 { line + line_offset } else { 0 };
                 if adj > 0 {
                     format!("aoc! {name}, строка {adj}: {message}")
@@ -113,6 +111,7 @@ pub struct Closure {
     pub captured_locals: Option<SharedEnv>,
     pub captured_common: Option<SharedEnv>,
     pub owner_section: SectionKind,
+    pub module_id: Option<usize>,
 }
 
 impl Closure {
@@ -133,6 +132,7 @@ impl Closure {
             captured_locals: self.captured_locals.as_ref().map(fork_map),
             captured_common: self.captured_common.as_ref().map(fork_map),
             owner_section: self.owner_section,
+            module_id: self.module_id,
         }
     }
 }
@@ -390,6 +390,161 @@ pub const DIRS8: [(i64, i64); 8] = [
     (1, 1),
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SizedIntKind {
+    I8,
+    I16,
+    I32,
+    I128,
+    Isize,
+    U8,
+    U16,
+    U32,
+    U64,
+    U128,
+    Usize,
+}
+
+impl SizedIntKind {
+    pub fn is_unsigned(self) -> bool {
+        matches!(
+            self,
+            Self::U8 | Self::U16 | Self::U32 | Self::U64 | Self::U128 | Self::Usize
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SizedIntVal {
+    Signed(SizedIntKind, i128),
+    Unsigned(SizedIntKind, u128),
+}
+
+impl SizedIntVal {
+    pub fn from_lit(kind: SizedIntKind, neg: bool, mag: u128) -> Self {
+        if kind.is_unsigned() {
+            let raw = if neg { mag.wrapping_neg() } else { mag };
+            Self::wrap_unsigned(kind, raw)
+        } else {
+            let signed = if neg {
+                if mag == (1u128 << 127) {
+                    i128::MIN
+                } else {
+                    -(mag as i128)
+                }
+            } else {
+                mag as i128
+            };
+            Self::wrap_signed(kind, signed)
+        }
+    }
+
+    pub fn wrap_signed(kind: SizedIntKind, v: i128) -> Self {
+        let clamped = match kind {
+            SizedIntKind::I8 => (v as i8) as i128,
+            SizedIntKind::I16 => (v as i16) as i128,
+            SizedIntKind::I32 => (v as i32) as i128,
+            SizedIntKind::I128 => v,
+            SizedIntKind::Isize => (v as isize) as i128,
+            _ => v,
+        };
+        Self::Signed(kind, clamped)
+    }
+
+    pub fn wrap_unsigned(kind: SizedIntKind, v: u128) -> Self {
+        let clamped = match kind {
+            SizedIntKind::U8 => (v as u8) as u128,
+            SizedIntKind::U16 => (v as u16) as u128,
+            SizedIntKind::U32 => (v as u32) as u128,
+            SizedIntKind::U64 => (v as u64) as u128,
+            SizedIntKind::U128 => v,
+            SizedIntKind::Usize => (v as usize) as u128,
+            _ => v,
+        };
+        Self::Unsigned(kind, clamped)
+    }
+
+    pub fn kind(&self) -> SizedIntKind {
+        match self {
+            Self::Signed(k, _) | Self::Unsigned(k, _) => *k,
+        }
+    }
+
+    pub fn zero(kind: SizedIntKind) -> Self {
+        if kind.is_unsigned() {
+            Self::Unsigned(kind, 0)
+        } else {
+            Self::Signed(kind, 0)
+        }
+    }
+
+    pub fn one(kind: SizedIntKind) -> Self {
+        if kind.is_unsigned() {
+            Self::Unsigned(kind, 1)
+        } else {
+            Self::Signed(kind, 1)
+        }
+    }
+
+    pub fn is_zero(&self) -> bool {
+        match self {
+            Self::Signed(_, v) => *v == 0,
+            Self::Unsigned(_, v) => *v == 0,
+        }
+    }
+
+    pub fn to_i128_lossy(&self) -> i128 {
+        match self {
+            Self::Signed(_, v) => *v,
+            Self::Unsigned(_, v) => *v as i128,
+        }
+    }
+
+    pub fn to_f64(&self) -> f64 {
+        match self {
+            Self::Signed(_, v) => *v as f64,
+            Self::Unsigned(_, v) => *v as f64,
+        }
+    }
+
+    pub fn cmp_num(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Signed(_, a), Self::Signed(_, b)) => a.cmp(b),
+            (Self::Unsigned(_, a), Self::Unsigned(_, b)) => a.cmp(b),
+            (Self::Signed(_, a), Self::Unsigned(_, b)) => {
+                if *a < 0 {
+                    Ordering::Less
+                } else {
+                    (*a as u128).cmp(b)
+                }
+            }
+            (Self::Unsigned(_, a), Self::Signed(_, b)) => {
+                if *b < 0 {
+                    Ordering::Greater
+                } else {
+                    a.cmp(&(*b as u128))
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct StructValue {
+    pub module_id: usize,
+    pub name: String,
+    pub fields: Vec<(String, Value)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumValue {
+    pub module_id: usize,
+    pub type_name: String,
+    pub variant: String,
+    pub args: Vec<Value>,
+    pub fields: Vec<(String, Value)>,
+}
+
 #[derive(Clone, Debug)]
 pub enum Value {
     Unit,
@@ -397,8 +552,10 @@ pub enum Value {
     Bool(bool),
     Int(i64),
     Float(f64),
+    F32(f32),
     Char(char),
     Str(Rc<String>),
+    Bytes(Rc<Vec<u8>>),
     Tuple(Rc<Vec<Value>>),
     List(Rc<Vec<Value>>),
     Dict(Rc<BTreeMap<OrdValue, Value>>),
@@ -407,12 +564,21 @@ pub enum Value {
     RectIndex(Rc<RectIndex>),
     Geom(Rc<GeomValue>),
     Closure(Rc<Closure>),
+    SizedInt(Rc<SizedIntVal>),
+    Result(Rc<Result<Value, Value>>),
+    Struct(Rc<StructValue>),
+    Enum(Rc<EnumValue>),
 }
 
 impl Value {
     #[inline]
     pub fn str(s: impl Into<String>) -> Self {
         Self::Str(Rc::new(s.into()))
+    }
+
+    #[inline]
+    pub fn bytes(b: Vec<u8>) -> Self {
+        Self::Bytes(Rc::new(b))
     }
 
     #[inline]
@@ -455,6 +621,61 @@ impl Value {
         Self::Closure(Rc::new(c))
     }
 
+    #[inline]
+    pub fn sized_int(s: SizedIntVal) -> Self {
+        Self::SizedInt(Rc::new(s))
+    }
+
+    #[inline]
+    pub fn result_val(r: Result<Value, Value>) -> Self {
+        Self::Result(Rc::new(r))
+    }
+
+    #[inline]
+    pub fn struct_val(
+        module_id: usize,
+        name: impl Into<String>,
+        fields: Vec<(String, Value)>,
+    ) -> Self {
+        Self::Struct(Rc::new(StructValue {
+            module_id,
+            name: name.into(),
+            fields,
+        }))
+    }
+
+    #[inline]
+    pub fn enum_val(
+        module_id: usize,
+        type_name: impl Into<String>,
+        variant: impl Into<String>,
+        args: Vec<Value>,
+    ) -> Self {
+        Self::Enum(Rc::new(EnumValue {
+            module_id,
+            type_name: type_name.into(),
+            variant: variant.into(),
+            args,
+            fields: Vec::new(),
+        }))
+    }
+
+    #[inline]
+    pub fn enum_struct_val(
+        module_id: usize,
+        type_name: impl Into<String>,
+        variant: impl Into<String>,
+        fields: Vec<(String, Value)>,
+    ) -> Self {
+        Self::Enum(Rc::new(EnumValue {
+            module_id,
+            type_name: type_name.into(),
+            variant: variant.into(),
+            args: Vec::new(),
+            fields,
+        }))
+    }
+
     pub fn has_stateful_closure(&self) -> bool {
         match self {
             Value::Closure(rc) => {
@@ -462,6 +683,14 @@ impl Value {
             }
             Value::List(rc) | Value::Tuple(rc) => rc.iter().any(Value::has_stateful_closure),
             Value::Dict(rc) => rc.values().any(Value::has_stateful_closure),
+            Value::Result(rc) => match rc.as_ref() {
+                Ok(v) | Err(v) => v.has_stateful_closure(),
+            },
+            Value::Struct(rc) => rc.fields.iter().any(|(_, v)| v.has_stateful_closure()),
+            Value::Enum(rc) => {
+                rc.args.iter().any(Value::has_stateful_closure)
+                    || rc.fields.iter().any(|(_, v)| v.has_stateful_closure())
+            }
             _ => false,
         }
     }
@@ -474,12 +703,19 @@ impl Value {
             | Value::Bool(_)
             | Value::Int(_)
             | Value::Float(_)
+            | Value::F32(_)
             | Value::Char(_) => 0,
             Value::Str(rc) => {
                 if !seen.insert(Rc::as_ptr(rc) as usize) {
                     return 0;
                 }
                 size_of::<String>().saturating_add(rc.capacity())
+            }
+            Value::Bytes(rc) => {
+                if !seen.insert(Rc::as_ptr(rc) as usize) {
+                    return 0;
+                }
+                size_of::<Vec<u8>>().saturating_add(rc.capacity())
             }
             Value::Tuple(rc) | Value::List(rc) => {
                 if !seen.insert(Rc::as_ptr(rc) as usize) {
@@ -549,6 +785,45 @@ impl Value {
                 }
                 total
             }
+            Value::SizedInt(rc) => {
+                if !seen.insert(Rc::as_ptr(rc) as usize) {
+                    return 0;
+                }
+                size_of::<SizedIntVal>()
+            }
+            Value::Result(rc) => {
+                if !seen.insert(Rc::as_ptr(rc) as usize) {
+                    return 0;
+                }
+                match rc.as_ref() {
+                    Ok(v) | Err(v) => {
+                        size_of::<Result<Value, Value>>().saturating_add(v.live_bytes(seen))
+                    }
+                }
+            }
+            Value::Struct(rc) => {
+                if !seen.insert(Rc::as_ptr(rc) as usize) {
+                    return 0;
+                }
+                let mut total = size_of::<StructValue>();
+                for (_, v) in &rc.fields {
+                    total = total.saturating_add(v.live_bytes(seen));
+                }
+                total
+            }
+            Value::Enum(rc) => {
+                if !seen.insert(Rc::as_ptr(rc) as usize) {
+                    return 0;
+                }
+                let mut total = size_of::<EnumValue>();
+                for v in &rc.args {
+                    total = total.saturating_add(v.live_bytes(seen));
+                }
+                for (_, v) in &rc.fields {
+                    total = total.saturating_add(v.live_bytes(seen));
+                }
+                total
+            }
         }
     }
 
@@ -572,6 +847,44 @@ impl Value {
                     .map(|(k, v)| (k.clone(), v.clone().fork_closures()))
                     .collect(),
             ),
+            Value::Result(rc)
+                if rc
+                    .as_ref()
+                    .as_ref()
+                    .map_or_else(Value::has_stateful_closure, Value::has_stateful_closure) =>
+            {
+                let mapped = match rc.as_ref() {
+                    Ok(v) => Ok(v.clone().fork_closures()),
+                    Err(e) => Err(e.clone().fork_closures()),
+                };
+                Value::result_val(mapped)
+            }
+            Value::Struct(rc) if rc.fields.iter().any(|(_, v)| v.has_stateful_closure()) => {
+                let fields = rc
+                    .fields
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone().fork_closures()))
+                    .collect();
+                Value::struct_val(rc.module_id, rc.name.clone(), fields)
+            }
+            Value::Enum(rc)
+                if rc.args.iter().any(Value::has_stateful_closure)
+                    || rc.fields.iter().any(|(_, v)| v.has_stateful_closure()) =>
+            {
+                let args = rc.args.iter().cloned().map(Value::fork_closures).collect();
+                let fields = rc
+                    .fields
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone().fork_closures()))
+                    .collect();
+                Value::Enum(Rc::new(EnumValue {
+                    module_id: rc.module_id,
+                    type_name: rc.type_name.clone(),
+                    variant: rc.variant.clone(),
+                    args,
+                    fields,
+                }))
+            }
             other => other,
         }
     }
@@ -606,6 +919,49 @@ impl Value {
                         .collect(),
                 )
             }
+            Value::Result(rc)
+                if Rc::strong_count(&rc) > 1
+                    && rc
+                        .as_ref()
+                        .as_ref()
+                        .map_or_else(Value::has_stateful_closure, Value::has_stateful_closure) =>
+            {
+                let mapped = match rc.as_ref() {
+                    Ok(v) => Ok(v.clone().fork_closures()),
+                    Err(e) => Err(e.clone().fork_closures()),
+                };
+                Value::result_val(mapped)
+            }
+            Value::Struct(rc)
+                if Rc::strong_count(&rc) > 1
+                    && rc.fields.iter().any(|(_, v)| v.has_stateful_closure()) =>
+            {
+                let fields = rc
+                    .fields
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone().fork_closures()))
+                    .collect();
+                Value::struct_val(rc.module_id, rc.name.clone(), fields)
+            }
+            Value::Enum(rc)
+                if Rc::strong_count(&rc) > 1
+                    && (rc.args.iter().any(Value::has_stateful_closure)
+                        || rc.fields.iter().any(|(_, v)| v.has_stateful_closure())) =>
+            {
+                let args = rc.args.iter().cloned().map(Value::fork_closures).collect();
+                let fields = rc
+                    .fields
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone().fork_closures()))
+                    .collect();
+                Value::Enum(Rc::new(EnumValue {
+                    module_id: rc.module_id,
+                    type_name: rc.type_name.clone(),
+                    variant: rc.variant.clone(),
+                    args,
+                    fields,
+                }))
+            }
             other => other,
         }
     }
@@ -617,16 +973,22 @@ impl Value {
             Value::Bool(_) => 2,
             Value::Int(_) => 3,
             Value::Float(_) => 4,
-            Value::Char(_) => 5,
-            Value::Str(_) => 6,
-            Value::Tuple(_) => 7,
-            Value::List(_) => 8,
-            Value::Dict(_) => 9,
-            Value::Set(_) => 10,
-            Value::Grid(_) => 11,
-            Value::RectIndex(_) => 12,
-            Value::Geom(_) => 13,
-            Value::Closure(_) => 14,
+            Value::F32(_) => 5,
+            Value::Char(_) => 6,
+            Value::Str(_) => 7,
+            Value::Bytes(_) => 8,
+            Value::Tuple(_) => 9,
+            Value::List(_) => 10,
+            Value::Dict(_) => 11,
+            Value::Set(_) => 12,
+            Value::Grid(_) => 13,
+            Value::RectIndex(_) => 14,
+            Value::Geom(_) => 15,
+            Value::Closure(_) => 16,
+            Value::SizedInt(_) => 17,
+            Value::Result(_) => 18,
+            Value::Struct(_) => 19,
+            Value::Enum(_) => 20,
         }
     }
 
@@ -639,11 +1001,34 @@ impl Value {
             (Value::Unit, Value::Unit) => Ordering::Equal,
             (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
             (Value::Int(a), Value::Int(b)) => a.cmp(b),
+            (Value::SizedInt(a), Value::SizedInt(b)) => a.cmp_num(b),
+            (Value::SizedInt(a), Value::Int(b)) => {
+                a.cmp_num(&SizedIntVal::Signed(SizedIntKind::I128, i128::from(*b)))
+            }
+            (Value::Int(a), Value::SizedInt(b)) => {
+                SizedIntVal::Signed(SizedIntKind::I128, i128::from(*a)).cmp_num(b)
+            }
             (Value::Float(a), Value::Float(b)) => a.total_cmp(b),
+            (Value::F32(a), Value::F32(b)) => a.total_cmp(b),
+            (Value::F32(a), Value::Float(b)) => f64::from(*a).total_cmp(b),
+            (Value::Float(a), Value::F32(b)) => a.total_cmp(&f64::from(*b)),
             (Value::Int(a), Value::Float(b)) => (*a as f64).total_cmp(b),
             (Value::Float(a), Value::Int(b)) => a.total_cmp(&(*b as f64)),
+            (Value::Int(a), Value::F32(b)) => (*a as f32).total_cmp(b),
+            (Value::F32(a), Value::Int(b)) => a.total_cmp(&(*b as f32)),
+            (Value::SizedInt(a), Value::Float(b)) => a.to_f64().total_cmp(b),
+            (Value::Float(a), Value::SizedInt(b)) => a.total_cmp(&b.to_f64()),
+            (Value::SizedInt(a), Value::F32(b)) => (a.to_f64() as f32).total_cmp(b),
+            (Value::F32(a), Value::SizedInt(b)) => a.total_cmp(&(b.to_f64() as f32)),
             (Value::Char(a), Value::Char(b)) => a.cmp(b),
             (Value::Str(a), Value::Str(b)) => {
+                if Rc::ptr_eq(a, b) {
+                    Ordering::Equal
+                } else {
+                    a.cmp(b)
+                }
+            }
+            (Value::Bytes(a), Value::Bytes(b)) => {
                 if Rc::ptr_eq(a, b) {
                     Ordering::Equal
                 } else {
@@ -716,6 +1101,55 @@ impl Value {
                 }
             }
             (Value::Closure(a), Value::Closure(b)) => a.expr_id.cmp(&b.expr_id),
+            (Value::Result(a), Value::Result(b)) => match (a.as_ref(), b.as_ref()) {
+                (Ok(x), Ok(y)) => x.aoc_cmp(y),
+                (Ok(_), Err(_)) => Ordering::Less,
+                (Err(_), Ok(_)) => Ordering::Greater,
+                (Err(x), Err(y)) => x.aoc_cmp(y),
+            },
+            (Value::Struct(a), Value::Struct(b)) => {
+                let mut ord = a
+                    .module_id
+                    .cmp(&b.module_id)
+                    .then_with(|| a.name.cmp(&b.name));
+                if !ord.is_eq() {
+                    return ord;
+                }
+                for ((k1, v1), (k2, v2)) in a.fields.iter().zip(b.fields.iter()) {
+                    ord = k1.cmp(k2).then_with(|| v1.aoc_cmp(v2));
+                    if !ord.is_eq() {
+                        return ord;
+                    }
+                }
+                a.fields.len().cmp(&b.fields.len())
+            }
+            (Value::Enum(a), Value::Enum(b)) => {
+                let mut ord = a
+                    .module_id
+                    .cmp(&b.module_id)
+                    .then_with(|| a.type_name.cmp(&b.type_name))
+                    .then_with(|| a.variant.cmp(&b.variant));
+                if !ord.is_eq() {
+                    return ord;
+                }
+                for (x, y) in a.args.iter().zip(b.args.iter()) {
+                    ord = x.aoc_cmp(y);
+                    if !ord.is_eq() {
+                        return ord;
+                    }
+                }
+                ord = a.args.len().cmp(&b.args.len());
+                if !ord.is_eq() {
+                    return ord;
+                }
+                for ((k1, v1), (k2, v2)) in a.fields.iter().zip(b.fields.iter()) {
+                    ord = k1.cmp(k2).then_with(|| v1.aoc_cmp(v2));
+                    if !ord.is_eq() {
+                        return ord;
+                    }
+                }
+                a.fields.len().cmp(&b.fields.len())
+            }
             (a, b) => a.tag().cmp(&b.tag()),
         }
     }
@@ -730,11 +1164,30 @@ impl Value {
             (Value::Unit, Value::Unit) => true,
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Int(a), Value::Int(b)) => a == b,
+            (Value::SizedInt(a), Value::SizedInt(b)) => a.cmp_num(b).is_eq(),
+            (Value::SizedInt(a), Value::Int(b)) => a
+                .cmp_num(&SizedIntVal::Signed(SizedIntKind::I128, i128::from(*b)))
+                .is_eq(),
+            (Value::Int(a), Value::SizedInt(b)) => {
+                SizedIntVal::Signed(SizedIntKind::I128, i128::from(*a))
+                    .cmp_num(b)
+                    .is_eq()
+            }
             (Value::Float(a), Value::Float(b)) => a == b,
+            (Value::F32(a), Value::F32(b)) => a == b,
+            (Value::F32(a), Value::Float(b)) => f64::from(*a) == *b,
+            (Value::Float(a), Value::F32(b)) => *a == f64::from(*b),
             (Value::Int(a), Value::Float(b)) => (*a as f64) == *b,
             (Value::Float(a), Value::Int(b)) => *a == (*b as f64),
+            (Value::Int(a), Value::F32(b)) => (*a as f32) == *b,
+            (Value::F32(a), Value::Int(b)) => *a == (*b as f32),
+            (Value::SizedInt(a), Value::Float(b)) => a.to_f64() == *b,
+            (Value::Float(a), Value::SizedInt(b)) => *a == b.to_f64(),
+            (Value::SizedInt(a), Value::F32(b)) => (a.to_f64() as f32) == *b,
+            (Value::F32(a), Value::SizedInt(b)) => *a == (b.to_f64() as f32),
             (Value::Char(a), Value::Char(b)) => a == b,
             (Value::Str(a), Value::Str(b)) => Rc::ptr_eq(a, b) || a == b,
+            (Value::Bytes(a), Value::Bytes(b)) => Rc::ptr_eq(a, b) || a == b,
             (Value::Char(a), Value::Str(b)) => b.len() == a.len_utf8() && b.starts_with(*a),
             (Value::Str(a), Value::Char(b)) => a.len() == b.len_utf8() && a.starts_with(*b),
             (Value::Tuple(a), Value::Tuple(b)) | (Value::List(a), Value::List(b)) => {
@@ -750,6 +1203,31 @@ impl Value {
             (Value::Grid(a), Value::Grid(b)) => Rc::ptr_eq(a, b) || a == b,
             (Value::RectIndex(a), Value::RectIndex(b)) => Rc::ptr_eq(a, b) || a == b,
             (Value::Geom(a), Value::Geom(b)) => a.geom_eq(b),
+            (Value::Result(a), Value::Result(b)) => match (a.as_ref(), b.as_ref()) {
+                (Ok(x), Ok(y)) | (Err(x), Err(y)) => x.aoc_eq(y),
+                _ => false,
+            },
+            (Value::Struct(a), Value::Struct(b)) => {
+                a.module_id == b.module_id
+                    && a.name == b.name
+                    && a.fields.len() == b.fields.len()
+                    && a.fields
+                        .iter()
+                        .zip(b.fields.iter())
+                        .all(|((k1, v1), (k2, v2))| k1 == k2 && v1.aoc_eq(v2))
+            }
+            (Value::Enum(a), Value::Enum(b)) => {
+                a.module_id == b.module_id
+                    && a.type_name == b.type_name
+                    && a.variant == b.variant
+                    && a.args.len() == b.args.len()
+                    && a.args.iter().zip(b.args.iter()).all(|(x, y)| x.aoc_eq(y))
+                    && a.fields.len() == b.fields.len()
+                    && a.fields
+                        .iter()
+                        .zip(b.fields.iter())
+                        .all(|((k1, v1), (k2, v2))| k1 == k2 && v1.aoc_eq(v2))
+            }
             _ => false,
         }
     }
@@ -758,12 +1236,29 @@ impl Value {
     pub fn aoc_partial_cmp(&self, other: &Self) -> Option<Ordering> {
         match (self, other) {
             (Value::Int(a), Value::Int(b)) => a.partial_cmp(b),
+            (Value::SizedInt(a), Value::SizedInt(b)) => Some(a.cmp_num(b)),
+            (Value::SizedInt(a), Value::Int(b)) => {
+                Some(a.cmp_num(&SizedIntVal::Signed(SizedIntKind::I128, i128::from(*b))))
+            }
+            (Value::Int(a), Value::SizedInt(b)) => {
+                Some(SizedIntVal::Signed(SizedIntKind::I128, i128::from(*a)).cmp_num(b))
+            }
             (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),
+            (Value::F32(a), Value::F32(b)) => a.partial_cmp(b),
+            (Value::F32(a), Value::Float(b)) => f64::from(*a).partial_cmp(b),
+            (Value::Float(a), Value::F32(b)) => a.partial_cmp(&f64::from(*b)),
             (Value::Int(a), Value::Float(b)) => (*a as f64).partial_cmp(b),
             (Value::Float(a), Value::Int(b)) => a.partial_cmp(&(*b as f64)),
+            (Value::Int(a), Value::F32(b)) => (*a as f32).partial_cmp(b),
+            (Value::F32(a), Value::Int(b)) => a.partial_cmp(&(*b as f32)),
+            (Value::SizedInt(a), Value::Float(b)) => a.to_f64().partial_cmp(b),
+            (Value::Float(a), Value::SizedInt(b)) => a.partial_cmp(&b.to_f64()),
+            (Value::SizedInt(a), Value::F32(b)) => (a.to_f64() as f32).partial_cmp(b),
+            (Value::F32(a), Value::SizedInt(b)) => a.partial_cmp(&(b.to_f64() as f32)),
             (Value::Bool(a), Value::Bool(b)) => a.partial_cmp(b),
             (Value::Char(a), Value::Char(b)) => a.partial_cmp(b),
             (Value::Str(a), Value::Str(b)) => a.partial_cmp(b),
+            (Value::Bytes(a), Value::Bytes(b)) => a.partial_cmp(b),
             (Value::Char(a), Value::Str(b)) => {
                 let mut buf = [0u8; 4];
                 (*a.encode_utf8(&mut buf)).partial_cmp(b.as_str())
@@ -793,8 +1288,11 @@ impl Value {
             Value::Null => false,
             Value::Bool(b) => *b,
             Value::Int(n) => *n != 0,
+            Value::SizedInt(s) => !s.is_zero(),
             Value::Float(x) => *x != 0.0,
+            Value::F32(x) => *x != 0.0,
             Value::Str(s) => !s.is_empty(),
+            Value::Bytes(b) => !b.is_empty(),
             Value::List(xs) => !xs.is_empty(),
             Value::Dict(m) => !m.is_empty(),
             Value::Set(s) => !s.is_empty(),
@@ -805,13 +1303,21 @@ impl Value {
                 GeomValue::Box3(b) => !b.is_empty(),
                 _ => true,
             },
-            Value::Unit | Value::Char(_) | Value::Tuple(_) | Value::Closure(_) => true,
+            Value::Unit
+            | Value::Char(_)
+            | Value::Tuple(_)
+            | Value::Closure(_)
+            | Value::Result(_)
+            | Value::Struct(_)
+            | Value::Enum(_) => true,
         }
     }
 
     pub fn as_int(&self, line: u32) -> EvalResult<i64> {
         match self {
             Value::Int(n) => Ok(*n),
+            Value::SizedInt(s) => i64::try_from(s.to_i128_lossy())
+                .map_err(|_| EvalError::runtime(line, "целое число не помещается в i64")),
             _ => Err(EvalError::runtime(line, "ожидалось целое число")),
         }
     }
@@ -819,7 +1325,9 @@ impl Value {
     pub fn as_float(&self, line: u32) -> EvalResult<f64> {
         match self {
             Value::Float(x) => Ok(*x),
+            Value::F32(x) => Ok(f64::from(*x)),
             Value::Int(n) => Ok(*n as f64),
+            Value::SizedInt(s) => Ok(s.to_f64()),
             _ => Err(EvalError::runtime(line, "ожидалось число")),
         }
     }
@@ -899,6 +1407,19 @@ impl Value {
                 }
                 Ok(())
             }
+            Value::F32(x) => {
+                ensure(out, 32)?;
+                if x.is_finite() {
+                    let _ = write!(out, "{x:?}");
+                } else if x.is_nan() {
+                    out.push_str("nan");
+                } else if *x > 0.0 {
+                    out.push_str("inf");
+                } else {
+                    out.push_str("-inf");
+                }
+                Ok(())
+            }
             Value::Bool(b) => {
                 let s = if *b { "true" } else { "false" };
                 ensure(out, s.len())?;
@@ -910,6 +1431,21 @@ impl Value {
                 quoted_bounded(c.encode_utf8(&mut buf), '\'', out, limit, line)
             }
             Value::Str(s) => quoted_bounded(s, '"', out, limit, line),
+            Value::Bytes(bs) => {
+                ensure(out, 2)?;
+                out.push('[');
+                for (i, b) in bs.iter().enumerate() {
+                    if i > 0 {
+                        ensure(out, 2)?;
+                        out.push_str(", ");
+                    }
+                    ensure(out, 4)?;
+                    let _ = write!(out, "{b}");
+                }
+                ensure(out, 1)?;
+                out.push(']');
+                Ok(())
+            }
             Value::Unit => {
                 ensure(out, 2)?;
                 out.push_str("()");
@@ -1012,6 +1548,88 @@ impl Value {
             Value::Closure(_) => {
                 ensure(out, 4)?;
                 out.push_str("<fn>");
+                Ok(())
+            }
+            Value::SizedInt(s) => {
+                ensure(out, 42)?;
+                match s.as_ref() {
+                    SizedIntVal::Signed(_, v) => {
+                        let _ = write!(out, "{v}");
+                    }
+                    SizedIntVal::Unsigned(_, v) => {
+                        let _ = write!(out, "{v}");
+                    }
+                }
+                Ok(())
+            }
+            Value::Result(res) => match res.as_ref() {
+                Ok(v) => {
+                    ensure(out, 4)?;
+                    out.push_str("Ok(");
+                    v.try_show(out, limit, line)?;
+                    ensure(out, 1)?;
+                    out.push(')');
+                    Ok(())
+                }
+                Err(e) => {
+                    ensure(out, 5)?;
+                    out.push_str("Err(");
+                    e.try_show(out, limit, line)?;
+                    ensure(out, 1)?;
+                    out.push(')');
+                    Ok(())
+                }
+            },
+            Value::Struct(s) => {
+                ensure(out, s.name.len() + 3)?;
+                out.push_str(&s.name);
+                out.push_str(" {");
+                for (i, (k, v)) in s.fields.iter().enumerate() {
+                    ensure(out, k.len() + 4)?;
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push(' ');
+                    out.push_str(k);
+                    out.push_str(": ");
+                    v.try_show(out, limit, line)?;
+                }
+                ensure(out, 2)?;
+                if !s.fields.is_empty() {
+                    out.push(' ');
+                }
+                out.push('}');
+                Ok(())
+            }
+            Value::Enum(e) => {
+                ensure(out, e.variant.len() + 2)?;
+                out.push_str(&e.variant);
+                if !e.args.is_empty() {
+                    out.push('(');
+                    for (i, a) in e.args.iter().enumerate() {
+                        if i > 0 {
+                            ensure(out, 2)?;
+                            out.push_str(", ");
+                        }
+                        a.try_show(out, limit, line)?;
+                    }
+                    ensure(out, 1)?;
+                    out.push(')');
+                } else if !e.fields.is_empty() {
+                    out.push_str(" {");
+                    for (i, (k, v)) in e.fields.iter().enumerate() {
+                        ensure(out, k.len() + 4)?;
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        out.push(' ');
+                        out.push_str(k);
+                        out.push_str(": ");
+                        v.try_show(out, limit, line)?;
+                    }
+                    ensure(out, 2)?;
+                    out.push_str(" }");
+                }
                 Ok(())
             }
         }

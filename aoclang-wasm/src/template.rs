@@ -73,7 +73,7 @@ impl Digits {
             let significant = self.zeros[first];
             let mut hi = int_end;
             if hi - significant >= 19 {
-                let max = if bytes[pos] == b'-' {
+                let max: &[u8] = if bytes[pos] == b'-' {
                     b"9223372036854775808"
                 } else {
                     b"9223372036854775807"

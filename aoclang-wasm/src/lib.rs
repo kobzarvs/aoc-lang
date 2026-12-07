@@ -7,9 +7,14 @@ mod stdlib;
 mod template;
 mod value;
 
-use aoclang_core::{codegen, infer, lexer, parser};
+use aoclang_core::{
+    CompileOptions, CompileProfile, CrateKind, EntryMode, OverflowPolicy, RuntimePolicy, codegen,
+    hir, infer, lexer, module_graph, parser,
+};
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 use wasm_bindgen::prelude::*;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -19,6 +24,8 @@ pub struct Diagnostic {
     pub col: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
     pub message: String,
 }
 
@@ -285,6 +292,7 @@ fn try_extract_aoc_macro_checked(raw: &str) -> Result<Option<(String, String, u3
                     line: start.line as u32,
                     col: (start.line > 0).then_some((start.column + 1) as u32),
                     stage: Some("lex".to_string()),
+                    file: None,
                     message: format!("не удалось разобрать обёртку aoc!: {lex_err}"),
                 });
             }
@@ -390,6 +398,7 @@ fn try_extract_aoc_macro_checked(raw: &str) -> Result<Option<(String, String, u3
                 line: start.line as u32,
                 col: (start.line > 0).then_some((start.column + 1) as u32),
                 stage: Some("parse".to_string()),
+                file: None,
                 message: "после aoc! ожидается блок в скобках: aoc! { day01 { … } }".to_string(),
             });
         }
@@ -404,6 +413,7 @@ fn try_extract_aoc_macro_checked(raw: &str) -> Result<Option<(String, String, u3
             line: start.line as u32,
             col: (start.line > 0).then_some((start.column + 1) as u32),
             stage: Some("parse".to_string()),
+            file: None,
             message: "после блока aoc! не ожидаются лишние токены".to_string(),
         });
     }
@@ -415,6 +425,7 @@ fn try_extract_aoc_macro_checked(raw: &str) -> Result<Option<(String, String, u3
                 line: start.line as u32,
                 col: (start.line > 0).then_some((start.column + 1) as u32),
                 stage: Some("parse".to_string()),
+                file: None,
                 message: msg,
             }
         })?;
@@ -424,6 +435,7 @@ fn try_extract_aoc_macro_checked(raw: &str) -> Result<Option<(String, String, u3
             line: start.line as u32,
             col: (start.line > 0).then_some((start.column + 1) as u32),
             stage: Some("parse".to_string()),
+            file: None,
             message: format!("недопустимое имя блока «{block_name}»"),
         });
     }
@@ -431,14 +443,31 @@ fn try_extract_aoc_macro_checked(raw: &str) -> Result<Option<(String, String, u3
     Ok(Some((block_name, body, line_offset)))
 }
 
-fn short_type(t: &aoclang_core::types::Type) -> String {
+fn short_type_with(
+    t: &aoclang_core::types::Type,
+    type_names: Option<&HashMap<aoclang_core::types::TypeId, String>>,
+) -> String {
     use aoclang_core::types::Type;
     match t {
         Type::Int => "Int".to_string(),
+        Type::I8 => "i8".to_string(),
+        Type::I16 => "i16".to_string(),
+        Type::I32 => "i32".to_string(),
+        Type::I128 => "i128".to_string(),
+        Type::Isize => "isize".to_string(),
+        Type::U8 => "u8".to_string(),
+        Type::U16 => "u16".to_string(),
+        Type::U32 => "u32".to_string(),
+        Type::U64 => "u64".to_string(),
+        Type::U128 => "u128".to_string(),
+        Type::Usize => "usize".to_string(),
         Type::Float => "Float".to_string(),
+        Type::F32 => "f32".to_string(),
         Type::Bool => "Bool".to_string(),
         Type::Char => "Char".to_string(),
         Type::Str => "Str".to_string(),
+        Type::StrSlice => "str".to_string(),
+        Type::Bytes => "Bytes".to_string(),
         Type::Grid => "Grid".to_string(),
         Type::RectIndex => "RectIndex".to_string(),
         Type::AABox(2) => "Rectangle".to_string(),
@@ -456,19 +485,80 @@ fn short_type(t: &aoclang_core::types::Type) -> String {
         Type::Never => "Never".to_string(),
         Type::Null => "Null".to_string(),
         Type::Error => "Error".to_string(),
-        Type::List(x) => format!("List<{}>", short_type(x)),
+        Type::List(x) => format!("List<{}>", short_type_with(x, type_names)),
+        Type::Slice { elem, .. } => format!("[{}]", short_type_with(elem, type_names)),
+        Type::Array { elem, len } => format!("[{}; {}]", short_type_with(elem, type_names), len),
         Type::Tuple(xs) => format!(
             "({})",
-            xs.iter().map(short_type).collect::<Vec<_>>().join(", ")
+            xs.iter()
+                .map(|x| short_type_with(x, type_names))
+                .collect::<Vec<_>>()
+                .join(", ")
         ),
-        Type::Dict(k, v) => format!("Dict<{}, {}>", short_type(k), short_type(v)),
-        Type::Set(x) => format!("Set<{}>", short_type(x)),
-        Type::Func(ps, r) => format!(
+        Type::Dict(k, v) => format!(
+            "Dict<{}, {}>",
+            short_type_with(k, type_names),
+            short_type_with(v, type_names)
+        ),
+        Type::Set(x) => format!("Set<{}>", short_type_with(x, type_names)),
+        Type::Struct { id, args } | Type::Enum { id, args } => {
+            let base = type_names
+                .and_then(|m| m.get(id))
+                .cloned()
+                .unwrap_or_else(|| format!("Type#{id}"));
+            if args.is_empty() {
+                base
+            } else {
+                format!(
+                    "{base}<{}>",
+                    args.iter()
+                        .map(|a| short_type_with(a, type_names))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
+        }
+        Type::Generic(name) => name.clone(),
+        Type::Result(ok, err) => format!(
+            "Result<{}, {}>",
+            short_type_with(ok, type_names),
+            short_type_with(err, type_names)
+        ),
+        Type::Ptr { mutable, inner } => {
+            if *mutable {
+                format!("*mut {}", short_type_with(inner, type_names))
+            } else {
+                format!("*const {}", short_type_with(inner, type_names))
+            }
+        }
+        Type::NonNull(inner) => format!("NonNull<{}>", short_type_with(inner, type_names)),
+        Type::CStr => "CStr".to_string(),
+        Type::CString => "CString".to_string(),
+        Type::Opaque(id) => format!("Opaque#{id}"),
+        Type::ForeignRust { path, args, .. } => {
+            if args.is_empty() {
+                path.clone()
+            } else {
+                format!(
+                    "{path}<{}>",
+                    args.iter()
+                        .map(|a| short_type_with(a, type_names))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
+        }
+        Type::Future(inner) => format!("Future<{}>", short_type_with(inner, type_names)),
+        Type::Func { params, ret, .. } => format!(
             "({}) -> {}",
-            ps.iter().map(short_type).collect::<Vec<_>>().join(", "),
-            short_type(r)
+            params
+                .iter()
+                .map(|p| short_type_with(p, type_names))
+                .collect::<Vec<_>>()
+                .join(", "),
+            short_type_with(ret, type_names)
         ),
-        Type::Opt(x) => format!("{}?", short_type(x)),
+        Type::Opt(x) => format!("{}?", short_type_with(x, type_names)),
         Type::Var(_) => "?".to_string(),
     }
 }
@@ -481,7 +571,9 @@ fn scope_label(scope: &infer::Scope) -> String {
         infer::Scope::Part(SectionKind::Common) => "common".to_string(),
         infer::Scope::Part(SectionKind::Part1) => "part1".to_string(),
         infer::Scope::Part(SectionKind::Part2) => "part2".to_string(),
-        infer::Scope::Fn { name, .. } => format!("fn {name}"),
+        infer::Scope::Fn { name, .. } | infer::Scope::ModFn { name, .. } => format!("fn {name}"),
+        infer::Scope::Module(_) => "module".to_string(),
+        infer::Scope::Test(id) => format!("test #{id}"),
     }
 }
 
@@ -489,19 +581,27 @@ fn type_specificity(t: &aoclang_core::types::Type) -> usize {
     use aoclang_core::types::Type;
     match t {
         Type::Var(_) | Type::Error | Type::Null | Type::Never => 0,
-        Type::List(x) | Type::Set(x) | Type::Opt(x) => 1 + type_specificity(x),
-        Type::Dict(k, v) => 1 + type_specificity(k) + type_specificity(v),
-        Type::Tuple(xs) => 1 + xs.iter().map(type_specificity).sum::<usize>(),
-        Type::Func(ps, r) => {
-            1 + ps.iter().map(type_specificity).sum::<usize>() + type_specificity(r)
+        Type::List(x)
+        | Type::Set(x)
+        | Type::Opt(x)
+        | Type::Slice { elem: x, .. }
+        | Type::Array { elem: x, .. }
+        | Type::Ptr { inner: x, .. }
+        | Type::NonNull(x)
+        | Type::Future(x) => 1 + type_specificity(x),
+        Type::Dict(k, v) | Type::Result(k, v) => 1 + type_specificity(k) + type_specificity(v),
+        Type::Tuple(xs)
+        | Type::Struct { args: xs, .. }
+        | Type::Enum { args: xs, .. }
+        | Type::ForeignRust { args: xs, .. } => 1 + xs.iter().map(type_specificity).sum::<usize>(),
+        Type::Func { params, ret, .. } => {
+            1 + params.iter().map(type_specificity).sum::<usize>() + type_specificity(ret)
         }
         _ => 2,
     }
 }
 
 fn collect_symbols(analysis: &infer::Analysis) -> Vec<SymbolInfo> {
-    use std::collections::HashMap;
-
     let mut symbols = Vec::new();
     // Deduplicate shadowed loop/match bindings (`cur#1` -> `cur`) per `(scope, base_name)`,
     // preferring direct bindings over shadowed ones, and more concrete types over generic ones.
@@ -525,11 +625,22 @@ fn collect_symbols(analysis: &infer::Analysis) -> Vec<SymbolInfo> {
             continue;
         }
         let resolved = analysis.table.resolve(ty);
-        let is_const = !is_shadowed
-            && matches!(scope, infer::Scope::Common)
-            && analysis.constants.contains(name);
+        let is_mod_const = matches!(
+            scope,
+            infer::Scope::Module(id)
+                if !is_shadowed && analysis.module_constants.contains(&(*id, name.clone()))
+        );
+        let is_const = is_mod_const
+            || (!is_shadowed
+                && matches!(scope, infer::Scope::Common)
+                && analysis.constants.contains(name));
         let scope_str = if is_const {
-            "const".to_string()
+            match scope {
+                infer::Scope::Module(id) if *id != infer::ROOT_MODULE_ID => {
+                    format!("module #{id}")
+                }
+                _ => "const".to_string(),
+            }
         } else {
             scope_label(scope)
         };
@@ -542,7 +653,7 @@ fn collect_symbols(analysis: &infer::Analysis) -> Vec<SymbolInfo> {
             } else {
                 "var".to_string()
             },
-            detail: short_type(&resolved),
+            detail: short_type_with(&resolved, Some(&analysis.type_names)),
             ru_type: aoclang_core::types::name(&resolved),
         };
         let key = (scope_str, base_name.to_string());
@@ -562,6 +673,7 @@ fn collect_symbols(analysis: &infer::Analysis) -> Vec<SymbolInfo> {
 
     for ((scope, name), info) in &analysis.functions {
         if name.contains('λ')
+            || name.starts_with("__impl_")
             || matches!(scope, infer::Scope::Fn { name: fn_name, .. } if fn_name.contains('λ'))
         {
             continue;
@@ -569,15 +681,18 @@ fn collect_symbols(analysis: &infer::Analysis) -> Vec<SymbolInfo> {
         let params_short = info
             .params
             .iter()
-            .map(|p| short_type(&analysis.table.resolve(p)))
+            .map(|p| short_type_with(&analysis.table.resolve(p), Some(&analysis.type_names)))
             .collect::<Vec<_>>()
             .join(", ");
         let ret_resolved = analysis.table.resolve(&info.ret);
         let ret_short =
             if info.may_return_null && !matches!(ret_resolved, aoclang_core::types::Type::Opt(_)) {
-                format!("{}?", short_type(&ret_resolved))
+                format!(
+                    "{}?",
+                    short_type_with(&ret_resolved, Some(&analysis.type_names))
+                )
             } else {
-                short_type(&ret_resolved)
+                short_type_with(&ret_resolved, Some(&analysis.type_names))
             };
         let params_ru = info
             .params
@@ -802,6 +917,12 @@ fn recover_symbols_for_lint(
     source: &str,
     diagnostics: &[Diagnostic],
 ) -> Vec<SymbolInfo> {
+    if diagnostics
+        .iter()
+        .any(|d| d.stage.as_deref() == Some("ffi"))
+    {
+        return Vec::new();
+    }
     let Ok((block_name, body, line_offset)) = extract_playground_source_checked(name, source)
     else {
         return Vec::new();
@@ -839,6 +960,710 @@ fn recover_symbols_for_lint(
     Vec::new()
 }
 
+fn native_ffi_diag(line: u32, col: Option<u32>, line_offset: u32, detail: &str) -> Diagnostic {
+    Diagnostic {
+        line: if line > 0 { line + line_offset } else { 0 },
+        col,
+        stage: Some("ffi".to_string()),
+        file: None,
+        message: format!(
+            "E_WASM_NATIVE_FFI: {detail} — нативный FFI недоступен в браузерной среде WASM и поддерживается только при нативной компиляции (aoclangc)"
+        ),
+    }
+}
+
+fn check_ffi_type_expr(
+    te: &aoclang_core::ast::TypeExpr,
+    line: u32,
+    line_offset: u32,
+    out: &mut Vec<Diagnostic>,
+) {
+    use aoclang_core::ast::TypeExpr;
+    use aoclang_core::types::FuncTier;
+    match te {
+        TypeExpr::Ptr { mutable, inner } => {
+            let kind = if *mutable { "*mut" } else { "*const" };
+            out.push(native_ffi_diag(
+                line,
+                None,
+                line_offset,
+                &format!("сырой указатель «{kind}»"),
+            ));
+            check_ffi_type_expr(inner, line, line_offset, out);
+        }
+        TypeExpr::FnPtr { tier, params, ret } => {
+            if *tier == FuncTier::ExternC {
+                out.push(native_ffi_diag(
+                    line,
+                    None,
+                    line_offset,
+                    "тип указателя на внешнюю функцию «extern \"C\" fn»",
+                ));
+            }
+            for p in params {
+                check_ffi_type_expr(p, line, line_offset, out);
+            }
+            if let Some(r) = ret {
+                check_ffi_type_expr(r, line, line_offset, out);
+            }
+        }
+        TypeExpr::Named { path, args } => {
+            let is_ffi_name = match path.as_slice() {
+                [single] => matches!(single.as_str(), "NonNull" | "CStr" | "CString"),
+                [root, sub, ..] => {
+                    matches!(root.as_str(), "core" | "std") && matches!(sub.as_str(), "ffi" | "ptr")
+                }
+                _ => path.first().is_some_and(|s| s == "ffi"),
+            };
+            if is_ffi_name {
+                out.push(native_ffi_diag(
+                    line,
+                    None,
+                    line_offset,
+                    &format!("FFI-тип «{}»", path.join("::")),
+                ));
+            }
+            for a in args {
+                check_ffi_type_expr(a, line, line_offset, out);
+            }
+        }
+        TypeExpr::Opt(inner)
+        | TypeExpr::Slice { elem: inner, .. }
+        | TypeExpr::Array { elem: inner, .. } => {
+            check_ffi_type_expr(inner, line, line_offset, out);
+        }
+        TypeExpr::Tuple(items) => {
+            for it in items {
+                check_ffi_type_expr(it, line, line_offset, out);
+            }
+        }
+        TypeExpr::StrSlice | TypeExpr::Unit => {}
+    }
+}
+
+fn check_ffi_import(
+    decl: &aoclang_core::ast::ImportDecl,
+    line_offset: u32,
+    out: &mut Vec<Diagnostic>,
+) {
+    use aoclang_core::ast::ImportRoot;
+    if let ImportRoot::Package(pkg) = &decl.root {
+        let full = if decl.sub_path.is_empty() {
+            pkg.clone()
+        } else {
+            format!("{pkg}::{}", decl.sub_path.join("::"))
+        };
+        match pkg.as_str() {
+            "rust" => {
+                out.push(native_ffi_diag(
+                    decl.line,
+                    Some(decl.col),
+                    line_offset,
+                    &format!("импорт Rust-крейта «{full}»"),
+                ));
+            }
+            "c" => {
+                out.push(native_ffi_diag(
+                    decl.line,
+                    Some(decl.col),
+                    line_offset,
+                    &format!("импорт C FFI «{full}»"),
+                ));
+            }
+            "cpp" => {
+                out.push(native_ffi_diag(
+                    decl.line,
+                    Some(decl.col),
+                    line_offset,
+                    &format!("импорт C++ FFI «{full}»"),
+                ));
+            }
+            "std" | "core"
+                if matches!(
+                    decl.sub_path.first().map(String::as_str),
+                    Some("ffi" | "ptr")
+                ) =>
+            {
+                out.push(native_ffi_diag(
+                    decl.line,
+                    Some(decl.col),
+                    line_offset,
+                    &format!("импорт модуля «{full}»"),
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn check_ffi_expr(
+    expr: &aoclang_core::ast::Expr,
+    program: &aoclang_core::ast::Program,
+    line_offset: u32,
+    out: &mut Vec<Diagnostic>,
+) {
+    use aoclang_core::ast::ExprKind;
+    match &expr.kind {
+        ExprKind::UnsafeBlock { stmts, result } => {
+            out.push(native_ffi_diag(
+                expr.line,
+                Some(expr.col),
+                line_offset,
+                "блок «unsafe»",
+            ));
+            check_ffi_stmts(stmts, program, line_offset, out);
+            if let Some(res) = result {
+                check_ffi_expr(res, program, line_offset, out);
+            }
+        }
+        ExprKind::DoBlock { stmts, result } | ExprKind::AsyncBlock { stmts, result, .. } => {
+            check_ffi_stmts(stmts, program, line_offset, out);
+            if let Some(res) = result {
+                check_ffi_expr(res, program, line_offset, out);
+            }
+        }
+        ExprKind::Cast { expr: inner, ty } => {
+            check_ffi_type_expr(ty, expr.line, line_offset, out);
+            check_ffi_expr(inner, program, line_offset, out);
+        }
+        ExprKind::MacroCall { path, .. } => {
+            out.push(native_ffi_diag(
+                expr.line,
+                Some(expr.col),
+                line_offset,
+                &format!("вызов Rust-макроса «{}!»", path.join("::")),
+            ));
+        }
+        _ => {
+            check_ffi_expr_children(&expr.kind, program, line_offset, out);
+        }
+    }
+}
+
+fn check_ffi_expr_children(
+    kind: &aoclang_core::ast::ExprKind,
+    program: &aoclang_core::ast::Program,
+    line_offset: u32,
+    out: &mut Vec<Diagnostic>,
+) {
+    use aoclang_core::ast::ExprKind;
+    match kind {
+        ExprKind::Unary { operand, .. }
+        | ExprKind::Not(operand)
+        | ExprKind::Unwrap(operand)
+        | ExprKind::Try(operand)
+        | ExprKind::Await(operand)
+        | ExprKind::Attr { recv: operand, .. }
+        | ExprKind::Lambda { body: operand, .. } => {
+            check_ffi_expr(operand, program, line_offset, out);
+        }
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Coalesce { lhs, rhs }
+        | ExprKind::Pipe { lhs, rhs, .. }
+        | ExprKind::Range {
+            start: lhs,
+            stop: rhs,
+            ..
+        }
+        | ExprKind::Index {
+            recv: lhs,
+            index: rhs,
+        } => {
+            check_ffi_expr(lhs, program, line_offset, out);
+            check_ffi_expr(rhs, program, line_offset, out);
+        }
+        ExprKind::PipeBind(pb) => {
+            check_ffi_expr(&pb.input, program, line_offset, out);
+            check_ffi_expr(&pb.body, program, line_offset, out);
+        }
+        ExprKind::Compare { first, rest } => {
+            check_ffi_expr(first, program, line_offset, out);
+            for (_, e) in rest {
+                check_ffi_expr(e, program, line_offset, out);
+            }
+        }
+        ExprKind::Boolean { operands, .. }
+        | ExprKind::List(operands)
+        | ExprKind::Set(operands)
+        | ExprKind::Tuple(operands) => {
+            for e in operands {
+                check_ffi_expr(e, program, line_offset, out);
+            }
+        }
+        ExprKind::Dict(pairs) => {
+            for (k, v) in pairs {
+                check_ffi_expr(k, program, line_offset, out);
+                check_ffi_expr(v, program, line_offset, out);
+            }
+        }
+        ExprKind::Call { func, args } => {
+            check_ffi_expr(func, program, line_offset, out);
+            for a in args {
+                check_ffi_expr(&a.value, program, line_offset, out);
+            }
+        }
+        ExprKind::Method { recv, args, .. } => {
+            check_ffi_expr(recv, program, line_offset, out);
+            for a in args {
+                check_ffi_expr(&a.value, program, line_offset, out);
+            }
+        }
+        ExprKind::IndexDefault {
+            recv,
+            index,
+            default,
+        } => {
+            check_ffi_expr(recv, program, line_offset, out);
+            check_ffi_expr(index, program, line_offset, out);
+            check_ffi_expr(default, program, line_offset, out);
+        }
+        ExprKind::Slice {
+            recv,
+            start,
+            stop,
+            step,
+        } => {
+            check_ffi_expr(recv, program, line_offset, out);
+            for e in [start, stop, step].into_iter().flatten() {
+                check_ffi_expr(e, program, line_offset, out);
+            }
+        }
+        ExprKind::Comprehension { expr, clauses } | ExprKind::SetComp { expr, clauses } => {
+            check_ffi_expr(expr, program, line_offset, out);
+            for c in clauses {
+                check_ffi_expr(&c.iter, program, line_offset, out);
+                if let Some(cond) = &c.cond {
+                    check_ffi_expr(cond, program, line_offset, out);
+                }
+            }
+        }
+        ExprKind::DictComp {
+            key,
+            value,
+            clauses,
+        } => {
+            check_ffi_expr(key, program, line_offset, out);
+            check_ffi_expr(value, program, line_offset, out);
+            for c in clauses {
+                check_ffi_expr(&c.iter, program, line_offset, out);
+                if let Some(cond) = &c.cond {
+                    check_ffi_expr(cond, program, line_offset, out);
+                }
+            }
+        }
+        ExprKind::IfExp {
+            cond,
+            then,
+            otherwise,
+        } => {
+            check_ffi_expr(cond, program, line_offset, out);
+            check_ffi_expr(then, program, line_offset, out);
+            check_ffi_expr(otherwise, program, line_offset, out);
+        }
+        ExprKind::Match { subject, arms } => {
+            check_ffi_expr(subject, program, line_offset, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    check_ffi_expr(g, program, line_offset, out);
+                }
+                check_ffi_expr(&arm.body, program, line_offset, out);
+            }
+        }
+        ExprKind::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                check_ffi_expr(v, program, line_offset, out);
+            }
+        }
+        ExprKind::Int { .. }
+        | ExprKind::Float(_)
+        | ExprKind::Str(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Null
+        | ExprKind::Name(_)
+        | ExprKind::Path(_)
+        | ExprKind::It
+        | ExprKind::DoBlock { .. }
+        | ExprKind::UnsafeBlock { .. }
+        | ExprKind::AsyncBlock { .. }
+        | ExprKind::Cast { .. }
+        | ExprKind::MacroCall { .. } => {}
+    }
+}
+
+fn check_ffi_fn_sig(
+    sig: &aoclang_core::ast::FnSig,
+    line: u32,
+    line_offset: u32,
+    out: &mut Vec<Diagnostic>,
+) {
+    if let Some(abi) = &sig.extern_abi {
+        out.push(native_ffi_diag(
+            line,
+            None,
+            line_offset,
+            &format!("функция «extern \"{abi}\"»"),
+        ));
+    } else if sig.is_unsafe {
+        out.push(native_ffi_diag(
+            line,
+            None,
+            line_offset,
+            "функция «unsafe fn»",
+        ));
+    }
+    for pa in &sig.params {
+        if let Some(te) = &pa.ty {
+            check_ffi_type_expr(te, line, line_offset, out);
+        }
+    }
+    if let Some(ret) = &sig.ret {
+        check_ffi_type_expr(ret, line, line_offset, out);
+    }
+}
+
+fn check_ffi_stmts(
+    stmts: &[aoclang_core::ast::Stmt],
+    program: &aoclang_core::ast::Program,
+    line_offset: u32,
+    out: &mut Vec<Diagnostic>,
+) {
+    use aoclang_core::ast::StmtKind;
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::Unsafe { body } => {
+                out.push(native_ffi_diag(
+                    stmt.line,
+                    None,
+                    line_offset,
+                    "блок «unsafe»",
+                ));
+                check_ffi_stmts(body, program, line_offset, out);
+            }
+            StmtKind::When {
+                body, otherwise, ..
+            } => {
+                check_ffi_stmts(body, program, line_offset, out);
+                if let Some(alt) = otherwise {
+                    check_ffi_stmts(alt, program, line_offset, out);
+                }
+            }
+            StmtKind::FnDef { body, .. } => {
+                if let Some(sig) = program.fn_sigs.get(&stmt.id) {
+                    check_ffi_fn_sig(sig, stmt.line, line_offset, out);
+                }
+                check_ffi_stmts(body, program, line_offset, out);
+            }
+            StmtKind::TypedAssign { ty, value, .. } => {
+                if let Some(te) = ty {
+                    check_ffi_type_expr(te, stmt.line, line_offset, out);
+                }
+                check_ffi_expr(value, program, line_offset, out);
+            }
+            StmtKind::Assign { targets, value } => {
+                for t in targets {
+                    check_ffi_expr(t, program, line_offset, out);
+                }
+                check_ffi_expr(value, program, line_offset, out);
+            }
+            StmtKind::AugAssign { target, value, .. } => {
+                check_ffi_expr(target, program, line_offset, out);
+                check_ffi_expr(value, program, line_offset, out);
+            }
+            StmtKind::Expr(e) | StmtKind::Assert(e) => {
+                check_ffi_expr(e, program, line_offset, out);
+            }
+            StmtKind::Return(Some(e)) => check_ffi_expr(e, program, line_offset, out),
+            StmtKind::If { arms, otherwise } => {
+                for (cond, body) in arms {
+                    check_ffi_expr(cond.expr(), program, line_offset, out);
+                    check_ffi_stmts(body, program, line_offset, out);
+                }
+                if let Some(body) = otherwise {
+                    check_ffi_stmts(body, program, line_offset, out);
+                }
+            }
+            StmtKind::Match { subject, arms } => {
+                check_ffi_expr(subject, program, line_offset, out);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        check_ffi_expr(g, program, line_offset, out);
+                    }
+                    check_ffi_stmts(&arm.body, program, line_offset, out);
+                }
+            }
+            StmtKind::While { cond, body } => {
+                check_ffi_expr(cond.expr(), program, line_offset, out);
+                check_ffi_stmts(body, program, line_offset, out);
+            }
+            StmtKind::For { iter, body, .. } => {
+                check_ffi_expr(iter, program, line_offset, out);
+                check_ffi_stmts(body, program, line_offset, out);
+            }
+            StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue | StmtKind::Pass => {}
+        }
+    }
+}
+
+fn check_ffi_top_items(
+    items: &[aoclang_core::ast::TopItem],
+    program: &aoclang_core::ast::Program,
+    line_offset: u32,
+    out: &mut Vec<Diagnostic>,
+) {
+    use aoclang_core::ast::{EnumVariantKind, TopItem};
+    for item in items {
+        match item {
+            TopItem::Extern(eb) => {
+                out.push(native_ffi_diag(
+                    eb.line,
+                    None,
+                    line_offset,
+                    &format!("внешний блок «extern \"{}\"»", eb.abi),
+                ));
+            }
+            TopItem::Union(u) => {
+                out.push(native_ffi_diag(
+                    u.line,
+                    None,
+                    line_offset,
+                    &format!("объединение «union {}»", u.name),
+                ));
+                for f in &u.fields {
+                    check_ffi_type_expr(&f.ty, f.line, line_offset, out);
+                }
+            }
+            TopItem::Bitfield(bf) => {
+                check_ffi_type_expr(&bf.backing, bf.line, line_offset, out);
+                for f in &bf.fields {
+                    check_ffi_type_expr(&f.ty, f.line, line_offset, out);
+                }
+            }
+            TopItem::Const(c) => {
+                if let Some(te) = &c.ty_expr {
+                    check_ffi_type_expr(te, c.line, line_offset, out);
+                }
+                check_ffi_expr(&c.value, program, line_offset, out);
+            }
+            TopItem::Fn { stmt, .. } => {
+                if let Some(sig) = program.fn_sigs.get(&stmt.id) {
+                    check_ffi_fn_sig(sig, stmt.line, line_offset, out);
+                }
+                check_ffi_stmts(std::slice::from_ref(stmt), program, line_offset, out);
+            }
+            TopItem::Struct(s) => {
+                for f in &s.fields {
+                    check_ffi_type_expr(&f.ty, f.line, line_offset, out);
+                }
+            }
+            TopItem::Enum(e) => {
+                for v in &e.variants {
+                    match &v.kind {
+                        EnumVariantKind::Unit => {}
+                        EnumVariantKind::Tuple(tys) => {
+                            for te in tys {
+                                check_ffi_type_expr(te, v.line, line_offset, out);
+                            }
+                        }
+                        EnumVariantKind::Struct(fields) => {
+                            for f in fields {
+                                check_ffi_type_expr(&f.ty, f.line, line_offset, out);
+                            }
+                        }
+                    }
+                }
+            }
+            TopItem::Impl(imp) => {
+                for te in &imp.type_args {
+                    check_ffi_type_expr(te, imp.line, line_offset, out);
+                }
+                for (_, m) in &imp.methods {
+                    if let Some(sig) = program.fn_sigs.get(&m.id) {
+                        check_ffi_fn_sig(sig, m.line, line_offset, out);
+                    }
+                    check_ffi_stmts(std::slice::from_ref(m), program, line_offset, out);
+                }
+            }
+            TopItem::TypeAlias(ta) => {
+                check_ffi_type_expr(&ta.target, ta.line, line_offset, out);
+            }
+            TopItem::Test(t) => {
+                check_ffi_stmts(&t.body, program, line_offset, out);
+            }
+            TopItem::When(w) => {
+                for imp in &w.then_imports {
+                    check_ffi_import(imp, line_offset, out);
+                }
+                check_ffi_top_items(&w.then_items, program, line_offset, out);
+                for imp in &w.else_imports {
+                    check_ffi_import(imp, line_offset, out);
+                }
+                check_ffi_top_items(&w.else_items, program, line_offset, out);
+            }
+        }
+    }
+}
+
+fn check_wasm_native_ffi(
+    program: &aoclang_core::ast::Program,
+    line_offset: u32,
+) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    for decl in &program.imports {
+        check_ffi_import(decl, line_offset, &mut out);
+    }
+    check_ffi_top_items(&program.items, program, line_offset, &mut out);
+    for section in &program.sections {
+        check_ffi_stmts(&section.body, program, line_offset, &mut out);
+    }
+    out
+}
+
+fn type_native_ffi_kind(ty: &aoclang_core::types::Type) -> Option<&'static str> {
+    use aoclang_core::types::{FuncTier, Type};
+    match ty {
+        Type::Ptr { .. } => Some("сырой указатель"),
+        Type::NonNull(_) => Some("тип NonNull"),
+        Type::CStr => Some("тип CStr"),
+        Type::CString => Some("тип CString"),
+        Type::Opaque(_) => Some("непрозрачный тип FFI"),
+        Type::ForeignRust { .. } => Some("внешний тип Rust"),
+        Type::Func {
+            tier: FuncTier::ExternC,
+            ..
+        } => Some("функция extern \"C\""),
+        Type::List(inner)
+        | Type::Set(inner)
+        | Type::Opt(inner)
+        | Type::Slice { elem: inner, .. }
+        | Type::Array { elem: inner, .. }
+        | Type::Future(inner) => type_native_ffi_kind(inner),
+        Type::Dict(k, v) | Type::Result(k, v) => {
+            type_native_ffi_kind(k).or_else(|| type_native_ffi_kind(v))
+        }
+        Type::Tuple(xs) | Type::Struct { args: xs, .. } | Type::Enum { args: xs, .. } => {
+            xs.iter().find_map(type_native_ffi_kind)
+        }
+        Type::Func { params, ret, .. } => params
+            .iter()
+            .find_map(type_native_ffi_kind)
+            .or_else(|| type_native_ffi_kind(ret)),
+        _ => None,
+    }
+}
+
+fn check_analysis_native_ffi(analysis: &infer::Analysis, line_offset: u32) -> Vec<Diagnostic> {
+    if !analysis.extern_blocks.is_empty() {
+        let line = analysis
+            .extern_blocks
+            .iter()
+            .map(|eb| eb.line)
+            .min()
+            .unwrap_or(0);
+        return vec![native_ffi_diag(
+            line,
+            None,
+            line_offset,
+            "внешний блок «extern»",
+        )];
+    }
+    if !analysis.unsafe_calls.is_empty() || !analysis.unsafe_fns.is_empty() {
+        return vec![native_ffi_diag(
+            0,
+            None,
+            line_offset,
+            "вызов или объявление «unsafe» / «extern»",
+        )];
+    }
+    let mut var_entries: Vec<_> = analysis.vars.iter().collect();
+    var_entries
+        .sort_by(|((s1, n1), _), ((s2, n2), _)| (scope_label(s1), n1).cmp(&(scope_label(s2), n2)));
+    for (_, ty) in var_entries {
+        let resolved = analysis.table.resolve_default(ty);
+        if let Some(kind) = type_native_ffi_kind(&resolved) {
+            return vec![native_ffi_diag(0, None, line_offset, kind)];
+        }
+    }
+    let mut fn_entries: Vec<_> = analysis.functions.iter().collect();
+    fn_entries
+        .sort_by(|((s1, n1), _), ((s2, n2), _)| (scope_label(s1), n1).cmp(&(scope_label(s2), n2)));
+    for (_, info) in fn_entries {
+        for p in &info.params {
+            let resolved = analysis.table.resolve_default(p);
+            if let Some(kind) = type_native_ffi_kind(&resolved) {
+                return vec![native_ffi_diag(0, None, line_offset, kind)];
+            }
+        }
+        let ret = analysis.table.resolve_default(&info.ret);
+        if let Some(kind) = type_native_ffi_kind(&ret) {
+            return vec![native_ffi_diag(0, None, line_offset, kind)];
+        }
+    }
+    let mut expr_entries: Vec<_> = analysis.expr_types.iter().collect();
+    expr_entries.sort_by_key(|(id, _)| *id);
+    for (_, ty) in expr_entries {
+        let resolved = analysis.table.resolve_default(ty);
+        if let Some(kind) = type_native_ffi_kind(&resolved) {
+            return vec![native_ffi_diag(0, None, line_offset, kind)];
+        }
+    }
+    Vec::new()
+}
+
+fn detect_ffi_in_core_tokens(tokens: &[lexer::Token], line_offset: u32) -> Vec<Diagnostic> {
+    use lexer::Tok;
+    let mut out = Vec::new();
+    for i in 0..tokens.len() {
+        let cur = &tokens[i];
+        let next = tokens.get(i + 1).map(|t| &t.tok);
+        let after = tokens.get(i + 2).map(|t| &t.tok);
+        match &cur.tok {
+            Tok::Kw("import") => {
+                if let Some(Tok::Ident(pkg)) = next
+                    && matches!(pkg.as_str(), "rust" | "c" | "cpp")
+                    && matches!(after, Some(Tok::Punct("::") | Tok::Punct(".")))
+                {
+                    out.push(native_ffi_diag(
+                        cur.line,
+                        Some(cur.col),
+                        line_offset,
+                        &format!("импорт «{pkg}::...»"),
+                    ));
+                }
+            }
+            Tok::Kw("extern") => {
+                if matches!(next, Some(Tok::Str(_) | Tok::Punct(":") | Tok::Kw("fn"))) {
+                    out.push(native_ffi_diag(
+                        cur.line,
+                        Some(cur.col),
+                        line_offset,
+                        "объявление «extern»",
+                    ));
+                }
+            }
+            Tok::Kw("unsafe") => {
+                if matches!(next, Some(Tok::Punct(":" | "{") | Tok::Kw("fn" | "extern"))) {
+                    out.push(native_ffi_diag(
+                        cur.line,
+                        Some(cur.col),
+                        line_offset,
+                        "конструкция «unsafe»",
+                    ));
+                }
+            }
+            Tok::Punct("*") if matches!(next, Some(Tok::Kw("const"))) => {
+                out.push(native_ffi_diag(
+                    cur.line,
+                    Some(cur.col),
+                    line_offset,
+                    "сырой указатель «*const»",
+                ));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 type AnalyzedProgram = (String, u32, aoclang_core::ast::Program, infer::Analysis);
 type CompiledOutput = (
     String,
@@ -858,12 +1683,44 @@ fn analyze_pipeline(
         line: if e.line > 0 { e.line + line_offset } else { 0 },
         col: e.col,
         stage: Some(stage.to_string()),
+        file: None,
         message: e.message,
     };
 
     let tokens = lexer::lex(&body).map_err(|e| (block_name.clone(), vec![map_err("lex", e)]))?;
-    let program =
-        parser::parse(&tokens).map_err(|e| (block_name.clone(), vec![map_err("parse", e)]))?;
+    let program = match parser::parse(&tokens) {
+        Ok(prog) => prog,
+        Err(aoc_err) => {
+            if !body.trim().is_empty()
+                && let Ok(core_tokens) = lexer::lex_with_profile(&body, CompileProfile::Core)
+            {
+                match parser::parse_with_profile(&core_tokens, CompileProfile::Core) {
+                    Ok(core_prog)
+                        if !core_prog.imports.is_empty() || !core_prog.items.is_empty() =>
+                    {
+                        let ffi_diags = check_wasm_native_ffi(&core_prog, line_offset);
+                        if !ffi_diags.is_empty() {
+                            return Err((block_name, ffi_diags));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        let ffi_diags = detect_ffi_in_core_tokens(&core_tokens, line_offset);
+                        if !ffi_diags.is_empty() {
+                            return Err((block_name, ffi_diags));
+                        }
+                    }
+                }
+            }
+            return Err((block_name, vec![map_err("parse", aoc_err)]));
+        }
+    };
+
+    let ffi_diags = check_wasm_native_ffi(&program, line_offset);
+    if !ffi_diags.is_empty() {
+        return Err((block_name, ffi_diags));
+    }
+
     let analysis = infer::analyze(&program).map_err(|errs| {
         (
             block_name.clone(),
@@ -872,6 +1729,10 @@ fn analyze_pipeline(
                 .collect::<Vec<_>>(),
         )
     })?;
+    let type_ffi_diags = check_analysis_native_ffi(&analysis, line_offset);
+    if !type_ffi_diags.is_empty() {
+        return Err((block_name, type_ffi_diags));
+    }
     Ok((block_name, line_offset, program, analysis))
 }
 
@@ -890,9 +1751,1149 @@ fn map_warnings(analysis: &infer::Analysis, line_offset: u32) -> Vec<Diagnostic>
             line: if w.line > 0 { w.line + line_offset } else { 0 },
             col: w.col,
             stage: Some("warning".to_string()),
+            file: None,
             message: w.message.clone(),
         })
         .collect()
+}
+
+fn normalize_vfs_path(raw: &str) -> Result<String, String> {
+    let slashes = raw.trim().replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in slashes.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(format!(
+                        "недопустимый путь «{raw}»: выход за пределы корня виртуальной ФС (..)"
+                    ));
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    Ok(parts.join("/"))
+}
+
+fn vfs_parent_dir(norm_path: &str) -> &str {
+    match norm_path.rsplit_once('/') {
+        Some((dir, _)) => dir,
+        None => "",
+    }
+}
+
+fn join_vfs_path(base_dir: &str, rel: &str) -> Result<String, String> {
+    if base_dir.is_empty() {
+        normalize_vfs_path(rel)
+    } else {
+        normalize_vfs_path(&format!("{base_dir}/{rel}"))
+    }
+}
+
+fn parse_vfs_files(files_json: &str) -> Result<BTreeMap<String, String>, Diagnostic> {
+    let trimmed = files_json.trim();
+    if trimmed.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let raw: BTreeMap<String, String> = serde_json::from_str(trimmed).map_err(|e| Diagnostic {
+        line: 0,
+        col: None,
+        stage: Some("vfs".to_string()),
+        file: None,
+        message: format!("некорректный JSON виртуальной ФС (files_json): {e}"),
+    })?;
+    let mut normalized = BTreeMap::new();
+    for (k, v) in raw {
+        let norm = normalize_vfs_path(&k).map_err(|msg| Diagnostic {
+            line: 0,
+            col: None,
+            stage: Some("vfs".to_string()),
+            file: None,
+            message: msg,
+        })?;
+        if !norm.is_empty() {
+            normalized.insert(norm, v);
+        }
+    }
+    Ok(normalized)
+}
+
+fn config_diag(message: impl Into<String>) -> Diagnostic {
+    Diagnostic {
+        line: 0,
+        col: None,
+        stage: Some("config".to_string()),
+        file: Some("aoclang.toml".to_string()),
+        message: message.into(),
+    }
+}
+
+fn parse_profile_str(raw: &str) -> Result<CompileProfile, Diagnostic> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "aoc" => Ok(CompileProfile::Aoc),
+        "core" => Ok(CompileProfile::Core),
+        "no_std" | "nostd" | "no-std" => Ok(CompileProfile::NoStd),
+        other => Err(config_diag(format!(
+            "неизвестный профиль «{other}» (ожидалось aoc, core или no_std)"
+        ))),
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct WasmManifest {
+    #[serde(default)]
+    lang_edition: Option<String>,
+    #[serde(default)]
+    profile: Option<toml::Value>,
+    #[serde(default)]
+    package: Option<WasmPackageSection>,
+    #[serde(default)]
+    entry: Option<String>,
+    #[serde(default)]
+    lib: Option<String>,
+    #[serde(default)]
+    bin: Vec<toml::Value>,
+    #[serde(default)]
+    alloc: Option<bool>,
+    #[serde(default)]
+    panic: Option<String>,
+    #[serde(default)]
+    codegen: WasmCodegenSection,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct WasmPackageSection {
+    #[serde(default)]
+    lang_edition: Option<String>,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
+    entry: Option<String>,
+    #[serde(default)]
+    lib: Option<String>,
+    #[serde(default)]
+    alloc: Option<bool>,
+    #[serde(default)]
+    panic: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct WasmCodegenSection {
+    #[serde(default)]
+    overflow: Option<String>,
+    #[serde(default)]
+    forbid_implicit_panics: Option<bool>,
+    #[serde(default)]
+    fpu_forbid: Option<bool>,
+    #[serde(default)]
+    fpu: Option<String>,
+    #[serde(default, rename = "fpu-isolated", alias = "fpu_isolated")]
+    fpu_isolated: Option<bool>,
+    #[serde(default, rename = "forbid-recursion", alias = "forbid_recursion")]
+    forbid_recursion: Option<bool>,
+    #[serde(default)]
+    forbid_unsafe_in_app: Option<bool>,
+    #[serde(default)]
+    json_i64: Option<String>,
+    #[serde(default)]
+    crate_type: Option<String>,
+}
+
+fn resolve_project_options(
+    profile_override: Option<&str>,
+    vfs: &BTreeMap<String, String>,
+) -> Result<CompileOptions, Diagnostic> {
+    let manifest: Option<WasmManifest> = match vfs.get("aoclang.toml") {
+        Some(raw) => {
+            let parsed = toml::from_str::<WasmManifest>(raw)
+                .map_err(|e| config_diag(format!("ошибка разбора aoclang.toml: {e}")))?;
+            Some(parsed)
+        }
+        None => None,
+    };
+
+    if let Some(ref mf) = manifest {
+        let edition = mf
+            .package
+            .as_ref()
+            .and_then(|p| p.lang_edition.as_deref())
+            .or(mf.lang_edition.as_deref());
+        if let Some(ed) = edition
+            && ed != "1"
+        {
+            return Err(config_diag(format!(
+                "неподдерживаемая lang_edition = \"{ed}\" в aoclang.toml (ожидалась \"1\")"
+            )));
+        }
+    }
+
+    let compile_profile = if let Some(raw) = profile_override
+        && !raw.trim().is_empty()
+    {
+        parse_profile_str(raw)?
+    } else if let Some(ref mf) = manifest {
+        let raw_prof = mf
+            .package
+            .as_ref()
+            .and_then(|p| p.profile.as_deref())
+            .or_else(|| mf.profile.as_ref().and_then(toml::Value::as_str));
+        match raw_prof {
+            Some(s) => parse_profile_str(s)?,
+            None => CompileProfile::Aoc,
+        }
+    } else {
+        CompileProfile::Aoc
+    };
+
+    let mut opts = CompileOptions::for_profile(compile_profile);
+    if let Some(mf) = manifest {
+        let eff_entry = mf
+            .package
+            .as_ref()
+            .and_then(|p| p.entry.as_deref())
+            .or(mf.entry.as_deref());
+        let eff_lib = mf
+            .package
+            .as_ref()
+            .and_then(|p| p.lib.as_deref())
+            .or(mf.lib.as_deref());
+        let eff_alloc = mf.package.as_ref().and_then(|p| p.alloc).or(mf.alloc);
+        let eff_panic = mf
+            .package
+            .as_ref()
+            .and_then(|p| p.panic.as_deref())
+            .or(mf.panic.as_deref());
+
+        opts.entry_mode = match compile_profile {
+            CompileProfile::Aoc => EntryMode::AocBinary,
+            CompileProfile::Core | CompileProfile::NoStd => {
+                if eff_lib.is_some() && eff_entry.is_none() && mf.bin.is_empty() {
+                    EntryMode::Lib
+                } else {
+                    EntryMode::Bin
+                }
+            }
+        };
+        opts.crate_kind = match mf.codegen.crate_type.as_deref() {
+            Some("staticlib") => CrateKind::Staticlib,
+            Some("cdylib") => CrateKind::Cdylib,
+            Some("rlib") => CrateKind::Rlib,
+            Some("bin") => CrateKind::Bin,
+            _ => {
+                if opts.entry_mode == EntryMode::Lib {
+                    CrateKind::Rlib
+                } else {
+                    CrateKind::Bin
+                }
+            }
+        };
+        if let Some(alloc) = eff_alloc {
+            opts.alloc = alloc;
+        }
+        if let Some(panic_raw) = eff_panic {
+            opts.runtime_policy = match panic_raw {
+                "exit101" => RuntimePolicy::Exit101,
+                "panic" | "unwind" => RuntimePolicy::Panic,
+                "trap_abort" | "abort" => RuntimePolicy::TrapAbort,
+                "return_result" | "result" => RuntimePolicy::ReturnResult,
+                other => {
+                    return Err(config_diag(format!(
+                        "неизвестная политика panic = «{other}» в aoclang.toml"
+                    )));
+                }
+            };
+        }
+        if let Some(ovf_raw) = mf.codegen.overflow.as_deref() {
+            opts.overflow = match ovf_raw {
+                "cargo_default" | "default" => OverflowPolicy::CargoDefault,
+                "checked" => OverflowPolicy::Checked,
+                "wrapping" => OverflowPolicy::Wrapping,
+                "saturating" => OverflowPolicy::Saturating,
+                other => {
+                    return Err(config_diag(format!(
+                        "неизвестная политика overflow = «{other}» в aoclang.toml"
+                    )));
+                }
+            };
+        }
+        if let Some(p) = mf.codegen.forbid_implicit_panics {
+            opts.forbid_implicit_panics = p;
+        }
+        let fpu_mode = mf.codegen.fpu.as_deref().map(str::trim);
+        if let Some(fpu_forbid) = mf.codegen.fpu_forbid {
+            opts.fpu_forbid = fpu_forbid;
+        } else if let Some(mode) = fpu_mode {
+            opts.fpu_forbid = matches!(mode, "forbid" | "soft" | "disable");
+        }
+        if let Some(fpu_iso) = mf.codegen.fpu_isolated {
+            opts.fpu_isolated = fpu_iso;
+        } else if fpu_mode == Some("isolated") {
+            opts.fpu_isolated = true;
+        }
+        if let Some(rec) = mf.codegen.forbid_recursion {
+            opts.forbid_recursion = rec;
+        }
+        if let Some(uns) = mf.codegen.forbid_unsafe_in_app {
+            opts.forbid_unsafe_in_app = uns;
+        }
+        if let Some(json_i64) = mf.codegen.json_i64.as_deref() {
+            opts.json_i64_string = json_i64 == "string";
+        }
+    }
+
+    Ok(opts)
+}
+
+fn make_vfs_rust_ident(id: usize, norm_path: &str) -> String {
+    let fname = norm_path.rsplit('/').next().unwrap_or("mod");
+    let stem = fname.strip_suffix(".aoc").unwrap_or(fname);
+    let clean: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let clean = if clean.is_empty() || clean == "mod" {
+        vfs_parent_dir(norm_path)
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("module")
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    } else {
+        clean
+    };
+    format!("__aoc_mod_{id}_{clean}")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VfsVisitState {
+    Visiting,
+    Visited,
+}
+
+struct VfsGraphBuilder<'a> {
+    vfs: &'a BTreeMap<String, String>,
+    opts: &'a CompileOptions,
+    modules_by_path: HashMap<String, usize>,
+    visit_state: HashMap<String, VfsVisitState>,
+    stack: Vec<String>,
+    loaded: Vec<module_graph::LoadedModule>,
+    tracked_files: Vec<PathBuf>,
+    seen_tracked: HashSet<String>,
+    next_expr_id: usize,
+    next_stmt_id: usize,
+}
+
+impl<'a> VfsGraphBuilder<'a> {
+    fn push_tracked(&mut self, path: &str) {
+        if self.seen_tracked.insert(path.to_string()) {
+            self.tracked_files.push(PathBuf::from(path));
+        }
+    }
+
+    fn resolve_local_vfs(
+        &self,
+        rel_spec: &str,
+        decl: &aoclang_core::ast::ImportDecl,
+        importer_path: &str,
+        importer_line_offset: u32,
+    ) -> Result<String, Diagnostic> {
+        let base_dir = vfs_parent_dir(importer_path);
+        let joined = join_vfs_path(base_dir, rel_spec).map_err(|msg| Diagnostic {
+            line: if decl.line > 0 {
+                decl.line + importer_line_offset
+            } else {
+                0
+            },
+            col: Some(decl.col),
+            stage: Some("module".to_string()),
+            file: Some(importer_path.to_string()),
+            message: msg,
+        })?;
+        let candidates = if joined.ends_with(".aoc") {
+            vec![joined]
+        } else {
+            vec![format!("{joined}.aoc"), format!("{joined}/mod.aoc")]
+        };
+        for cand in candidates {
+            if self.vfs.contains_key(&cand) {
+                return Ok(cand);
+            }
+        }
+        Err(Diagnostic {
+            line: if decl.line > 0 {
+                decl.line + importer_line_offset
+            } else {
+                0
+            },
+            col: Some(decl.col),
+            stage: Some("module".to_string()),
+            file: Some(importer_path.to_string()),
+            message: format!("импортируемый модуль «{rel_spec}» не найден в виртуальной ФС (VFS)"),
+        })
+    }
+
+    fn shift_expr(e: &mut aoclang_core::ast::Expr, expr_off: usize, stmt_off: usize) {
+        use aoclang_core::ast::ExprKind;
+        e.id += expr_off;
+        match &mut e.kind {
+            ExprKind::Int { .. }
+            | ExprKind::Float(_)
+            | ExprKind::Str(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Null
+            | ExprKind::Name(_)
+            | ExprKind::Path(_)
+            | ExprKind::It
+            | ExprKind::MacroCall { .. } => {}
+            ExprKind::StructLit { fields, .. } => {
+                for (_, f) in fields {
+                    Self::shift_expr(f, expr_off, stmt_off);
+                }
+            }
+            ExprKind::Attr { recv, .. }
+            | ExprKind::Unary { operand: recv, .. }
+            | ExprKind::Not(recv)
+            | ExprKind::Unwrap(recv)
+            | ExprKind::Try(recv)
+            | ExprKind::Await(recv)
+            | ExprKind::Cast { expr: recv, .. }
+            | ExprKind::Lambda { body: recv, .. } => Self::shift_expr(recv, expr_off, stmt_off),
+            ExprKind::Binary { lhs, rhs, .. }
+            | ExprKind::Coalesce { lhs, rhs }
+            | ExprKind::Pipe { lhs, rhs, .. }
+            | ExprKind::Range {
+                start: lhs,
+                stop: rhs,
+                ..
+            }
+            | ExprKind::Index {
+                recv: lhs,
+                index: rhs,
+            } => {
+                Self::shift_expr(lhs, expr_off, stmt_off);
+                Self::shift_expr(rhs, expr_off, stmt_off);
+            }
+            ExprKind::PipeBind(pb) => {
+                Self::shift_expr(&mut pb.input, expr_off, stmt_off);
+                Self::shift_expr(&mut pb.body, expr_off, stmt_off);
+            }
+            ExprKind::Compare { first, rest } => {
+                Self::shift_expr(first, expr_off, stmt_off);
+                for (_, r) in rest {
+                    Self::shift_expr(r, expr_off, stmt_off);
+                }
+            }
+            ExprKind::Boolean { operands, .. }
+            | ExprKind::Tuple(operands)
+            | ExprKind::List(operands)
+            | ExprKind::Set(operands) => {
+                for o in operands {
+                    Self::shift_expr(o, expr_off, stmt_off);
+                }
+            }
+            ExprKind::Dict(pairs) => {
+                for (k, v) in pairs {
+                    Self::shift_expr(k, expr_off, stmt_off);
+                    Self::shift_expr(v, expr_off, stmt_off);
+                }
+            }
+            ExprKind::Call { func, args } => {
+                Self::shift_expr(func, expr_off, stmt_off);
+                for a in args {
+                    Self::shift_expr(&mut a.value, expr_off, stmt_off);
+                }
+            }
+            ExprKind::Method { recv, args, .. } => {
+                Self::shift_expr(recv, expr_off, stmt_off);
+                for a in args {
+                    Self::shift_expr(&mut a.value, expr_off, stmt_off);
+                }
+            }
+            ExprKind::IndexDefault {
+                recv,
+                index,
+                default,
+            } => {
+                Self::shift_expr(recv, expr_off, stmt_off);
+                Self::shift_expr(index, expr_off, stmt_off);
+                Self::shift_expr(default, expr_off, stmt_off);
+            }
+            ExprKind::Slice {
+                recv,
+                start,
+                stop,
+                step,
+            } => {
+                Self::shift_expr(recv, expr_off, stmt_off);
+                if let Some(s) = start {
+                    Self::shift_expr(s, expr_off, stmt_off);
+                }
+                if let Some(st) = stop {
+                    Self::shift_expr(st, expr_off, stmt_off);
+                }
+                if let Some(sp) = step {
+                    Self::shift_expr(sp, expr_off, stmt_off);
+                }
+            }
+            ExprKind::IfExp {
+                cond,
+                then,
+                otherwise,
+            } => {
+                Self::shift_expr(cond, expr_off, stmt_off);
+                Self::shift_expr(then, expr_off, stmt_off);
+                Self::shift_expr(otherwise, expr_off, stmt_off);
+            }
+            ExprKind::Match { subject, arms } => {
+                Self::shift_expr(subject, expr_off, stmt_off);
+                for arm in arms {
+                    if let Some(g) = &mut arm.guard {
+                        Self::shift_expr(g, expr_off, stmt_off);
+                    }
+                    Self::shift_expr(&mut arm.body, expr_off, stmt_off);
+                }
+            }
+            ExprKind::Comprehension { expr, clauses } | ExprKind::SetComp { expr, clauses } => {
+                Self::shift_expr(expr, expr_off, stmt_off);
+                for c in clauses {
+                    Self::shift_expr(&mut c.iter, expr_off, stmt_off);
+                    if let Some(cond) = &mut c.cond {
+                        Self::shift_expr(cond, expr_off, stmt_off);
+                    }
+                }
+            }
+            ExprKind::DictComp {
+                key,
+                value,
+                clauses,
+            } => {
+                Self::shift_expr(key, expr_off, stmt_off);
+                Self::shift_expr(value, expr_off, stmt_off);
+                for c in clauses {
+                    Self::shift_expr(&mut c.iter, expr_off, stmt_off);
+                    if let Some(cond) = &mut c.cond {
+                        Self::shift_expr(cond, expr_off, stmt_off);
+                    }
+                }
+            }
+            ExprKind::DoBlock { stmts, result }
+            | ExprKind::UnsafeBlock { stmts, result }
+            | ExprKind::AsyncBlock { stmts, result, .. } => {
+                for s in stmts {
+                    Self::shift_stmt(s, expr_off, stmt_off);
+                }
+                if let Some(r) = result {
+                    Self::shift_expr(r, expr_off, stmt_off);
+                }
+            }
+        }
+    }
+
+    fn shift_stmt(s: &mut aoclang_core::ast::Stmt, expr_off: usize, stmt_off: usize) {
+        use aoclang_core::ast::{Cond, StmtKind};
+        s.id += stmt_off;
+        match &mut s.kind {
+            StmtKind::Assign { targets, value } => {
+                for t in targets {
+                    Self::shift_expr(t, expr_off, stmt_off);
+                }
+                Self::shift_expr(value, expr_off, stmt_off);
+            }
+            StmtKind::TypedAssign { value, .. } => Self::shift_expr(value, expr_off, stmt_off),
+            StmtKind::AugAssign { target, value, .. } => {
+                Self::shift_expr(target, expr_off, stmt_off);
+                Self::shift_expr(value, expr_off, stmt_off);
+            }
+            StmtKind::Expr(e) | StmtKind::Assert(e) => Self::shift_expr(e, expr_off, stmt_off),
+            StmtKind::Return(opt) => {
+                if let Some(e) = opt {
+                    Self::shift_expr(e, expr_off, stmt_off);
+                }
+            }
+            StmtKind::If { arms, otherwise } => {
+                for (cond, body) in arms {
+                    match cond {
+                        Cond::Expr(e) | Cond::Let { value: e, .. } => {
+                            Self::shift_expr(e, expr_off, stmt_off)
+                        }
+                    }
+                    for st in body {
+                        Self::shift_stmt(st, expr_off, stmt_off);
+                    }
+                }
+                if let Some(body) = otherwise {
+                    for st in body {
+                        Self::shift_stmt(st, expr_off, stmt_off);
+                    }
+                }
+            }
+            StmtKind::Match { subject, arms } => {
+                Self::shift_expr(subject, expr_off, stmt_off);
+                for arm in arms {
+                    if let Some(g) = &mut arm.guard {
+                        Self::shift_expr(g, expr_off, stmt_off);
+                    }
+                    for st in &mut arm.body {
+                        Self::shift_stmt(st, expr_off, stmt_off);
+                    }
+                }
+            }
+            StmtKind::While { cond, body } => {
+                match cond {
+                    Cond::Expr(e) | Cond::Let { value: e, .. } => {
+                        Self::shift_expr(e, expr_off, stmt_off)
+                    }
+                }
+                for st in body {
+                    Self::shift_stmt(st, expr_off, stmt_off);
+                }
+            }
+            StmtKind::For { iter, body, .. } => {
+                Self::shift_expr(iter, expr_off, stmt_off);
+                for st in body {
+                    Self::shift_stmt(st, expr_off, stmt_off);
+                }
+            }
+            StmtKind::FnDef { body, .. } | StmtKind::Unsafe { body } => {
+                for st in body {
+                    Self::shift_stmt(st, expr_off, stmt_off);
+                }
+            }
+            StmtKind::When {
+                body, otherwise, ..
+            } => {
+                for st in body {
+                    Self::shift_stmt(st, expr_off, stmt_off);
+                }
+                if let Some(alt) = otherwise {
+                    for st in alt {
+                        Self::shift_stmt(st, expr_off, stmt_off);
+                    }
+                }
+            }
+            StmtKind::Break | StmtKind::Continue | StmtKind::Pass => {}
+        }
+    }
+
+    fn shift_top_items(items: &mut [aoclang_core::ast::TopItem], expr_off: usize, stmt_off: usize) {
+        use aoclang_core::ast::{ExternItem, TopItem};
+        for item in items {
+            match item {
+                TopItem::Const(c) => {
+                    c.id += stmt_off;
+                    Self::shift_expr(&mut c.value, expr_off, stmt_off);
+                }
+                TopItem::Fn { stmt, .. } => Self::shift_stmt(stmt, expr_off, stmt_off),
+                TopItem::Struct(s) => s.id += stmt_off,
+                TopItem::Enum(e) => e.id += stmt_off,
+                TopItem::Impl(imp) => {
+                    imp.id += stmt_off;
+                    for (_, st) in &mut imp.methods {
+                        Self::shift_stmt(st, expr_off, stmt_off);
+                    }
+                }
+                TopItem::TypeAlias(a) => a.id += stmt_off,
+                TopItem::Test(t) => {
+                    t.id += stmt_off;
+                    for st in &mut t.body {
+                        Self::shift_stmt(st, expr_off, stmt_off);
+                    }
+                }
+                TopItem::Union(u) => u.id += stmt_off,
+                TopItem::Bitfield(b) => b.id += stmt_off,
+                TopItem::Extern(eb) => {
+                    eb.id += stmt_off;
+                    for ei in &mut eb.items {
+                        if let ExternItem::Fn(ef) = ei {
+                            ef.id += stmt_off;
+                        }
+                    }
+                }
+                TopItem::When(w) => {
+                    w.id += stmt_off;
+                    Self::shift_top_items(&mut w.then_items, expr_off, stmt_off);
+                    Self::shift_top_items(&mut w.else_items, expr_off, stmt_off);
+                }
+            }
+        }
+    }
+
+    fn shift_program_ids(prog: &mut aoclang_core::ast::Program, expr_off: usize, stmt_off: usize) {
+        for sec in &mut prog.sections {
+            for s in &mut sec.body {
+                Self::shift_stmt(s, expr_off, stmt_off);
+            }
+        }
+        Self::shift_top_items(&mut prog.items, expr_off, stmt_off);
+        prog.fn_sigs = std::mem::take(&mut prog.fn_sigs)
+            .into_iter()
+            .map(|(k, v)| (k + stmt_off, v))
+            .collect();
+    }
+
+    fn visit_local(
+        &mut self,
+        rel_spec: &str,
+        decl: &aoclang_core::ast::ImportDecl,
+        importer_path: &str,
+        importer_line_offset: u32,
+        module_profile: CompileProfile,
+    ) -> Result<usize, Vec<Diagnostic>> {
+        let resolved = self
+            .resolve_local_vfs(rel_spec, decl, importer_path, importer_line_offset)
+            .map_err(|d| vec![d])?;
+
+        match self.visit_state.get(&resolved) {
+            Some(VfsVisitState::Visiting) => {
+                let mut chain: Vec<String> =
+                    if let Some(pos) = self.stack.iter().position(|p| p == &resolved) {
+                        self.stack[pos..].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                chain.push(resolved);
+                return Err(vec![Diagnostic {
+                    line: if decl.line > 0 {
+                        decl.line + importer_line_offset
+                    } else {
+                        0
+                    },
+                    col: Some(decl.col),
+                    stage: Some("module".to_string()),
+                    file: Some(importer_path.to_string()),
+                    message: format!("обнаружен цикл импорта: {}", chain.join(" -> ")),
+                }]);
+            }
+            Some(VfsVisitState::Visited) => {
+                if let Some(&id) = self.modules_by_path.get(&resolved) {
+                    return Ok(id);
+                }
+            }
+            None => {}
+        }
+
+        self.push_tracked(&resolved);
+        let source = self
+            .vfs
+            .get(&resolved)
+            .expect("checked in resolve_local_vfs");
+        let map_mod_err = |stage: &str, e: aoclang_core::diag::CompileError| Diagnostic {
+            line: e.line,
+            col: e.col,
+            stage: Some(stage.to_string()),
+            file: Some(resolved.clone()),
+            message: e.message,
+        };
+
+        let tokens = lexer::lex_with_profile(source, module_profile)
+            .map_err(|e| vec![map_mod_err("lex", e)])?;
+        let mut program = parser::parse_with_profile(&tokens, module_profile)
+            .map_err(|e| vec![map_mod_err("parse", e)])?;
+        Self::shift_program_ids(&mut program, self.next_expr_id, self.next_stmt_id);
+        let (next_expr, next_stmt) = program.next_free_ids();
+        self.next_expr_id = next_expr;
+        self.next_stmt_id = next_stmt;
+        module_graph::prune_when_program(&mut program, self.opts);
+
+        let mut ffi_diags = check_wasm_native_ffi(&program, 0);
+        if !ffi_diags.is_empty() {
+            for d in &mut ffi_diags {
+                d.file = Some(resolved.clone());
+            }
+            return Err(ffi_diags);
+        }
+
+        self.visit_state
+            .insert(resolved.clone(), VfsVisitState::Visiting);
+        self.stack.push(resolved.clone());
+
+        let child_profile = module_graph::module_profile_for_importer(module_profile);
+        let mut local_imports = Vec::new();
+        for (idx, child_decl) in program.imports.iter().enumerate() {
+            if let aoclang_core::ast::ImportRoot::Local(child_rel) = &child_decl.root {
+                let target_id =
+                    self.visit_local(child_rel, child_decl, &resolved, 0, child_profile)?;
+                local_imports.push(module_graph::ResolvedLocalImport {
+                    decl_index: idx,
+                    target_module_id: target_id,
+                });
+            }
+        }
+
+        self.stack.pop();
+        self.visit_state
+            .insert(resolved.clone(), VfsVisitState::Visited);
+
+        let id = self.loaded.len();
+        let rust_ident = make_vfs_rust_ident(id, &resolved);
+        self.loaded.push(module_graph::LoadedModule {
+            id,
+            path: PathBuf::from(&resolved),
+            rust_ident,
+            profile: module_profile,
+            program,
+            local_imports,
+        });
+        self.modules_by_path.insert(resolved, id);
+        Ok(id)
+    }
+}
+
+fn build_vfs_module_graph(
+    root_program: &mut aoclang_core::ast::Program,
+    opts: &CompileOptions,
+    entry_path: &str,
+    entry_line_offset: u32,
+    vfs: &BTreeMap<String, String>,
+) -> Result<module_graph::ModuleGraph, Vec<Diagnostic>> {
+    module_graph::prune_when_program(root_program, opts);
+    let (next_expr_id, next_stmt_id) = root_program.next_free_ids();
+    let mut ctx = VfsGraphBuilder {
+        vfs,
+        opts,
+        modules_by_path: HashMap::new(),
+        visit_state: HashMap::new(),
+        stack: Vec::new(),
+        loaded: Vec::new(),
+        tracked_files: Vec::new(),
+        seen_tracked: HashSet::new(),
+        next_expr_id,
+        next_stmt_id,
+    };
+
+    ctx.push_tracked(entry_path);
+    ctx.visit_state
+        .insert(entry_path.to_string(), VfsVisitState::Visiting);
+    ctx.stack.push(entry_path.to_string());
+
+    let mut root_imports = HashMap::new();
+    let child_profile = module_graph::module_profile_for_importer(opts.profile);
+    for (idx, decl) in root_program.imports.iter().enumerate() {
+        if let aoclang_core::ast::ImportRoot::Local(rel) = &decl.root {
+            let target_id =
+                ctx.visit_local(rel, decl, entry_path, entry_line_offset, child_profile)?;
+            root_imports.insert(idx, target_id);
+        }
+    }
+
+    ctx.stack.pop();
+    ctx.visit_state
+        .insert(entry_path.to_string(), VfsVisitState::Visited);
+
+    Ok(module_graph::ModuleGraph {
+        modules: ctx.loaded,
+        root_imports,
+        tracked_files: ctx.tracked_files,
+    })
+}
+
+type AnalyzedProject = (
+    String,
+    u32,
+    CompileOptions,
+    aoclang_core::ast::Program,
+    module_graph::ModuleGraph,
+    infer::Analysis,
+);
+type CompiledProject = (
+    String,
+    u32,
+    CompileOptions,
+    aoclang_core::ast::Program,
+    module_graph::ModuleGraph,
+    infer::Analysis,
+    String,
+);
+
+fn analyze_project_pipeline(
+    entry_name: &str,
+    source: &str,
+    files_json: &str,
+    profile: Option<&str>,
+) -> Result<AnalyzedProject, (String, Vec<Diagnostic>)> {
+    let raw_name = entry_name.trim();
+    let fallback_name = if raw_name.is_empty() {
+        "main.aoc".to_string()
+    } else {
+        raw_name.to_string()
+    };
+
+    let mut vfs = parse_vfs_files(files_json).map_err(|d| (fallback_name.clone(), vec![d]))?;
+    let opts =
+        resolve_project_options(profile, &vfs).map_err(|d| (fallback_name.clone(), vec![d]))?;
+    let compile_profile = opts.profile;
+
+    let (block_name, body, line_offset) = if compile_profile == CompileProfile::Aoc {
+        extract_playground_source_checked(entry_name, source).map_err(|(bn, d)| (bn, vec![d]))?
+    } else {
+        let stripped = source.strip_prefix('\u{feff}').unwrap_or(source);
+        (fallback_name.clone(), stripped.to_string(), 0)
+    };
+
+    let entry_vfs = {
+        let norm = normalize_vfs_path(entry_name).map_err(|msg| {
+            (
+                block_name.clone(),
+                vec![Diagnostic {
+                    line: 0,
+                    col: None,
+                    stage: Some("vfs".to_string()),
+                    file: None,
+                    message: msg,
+                }],
+            )
+        })?;
+        if norm.is_empty() {
+            "main.aoc".to_string()
+        } else if norm.ends_with(".aoc") {
+            norm
+        } else {
+            format!("{norm}.aoc")
+        }
+    };
+    vfs.insert(entry_vfs.clone(), body.clone());
+
+    let map_err = |stage: &str, e: aoclang_core::diag::CompileError| Diagnostic {
+        line: if e.line > 0 { e.line + line_offset } else { 0 },
+        col: e.col,
+        stage: Some(stage.to_string()),
+        file: Some(entry_vfs.clone()),
+        message: e.message,
+    };
+
+    let tokens = lexer::lex_with_profile(&body, compile_profile)
+        .map_err(|e| (block_name.clone(), vec![map_err("lex", e)]))?;
+    let mut program = match parser::parse_with_profile(&tokens, compile_profile) {
+        Ok(prog) => prog,
+        Err(parse_err) => {
+            if compile_profile == CompileProfile::Aoc && !body.trim().is_empty() {
+                if let Ok(core_tokens) = lexer::lex_with_profile(&body, CompileProfile::Core) {
+                    match parser::parse_with_profile(&core_tokens, CompileProfile::Core) {
+                        Ok(core_prog)
+                            if !core_prog.imports.is_empty() || !core_prog.items.is_empty() =>
+                        {
+                            let ffi_diags = check_wasm_native_ffi(&core_prog, line_offset);
+                            if !ffi_diags.is_empty() {
+                                return Err((block_name, ffi_diags));
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            let ffi_diags = detect_ffi_in_core_tokens(&core_tokens, line_offset);
+                            if !ffi_diags.is_empty() {
+                                return Err((block_name, ffi_diags));
+                            }
+                        }
+                    }
+                }
+            } else {
+                let ffi_diags = detect_ffi_in_core_tokens(&tokens, line_offset);
+                if !ffi_diags.is_empty() {
+                    return Err((block_name, ffi_diags));
+                }
+            }
+            return Err((block_name, vec![map_err("parse", parse_err)]));
+        }
+    };
+
+    let mut ffi_diags = check_wasm_native_ffi(&program, line_offset);
+    if !ffi_diags.is_empty() {
+        for d in &mut ffi_diags {
+            d.file = Some(entry_vfs.clone());
+        }
+        return Err((block_name, ffi_diags));
+    }
+
+    let module_graph = build_vfs_module_graph(&mut program, &opts, &entry_vfs, line_offset, &vfs)
+        .map_err(|diags| (block_name.clone(), diags))?;
+
+    let analysis = infer::analyze_with_options(&program, &opts, &module_graph).map_err(|errs| {
+        (
+            block_name.clone(),
+            errs.into_iter()
+                .map(|e| Diagnostic {
+                    line: if e.line > 0 { e.line + line_offset } else { 0 },
+                    col: e.col,
+                    stage: Some("type".to_string()),
+                    file: None,
+                    message: e.message,
+                })
+                .collect::<Vec<_>>(),
+        )
+    })?;
+
+    let type_ffi_diags = check_analysis_native_ffi(&analysis, line_offset);
+    if !type_ffi_diags.is_empty() {
+        return Err((block_name, type_ffi_diags));
+    }
+
+    let hir_prog = hir::lower_program(&program, &analysis, &analysis.param_modes);
+    hir::verify_hir_ffi_and_lifetimes(&program, &hir_prog, &analysis, &opts).map_err(|errs| {
+        (
+            block_name.clone(),
+            errs.into_iter()
+                .map(|e| Diagnostic {
+                    line: if e.line > 0 { e.line + line_offset } else { 0 },
+                    col: e.col,
+                    stage: Some("type".to_string()),
+                    file: None,
+                    message: e.message,
+                })
+                .collect::<Vec<_>>(),
+        )
+    })?;
+
+    Ok((
+        block_name,
+        line_offset,
+        opts,
+        program,
+        module_graph,
+        analysis,
+    ))
+}
+
+fn compile_project_pipeline(
+    entry_name: &str,
+    source: &str,
+    files_json: &str,
+    profile: Option<&str>,
+) -> Result<CompiledProject, Vec<Diagnostic>> {
+    let (block_name, line_offset, opts, program, module_graph, analysis) =
+        analyze_project_pipeline(entry_name, source, files_json, profile)
+            .map_err(|(_, diags)| diags)?;
+    let (generated_rust, _map) = codegen::generate_with_options_and_map(
+        &block_name,
+        &program,
+        &analysis,
+        &opts,
+        &module_graph.modules,
+        "src/main.rs",
+    );
+    Ok((
+        block_name,
+        line_offset,
+        opts,
+        program,
+        module_graph,
+        analysis,
+        generated_rust,
+    ))
+}
+
+pub fn lint_project_result(
+    entry_name: &str,
+    source: &str,
+    files_json: &str,
+    profile: Option<&str>,
+) -> LintResult {
+    match analyze_project_pipeline(entry_name, source, files_json, profile) {
+        Ok((block_name, line_offset, _, _, _, analysis)) => LintResult {
+            ok: true,
+            block_name,
+            diagnostics: Vec::new(),
+            warnings: map_warnings(&analysis, line_offset),
+            symbols: collect_symbols(&analysis),
+        },
+        Err((block_name, diagnostics)) => LintResult {
+            ok: false,
+            block_name,
+            diagnostics,
+            warnings: Vec::new(),
+            symbols: Vec::new(),
+        },
+    }
+}
+
+pub fn check_project_result(
+    entry_name: &str,
+    source: &str,
+    files_json: &str,
+    profile: Option<&str>,
+) -> CheckResult {
+    match compile_project_pipeline(entry_name, source, files_json, profile) {
+        Ok((_, line_offset, _, _, _, analysis, generated_rust)) => CheckResult {
+            ok: true,
+            diagnostics: Vec::new(),
+            warnings: map_warnings(&analysis, line_offset),
+            generated_rust,
+        },
+        Err(diagnostics) => CheckResult {
+            ok: false,
+            diagnostics,
+            warnings: Vec::new(),
+            generated_rust: String::new(),
+        },
+    }
+}
+
+pub fn run_project_part_result(
+    entry_name: &str,
+    source: &str,
+    files_json: &str,
+    input_text: &str,
+    part_filter: Option<u8>,
+    max_steps: u32,
+    profile: Option<&str>,
+) -> RunResult {
+    match compile_project_pipeline(entry_name, source, files_json, profile) {
+        Ok((block_name, line_offset, opts, program, module_graph, analysis, generated_rust)) => {
+            let outcome = eval::Evaluator::execute_project_with_overflow(
+                &program,
+                &module_graph.modules,
+                &analysis,
+                &block_name,
+                line_offset,
+                input_text,
+                part_filter,
+                max_steps,
+                opts.overflow,
+                now_ms,
+            );
+            let warnings = map_warnings(&analysis, line_offset);
+            outcome_to_run_result(outcome, generated_rust, warnings)
+        }
+        Err(diagnostics) => RunResult {
+            ok: false,
+            diagnostics,
+            warnings: Vec::new(),
+            generated_rust: String::new(),
+            setup_ms: 0.0,
+            setup_output: None,
+            part1: None,
+            part2: None,
+            runtime_error: None,
+            runtime_error_line: None,
+        },
+    }
+}
+
+pub fn run_project_result(
+    entry_name: &str,
+    source: &str,
+    files_json: &str,
+    input_text: &str,
+    max_steps: u32,
+    profile: Option<&str>,
+) -> RunResult {
+    run_project_part_result(
+        entry_name, source, files_json, input_text, None, max_steps, profile,
+    )
 }
 
 pub fn lint_program_result(name: &str, source: &str) -> LintResult {
@@ -1031,6 +3032,37 @@ pub fn lint_program(name: &str, source: &str) -> String {
                 line: 0,
                 col: None,
                 stage: Some("internal".to_string()),
+                file: None,
+                message: "внутренняя ошибка компилятора".to_string(),
+            }],
+            warnings: Vec::new(),
+            symbols: Vec::new(),
+        },
+    );
+
+    serde_json::to_string(&res).unwrap_or_else(|_| {
+        r#"{"ok":false,"block_name":"playground","diagnostics":[{"line":0,"message":"ошибка сериализации результата"}],"symbols":[]}"#.to_string()
+    })
+}
+
+/// Multi-file VFS lint + type inference returning JSON (`LintResult`).
+#[wasm_bindgen]
+pub fn lint_project_json(
+    entry_name: &str,
+    source: &str,
+    files_json: &str,
+    profile: Option<String>,
+) -> String {
+    let res = run_guarded(
+        || lint_project_result(entry_name, source, files_json, profile.as_deref()),
+        || LintResult {
+            ok: false,
+            block_name: entry_name.to_string(),
+            diagnostics: vec![Diagnostic {
+                line: 0,
+                col: None,
+                stage: Some("internal".to_string()),
+                file: None,
                 message: "внутренняя ошибка компилятора".to_string(),
             }],
             warnings: Vec::new(),
@@ -1057,6 +3089,36 @@ pub fn check_program(name: &str, source: &str) -> String {
                 line: 0,
                 col: None,
                 stage: Some("internal".to_string()),
+                file: None,
+                message: "внутренняя ошибка компилятора".to_string(),
+            }],
+            warnings: Vec::new(),
+            generated_rust: String::new(),
+        },
+    );
+
+    serde_json::to_string(&res).unwrap_or_else(|_| {
+        r#"{"ok":false,"diagnostics":[{"line":0,"message":"ошибка сериализации результата"}],"generated_rust":""}"#.to_string()
+    })
+}
+
+/// Multi-file VFS check + Rust codegen returning JSON (`CheckResult`).
+#[wasm_bindgen]
+pub fn check_project_json(
+    entry_name: &str,
+    source: &str,
+    files_json: &str,
+    profile: Option<String>,
+) -> String {
+    let res = run_guarded(
+        || check_project_result(entry_name, source, files_json, profile.as_deref()),
+        || CheckResult {
+            ok: false,
+            diagnostics: vec![Diagnostic {
+                line: 0,
+                col: None,
+                stage: Some("internal".to_string()),
+                file: None,
                 message: "внутренняя ошибка компилятора".to_string(),
             }],
             warnings: Vec::new(),
@@ -1073,6 +3135,67 @@ pub fn check_program(name: &str, source: &str) -> String {
 #[wasm_bindgen]
 pub fn run_program(name: &str, source: &str, input_text: &str, max_steps: u32) -> String {
     run_program_part(name, source, input_text, 0, max_steps)
+}
+
+/// Multi-file VFS compile + execute returning JSON (`RunResult`).
+#[wasm_bindgen]
+pub fn run_project_json(
+    entry_name: &str,
+    source: &str,
+    files_json: &str,
+    input: &str,
+    max_steps: u32,
+    profile: Option<String>,
+) -> String {
+    run_project_part_json(entry_name, source, files_json, input, 0, max_steps, profile)
+}
+
+/// Multi-file VFS compile + execute either `part1` (`part_filter=1`), `part2` (`part_filter=2`),
+/// or both / `fn main()` (`part_filter=0`) returning JSON (`RunResult`).
+#[wasm_bindgen]
+pub fn run_project_part_json(
+    entry_name: &str,
+    source: &str,
+    files_json: &str,
+    input: &str,
+    part_filter: u8,
+    max_steps: u32,
+    profile: Option<String>,
+) -> String {
+    let filter = match part_filter {
+        1 => Some(1),
+        2 => Some(2),
+        _ => None,
+    };
+    let res = run_guarded(
+        || {
+            run_project_part_result(
+                entry_name,
+                source,
+                files_json,
+                input,
+                filter,
+                max_steps,
+                profile.as_deref(),
+            )
+        },
+        || RunResult {
+            ok: false,
+            diagnostics: Vec::new(),
+            warnings: Vec::new(),
+            generated_rust: String::new(),
+            setup_ms: 0.0,
+            setup_output: None,
+            part1: None,
+            part2: None,
+            runtime_error: Some("внутренняя ошибка выполнения".to_string()),
+            runtime_error_line: None,
+        },
+    );
+
+    serde_json::to_string(&res).unwrap_or_else(|_| {
+        r#"{"ok":false,"diagnostics":[],"generated_rust":"","setup_ms":0,"setup_output":null,"part1":null,"part2":null,"runtime_error":"ошибка сериализации результата","runtime_error_line":null}"#.to_string()
+    })
 }
 
 /// Compile, generate Rust, and execute either `part1` (`part_filter=1`), `part2` (`part_filter=2`),

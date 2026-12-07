@@ -8,8 +8,13 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::rc::Rc;
 
+use aoclang_core::OverflowPolicy;
+use aoclang_core::ast::BinOp;
+use aoclang_core::types::Type;
+
 use crate::value::{
-    EvalError, EvalResult, MAX_CALL_DEPTH, MAX_SINGLE_ALLOC_BYTES, OrdValue, Value,
+    EvalError, EvalResult, MAX_CALL_DEPTH, MAX_SINGLE_ALLOC_BYTES, OrdValue, SizedIntKind,
+    SizedIntVal, Value,
 };
 
 pub const DIR_LEFT: i64 = -1;
@@ -46,6 +51,497 @@ pub fn imod(a: i64, b: i64, line: u32) -> EvalResult<i64> {
         Ok(remainder + b)
     } else {
         Ok(remainder)
+    }
+}
+
+pub fn div_trunc_i64(a: i64, b: i64, line: u32) -> EvalResult<i64> {
+    if b == 0 {
+        return Err(EvalError::runtime(line, "деление на ноль"));
+    }
+    a.checked_div(b)
+        .ok_or_else(|| EvalError::runtime(line, "переполнение при делении"))
+}
+
+pub fn rem_trunc_i64(a: i64, b: i64, line: u32) -> EvalResult<i64> {
+    if b == 0 {
+        return Err(EvalError::runtime(line, "деление на ноль"));
+    }
+    if b == -1 {
+        return Ok(0);
+    }
+    Ok(a % b)
+}
+
+fn signed_bounds(kind: SizedIntKind) -> (i128, i128, u32) {
+    match kind {
+        SizedIntKind::I8 => (i128::from(i8::MIN), i128::from(i8::MAX), 8),
+        SizedIntKind::I16 => (i128::from(i16::MIN), i128::from(i16::MAX), 16),
+        SizedIntKind::I32 => (i128::from(i32::MIN), i128::from(i32::MAX), 32),
+        SizedIntKind::I128 => (i128::MIN, i128::MAX, 128),
+        SizedIntKind::Isize => (isize::MIN as i128, isize::MAX as i128, isize::BITS),
+        _ => (i128::MIN, i128::MAX, 128),
+    }
+}
+
+fn unsigned_bits(kind: SizedIntKind) -> u32 {
+    match kind {
+        SizedIntKind::U8 => 8,
+        SizedIntKind::U16 => 16,
+        SizedIntKind::U32 => 32,
+        SizedIntKind::U64 => 64,
+        SizedIntKind::U128 => 128,
+        SizedIntKind::Usize => usize::BITS,
+        _ => 128,
+    }
+}
+
+fn unsigned_max(kind: SizedIntKind) -> u128 {
+    match kind {
+        SizedIntKind::U8 => u128::from(u8::MAX),
+        SizedIntKind::U16 => u128::from(u16::MAX),
+        SizedIntKind::U32 => u128::from(u32::MAX),
+        SizedIntKind::U64 => u128::from(u64::MAX),
+        SizedIntKind::U128 => u128::MAX,
+        SizedIntKind::Usize => usize::MAX as u128,
+        _ => u128::MAX,
+    }
+}
+
+pub fn sized_int_neg(a: &SizedIntVal, overflow: OverflowPolicy, line: u32) -> EvalResult<Value> {
+    match a {
+        SizedIntVal::Signed(kind, v) => {
+            let (min, max, _) = signed_bounds(*kind);
+            if *v == min {
+                return match overflow {
+                    OverflowPolicy::Checked => {
+                        Err(EvalError::runtime(line, "переполнение при отрицании"))
+                    }
+                    OverflowPolicy::Saturating => {
+                        Ok(Value::sized_int(SizedIntVal::Signed(*kind, max)))
+                    }
+                    OverflowPolicy::Wrapping | OverflowPolicy::CargoDefault => Ok(
+                        Value::sized_int(SizedIntVal::wrap_signed(*kind, v.wrapping_neg())),
+                    ),
+                };
+            }
+            Ok(Value::sized_int(SizedIntVal::wrap_signed(*kind, -*v)))
+        }
+        SizedIntVal::Unsigned(kind, v) => match overflow {
+            OverflowPolicy::Checked if *v != 0 => {
+                Err(EvalError::runtime(line, "переполнение при отрицании"))
+            }
+            OverflowPolicy::Saturating => Ok(Value::sized_int(SizedIntVal::Unsigned(*kind, 0))),
+            _ => Ok(Value::sized_int(SizedIntVal::wrap_unsigned(
+                *kind,
+                v.wrapping_neg(),
+            ))),
+        },
+    }
+}
+
+pub fn sized_int_abs(a: &SizedIntVal, line: u32) -> EvalResult<Value> {
+    match a {
+        SizedIntVal::Signed(kind, v) => {
+            let (min, _, _) = signed_bounds(*kind);
+            if *v == min {
+                return Err(EvalError::runtime(
+                    line,
+                    "abs: результат не помещается в целое число",
+                ));
+            }
+            Ok(Value::sized_int(SizedIntVal::wrap_signed(*kind, v.abs())))
+        }
+        SizedIntVal::Unsigned(kind, v) => Ok(Value::sized_int(SizedIntVal::Unsigned(*kind, *v))),
+    }
+}
+
+pub fn sized_int_div_trunc(a: &SizedIntVal, b: &SizedIntVal, line: u32) -> EvalResult<Value> {
+    match (a, b) {
+        (SizedIntVal::Signed(kind, x), SizedIntVal::Signed(_, y)) => {
+            if *y == 0 {
+                return Err(EvalError::runtime(line, "деление на ноль"));
+            }
+            let (min, _, _) = signed_bounds(*kind);
+            if *x == min && *y == -1 {
+                return Err(EvalError::runtime(line, "переполнение при делении"));
+            }
+            Ok(Value::sized_int(SizedIntVal::wrap_signed(*kind, *x / *y)))
+        }
+        (SizedIntVal::Unsigned(kind, x), SizedIntVal::Unsigned(_, y)) => {
+            if *y == 0 {
+                return Err(EvalError::runtime(line, "деление на ноль"));
+            }
+            Ok(Value::sized_int(SizedIntVal::wrap_unsigned(*kind, *x / *y)))
+        }
+        _ => Err(EvalError::runtime(line, "несовместимые типы в делении")),
+    }
+}
+
+pub fn sized_int_rem_trunc(a: &SizedIntVal, b: &SizedIntVal, line: u32) -> EvalResult<Value> {
+    match (a, b) {
+        (SizedIntVal::Signed(kind, x), SizedIntVal::Signed(_, y)) => {
+            if *y == 0 {
+                return Err(EvalError::runtime(line, "деление на ноль"));
+            }
+            if *y == -1 {
+                return Ok(Value::sized_int(SizedIntVal::wrap_signed(*kind, 0)));
+            }
+            Ok(Value::sized_int(SizedIntVal::wrap_signed(*kind, *x % *y)))
+        }
+        (SizedIntVal::Unsigned(kind, x), SizedIntVal::Unsigned(_, y)) => {
+            if *y == 0 {
+                return Err(EvalError::runtime(line, "деление на ноль"));
+            }
+            Ok(Value::sized_int(SizedIntVal::wrap_unsigned(*kind, *x % *y)))
+        }
+        _ => Err(EvalError::runtime(line, "несовместимые типы в делении")),
+    }
+}
+
+#[allow(dead_code)]
+pub fn sized_int_binop(
+    op: BinOp,
+    a: &SizedIntVal,
+    b: &SizedIntVal,
+    line: u32,
+) -> EvalResult<Value> {
+    sized_int_binop_with_policy(op, a, b, OverflowPolicy::CargoDefault, line)
+}
+
+fn checked_signed_op(op: BinOp, kind: SizedIntKind, x: i128, y: i128) -> Option<i128> {
+    let (min, max, _) = signed_bounds(kind);
+    let res = match op {
+        BinOp::Add => x.checked_add(y)?,
+        BinOp::Sub => x.checked_sub(y)?,
+        BinOp::Mul => x.checked_mul(y)?,
+        _ => return None,
+    };
+    (res >= min && res <= max).then_some(res)
+}
+
+fn checked_unsigned_op(op: BinOp, kind: SizedIntKind, x: u128, y: u128) -> Option<u128> {
+    let max = unsigned_max(kind);
+    let res = match op {
+        BinOp::Add => x.checked_add(y)?,
+        BinOp::Sub => x.checked_sub(y)?,
+        BinOp::Mul => x.checked_mul(y)?,
+        _ => return None,
+    };
+    (res <= max).then_some(res)
+}
+
+pub fn sized_int_binop_with_policy(
+    op: BinOp,
+    a: &SizedIntVal,
+    b: &SizedIntVal,
+    overflow: OverflowPolicy,
+    line: u32,
+) -> EvalResult<Value> {
+    match (a, b) {
+        (SizedIntVal::Signed(kind, x), SizedIntVal::Signed(_, y)) => {
+            let (min, max, bits) = signed_bounds(*kind);
+            let res = match op {
+                BinOp::Add | BinOp::Sub | BinOp::Mul => match overflow {
+                    OverflowPolicy::Checked => checked_signed_op(op, *kind, *x, *y)
+                        .ok_or_else(|| EvalError::runtime(line, "переполнение целого числа"))?,
+                    OverflowPolicy::Saturating => {
+                        let raw = match op {
+                            BinOp::Add => x.saturating_add(*y),
+                            BinOp::Sub => x.saturating_sub(*y),
+                            BinOp::Mul => x.saturating_mul(*y),
+                            _ => unreachable!(),
+                        };
+                        raw.clamp(min, max)
+                    }
+                    OverflowPolicy::CargoDefault | OverflowPolicy::Wrapping => match op {
+                        BinOp::Add => x.wrapping_add(*y),
+                        BinOp::Sub => x.wrapping_sub(*y),
+                        BinOp::Mul => x.wrapping_mul(*y),
+                        _ => unreachable!(),
+                    },
+                },
+                BinOp::Div => {
+                    if *y == 0 {
+                        return Err(EvalError::runtime(line, "деление на ноль"));
+                    }
+                    if *x == min && *y == -1 {
+                        return Err(EvalError::runtime(line, "переполнение при делении"));
+                    }
+                    let q = *x / *y;
+                    let r = *x % *y;
+                    if r != 0 && (r < 0) != (*y < 0) {
+                        q - 1
+                    } else {
+                        q
+                    }
+                }
+                BinOp::Mod => {
+                    if *y == 0 {
+                        return Err(EvalError::runtime(line, "деление на ноль"));
+                    }
+                    if *y == -1 {
+                        0
+                    } else {
+                        let r = *x % *y;
+                        if r != 0 && (r < 0) != (*y < 0) {
+                            r + *y
+                        } else {
+                            r
+                        }
+                    }
+                }
+                BinOp::Pow => {
+                    if *y < 0 {
+                        return Err(EvalError::runtime(line, "отрицательная степень"));
+                    }
+                    let exp = u32::try_from(*y).map_err(|_| {
+                        EvalError::runtime(line, "переполнение при возведении в степень")
+                    })?;
+                    let pow_val = x.checked_pow(exp).ok_or_else(|| {
+                        EvalError::runtime(line, "переполнение при возведении в степень")
+                    })?;
+                    if overflow == OverflowPolicy::Checked && (pow_val < min || pow_val > max) {
+                        return Err(EvalError::runtime(
+                            line,
+                            "переполнение при возведении в степень",
+                        ));
+                    }
+                    pow_val
+                }
+                BinOp::Intersect => *x & *y,
+                BinOp::Union => *x | *y,
+                BinOp::SymDiff => *x ^ *y,
+                BinOp::Shl => {
+                    if *y < 0 || *y >= i128::from(bits) {
+                        return Err(EvalError::runtime(line, "сдвиг вне допустимого диапазона"));
+                    }
+                    x.wrapping_shl(*y as u32)
+                }
+                BinOp::Shr => {
+                    if *y < 0 || *y >= i128::from(bits) {
+                        return Err(EvalError::runtime(line, "сдвиг вне допустимого диапазона"));
+                    }
+                    x.wrapping_shr(*y as u32)
+                }
+                _ => {
+                    return Err(EvalError::runtime(line, "недопустимая бинарная операция"));
+                }
+            };
+            Ok(Value::sized_int(SizedIntVal::wrap_signed(*kind, res)))
+        }
+        (SizedIntVal::Unsigned(kind, x), SizedIntVal::Unsigned(_, y)) => {
+            let bits = unsigned_bits(*kind);
+            let max = unsigned_max(*kind);
+            let res = match op {
+                BinOp::Add | BinOp::Sub | BinOp::Mul => match overflow {
+                    OverflowPolicy::Checked => checked_unsigned_op(op, *kind, *x, *y)
+                        .ok_or_else(|| EvalError::runtime(line, "переполнение целого числа"))?,
+                    OverflowPolicy::Saturating => {
+                        let raw = match op {
+                            BinOp::Add => x.saturating_add(*y),
+                            BinOp::Sub => x.saturating_sub(*y),
+                            BinOp::Mul => x.saturating_mul(*y),
+                            _ => unreachable!(),
+                        };
+                        raw.min(max)
+                    }
+                    OverflowPolicy::CargoDefault | OverflowPolicy::Wrapping => match op {
+                        BinOp::Add => x.wrapping_add(*y),
+                        BinOp::Sub => x.wrapping_sub(*y),
+                        BinOp::Mul => x.wrapping_mul(*y),
+                        _ => unreachable!(),
+                    },
+                },
+                BinOp::Div => {
+                    if *y == 0 {
+                        return Err(EvalError::runtime(line, "деление на ноль"));
+                    }
+                    *x / *y
+                }
+                BinOp::Mod => {
+                    if *y == 0 {
+                        return Err(EvalError::runtime(line, "деление на ноль"));
+                    }
+                    *x % *y
+                }
+                BinOp::Pow => {
+                    let exp = u32::try_from(*y).map_err(|_| {
+                        EvalError::runtime(line, "переполнение при возведении в степень")
+                    })?;
+                    let pow_val = x.checked_pow(exp).ok_or_else(|| {
+                        EvalError::runtime(line, "переполнение при возведении в степень")
+                    })?;
+                    if overflow == OverflowPolicy::Checked && pow_val > max {
+                        return Err(EvalError::runtime(
+                            line,
+                            "переполнение при возведении в степень",
+                        ));
+                    }
+                    pow_val
+                }
+                BinOp::Intersect => *x & *y,
+                BinOp::Union => *x | *y,
+                BinOp::SymDiff => *x ^ *y,
+                BinOp::Shl => {
+                    if *y >= u128::from(bits) {
+                        return Err(EvalError::runtime(line, "сдвиг вне допустимого диапазона"));
+                    }
+                    x.wrapping_shl(*y as u32)
+                }
+                BinOp::Shr => {
+                    if *y >= u128::from(bits) {
+                        return Err(EvalError::runtime(line, "сдвиг вне допустимого диапазона"));
+                    }
+                    x.wrapping_shr(*y as u32)
+                }
+                _ => {
+                    return Err(EvalError::runtime(line, "недопустимая бинарная операция"));
+                }
+            };
+            Ok(Value::sized_int(SizedIntVal::wrap_unsigned(*kind, res)))
+        }
+        _ => Err(EvalError::runtime(line, "несовместимые типы в операции")),
+    }
+}
+
+pub fn sized_int_method(
+    name: &str,
+    a: &SizedIntVal,
+    b: &SizedIntVal,
+    line: u32,
+) -> EvalResult<Value> {
+    match (a, b) {
+        (SizedIntVal::Signed(kind, x), SizedIntVal::Signed(_, y)) => {
+            let (min, max, _) = signed_bounds(*kind);
+            match name {
+                "wrapping_add" => Ok(Value::sized_int(SizedIntVal::wrap_signed(
+                    *kind,
+                    x.wrapping_add(*y),
+                ))),
+                "wrapping_sub" => Ok(Value::sized_int(SizedIntVal::wrap_signed(
+                    *kind,
+                    x.wrapping_sub(*y),
+                ))),
+                "wrapping_mul" => Ok(Value::sized_int(SizedIntVal::wrap_signed(
+                    *kind,
+                    x.wrapping_mul(*y),
+                ))),
+                "saturating_add" => Ok(Value::sized_int(SizedIntVal::wrap_signed(
+                    *kind,
+                    x.saturating_add(*y).clamp(min, max),
+                ))),
+                "saturating_sub" => Ok(Value::sized_int(SizedIntVal::wrap_signed(
+                    *kind,
+                    x.saturating_sub(*y).clamp(min, max),
+                ))),
+                "saturating_mul" => Ok(Value::sized_int(SizedIntVal::wrap_signed(
+                    *kind,
+                    x.saturating_mul(*y).clamp(min, max),
+                ))),
+                "checked_add" => Ok(checked_signed_op(BinOp::Add, *kind, *x, *y)
+                    .map_or(Value::Null, |v| {
+                        Value::sized_int(SizedIntVal::Signed(*kind, v))
+                    })),
+                "checked_sub" => Ok(checked_signed_op(BinOp::Sub, *kind, *x, *y)
+                    .map_or(Value::Null, |v| {
+                        Value::sized_int(SizedIntVal::Signed(*kind, v))
+                    })),
+                "checked_mul" => Ok(checked_signed_op(BinOp::Mul, *kind, *x, *y)
+                    .map_or(Value::Null, |v| {
+                        Value::sized_int(SizedIntVal::Signed(*kind, v))
+                    })),
+                "checked_div" => {
+                    if *y == 0 || (*x == min && *y == -1) {
+                        Ok(Value::Null)
+                    } else {
+                        Ok(Value::sized_int(SizedIntVal::Signed(*kind, *x / *y)))
+                    }
+                }
+                "checked_rem" => {
+                    if *y == 0 || (*x == min && *y == -1) {
+                        Ok(Value::Null)
+                    } else {
+                        Ok(Value::sized_int(SizedIntVal::Signed(*kind, *x % *y)))
+                    }
+                }
+                _ => Err(EvalError::runtime(
+                    line,
+                    format!("неизвестный метод «{name}»"),
+                )),
+            }
+        }
+        (SizedIntVal::Unsigned(kind, x), SizedIntVal::Unsigned(_, y)) => {
+            let max = unsigned_max(*kind);
+            match name {
+                "wrapping_add" => Ok(Value::sized_int(SizedIntVal::wrap_unsigned(
+                    *kind,
+                    x.wrapping_add(*y),
+                ))),
+                "wrapping_sub" => Ok(Value::sized_int(SizedIntVal::wrap_unsigned(
+                    *kind,
+                    x.wrapping_sub(*y),
+                ))),
+                "wrapping_mul" => Ok(Value::sized_int(SizedIntVal::wrap_unsigned(
+                    *kind,
+                    x.wrapping_mul(*y),
+                ))),
+                "saturating_add" => Ok(Value::sized_int(SizedIntVal::wrap_unsigned(
+                    *kind,
+                    x.saturating_add(*y).min(max),
+                ))),
+                "saturating_sub" => Ok(Value::sized_int(SizedIntVal::wrap_unsigned(
+                    *kind,
+                    x.saturating_sub(*y).min(max),
+                ))),
+                "saturating_mul" => Ok(Value::sized_int(SizedIntVal::wrap_unsigned(
+                    *kind,
+                    x.saturating_mul(*y).min(max),
+                ))),
+                "checked_add" => Ok(checked_unsigned_op(BinOp::Add, *kind, *x, *y)
+                    .map_or(Value::Null, |v| {
+                        Value::sized_int(SizedIntVal::Unsigned(*kind, v))
+                    })),
+                "checked_sub" => Ok(checked_unsigned_op(BinOp::Sub, *kind, *x, *y)
+                    .map_or(Value::Null, |v| {
+                        Value::sized_int(SizedIntVal::Unsigned(*kind, v))
+                    })),
+                "checked_mul" => Ok(checked_unsigned_op(BinOp::Mul, *kind, *x, *y)
+                    .map_or(Value::Null, |v| {
+                        Value::sized_int(SizedIntVal::Unsigned(*kind, v))
+                    })),
+                "checked_div" => Ok(x.checked_div(*y).map_or(Value::Null, |v| {
+                    Value::sized_int(SizedIntVal::Unsigned(*kind, v))
+                })),
+                "checked_rem" => Ok(x.checked_rem(*y).map_or(Value::Null, |v| {
+                    Value::sized_int(SizedIntVal::Unsigned(*kind, v))
+                })),
+                _ => Err(EvalError::runtime(
+                    line,
+                    format!("неизвестный метод «{name}»"),
+                )),
+            }
+        }
+        _ => Err(EvalError::runtime(line, "несовместимые типы в операции")),
+    }
+}
+
+pub fn int64_method(name: &str, a: i64, b: i64, line: u32) -> EvalResult<Value> {
+    match name {
+        "wrapping_add" => Ok(Value::Int(a.wrapping_add(b))),
+        "wrapping_sub" => Ok(Value::Int(a.wrapping_sub(b))),
+        "wrapping_mul" => Ok(Value::Int(a.wrapping_mul(b))),
+        "saturating_add" => Ok(Value::Int(a.saturating_add(b))),
+        "saturating_sub" => Ok(Value::Int(a.saturating_sub(b))),
+        "saturating_mul" => Ok(Value::Int(a.saturating_mul(b))),
+        "checked_add" => Ok(a.checked_add(b).map_or(Value::Null, Value::Int)),
+        "checked_sub" => Ok(a.checked_sub(b).map_or(Value::Null, Value::Int)),
+        "checked_mul" => Ok(a.checked_mul(b).map_or(Value::Null, Value::Int)),
+        "checked_div" => Ok(a.checked_div(b).map_or(Value::Null, Value::Int)),
+        "checked_rem" => Ok(a.checked_rem(b).map_or(Value::Null, Value::Int)),
+        _ => Err(EvalError::runtime(
+            line,
+            format!("неизвестный метод «{name}»"),
+        )),
     }
 }
 
@@ -137,38 +633,61 @@ pub fn sign_float(x: f64) -> i64 {
     i64::from(x > 0.0) - i64::from(x < 0.0)
 }
 
-pub fn usize_at(len: usize, index: i64, line: u32) -> EvalResult<usize> {
-    let len_i = len as i64;
-    let pos = if index < 0 { len_i + index } else { index };
-    if pos < 0 || pos >= len_i {
+pub fn bytes_at(len: usize, index: i64, line: u32) -> EvalResult<usize> {
+    let pos = usize::try_from(index)
+        .map_err(|_| EvalError::runtime(line, format!("индекс {index} вне буфера длины {len}")))?;
+    if pos >= len {
         return Err(EvalError::runtime(
             line,
-            format!("индекс {index} вне списка длины {len_i}"),
+            format!("индекс {index} вне буфера длины {len}"),
         ));
     }
-    Ok(pos as usize)
+    Ok(pos)
+}
+
+pub fn usize_at(len: usize, index: i64, line: u32) -> EvalResult<usize> {
+    let len128 = len as i128;
+    let pos = if index < 0 {
+        len128 + i128::from(index)
+    } else {
+        i128::from(index)
+    };
+    if pos < 0 || pos >= len128 {
+        return Err(EvalError::runtime(
+            line,
+            format!("индекс {index} вне списка длины {len}"),
+        ));
+    }
+    usize::try_from(pos)
+        .map_err(|_| EvalError::runtime(line, format!("индекс {index} вне диапазона")))
 }
 
 pub fn insert_pos(len: usize, index: i64, line: u32) -> EvalResult<usize> {
-    let len_i = len as i64;
-    let pos = if index < 0 { len_i + index } else { index };
-    if pos < 0 || pos > len_i {
+    let len128 = len as i128;
+    let pos = if index < 0 {
+        len128 + i128::from(index)
+    } else {
+        i128::from(index)
+    };
+    if pos < 0 || pos > len128 {
         return Err(EvalError::runtime(
             line,
-            format!("индекс {index} вне списка длины {len_i}"),
+            format!("индекс {index} вне списка длины {len}"),
         ));
     }
-    Ok(pos as usize)
+    usize::try_from(pos)
+        .map_err(|_| EvalError::runtime(line, format!("индекс {index} вне диапазона")))
 }
 
 pub fn slice_range(len: usize, start: Option<i64>, stop: Option<i64>) -> std::ops::Range<usize> {
-    let len = len as i64;
+    let len128 = len as i128;
     let clamp = |v: i64| {
-        let v = if v < 0 { len + v } else { v };
-        v.clamp(0, len) as usize
+        let v = i128::from(v);
+        let v = if v < 0 { len128 + v } else { v };
+        usize::try_from(v.clamp(0, len128)).expect("ограниченная граница среза помещается в usize")
     };
-    let a = clamp(start.unwrap_or(0));
-    let b = clamp(stop.unwrap_or(len));
+    let a = start.map_or(0, clamp);
+    let b = stop.map_or(len, clamp);
     a.min(b)..b
 }
 
@@ -209,7 +728,8 @@ pub fn stepped_slice_bounds(
             None => len128,
         };
         let count = if s < e {
-            (((e - s - 1) / stride) + 1) as usize
+            usize::try_from(((e - s - 1) / stride) + 1)
+                .expect("длина пошагового среза помещается в usize")
         } else {
             0
         };
@@ -236,7 +756,8 @@ pub fn stepped_slice_bounds(
             None => -1,
         };
         let count = if s > e {
-            (((s - e - 1) / (-stride)) + 1) as usize
+            usize::try_from(((s - e - 1) / (-stride)) + 1)
+                .expect("длина пошагового среза помещается в usize")
         } else {
             0
         };
@@ -396,7 +917,8 @@ pub fn rotate_left_amount(
     } else {
         -(k as i128)
     };
-    Ok(shift.rem_euclid(len as i128) as usize)
+    usize::try_from(shift.rem_euclid(len as i128))
+        .map_err(|_| EvalError::runtime(line, format!("{name}: индекс вне диапазона")))
 }
 
 pub fn find_rotate_to_val(
@@ -1282,6 +1804,58 @@ pub fn clamp_float(x: f64, lo: f64, hi: f64, line: u32) -> EvalResult<f64> {
     })
 }
 
+pub fn clamp_f32(x: f32, lo: f32, hi: f32, line: u32) -> EvalResult<f32> {
+    if lo > hi {
+        return Err(EvalError::runtime(
+            line,
+            format!("clamp: нижняя граница {lo} больше верхней {hi}"),
+        ));
+    }
+    if lo.is_nan() || hi.is_nan() {
+        return Err(EvalError::runtime(line, "clamp: границы не могут быть NaN"));
+    }
+    Ok(if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    })
+}
+
+pub fn clamp_sized_int(
+    x: &SizedIntVal,
+    lo: &SizedIntVal,
+    hi: &SizedIntVal,
+    line: u32,
+) -> EvalResult<Value> {
+    if x.kind() != lo.kind() || x.kind() != hi.kind() {
+        return Err(EvalError::runtime(line, "несовместимые типы в clamp"));
+    }
+    if lo.cmp_num(hi) == Ordering::Greater {
+        let fmt = |v: &SizedIntVal| match v {
+            SizedIntVal::Signed(_, n) => n.to_string(),
+            SizedIntVal::Unsigned(_, n) => n.to_string(),
+        };
+        return Err(EvalError::runtime(
+            line,
+            format!(
+                "clamp: нижняя граница {} больше верхней {}",
+                fmt(lo),
+                fmt(hi)
+            ),
+        ));
+    }
+    let chosen = if x.cmp_num(lo) == Ordering::Less {
+        lo
+    } else if x.cmp_num(hi) == Ordering::Greater {
+        hi
+    } else {
+        x
+    };
+    Ok(Value::sized_int(chosen.clone()))
+}
+
 pub fn solve(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
     let n = b.len();
     if a.len() != n || a.iter().any(|row| row.len() != n) {
@@ -2005,5 +2579,221 @@ pub fn period_val(
             }
         }
         _ => Err(EvalError::runtime(line, "period требует список или строку")),
+    }
+}
+
+pub fn parse_sized_num(name: &str, text: &str, line: u32) -> EvalResult<Value> {
+    let t = text.trim();
+    let err = || EvalError::runtime(line, format!("«{text}» не удаётся преобразовать в {name}"));
+    match name {
+        "i8" => Ok(Value::sized_int(SizedIntVal::Signed(
+            SizedIntKind::I8,
+            i128::from(t.parse::<i8>().map_err(|_| err())?),
+        ))),
+        "i16" => Ok(Value::sized_int(SizedIntVal::Signed(
+            SizedIntKind::I16,
+            i128::from(t.parse::<i16>().map_err(|_| err())?),
+        ))),
+        "i32" => Ok(Value::sized_int(SizedIntVal::Signed(
+            SizedIntKind::I32,
+            i128::from(t.parse::<i32>().map_err(|_| err())?),
+        ))),
+        "i64" => Ok(Value::Int(t.parse::<i64>().map_err(|_| err())?)),
+        "i128" => Ok(Value::sized_int(SizedIntVal::Signed(
+            SizedIntKind::I128,
+            t.parse::<i128>().map_err(|_| err())?,
+        ))),
+        "isize" => Ok(Value::sized_int(SizedIntVal::Signed(
+            SizedIntKind::Isize,
+            t.parse::<isize>().map_err(|_| err())? as i128,
+        ))),
+        "u8" => Ok(Value::sized_int(SizedIntVal::Unsigned(
+            SizedIntKind::U8,
+            u128::from(t.parse::<u8>().map_err(|_| err())?),
+        ))),
+        "u16" => Ok(Value::sized_int(SizedIntVal::Unsigned(
+            SizedIntKind::U16,
+            u128::from(t.parse::<u16>().map_err(|_| err())?),
+        ))),
+        "u32" => Ok(Value::sized_int(SizedIntVal::Unsigned(
+            SizedIntKind::U32,
+            u128::from(t.parse::<u32>().map_err(|_| err())?),
+        ))),
+        "u64" => Ok(Value::sized_int(SizedIntVal::Unsigned(
+            SizedIntKind::U64,
+            u128::from(t.parse::<u64>().map_err(|_| err())?),
+        ))),
+        "u128" => Ok(Value::sized_int(SizedIntVal::Unsigned(
+            SizedIntKind::U128,
+            t.parse::<u128>().map_err(|_| err())?,
+        ))),
+        "usize" => Ok(Value::sized_int(SizedIntVal::Unsigned(
+            SizedIntKind::Usize,
+            t.parse::<usize>().map_err(|_| err())? as u128,
+        ))),
+        "f32" => Ok(Value::F32(t.parse::<f32>().map_err(|_| err())?)),
+        "f64" => Ok(Value::Float(t.parse::<f64>().map_err(|_| err())?)),
+        _ => Err(err()),
+    }
+}
+
+pub fn cast_value(val: Value, target: &Type, line: u32) -> EvalResult<Value> {
+    let as_signed_i128 = |v: &Value| -> Option<i128> {
+        match v {
+            Value::Int(n) => Some(i128::from(*n)),
+            Value::SizedInt(s) => Some(match s.as_ref() {
+                SizedIntVal::Signed(_, x) => *x,
+                SizedIntVal::Unsigned(_, x) => *x as i128,
+            }),
+            Value::Float(f) => Some(*f as i128),
+            Value::F32(f) => Some(*f as i128),
+            Value::Bool(b) => Some(i128::from(*b)),
+            Value::Char(c) => Some(i128::from(*c as u32)),
+            _ => None,
+        }
+    };
+    let as_unsigned_u128 = |v: &Value| -> Option<u128> {
+        match v {
+            Value::Int(n) => Some(*n as i128 as u128),
+            Value::SizedInt(s) => Some(match s.as_ref() {
+                SizedIntVal::Signed(_, x) => *x as u128,
+                SizedIntVal::Unsigned(_, x) => *x,
+            }),
+            Value::Float(f) => Some(*f as u128),
+            Value::F32(f) => Some(*f as u128),
+            Value::Bool(b) => Some(u128::from(*b)),
+            Value::Char(c) => Some(u128::from(*c as u32)),
+            _ => None,
+        }
+    };
+    let as_f64 = |v: &Value| -> Option<f64> {
+        match v {
+            Value::Int(n) => Some(*n as f64),
+            Value::SizedInt(s) => Some(s.to_f64()),
+            Value::Float(f) => Some(*f),
+            Value::F32(f) => Some(f64::from(*f)),
+            _ => None,
+        }
+    };
+
+    match target {
+        Type::Int => {
+            let n = as_signed_i128(&val)
+                .ok_or_else(|| EvalError::runtime(line, "недопустимое приведение к int"))?;
+            Ok(Value::Int(n as i64))
+        }
+        Type::I8 | Type::I16 | Type::I32 | Type::I128 | Type::Isize => {
+            let kind = match target {
+                Type::I8 => SizedIntKind::I8,
+                Type::I16 => SizedIntKind::I16,
+                Type::I32 => SizedIntKind::I32,
+                Type::I128 => SizedIntKind::I128,
+                Type::Isize => SizedIntKind::Isize,
+                _ => unreachable!(),
+            };
+            let n = as_signed_i128(&val)
+                .ok_or_else(|| EvalError::runtime(line, "недопустимое приведение к целому"))?;
+            Ok(Value::sized_int(SizedIntVal::wrap_signed(kind, n)))
+        }
+        Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::U128 | Type::Usize => {
+            let kind = match target {
+                Type::U8 => SizedIntKind::U8,
+                Type::U16 => SizedIntKind::U16,
+                Type::U32 => SizedIntKind::U32,
+                Type::U64 => SizedIntKind::U64,
+                Type::U128 => SizedIntKind::U128,
+                Type::Usize => SizedIntKind::Usize,
+                _ => unreachable!(),
+            };
+            let n = as_unsigned_u128(&val).ok_or_else(|| {
+                EvalError::runtime(line, "недопустимое приведение к беззнаковому целому")
+            })?;
+            Ok(Value::sized_int(SizedIntVal::wrap_unsigned(kind, n)))
+        }
+        Type::Float => {
+            let f = as_f64(&val)
+                .ok_or_else(|| EvalError::runtime(line, "недопустимое приведение к float"))?;
+            Ok(Value::Float(f))
+        }
+        Type::F32 => {
+            let f = as_f64(&val)
+                .ok_or_else(|| EvalError::runtime(line, "недопустимое приведение к f32"))?;
+            Ok(Value::F32(f as f32))
+        }
+        Type::Char => match val {
+            Value::Char(c) => Ok(Value::Char(c)),
+            Value::Int(n) => Ok(Value::Char((n as u8) as char)),
+            Value::SizedInt(ref s) => match s.as_ref() {
+                SizedIntVal::Unsigned(SizedIntKind::U8, v) => Ok(Value::Char((*v as u8) as char)),
+                _ => Err(EvalError::runtime(
+                    line,
+                    "к char можно привести только u8 или char",
+                )),
+            },
+            _ => Err(EvalError::runtime(line, "недопустимое приведение к char")),
+        },
+        Type::Ptr { .. }
+        | Type::NonNull(_)
+        | Type::CStr
+        | Type::CString
+        | Type::Opaque(_)
+        | Type::ForeignRust { .. } => Err(EvalError::runtime(
+            line,
+            "E_WASM_NATIVE_FFI: приведение типов указателей/FFI доступно только при нативной компиляции (aoclangc)",
+        )),
+        _ => Err(EvalError::runtime(
+            line,
+            "неподдерживаемое приведение типа «as» в WASM",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn u32_boundary_indices_and_counts_do_not_wrap() {
+        assert!(usize_at(5, 1i64 << 32, 1).is_err());
+        assert!(usize_at(5, -(1i64 << 32), 1).is_err());
+        assert_eq!(usize_at(5, -1, 1).unwrap(), 4);
+        assert!(insert_pos(5, 1i64 << 32, 1).is_err());
+        assert!(insert_pos(5, -(1i64 << 32), 1).is_err());
+        assert_eq!(insert_pos(5, 5, 1).unwrap(), 5);
+        assert_eq!(slice_range(5, Some(1i64 << 32), None), 5..5);
+        assert_eq!(slice_range(5, Some(-(1i64 << 32)), Some(1i64 << 32)), 0..5);
+        assert_eq!(
+            stepped_slice_bounds(5, Some(-(1i64 << 32)), Some(1i64 << 32), 1i64 << 32, 1).unwrap(),
+            (0, 1i128 << 32, 1)
+        );
+        assert_eq!(
+            rotate_left_amount(3, 1i64 << 32, DIR_LEFT, "rotate", 1).unwrap(),
+            1
+        );
+        assert!(char_at("abc", 1i64 << 32, 1).is_err());
+        assert!(char_at("abc", -(1i64 << 32), 1).is_err());
+        let mut noop_tick = || Ok(());
+        let mut check_reserve =
+            |bytes: usize, op: &str, line: u32| crate::value::check_single_alloc(bytes, op, line);
+        assert!(
+            choices(
+                &[Value::Int(1), Value::Int(2)],
+                1i64 << 32,
+                1,
+                &mut noop_tick,
+                &mut check_reserve
+            )
+            .is_err()
+        );
+        assert!(
+            comb_rep(
+                &[Value::Int(1), Value::Int(2)],
+                1i64 << 32,
+                1,
+                &mut noop_tick,
+                &mut check_reserve
+            )
+            .is_err()
+        );
     }
 }

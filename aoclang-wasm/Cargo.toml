@@ -5,6 +5,7 @@ name = "aoclang-wasm"
 version = "0.1.0"
 edition = "2024"
 description = "WebAssembly compiler and in-browser AST evaluator for aoclang"
+license = "MIT"
 
 [lib]
 crate-type = ["cdylib", "rlib"]

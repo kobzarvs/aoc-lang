@@ -3,6 +3,7 @@ name = "aoclang-cli"
 version = "0.1.0"
 edition = "2024"
 description = "Компилятор и раннер для автономных файлов .aoc"
+license = "MIT"
 
 [[bin]]
 name = "aoc"

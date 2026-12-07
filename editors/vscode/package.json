@@ -4,6 +4,7 @@
   "description": "Syntax highlighting, live diagnostics, and runner commands for standalone .aoc files, aoc! { ... } macro blocks in Rust, and Markdown fenced code blocks.",
   "version": "0.3.1",
   "publisher": "aoclang",
+  "license": "MIT",
   "engines": {
     "vscode": "^1.80.0"
   },

@@ -1,8 +1,8 @@
 {
   "name": "aoclang-syntax",
   "displayName": "aoclang",
-  "description": "Syntax highlighting, live diagnostics, and runner commands for standalone .aoc files and aoc! { ... } macro blocks in Rust.",
-  "version": "0.3.0",
+  "description": "Syntax highlighting, LSP language features (diagnostics, hover, completion, go to definition), and runner commands for .aoc files and aoc!/program!/module!/tests! macro blocks in Rust.",
+  "version": "0.4.0",
   "publisher": "aoclang",
   "engines": {
     "vscode": "^1.80.0"
@@ -11,7 +11,8 @@
     "Programming Languages"
   ],
   "activationEvents": [
-    "onLanguage:aoclang"
+    "onLanguage:aoclang",
+    "onLanguage:rust"
   ],
   "main": "./extension.js",
   "contributes": {
@@ -80,6 +81,16 @@
     "configuration": {
       "title": "aoclang",
       "properties": {
+        "aoclang.lspPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the `aoclang-lsp` language server binary (auto-detected from PATH and ~/.cargo/bin when empty)."
+        },
+        "aoclang.lsp.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the `aoclang-lsp` language server for diagnostics, hover, completion, and go to definition (falls back to `aoc check --json` when unavailable)."
+        },
         "aoclang.cliPath": {
           "type": "string",
           "default": "",
@@ -88,7 +99,7 @@
         "aoclang.diagnostics.enabled": {
           "type": "boolean",
           "default": true,
-          "description": "Enable live error diagnostics for .aoc files via `aoc check --json`."
+          "description": "Enable live error diagnostics for .aoc files (and fallback `aoc check --json` when LSP is disabled or unavailable)."
         }
       }
     }

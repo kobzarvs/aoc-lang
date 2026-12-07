@@ -1,0 +1,705 @@
+pub mod analysis;
+pub mod builtins;
+pub mod project;
+pub mod protocol;
+pub mod rs_blocks;
+
+use std::collections::HashMap;
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+
+use crate::analysis::{GoodSnapshot, UnitAnalysis, analyze_unit};
+use crate::project::resolve_project_context;
+use crate::protocol::{
+    char_col_to_utf16, line_slice_trimmed, path_to_uri, read_message, uri_to_path,
+    utf16_to_char_col, write_message,
+};
+use crate::rs_blocks::{ExtractedBlock, extract_rs_blocks, rs_pos_to_unit, unit_pos_to_rs};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DocKind {
+    Aoc,
+    Rust,
+}
+
+enum AnalyzedDoc {
+    Aoc(Box<UnitAnalysis>),
+    Rust(Vec<(ExtractedBlock, UnitAnalysis)>),
+}
+
+struct OpenDocument {
+    uri: String,
+    path: Option<PathBuf>,
+    kind: DocKind,
+    text: String,
+    version: Option<i64>,
+    analyzed: AnalyzedDoc,
+    prev_aoc_good: Option<Arc<GoodSnapshot>>,
+    prev_rs_good: HashMap<String, Arc<GoodSnapshot>>,
+}
+
+pub struct LspServer {
+    root_path: Option<PathBuf>,
+    documents: HashMap<String, OpenDocument>,
+    shutdown_requested: bool,
+}
+
+impl Default for LspServer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LspServer {
+    pub fn new() -> Self {
+        Self {
+            root_path: None,
+            documents: HashMap::new(),
+            shutdown_requested: false,
+        }
+    }
+
+    pub fn run<R: BufRead, W: Write>(&mut self, mut reader: R, mut writer: W) -> io::Result<i32> {
+        while let Some(msg) = read_message(&mut reader)? {
+            let method = msg
+                .get("method")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let id = msg.get("id").cloned();
+
+            match method.as_deref() {
+                Some("initialize") => {
+                    if let Some(params) = msg.get("params") {
+                        self.root_path = params
+                            .get("rootUri")
+                            .and_then(Value::as_str)
+                            .and_then(uri_to_path)
+                            .or_else(|| {
+                                params
+                                    .get("rootPath")
+                                    .and_then(Value::as_str)
+                                    .map(PathBuf::from)
+                            });
+                    }
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap_or(Value::Null),
+                        "result": {
+                            "capabilities": {
+                                "textDocumentSync": {
+                                    "openClose": true,
+                                    "change": 1,
+                                    "save": { "includeText": true }
+                                },
+                                "hoverProvider": true,
+                                "completionProvider": {
+                                    "triggerCharacters": [".", ":", "@"]
+                                },
+                                "definitionProvider": true
+                            },
+                            "serverInfo": {
+                                "name": "aoclang-lsp",
+                                "version": env!("CARGO_PKG_VERSION")
+                            }
+                        }
+                    });
+                    write_message(&mut writer, &resp)?;
+                }
+                Some("initialized") => {}
+                Some("shutdown") => {
+                    self.shutdown_requested = true;
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap_or(Value::Null),
+                        "result": Value::Null
+                    });
+                    write_message(&mut writer, &resp)?;
+                }
+                Some("exit") => {
+                    return Ok(if self.shutdown_requested { 0 } else { 1 });
+                }
+                Some("textDocument/didOpen") => {
+                    if let Some(td) = msg.pointer("/params/textDocument")
+                        && let (Some(uri), Some(text)) = (
+                            td.get("uri").and_then(Value::as_str),
+                            td.get("text").and_then(Value::as_str),
+                        )
+                    {
+                        let lang_id = td.get("languageId").and_then(Value::as_str);
+                        let version = td.get("version").and_then(Value::as_i64);
+                        self.open_document(uri, lang_id, text, version);
+                        self.publish_diagnostics(uri, &mut writer)?;
+                    }
+                }
+                Some("textDocument/didChange") => {
+                    if let Some(params) = msg.get("params")
+                        && let Some(uri) =
+                            params.pointer("/textDocument/uri").and_then(Value::as_str)
+                    {
+                        let version = params
+                            .pointer("/textDocument/version")
+                            .and_then(Value::as_i64);
+                        if let Some(changes) =
+                            params.get("contentChanges").and_then(Value::as_array)
+                        {
+                            self.apply_changes(uri, version, changes);
+                            self.publish_diagnostics(uri, &mut writer)?;
+                        }
+                    }
+                }
+                Some("textDocument/didSave") => {
+                    if let Some(params) = msg.get("params")
+                        && let Some(uri) =
+                            params.pointer("/textDocument/uri").and_then(Value::as_str)
+                    {
+                        if let Some(text) = params.get("text").and_then(Value::as_str) {
+                            self.update_full_text(uri, None, text);
+                        } else if let Some(path) = uri_to_path(uri)
+                            && let Ok(disk_text) = std::fs::read_to_string(&path)
+                        {
+                            self.update_full_text(uri, None, &disk_text);
+                        } else {
+                            self.reanalyze(uri);
+                        }
+                        self.publish_diagnostics(uri, &mut writer)?;
+                    }
+                }
+                Some("textDocument/didClose") => {
+                    if let Some(uri) = msg
+                        .pointer("/params/textDocument/uri")
+                        .and_then(Value::as_str)
+                    {
+                        self.documents.remove(uri);
+                        let clear = json!({
+                            "jsonrpc": "2.0",
+                            "method": "textDocument/publishDiagnostics",
+                            "params": {
+                                "uri": uri,
+                                "diagnostics": []
+                            }
+                        });
+                        write_message(&mut writer, &clear)?;
+                    }
+                }
+                Some("textDocument/hover") => {
+                    let result = msg
+                        .get("params")
+                        .and_then(|p| self.handle_hover(p))
+                        .unwrap_or(Value::Null);
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap_or(Value::Null),
+                        "result": result
+                    });
+                    write_message(&mut writer, &resp)?;
+                }
+                Some("textDocument/completion") => {
+                    let result = msg
+                        .get("params")
+                        .map(|p| self.handle_completion(p))
+                        .unwrap_or_else(|| json!([]));
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap_or(Value::Null),
+                        "result": result
+                    });
+                    write_message(&mut writer, &resp)?;
+                }
+                Some("textDocument/definition") => {
+                    let result = msg
+                        .get("params")
+                        .and_then(|p| self.handle_definition(p))
+                        .unwrap_or(Value::Null);
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap_or(Value::Null),
+                        "result": result
+                    });
+                    write_message(&mut writer, &resp)?;
+                }
+                Some(_) => {
+                    if let Some(req_id) = id {
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32601,
+                                "message": "Method not found"
+                            }
+                        });
+                        write_message(&mut writer, &resp)?;
+                    }
+                }
+                None => {}
+            }
+        }
+        Ok(if self.shutdown_requested { 0 } else { 1 })
+    }
+
+    fn detect_kind(uri: &str, lang_id: Option<&str>, path: Option<&Path>) -> DocKind {
+        if matches!(lang_id, Some("rust")) {
+            return DocKind::Rust;
+        }
+        if matches!(lang_id, Some("aoclang" | "aoc")) {
+            return DocKind::Aoc;
+        }
+        if path
+            .and_then(|p| p.extension())
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("rs"))
+            || uri.to_ascii_lowercase().ends_with(".rs")
+        {
+            DocKind::Rust
+        } else {
+            DocKind::Aoc
+        }
+    }
+
+    fn open_document(
+        &mut self,
+        uri: &str,
+        lang_id: Option<&str>,
+        text: &str,
+        version: Option<i64>,
+    ) {
+        let path = uri_to_path(uri);
+        let kind = Self::detect_kind(uri, lang_id, path.as_deref());
+        let mut prev_aoc_good = None;
+        let mut prev_rs_good = HashMap::new();
+        let analyzed = self.analyze_doc(
+            kind,
+            path.as_deref(),
+            text,
+            &mut prev_aoc_good,
+            &mut prev_rs_good,
+        );
+        self.documents.insert(
+            uri.to_string(),
+            OpenDocument {
+                uri: uri.to_string(),
+                path,
+                kind,
+                text: text.to_string(),
+                version,
+                analyzed,
+                prev_aoc_good,
+                prev_rs_good,
+            },
+        );
+    }
+
+    fn apply_changes(&mut self, uri: &str, version: Option<i64>, changes: &[Value]) {
+        let Some(doc) = self.documents.get_mut(uri) else {
+            return;
+        };
+        if let Some(v) = version {
+            doc.version = Some(v);
+        }
+        for ch in changes {
+            let Some(new_text) = ch.get("text").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(range) = ch.get("range") {
+                apply_incremental_edit(&mut doc.text, range, new_text);
+            } else {
+                doc.text = new_text.to_string();
+            }
+        }
+        self.reanalyze(uri);
+    }
+
+    fn update_full_text(&mut self, uri: &str, version: Option<i64>, text: &str) {
+        if let Some(doc) = self.documents.get_mut(uri) {
+            doc.text = text.to_string();
+            if let Some(v) = version {
+                doc.version = Some(v);
+            }
+            self.reanalyze(uri);
+        } else {
+            self.open_document(uri, None, text, version);
+        }
+    }
+
+    fn reanalyze(&mut self, uri: &str) {
+        let root_path = self.root_path.clone();
+        let Some(doc) = self.documents.get_mut(uri) else {
+            return;
+        };
+        doc.analyzed = analyze_doc_with_root(
+            root_path.as_deref(),
+            doc.kind,
+            doc.path.as_deref(),
+            &doc.text,
+            &mut doc.prev_aoc_good,
+            &mut doc.prev_rs_good,
+        );
+    }
+
+    fn analyze_doc(
+        &self,
+        kind: DocKind,
+        path: Option<&Path>,
+        text: &str,
+        prev_aoc_good: &mut Option<Arc<GoodSnapshot>>,
+        prev_rs_good: &mut HashMap<String, Arc<GoodSnapshot>>,
+    ) -> AnalyzedDoc {
+        analyze_doc_with_root(
+            self.root_path.as_deref(),
+            kind,
+            path,
+            text,
+            prev_aoc_good,
+            prev_rs_good,
+        )
+    }
+
+    fn publish_diagnostics<W: Write>(&self, uri: &str, writer: &mut W) -> io::Result<()> {
+        let Some(doc) = self.documents.get(uri) else {
+            return Ok(());
+        };
+        let mut lsp_diags = Vec::new();
+        match &doc.analyzed {
+            AnalyzedDoc::Aoc(unit) => {
+                for d in &unit.diagnostics {
+                    let line_idx = d.line.saturating_sub(1);
+                    let line_text = line_slice_trimmed(&doc.text, d.line);
+                    let start_char = char_col_to_utf16(line_text, d.col);
+                    let end_char = char_col_to_utf16(line_text, d.end_col);
+                    lsp_diags.push(json!({
+                        "range": {
+                            "start": { "line": line_idx, "character": start_char },
+                            "end": { "line": line_idx, "character": end_char.max(start_char) }
+                        },
+                        "severity": if d.is_warning { 2 } else { 1 },
+                        "source": "aoclang",
+                        "message": d.message
+                    }));
+                }
+            }
+            AnalyzedDoc::Rust(blocks) => {
+                for (block, unit) in blocks {
+                    for d in &unit.diagnostics {
+                        let (s_line, s_char) = unit_pos_to_rs(block, &doc.text, d.line, d.col);
+                        let (e_line, e_char) = unit_pos_to_rs(block, &doc.text, d.line, d.end_col);
+                        lsp_diags.push(json!({
+                            "range": {
+                                "start": { "line": s_line, "character": s_char },
+                                "end": { "line": e_line, "character": e_char.max(s_char) }
+                            },
+                            "severity": if d.is_warning { 2 } else { 1 },
+                            "source": "aoclang",
+                            "message": d.message
+                        }));
+                    }
+                }
+            }
+        }
+
+        let mut params = json!({
+            "uri": doc.uri,
+            "diagnostics": lsp_diags
+        });
+        if let Some(ver) = doc.version {
+            params["version"] = json!(ver);
+        }
+        let notif = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": params
+        });
+        write_message(writer, &notif)
+    }
+
+    fn handle_hover(&self, params: &Value) -> Option<Value> {
+        let uri = params
+            .pointer("/textDocument/uri")
+            .and_then(Value::as_str)?;
+        let lsp_line = params.pointer("/position/line").and_then(Value::as_u64)? as u32;
+        let lsp_char = params
+            .pointer("/position/character")
+            .and_then(Value::as_u64)? as u32;
+        let doc = self.documents.get(uri)?;
+
+        match &doc.analyzed {
+            AnalyzedDoc::Aoc(unit) => {
+                let unit_line = lsp_line + 1;
+                let line_text = line_slice_trimmed(&doc.text, unit_line);
+                let unit_col = utf16_to_char_col(line_text, lsp_char);
+                let hover = unit.hover_at(unit_line, unit_col)?;
+                let h_line_text = line_slice_trimmed(&doc.text, hover.line);
+                let s_char = char_col_to_utf16(h_line_text, hover.col);
+                let e_char = char_col_to_utf16(h_line_text, hover.end_col);
+                Some(json!({
+                    "contents": {
+                        "kind": "markdown",
+                        "value": hover.markdown
+                    },
+                    "range": {
+                        "start": { "line": hover.line - 1, "character": s_char },
+                        "end": { "line": hover.line - 1, "character": e_char }
+                    }
+                }))
+            }
+            AnalyzedDoc::Rust(blocks) => {
+                for (block, unit) in blocks {
+                    if let Some((unit_line, unit_col)) =
+                        rs_pos_to_unit(block, &doc.text, lsp_line, lsp_char)
+                        && let Some(hover) = unit.hover_at(unit_line, unit_col)
+                    {
+                        let (s_line, s_char) =
+                            unit_pos_to_rs(block, &doc.text, hover.line, hover.col);
+                        let (e_line, e_char) =
+                            unit_pos_to_rs(block, &doc.text, hover.line, hover.end_col);
+                        return Some(json!({
+                            "contents": {
+                                "kind": "markdown",
+                                "value": hover.markdown
+                            },
+                            "range": {
+                                "start": { "line": s_line, "character": s_char },
+                                "end": { "line": e_line, "character": e_char }
+                            }
+                        }));
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    fn handle_completion(&self, params: &Value) -> Value {
+        let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
+            return json!([]);
+        };
+        let Some(lsp_line) = params.pointer("/position/line").and_then(Value::as_u64) else {
+            return json!([]);
+        };
+        let Some(lsp_char) = params
+            .pointer("/position/character")
+            .and_then(Value::as_u64)
+        else {
+            return json!([]);
+        };
+        let Some(doc) = self.documents.get(uri) else {
+            return json!([]);
+        };
+        let lsp_line = lsp_line as u32;
+        let lsp_char = lsp_char as u32;
+
+        let candidates = match &doc.analyzed {
+            AnalyzedDoc::Aoc(unit) => {
+                let unit_line = lsp_line + 1;
+                let line_text = line_slice_trimmed(&doc.text, unit_line);
+                let unit_col = utf16_to_char_col(line_text, lsp_char);
+                unit.complete_at(unit_line, unit_col)
+            }
+            AnalyzedDoc::Rust(blocks) => {
+                let mut found = Vec::new();
+                for (block, unit) in blocks {
+                    if let Some((unit_line, unit_col)) =
+                        rs_pos_to_unit(block, &doc.text, lsp_line, lsp_char)
+                    {
+                        found = unit.complete_at(unit_line, unit_col);
+                        break;
+                    }
+                }
+                found
+            }
+        };
+
+        let items: Vec<Value> = candidates
+            .into_iter()
+            .map(|c| {
+                let mut obj = json!({
+                    "label": c.label,
+                    "kind": c.kind
+                });
+                if let Some(d) = c.detail {
+                    obj["detail"] = json!(d);
+                }
+                if let Some(doc_str) = c.documentation {
+                    obj["documentation"] = json!({
+                        "kind": "markdown",
+                        "value": doc_str
+                    });
+                }
+                obj
+            })
+            .collect();
+
+        Value::Array(items)
+    }
+
+    fn handle_definition(&self, params: &Value) -> Option<Value> {
+        let uri = params
+            .pointer("/textDocument/uri")
+            .and_then(Value::as_str)?;
+        let lsp_line = params.pointer("/position/line").and_then(Value::as_u64)? as u32;
+        let lsp_char = params
+            .pointer("/position/character")
+            .and_then(Value::as_u64)? as u32;
+        let doc = self.documents.get(uri)?;
+
+        match &doc.analyzed {
+            AnalyzedDoc::Aoc(unit) => {
+                let unit_line = lsp_line + 1;
+                let line_text = line_slice_trimmed(&doc.text, unit_line);
+                let unit_col = utf16_to_char_col(line_text, lsp_char);
+                let def = unit.definition_at(unit_line, unit_col)?;
+                let (target_uri, target_text) = match &def.target_file {
+                    Some(p) => (path_to_uri(p), std::fs::read_to_string(p).ok()?),
+                    None => (doc.uri.clone(), doc.text.clone()),
+                };
+                let tline = line_slice_trimmed(&target_text, def.line);
+                let s_char = char_col_to_utf16(tline, def.col);
+                let e_char = char_col_to_utf16(tline, def.end_col);
+                Some(json!({
+                    "uri": target_uri,
+                    "range": {
+                        "start": { "line": def.line.saturating_sub(1), "character": s_char },
+                        "end": { "line": def.line.saturating_sub(1), "character": e_char }
+                    }
+                }))
+            }
+            AnalyzedDoc::Rust(blocks) => {
+                for (block, unit) in blocks {
+                    if let Some((unit_line, unit_col)) =
+                        rs_pos_to_unit(block, &doc.text, lsp_line, lsp_char)
+                        && let Some(def) = unit.definition_at(unit_line, unit_col)
+                    {
+                        if let Some(ref ext_path) = def.target_file {
+                            let target_text = std::fs::read_to_string(ext_path).unwrap_or_default();
+                            let tline = line_slice_trimmed(&target_text, def.line);
+                            let s_char = char_col_to_utf16(tline, def.col);
+                            let e_char = char_col_to_utf16(tline, def.end_col);
+                            return Some(json!({
+                                "uri": path_to_uri(ext_path),
+                                "range": {
+                                    "start": { "line": def.line.saturating_sub(1), "character": s_char },
+                                    "end": { "line": def.line.saturating_sub(1), "character": e_char }
+                                }
+                            }));
+                        } else {
+                            let (s_line, s_char) =
+                                unit_pos_to_rs(block, &doc.text, def.line, def.col);
+                            let (e_line, e_char) =
+                                unit_pos_to_rs(block, &doc.text, def.line, def.end_col);
+                            return Some(json!({
+                                "uri": doc.uri,
+                                "range": {
+                                    "start": { "line": s_line, "character": s_char },
+                                    "end": { "line": e_line, "character": e_char }
+                                }
+                            }));
+                        }
+                    }
+                }
+                None
+            }
+        }
+    }
+}
+
+fn analyze_doc_with_root(
+    root_path: Option<&Path>,
+    kind: DocKind,
+    path: Option<&Path>,
+    text: &str,
+    prev_aoc_good: &mut Option<Arc<GoodSnapshot>>,
+    prev_rs_good: &mut HashMap<String, Arc<GoodSnapshot>>,
+) -> AnalyzedDoc {
+    match kind {
+        DocKind::Aoc => {
+            let ctx = resolve_project_context(path, root_path, text, None);
+            let unit = analyze_unit(
+                text,
+                ctx.compile_opts,
+                path.map(Path::to_path_buf),
+                ctx.rust_crates,
+                prev_aoc_good.take(),
+            );
+            *prev_aoc_good = unit.good.clone();
+            AnalyzedDoc::Aoc(Box::new(unit))
+        }
+        DocKind::Rust => {
+            let blocks = extract_rs_blocks(text);
+            let mut results = Vec::with_capacity(blocks.len());
+            for block in blocks {
+                let ctx = resolve_project_context(
+                    path,
+                    root_path,
+                    &block.body,
+                    Some((block.kind.profile(), block.kind.entry_mode())),
+                );
+                let prev = prev_rs_good.remove(&block.name);
+                let unit = analyze_unit(
+                    &block.body,
+                    ctx.compile_opts,
+                    path.map(Path::to_path_buf),
+                    ctx.rust_crates,
+                    prev,
+                );
+                if let Some(g) = &unit.good {
+                    prev_rs_good.insert(block.name.clone(), g.clone());
+                }
+                results.push((block, unit));
+            }
+            AnalyzedDoc::Rust(results)
+        }
+    }
+}
+
+fn apply_incremental_edit(text: &mut String, range: &Value, replacement: &str) {
+    let Some(s_line) = range.pointer("/start/line").and_then(Value::as_u64) else {
+        *text = replacement.to_string();
+        return;
+    };
+    let Some(s_char) = range.pointer("/start/character").and_then(Value::as_u64) else {
+        *text = replacement.to_string();
+        return;
+    };
+    let Some(e_line) = range.pointer("/end/line").and_then(Value::as_u64) else {
+        *text = replacement.to_string();
+        return;
+    };
+    let Some(e_char) = range.pointer("/end/character").and_then(Value::as_u64) else {
+        *text = replacement.to_string();
+        return;
+    };
+    let start_byte = lsp_pos_to_byte(text, s_line as u32, s_char as u32);
+    let end_byte = lsp_pos_to_byte(text, e_line as u32, e_char as u32).max(start_byte);
+    text.replace_range(start_byte..end_byte, replacement);
+}
+
+fn lsp_pos_to_byte(text: &str, line_0based: u32, utf16_col: u32) -> usize {
+    let mut line_start = 0usize;
+    for (cur_line, part) in text.split_inclusive('\n').enumerate() {
+        if cur_line as u32 == line_0based {
+            let line_no_nl = part.strip_suffix('\n').unwrap_or(part);
+            let line_trimmed = line_no_nl.strip_suffix('\r').unwrap_or(line_no_nl);
+            let mut utf16 = 0u32;
+            for (b, ch) in line_trimmed.char_indices() {
+                let len = ch.len_utf16() as u32;
+                if utf16 + len > utf16_col {
+                    return line_start + b;
+                }
+                utf16 += len;
+            }
+            return line_start + line_trimmed.len();
+        }
+        line_start += part.len();
+    }
+    text.len()
+}
+
+pub fn run_stdio() -> i32 {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let reader = BufReader::new(stdin.lock());
+    let writer = BufWriter::new(stdout.lock());
+    let mut server = LspServer::new();
+    server.run(reader, writer).unwrap_or(1)
+}

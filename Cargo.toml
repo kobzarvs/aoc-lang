@@ -1,3 +1,16 @@
 [workspace]
 resolver = "3"
-members = ["aoclang", "aoclang-cli", "aoclang-core", "aoclang-macros", "examples", "kb/rust"]
+members = [
+    "aoclang",
+    "aoclang-aoc",
+    "aoclang-cli",
+    "aoclang-core",
+    "aoclang-lsp",
+    "aoclang-macros",
+    "aoclang-rt-alloc",
+    "aoclang-rt-core",
+    "aoclang-rt-std",
+    "aoclang-rustmeta",
+    "examples",
+    "kb/rust",
+]

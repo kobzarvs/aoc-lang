@@ -3,16 +3,22 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::ast::*;
 use crate::diag::CompileError;
+use crate::module_graph::{LoadedModule, ModuleGraph};
 use crate::types::{Flex, Type, TypeTable, name};
+use crate::{CompileOptions, CompileProfile};
 
 mod collections;
 mod dataset;
+pub mod driver;
 mod geom;
 mod pipe;
 #[cfg(test)]
 mod tests_collections;
+pub mod web_taint;
 
-/// Область видимости: секция или функция.
+pub const ROOT_MODULE_ID: usize = usize::MAX;
+
+/// Область видимости: секция, функция, модуль или тест.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Scope {
     Common,
@@ -22,6 +28,15 @@ pub enum Scope {
         section: SectionKind,
         name: String,
     },
+    /// Модуль (`ROOT_MODULE_ID` для корневого `Core`/`NoStd` файла, `0..N` для импортированных).
+    Module(usize),
+    /// Функция или лямбда внутри модуля `module_id`.
+    ModFn {
+        module_id: usize,
+        name: String,
+    },
+    /// Тело блока `test "desc":` по `TestDecl::id`.
+    Test(usize),
 }
 
 impl Scope {
@@ -31,6 +46,77 @@ impl Scope {
             other => Scope::Part(other),
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedRef {
+    ModFn {
+        module_id: usize,
+        name: String,
+    },
+    ModConst {
+        module_id: usize,
+        name: String,
+    },
+    Builtin(String),
+    AxisConst(i64),
+    EnumVariant {
+        type_id: crate::types::TypeId,
+        variant: String,
+    },
+    StructCtor {
+        type_id: crate::types::TypeId,
+    },
+    TypeMethod {
+        type_id: crate::types::TypeId,
+        name: String,
+    },
+    ExternalPath(String),
+    CFfiFn(String),
+    CppFfiFn(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct StructDefInfo {
+    pub id: crate::types::TypeId,
+    pub module_id: usize,
+    pub is_pub: bool,
+    pub name: String,
+    pub generics: Vec<GenericParam>,
+    pub fields: Vec<(String, bool, Type)>,
+    pub repr: Option<String>,
+    pub derives: Vec<String>,
+    pub is_union: bool,
+    pub is_bitfield: bool,
+    pub bitfield_backing: Option<Type>,
+    pub bitfield_fields: Vec<(String, u8, Type)>,
+    pub attrs_pinned: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum EnumVariantInfo {
+    Unit,
+    Tuple(Vec<Type>),
+    Struct(Vec<(String, bool, Type)>),
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumDefInfo {
+    pub id: crate::types::TypeId,
+    pub module_id: usize,
+    pub is_pub: bool,
+    pub name: String,
+    pub generics: Vec<GenericParam>,
+    pub variants: Vec<(String, EnumVariantInfo)>,
+    pub repr: Option<String>,
+    pub derives: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ResolvedFnSig {
+    pub is_pub: bool,
+    pub sig: FnSig,
+    pub is_method_of: Option<(crate::types::TypeId, String)>,
 }
 
 /// Состояние потока выполнения в текущей точке.
@@ -138,6 +224,38 @@ pub struct Analysis {
     pub mutated_lambda_params: HashSet<(Scope, String)>,
     /// Нефатальные предупреждения компилятора (например, неявное дробное деление переменной из целого литерала).
     pub warnings: Vec<CompileError>,
+    /// Профиль компиляции, для которого выполнен анализ.
+    pub profile: CompileProfile,
+    /// Разрешённые пути и импортированные символы по `Expr::id`.
+    pub resolved_refs: HashMap<usize, ResolvedRef>,
+    /// Цели вызовов пользовательских/модульных функций по `func.id` (`ExprKind::Call::func`).
+    pub resolved_call_targets: HashMap<usize, (Scope, String)>,
+    /// Строки объявления переменных `(Scope, internal_name) -> line`.
+    pub var_lines: HashMap<(Scope, String), u32>,
+    /// Внутреннее имя переменной для каждого `StmtKind::TypedAssign` по `stmt.id`.
+    pub typed_assign_vars: HashMap<usize, String>,
+    /// Константы модулей (`(module_id, name)`).
+    pub module_constants: HashSet<(usize, String)>,
+    /// Номинальные структуры по `TypeId`.
+    pub struct_defs: HashMap<crate::types::TypeId, StructDefInfo>,
+    /// Номинальные перечисления по `TypeId`.
+    pub enum_defs: HashMap<crate::types::TypeId, EnumDefInfo>,
+    /// Человекочитаемые имена номинальных типов по `TypeId`.
+    pub type_names: HashMap<crate::types::TypeId, String>,
+    /// Имена модулей и полные сигнатуры `pub fn` / `impl` методов.
+    pub fn_sigs: HashMap<(Scope, String), ResolvedFnSig>,
+    /// Методы `impl`, сопоставленные `(TypeId, method_name) -> (Scope, internal_fn_name)`.
+    pub impl_methods: HashMap<(crate::types::TypeId, String), (Scope, String)>,
+    /// Уровень каждой стрелочной функции (`FnPtr`, `Local`, `Sync`).
+    pub lambda_tiers: HashMap<Scope, crate::types::FuncTier>,
+    /// Метаданные модуля `.aocmeta` (формируются для корня компиляции).
+    pub aocmeta: Option<crate::meta::AocMeta>,
+    /// Идентификаторы выражений-вызовов `unsafe` или `extern "C"`.
+    pub unsafe_calls: HashSet<usize>,
+    /// Функции, объявленные с `unsafe` или `extern "C"`.
+    pub unsafe_fns: HashSet<(Scope, String)>,
+    /// Внешние блоки `extern "C": ...` корневого модуля.
+    pub extern_blocks: Vec<ExternBlock>,
 }
 
 /// Как функция пользователя получает параметр.
@@ -156,9 +274,32 @@ pub enum ParamMode {
 /// это из первого и уже не связывает непроверенные значения — его типы чисты. Третий перепроверяет
 /// поток по чистым типам; возвращаются его ошибки.
 pub fn analyze(program: &Program) -> Result<Analysis, Vec<CompileError>> {
-    let (first, _) = run(program, None);
-    let (second, _) = run(program, Some(&first));
-    let (third, errors) = run(program, Some(&second));
+    analyze_with_options(
+        program,
+        &CompileOptions::aoc_default(),
+        &ModuleGraph::default(),
+    )
+}
+
+pub fn analyze_with_options(
+    program: &Program,
+    opts: &CompileOptions,
+    module_graph: &ModuleGraph,
+) -> Result<Analysis, Vec<CompileError>> {
+    let (first, _) = run(program, opts, module_graph, None);
+    let (second, _) = run(program, opts, module_graph, Some(&first));
+    let (third, mut errors) = run(program, opts, module_graph, Some(&second));
+    let taint_errors = web_taint::check_cross_boundary_leaks(
+        program,
+        &module_graph.modules,
+        opts,
+        &module_graph.root_imports,
+        &third.resolved_refs,
+        &third.resolved_call_targets,
+    );
+    errors.extend(taint_errors);
+    let driver_errors = driver::verify_driver(program, &module_graph.modules, opts, &third);
+    errors.extend(driver_errors);
     if errors.is_empty() {
         Ok(third)
     } else {
@@ -166,11 +307,41 @@ pub fn analyze(program: &Program) -> Result<Analysis, Vec<CompileError>> {
     }
 }
 
-fn run(program: &Program, previous: Option<&Analysis>) -> (Analysis, Vec<CompileError>) {
-    let synth_base = pipe::max_expr_id_in_program(program) + 16;
+fn run(
+    program: &Program,
+    opts: &CompileOptions,
+    module_graph: &ModuleGraph,
+    previous: Option<&Analysis>,
+) -> (Analysis, Vec<CompileError>) {
+    let synth_base = pipe::max_expr_id_in_modules(program, &module_graph.modules) + 16;
+    let mut table = TypeTable::new();
+    table.pointer_width_64 = false;
     Infer {
         program,
-        table: TypeTable::new(),
+        opts,
+        modules: &module_graph.modules,
+        root_local_imports: &module_graph.root_imports,
+        module_envs: HashMap::new(),
+        module_constants: HashSet::new(),
+        resolved_refs: HashMap::new(),
+        resolved_call_targets: HashMap::new(),
+        impl_targets: HashMap::new(),
+        typed_assign_vars: HashMap::new(),
+        lambda_has_capture: HashMap::new(),
+        lambda_rets: HashMap::new(),
+        let_scopes: Vec::new(),
+        struct_defs: HashMap::new(),
+        enum_defs: HashMap::new(),
+        type_names: HashMap::new(),
+        type_aliases: HashMap::new(),
+        fn_sigs: HashMap::new(),
+        impl_methods: HashMap::new(),
+        next_type_id: 0,
+        unsafe_calls: HashSet::new(),
+        unsafe_fns: HashSet::new(),
+        extern_blocks: Vec::new(),
+        int_lit_exprs: Vec::new(),
+        table,
         previous,
         errors: Vec::new(),
         expr_types: HashMap::new(),
@@ -234,19 +405,18 @@ fn run(program: &Program, previous: Option<&Analysis>) -> (Analysis, Vec<Compile
     .whole_program()
 }
 
-const BUILTINS: &[&str] = &[
+pub const CORE_PRELUDE_ALWAYS: &[&str] = &[
+    "int", "abs", "min", "max", "sign", "isqrt", "divmod", "gcd", "lcm", "clamp", "len", "fail",
+];
+
+pub const CORE_PRELUDE_FPU: &[&str] = &["float", "sqrt", "floor", "ceil", "round"];
+
+pub const CORE_PRELUDE_ALLOC: &[&str] = &["str", "list", "set", "range", "repeat"];
+
+pub const STD_PRELUDE: &[&str] = &[
     "print",
     "dbg",
     "tap",
-    "input",
-    "abs",
-    "min",
-    "max",
-    "str",
-    "int",
-    "float",
-    "range",
-    "len",
     "sum",
     "prod",
     "sorted",
@@ -260,9 +430,6 @@ const BUILTINS: &[&str] = &[
     "unique",
     "transpose",
     "flatten",
-    "repeat",
-    "set",
-    "list",
     "find",
     "all",
     "any",
@@ -270,13 +437,20 @@ const BUILTINS: &[&str] = &[
     "median",
     "cumsum",
     "diff",
-    "sign",
-    "sqrt",
-    "floor",
-    "ceil",
-    "round",
-    "gcd",
-    "lcm",
+    "bsearch",
+    "windows",
+    "chunks",
+    "take",
+    "drop",
+    "enumerate",
+    "rle",
+    "count",
+    "most_common",
+    "least_common",
+];
+
+pub const AOC_PRELUDE: &[&str] = &[
+    "input",
     "Grid",
     "RectIndex",
     "in_rect",
@@ -354,7 +528,6 @@ const BUILTINS: &[&str] = &[
     "wdigraph",
     "count_paths",
     "max_clique",
-    "bsearch",
     "merge_intervals",
     "subtract_intervals",
     "covered_len",
@@ -366,25 +539,93 @@ const BUILTINS: &[&str] = &[
     "mod_inv",
     "digits",
     "from_digits",
-    "isqrt",
-    "divmod",
-    "clamp",
     "shoelace",
     "shoelace2",
-    "fail",
-    "windows",
-    "chunks",
-    "take",
-    "drop",
-    "enumerate",
-    "rle",
-    "count",
-    "most_common",
-    "least_common",
 ];
+
+#[derive(Clone, Debug)]
+enum PathTarget {
+    ModFn(Scope, String),
+    Builtin(String),
+}
+
+fn axis_value(name: &str) -> Option<i64> {
+    match name {
+        "X" => Some(0),
+        "Y" => Some(1),
+        "Z" => Some(2),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ImportedNamespace {
+    LocalModule(usize),
+    StdRoot,
+    StdAoc,
+    StdAocAxes,
+    StdFfi,
+    CorePtr,
+    CoreMmio,
+    CoreSyncAtomic,
+    CoreNum,
+    StdSync,
+    RustCrate { root: String, path: Vec<String> },
+    CFfi(Vec<String>),
+    CppFfi(Vec<String>),
+}
+
+#[derive(Clone, Debug, Default)]
+struct ModuleEnv {
+    active_builtins: HashSet<String>,
+    imported_builtins: HashMap<String, String>,
+    imported_axes: HashMap<String, i64>,
+    imported_fns: HashMap<String, (Scope, String)>,
+    imported_consts: HashMap<String, (usize, String)>,
+    imported_modules: HashMap<String, ImportedNamespace>,
+    imported_types: HashMap<String, TypeEntry>,
+    exported_fns: HashMap<String, (Scope, String)>,
+    exported_consts: HashMap<String, (usize, String)>,
+    exported_types: HashMap<String, TypeEntry>,
+}
+
+#[derive(Clone, Debug)]
+enum TypeEntry {
+    Struct(crate::types::TypeId),
+    Enum(crate::types::TypeId),
+    Opaque(crate::types::TypeId),
+    Alias {
+        module_id: usize,
+        name: String,
+        generics: Vec<String>,
+    },
+}
 
 struct Infer<'a> {
     program: &'a Program,
+    opts: &'a CompileOptions,
+    modules: &'a [LoadedModule],
+    root_local_imports: &'a HashMap<usize, usize>,
+    module_envs: HashMap<usize, ModuleEnv>,
+    module_constants: HashSet<(usize, String)>,
+    resolved_refs: HashMap<usize, ResolvedRef>,
+    resolved_call_targets: HashMap<usize, (Scope, String)>,
+    struct_defs: HashMap<crate::types::TypeId, StructDefInfo>,
+    enum_defs: HashMap<crate::types::TypeId, EnumDefInfo>,
+    type_names: HashMap<crate::types::TypeId, String>,
+    type_aliases: HashMap<(usize, String), (Vec<String>, Type)>,
+    fn_sigs: HashMap<(Scope, String), ResolvedFnSig>,
+    impl_methods: HashMap<(crate::types::TypeId, String), (Scope, String)>,
+    impl_targets: HashMap<usize, crate::types::TypeId>,
+    next_type_id: crate::types::TypeId,
+    unsafe_calls: HashSet<usize>,
+    unsafe_fns: HashSet<(Scope, String)>,
+    extern_blocks: Vec<ExternBlock>,
+    int_lit_exprs: Vec<(u32, Option<u32>, Type, bool)>,
+    typed_assign_vars: HashMap<usize, String>,
+    lambda_has_capture: HashMap<Scope, bool>,
+    lambda_rets: HashMap<Scope, Type>,
+    let_scopes: Vec<Vec<(Scope, String)>>,
     table: TypeTable,
     /// Результат предыдущего прохода: в первом проходе его нет.
     previous: Option<&'a Analysis>,
@@ -429,7 +670,7 @@ struct Infer<'a> {
     element_uses: Vec<(u32, Type, String)>,
     /// Первый проход: аргумент-имя связывается с параметром в конце прохода, когда его тип решён
     /// (и «может отсутствовать» снято: проверку уточнят следующие проходы).
-    pending_args: Vec<(Type, Type, u32, Option<u32>)>,
+    pending_args: Vec<(Type, Type, u32, Option<u32>, bool)>,
     /// Переменные цикла `for`: тип переменной и тип элемента связываются в конце прохода,
     /// причём присваивание внутри тела (`x = f(x)`) делает необязательной переменную, а не элемент.
     loop_bindings: Vec<(Type, Type, u32)>,
@@ -490,11 +731,11 @@ pub(super) struct DivVarUse {
 
 fn is_pure_int_lit(expr: &Expr) -> bool {
     match &expr.kind {
-        ExprKind::Int(_) => true,
+        ExprKind::Int { .. } => true,
         ExprKind::Unary {
             op: UnOp::Neg,
             operand,
-        } => matches!(operand.kind, ExprKind::Int(_)),
+        } => matches!(operand.kind, ExprKind::Int { .. }),
         _ => false,
     }
 }
@@ -528,7 +769,7 @@ pub(crate) fn always_true(cond: &Cond) -> bool {
     match cond {
         Cond::Expr(expr) => match &expr.kind {
             ExprKind::Bool(true) => true,
-            ExprKind::Int(n) => *n != 0,
+            ExprKind::Int { mag, .. } => *mag != 0,
             _ => false,
         },
         Cond::Let { .. } => false,
@@ -550,7 +791,62 @@ pub fn rust_ident(internal: &str) -> String {
 
 /// Область стрелочной функции: имя начинается с «λ», такое имя пользователь дать не может.
 pub fn is_lambda(scope: &Scope) -> bool {
-    matches!(scope, Scope::Fn { name, .. } if name.starts_with('λ'))
+    matches!(
+        scope,
+        Scope::Fn { name, .. } | Scope::ModFn { name, .. } if name.starts_with('λ')
+    )
+}
+
+fn scope_fn_name(scope: &Scope) -> Option<&str> {
+    match scope {
+        Scope::Fn { name, .. } | Scope::ModFn { name, .. } => Some(name.as_str()),
+        _ => None,
+    }
+}
+
+fn ty_hint_to_type(hint: &str) -> Option<Type> {
+    match hint.trim() {
+        "int" | "i64" => Some(Type::Int),
+        "i8" => Some(Type::I8),
+        "i16" => Some(Type::I16),
+        "i32" => Some(Type::I32),
+        "i128" => Some(Type::I128),
+        "isize" => Some(Type::Isize),
+        "u8" => Some(Type::U8),
+        "u16" => Some(Type::U16),
+        "u32" => Some(Type::U32),
+        "u64" => Some(Type::U64),
+        "u128" => Some(Type::U128),
+        "usize" => Some(Type::Usize),
+        "float" | "f64" => Some(Type::Float),
+        "f32" => Some(Type::F32),
+        "bool" => Some(Type::Bool),
+        "char" => Some(Type::Char),
+        "str" => Some(Type::Str),
+        "Bytes" => Some(Type::Bytes),
+        "&str" => Some(Type::StrSlice),
+        "()" => Some(Type::Unit),
+        _ => None,
+    }
+}
+
+fn nonzero_inner_type(path: &str) -> Option<Type> {
+    let tail = path.rsplit("::").next().unwrap_or(path);
+    match tail {
+        "NonZeroU8" => Some(Type::U8),
+        "NonZeroU16" => Some(Type::U16),
+        "NonZeroU32" => Some(Type::U32),
+        "NonZeroU64" => Some(Type::U64),
+        "NonZeroU128" => Some(Type::U128),
+        "NonZeroUsize" => Some(Type::Usize),
+        "NonZeroI8" => Some(Type::I8),
+        "NonZeroI16" => Some(Type::I16),
+        "NonZeroI32" => Some(Type::I32),
+        "NonZeroI64" => Some(Type::Int),
+        "NonZeroI128" => Some(Type::I128),
+        "NonZeroIsize" => Some(Type::Isize),
+        _ => None,
+    }
 }
 
 fn section_name(kind: SectionKind) -> &'static str {
@@ -626,6 +922,16 @@ pub(crate) fn assigned_names(stmts: &[Stmt]) -> HashSet<String> {
                     match_pat_names(p, out);
                 }
             }
+            MatchPat::Variant { args, .. } => {
+                for a in args {
+                    match_pat_names(a, out);
+                }
+            }
+            MatchPat::Struct { fields, .. } => {
+                for (_, p) in fields {
+                    match_pat_names(p, out);
+                }
+            }
             MatchPat::Wild
             | MatchPat::Int(_)
             | MatchPat::Float(_)
@@ -647,8 +953,20 @@ pub(crate) fn assigned_names(stmts: &[Stmt]) -> HashSet<String> {
     fn walk(stmts: &[Stmt], out: &mut HashSet<String>) {
         for stmt in stmts {
             match &stmt.kind {
+                StmtKind::Unsafe { body } => walk(body, out),
+                StmtKind::When {
+                    body, otherwise, ..
+                } => {
+                    walk(body, out);
+                    if let Some(alt) = otherwise {
+                        walk(alt, out);
+                    }
+                }
                 StmtKind::Assign { targets, .. } => {
                     targets.iter().for_each(|t| target_names(t, out))
+                }
+                StmtKind::TypedAssign { name, .. } if name != "_" => {
+                    out.insert(name.clone());
                 }
                 StmtKind::AugAssign { target, .. } => target_names(target, out),
                 StmtKind::For { pattern, body, .. } => {
@@ -775,10 +1093,22 @@ fn edit_distance(a: &str, b: &str) -> usize {
 /// Встречается ли функция-значение внутри типа.
 pub(super) fn contains_func(ty: &Type) -> bool {
     match ty {
-        Type::Func(..) => true,
-        Type::List(item) | Type::Set(item) | Type::Opt(item) => contains_func(item),
-        Type::Dict(key, value) => contains_func(key) || contains_func(value),
+        Type::Func { .. } => true,
+        Type::List(item)
+        | Type::Set(item)
+        | Type::Opt(item)
+        | Type::Slice { elem: item, .. }
+        | Type::Array { elem: item, .. }
+        | Type::Ptr { inner: item, .. }
+        | Type::NonNull(item)
+        | Type::Future(item) => contains_func(item),
+        Type::Dict(key, value) | Type::Result(key, value) => {
+            contains_func(key) || contains_func(value)
+        }
         Type::Tuple(items) => items.iter().any(contains_func),
+        Type::Struct { args, .. } | Type::Enum { args, .. } | Type::ForeignRust { args, .. } => {
+            args.iter().any(contains_func)
+        }
         _ => false,
     }
 }
@@ -788,19 +1118,31 @@ fn collect_free_tvars(ty: &Type, out: &mut HashSet<crate::types::TVar>) {
         Type::Var(v) => {
             out.insert(*v);
         }
-        Type::List(item) | Type::Set(item) | Type::Opt(item) => {
+        Type::List(item)
+        | Type::Set(item)
+        | Type::Opt(item)
+        | Type::Slice { elem: item, .. }
+        | Type::Array { elem: item, .. }
+        | Type::Ptr { inner: item, .. }
+        | Type::NonNull(item)
+        | Type::Future(item) => {
             collect_free_tvars(item, out);
         }
-        Type::Dict(k, v) => {
+        Type::Dict(k, v) | Type::Result(k, v) => {
             collect_free_tvars(k, out);
             collect_free_tvars(v, out);
         }
-        Type::Tuple(items) => {
+        Type::Tuple(items)
+        | Type::Struct { args: items, .. }
+        | Type::Enum { args: items, .. }
+        | Type::ForeignRust { args: items, .. } => {
             for item in items {
                 collect_free_tvars(item, out);
             }
         }
-        Type::Func(ps, r) => {
+        Type::Func {
+            params: ps, ret: r, ..
+        } => {
             for p in ps {
                 collect_free_tvars(p, out);
             }
@@ -828,68 +1170,2665 @@ impl<'a> Infer<'a> {
     // ---------------------------------------------------------------- программа
 
     fn whole_program(mut self) -> (Analysis, Vec<CompileError>) {
-        if let Err(message) = check_sections(self.program) {
-            self.errors.push(CompileError::new(1, message));
-            return self.finish();
+        // 1. Формирование окружений импортов и регистрация номинальных типов (модули уже в топологическом порядке)
+        for m in self.modules {
+            let local_map: HashMap<usize, usize> = m
+                .local_imports
+                .iter()
+                .map(|r| (r.decl_index, r.target_module_id))
+                .collect();
+            let mut env = self.build_module_env(m.id, m.profile, &m.program, &local_map);
+            self.register_module_types(m.id, &m.program, &mut env);
+            self.module_envs.insert(m.id, env);
         }
-        for section in &self.program.sections {
-            for stmt in &section.body {
-                if let StmtKind::FnDef { name, params, .. } = &stmt.kind {
-                    if section.kind == SectionKind::Const {
-                        self.errors.push(CompileError::new(
-                            stmt.line,
-                            "функции нельзя объявлять в секции const: перенесите в common, part1 или part2",
-                        ));
-                        continue;
+        let mut root_env = self.build_module_env(
+            ROOT_MODULE_ID,
+            self.opts.profile,
+            self.program,
+            self.root_local_imports,
+        );
+        self.register_module_types(ROOT_MODULE_ID, self.program, &mut root_env);
+        self.module_envs.insert(ROOT_MODULE_ID, root_env);
+
+        // 2. Разрешение полей структур/вариантов enum и псевдонимов типов после регистрации всех имён
+        for m in self.modules {
+            self.resolve_module_type_bodies(m.id, &m.program);
+        }
+        self.resolve_module_type_bodies(ROOT_MODULE_ID, self.program);
+
+        // 3. Регистрация функций и методов impl импортированных модулей
+        for m in self.modules {
+            self.register_module_functions(m.id, &m.program);
+        }
+
+        // 4. Типизация импортированных модулей в изолированных пространствах Scope::Module(m.id)
+        for m in self.modules {
+            self.analyze_module_program(m.id, &m.program);
+        }
+
+        // 5. Типизация корневого модуля / секций AoC
+        match self.opts.profile {
+            CompileProfile::Aoc => {
+                self.register_module_functions(ROOT_MODULE_ID, self.program);
+                self.analyze_module_items_only(ROOT_MODULE_ID, self.program);
+                if let Err(message) = check_sections(self.program) {
+                    self.errors.push(CompileError::new(1, message));
+                    return self.finish();
+                }
+                for section in &self.program.sections {
+                    for stmt in &section.body {
+                        if let StmtKind::FnDef { name, params, .. } = &stmt.kind {
+                            if section.kind == SectionKind::Const {
+                                self.errors.push(CompileError::new(
+                                    stmt.line,
+                                    "функции нельзя объявлять в секции const: перенесите в common, part1 или part2",
+                                ));
+                                continue;
+                            }
+                            let key = (Scope::from_section(section.kind), name.clone());
+                            let (types, ret, may_return_null) = self.init_fn_signature(
+                                ROOT_MODULE_ID,
+                                self.program,
+                                false,
+                                name,
+                                stmt.id,
+                                stmt.line,
+                                params,
+                                None,
+                            );
+                            let info = FnInfo {
+                                params: types,
+                                ret,
+                                may_return_null,
+                            };
+                            if self.functions.insert(key.clone(), info).is_some() {
+                                let where_ = section_name(section.kind);
+                                self.errors.push(CompileError::new(
+                                    stmt.line,
+                                    format!("функция «{name}» уже определена в секции {where_}"),
+                                ));
+                            }
+                            self.fn_lines.insert(key, stmt.line);
+                        }
                     }
-                    let key = (Scope::from_section(section.kind), name.clone());
-                    let types = (0..params.len()).map(|_| self.table.fresh()).collect();
-                    let ret = self.table.fresh();
-                    let info = FnInfo {
-                        params: types,
-                        ret,
-                        may_return_null: false,
-                    };
-                    if self.functions.insert(key.clone(), info).is_some() {
-                        let where_ = section_name(section.kind);
-                        self.errors.push(CompileError::new(
-                            stmt.line,
-                            format!("функция «{name}» уже определена в секции {where_}"),
-                        ));
+                }
+                let mut common_state = FlowState::default();
+                if let Some(consts) = self.program.section(SectionKind::Const) {
+                    self.building_const = true;
+                    self.block_inner(&Scope::Common, &consts.body, &mut common_state);
+                    self.building_const = false;
+                }
+                if let Some(common) = self.program.section(SectionKind::Common) {
+                    self.block_inner(&Scope::Common, &common.body, &mut common_state);
+                }
+                for (owner, index) in self.function_defs() {
+                    self.function_body(&owner, index, &common_state);
+                }
+                for kind in [SectionKind::Part1, SectionKind::Part2] {
+                    if let Some(part) = self.program.section(kind) {
+                        let scope = Scope::Part(kind);
+                        let mut state = FlowState::default();
+                        for common in self.common_names() {
+                            if !common_state.defined.contains(&common) {
+                                continue;
+                            }
+                            if !self.common_is_optional(&common)
+                                || common_state.nonnull.contains(&common)
+                            {
+                                state.nonnull.insert(common.clone());
+                            }
+                            state.defined.insert(common);
+                        }
+                        self.block_inner(&scope, &part.body, &mut state);
                     }
-                    self.fn_lines.insert(key, stmt.line);
                 }
             }
-        }
-        let mut common_state = FlowState::default();
-        if let Some(consts) = self.program.section(SectionKind::Const) {
-            self.building_const = true;
-            self.block_inner(&Scope::Common, &consts.body, &mut common_state);
-            self.building_const = false;
-        }
-        if let Some(common) = self.program.section(SectionKind::Common) {
-            self.block_inner(&Scope::Common, &common.body, &mut common_state);
-        }
-        for (owner, index) in self.function_defs() {
-            self.function_body(&owner, index, &common_state);
-        }
-        for kind in [SectionKind::Part1, SectionKind::Part2] {
-            if let Some(part) = self.program.section(kind) {
-                let scope = Scope::Part(kind);
-                let mut state = FlowState::default();
-                for common in self.common_names() {
-                    if !common_state.defined.contains(&common) {
-                        continue;
-                    }
-                    if !self.common_is_optional(&common) || common_state.nonnull.contains(&common) {
-                        state.nonnull.insert(common.clone());
-                    }
-                    state.defined.insert(common);
-                }
-                self.block_inner(&scope, &part.body, &mut state);
+            CompileProfile::Core | CompileProfile::NoStd => {
+                self.register_module_functions(ROOT_MODULE_ID, self.program);
+                self.analyze_module_program(ROOT_MODULE_ID, self.program);
             }
         }
         self.finish()
+    }
+
+    fn build_module_env(
+        &mut self,
+        module_id: usize,
+        profile: CompileProfile,
+        program: &Program,
+        local_imports: &HashMap<usize, usize>,
+    ) -> ModuleEnv {
+        let mut env = ModuleEnv::default();
+        for &b in CORE_PRELUDE_ALWAYS {
+            env.active_builtins.insert(b.to_string());
+        }
+        if !self.opts.fpu_forbid {
+            for &b in CORE_PRELUDE_FPU {
+                env.active_builtins.insert(b.to_string());
+            }
+        }
+        if self.opts.alloc {
+            for &b in CORE_PRELUDE_ALLOC {
+                env.active_builtins.insert(b.to_string());
+            }
+        }
+        if profile != CompileProfile::NoStd {
+            for &b in STD_PRELUDE {
+                env.active_builtins.insert(b.to_string());
+            }
+        }
+        if profile == CompileProfile::Aoc {
+            for &b in AOC_PRELUDE {
+                env.active_builtins.insert(b.to_string());
+            }
+        }
+
+        // Собственные определения модуля (для экспорта)
+        for item in &program.items {
+            match item {
+                TopItem::Const(c) if c.is_pub => {
+                    env.exported_consts
+                        .insert(c.name.clone(), (module_id, c.name.clone()));
+                }
+                TopItem::Fn { is_pub, stmt } if *is_pub => {
+                    if let StmtKind::FnDef { name, .. } = &stmt.kind {
+                        env.exported_fns
+                            .insert(name.clone(), (Scope::Module(module_id), name.clone()));
+                    }
+                }
+                TopItem::Const(_)
+                | TopItem::Fn { .. }
+                | TopItem::Struct(_)
+                | TopItem::Union(_)
+                | TopItem::Bitfield(_)
+                | TopItem::Enum(_)
+                | TopItem::Impl(_)
+                | TopItem::TypeAlias(_)
+                | TopItem::Extern(_)
+                | TopItem::When(_)
+                | TopItem::Test(_) => {}
+            }
+        }
+
+        for (idx, decl) in program.imports.iter().enumerate() {
+            match &decl.root {
+                ImportRoot::Local(rel) => {
+                    let Some(&target_id) = local_imports.get(&idx) else {
+                        self.errors.push(CompileError::with_col(
+                            decl.line,
+                            decl.col,
+                            format!("локальный модуль «{rel}» не был загружен"),
+                        ));
+                        continue;
+                    };
+                    let target_env = self
+                        .module_envs
+                        .get(&target_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let default_alias = || -> String {
+                        let base = rel.trim_end_matches('/').trim_end_matches(".aoc");
+                        base.rsplit('/').next().unwrap_or("mod").to_string()
+                    };
+                    match &decl.spec {
+                        ImportSpec::Module { alias } => {
+                            let name = alias.clone().unwrap_or_else(default_alias);
+                            env.imported_modules
+                                .insert(name, ImportedNamespace::LocalModule(target_id));
+                        }
+                        ImportSpec::Glob => {
+                            for (k, v) in &target_env.exported_fns {
+                                env.imported_fns.insert(k.clone(), v.clone());
+                                if decl.is_pub {
+                                    env.exported_fns.insert(k.clone(), v.clone());
+                                }
+                            }
+                            for (k, v) in &target_env.exported_consts {
+                                env.imported_consts.insert(k.clone(), v.clone());
+                                if decl.is_pub {
+                                    env.exported_consts.insert(k.clone(), v.clone());
+                                }
+                            }
+                            for (k, v) in &target_env.exported_types {
+                                env.imported_types.insert(k.clone(), v.clone());
+                                if decl.is_pub {
+                                    env.exported_types.insert(k.clone(), v.clone());
+                                }
+                            }
+                        }
+                        ImportSpec::Items(items) => {
+                            for item in items {
+                                let Some(orig) = item.path.last() else {
+                                    continue;
+                                };
+                                let bind_as = item.alias.as_deref().unwrap_or(orig).to_string();
+                                if let Some(fn_ref) = target_env.exported_fns.get(orig) {
+                                    env.imported_fns.insert(bind_as.clone(), fn_ref.clone());
+                                    if decl.is_pub {
+                                        env.exported_fns.insert(bind_as, fn_ref.clone());
+                                    }
+                                } else if let Some(c_ref) = target_env.exported_consts.get(orig) {
+                                    env.imported_consts.insert(bind_as.clone(), c_ref.clone());
+                                    if decl.is_pub {
+                                        env.exported_consts.insert(bind_as, c_ref.clone());
+                                    }
+                                } else if let Some(t_ref) = target_env.exported_types.get(orig) {
+                                    env.imported_types.insert(bind_as.clone(), t_ref.clone());
+                                    if decl.is_pub {
+                                        env.exported_types.insert(bind_as, t_ref.clone());
+                                    }
+                                } else {
+                                    self.errors.push(CompileError::with_col(
+                                        decl.line,
+                                        decl.col,
+                                        format!("в модуле «{rel}» не найдено имя «{orig}»"),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                ImportRoot::Package(pkg) => {
+                    self.resolve_package_import(decl, pkg, &mut env);
+                }
+            }
+        }
+        env
+    }
+
+    fn resolve_package_import(&mut self, decl: &ImportDecl, pkg: &str, env: &mut ModuleEnv) {
+        if pkg == "rust" || pkg == "c" || pkg == "cpp" {
+            let ns_for = |root: &str, path: Vec<String>| match pkg {
+                "rust" => ImportedNamespace::RustCrate {
+                    root: root.to_string(),
+                    path,
+                },
+                "c" => ImportedNamespace::CFfi(path),
+                "cpp" => ImportedNamespace::CppFfi(path),
+                _ => unreachable!(),
+            };
+            let root = decl
+                .sub_path
+                .first()
+                .cloned()
+                .unwrap_or_else(|| pkg.to_string());
+            let tail = if decl.sub_path.len() > 1 {
+                decl.sub_path[1..].to_vec()
+            } else {
+                Vec::new()
+            };
+            match &decl.spec {
+                ImportSpec::Module { alias } => {
+                    let bind = alias.clone().unwrap_or_else(|| {
+                        decl.sub_path
+                            .last()
+                            .cloned()
+                            .unwrap_or_else(|| pkg.to_string())
+                    });
+                    env.imported_modules.insert(bind, ns_for(&root, tail));
+                }
+                ImportSpec::Glob => {
+                    env.imported_modules
+                        .insert(root.clone(), ns_for(&root, tail));
+                }
+                ImportSpec::Items(items) => {
+                    for it in items {
+                        let Some(orig) = it.path.last() else {
+                            continue;
+                        };
+                        let bind = it.alias.as_deref().unwrap_or(orig).to_string();
+                        let mut full = tail.clone();
+                        full.extend(it.path.iter().cloned());
+                        env.imported_modules.insert(bind, ns_for(&root, full));
+                    }
+                }
+            }
+            return;
+        }
+        if pkg != "std" && pkg != "core" {
+            self.errors.push(CompileError::with_col(
+                decl.line,
+                decl.col,
+                format!("внешний пакет «{pkg}» не поддерживается"),
+            ));
+            return;
+        }
+        let segs: Vec<&str> = decl.sub_path.iter().map(String::as_str).collect();
+        match (pkg, segs.as_slice(), &decl.spec) {
+            ("std" | "core", ["ffi"], ImportSpec::Module { alias }) => {
+                let name = alias.clone().unwrap_or_else(|| "ffi".to_string());
+                env.imported_modules.insert(name, ImportedNamespace::StdFfi);
+            }
+            ("std" | "core", ["ffi"], ImportSpec::Glob | ImportSpec::Items(_)) => {
+                env.imported_modules
+                    .insert("ffi".to_string(), ImportedNamespace::StdFfi);
+            }
+            ("std" | "core", ["ptr"], ImportSpec::Module { alias }) => {
+                let name = alias.clone().unwrap_or_else(|| "ptr".to_string());
+                env.imported_modules
+                    .insert(name, ImportedNamespace::CorePtr);
+            }
+            ("std" | "core", ["ptr"], ImportSpec::Glob | ImportSpec::Items(_)) => {
+                env.imported_modules
+                    .insert("ptr".to_string(), ImportedNamespace::CorePtr);
+            }
+            ("std" | "core", ["mmio"], ImportSpec::Module { alias }) => {
+                let name = alias.clone().unwrap_or_else(|| "mmio".to_string());
+                env.imported_modules
+                    .insert(name, ImportedNamespace::CoreMmio);
+            }
+            ("std" | "core", ["mmio"], ImportSpec::Glob) => {
+                env.imported_modules
+                    .insert("mmio".to_string(), ImportedNamespace::CoreMmio);
+                for item in [
+                    "MmioReg",
+                    "ReadOnly",
+                    "WriteOnly",
+                    "ReadWrite",
+                    "Ordering",
+                    "fence",
+                    "compiler_fence",
+                    "kernel_fpu_begin",
+                    "kernel_fpu_end",
+                ] {
+                    env.imported_modules.insert(
+                        item.to_string(),
+                        ImportedNamespace::RustCrate {
+                            root: "aoclang_rt_core".to_string(),
+                            path: vec!["mmio".to_string(), item.to_string()],
+                        },
+                    );
+                }
+            }
+            ("std" | "core", ["mmio"], ImportSpec::Items(items)) => {
+                for item in items {
+                    let Some(orig) = item.path.last() else {
+                        continue;
+                    };
+                    let bind = item.alias.as_deref().unwrap_or(orig).to_string();
+                    let mut path = vec!["mmio".to_string()];
+                    path.extend(item.path.iter().cloned());
+                    env.imported_modules.insert(
+                        bind,
+                        ImportedNamespace::RustCrate {
+                            root: "aoclang_rt_core".to_string(),
+                            path,
+                        },
+                    );
+                }
+            }
+            ("std" | "core", ["mmio", item], ImportSpec::Module { alias }) => {
+                let bind = alias.clone().unwrap_or_else(|| (*item).to_string());
+                env.imported_modules.insert(
+                    bind,
+                    ImportedNamespace::RustCrate {
+                        root: "aoclang_rt_core".to_string(),
+                        path: vec!["mmio".to_string(), (*item).to_string()],
+                    },
+                );
+            }
+            ("std" | "core", ["sync", "atomic"], ImportSpec::Module { alias }) => {
+                let name = alias.clone().unwrap_or_else(|| "atomic".to_string());
+                env.imported_modules
+                    .insert(name, ImportedNamespace::CoreSyncAtomic);
+            }
+            ("std" | "core", ["sync", "atomic"], ImportSpec::Glob) => {
+                env.imported_modules
+                    .insert("atomic".to_string(), ImportedNamespace::CoreSyncAtomic);
+                for item in [
+                    "Ordering",
+                    "fence",
+                    "compiler_fence",
+                    "AtomicBool",
+                    "AtomicU8",
+                    "AtomicU16",
+                    "AtomicU32",
+                    "AtomicU64",
+                    "AtomicUsize",
+                    "AtomicI8",
+                    "AtomicI16",
+                    "AtomicI32",
+                    "AtomicI64",
+                    "AtomicIsize",
+                ] {
+                    env.imported_modules.insert(
+                        item.to_string(),
+                        ImportedNamespace::RustCrate {
+                            root: "core".to_string(),
+                            path: vec!["sync".to_string(), "atomic".to_string(), item.to_string()],
+                        },
+                    );
+                }
+            }
+            ("std" | "core", ["sync", "atomic"], ImportSpec::Items(items)) => {
+                for item in items {
+                    let Some(orig) = item.path.last() else {
+                        continue;
+                    };
+                    let bind = item.alias.as_deref().unwrap_or(orig).to_string();
+                    let mut path = vec!["sync".to_string(), "atomic".to_string()];
+                    path.extend(item.path.iter().cloned());
+                    env.imported_modules.insert(
+                        bind,
+                        ImportedNamespace::RustCrate {
+                            root: "core".to_string(),
+                            path,
+                        },
+                    );
+                }
+            }
+            ("std" | "core", ["sync", "atomic", item], ImportSpec::Module { alias }) => {
+                let bind = alias.clone().unwrap_or_else(|| (*item).to_string());
+                env.imported_modules.insert(
+                    bind,
+                    ImportedNamespace::RustCrate {
+                        root: "core".to_string(),
+                        path: vec![
+                            "sync".to_string(),
+                            "atomic".to_string(),
+                            (*item).to_string(),
+                        ],
+                    },
+                );
+            }
+            ("std" | "core", ["num"], ImportSpec::Module { alias }) => {
+                let name = alias.clone().unwrap_or_else(|| "num".to_string());
+                env.imported_modules
+                    .insert(name, ImportedNamespace::CoreNum);
+            }
+            ("std" | "core", ["num"], ImportSpec::Glob) => {
+                env.imported_modules
+                    .insert("num".to_string(), ImportedNamespace::CoreNum);
+                for item in [
+                    "NonZero",
+                    "NonZeroU8",
+                    "NonZeroU16",
+                    "NonZeroU32",
+                    "NonZeroU64",
+                    "NonZeroU128",
+                    "NonZeroUsize",
+                    "NonZeroI8",
+                    "NonZeroI16",
+                    "NonZeroI32",
+                    "NonZeroI64",
+                    "NonZeroI128",
+                    "NonZeroIsize",
+                ] {
+                    env.imported_modules.insert(
+                        item.to_string(),
+                        ImportedNamespace::RustCrate {
+                            root: "core".to_string(),
+                            path: vec!["num".to_string(), item.to_string()],
+                        },
+                    );
+                }
+            }
+            ("std" | "core", ["num"], ImportSpec::Items(items)) => {
+                for item in items {
+                    let Some(orig) = item.path.last() else {
+                        continue;
+                    };
+                    let bind = item.alias.as_deref().unwrap_or(orig).to_string();
+                    let mut path = vec!["num".to_string()];
+                    path.extend(item.path.iter().cloned());
+                    env.imported_modules.insert(
+                        bind,
+                        ImportedNamespace::RustCrate {
+                            root: "core".to_string(),
+                            path,
+                        },
+                    );
+                }
+            }
+            ("std" | "core", ["num", item], ImportSpec::Module { alias }) => {
+                let bind = alias.clone().unwrap_or_else(|| (*item).to_string());
+                env.imported_modules.insert(
+                    bind,
+                    ImportedNamespace::RustCrate {
+                        root: "core".to_string(),
+                        path: vec!["num".to_string(), (*item).to_string()],
+                    },
+                );
+            }
+            ("std", ["sync"], ImportSpec::Module { alias }) => {
+                let name = alias.clone().unwrap_or_else(|| "sync".to_string());
+                env.imported_modules
+                    .insert(name, ImportedNamespace::StdSync);
+            }
+            ("std", ["sync"], ImportSpec::Glob | ImportSpec::Items(_)) => {
+                env.imported_modules
+                    .insert("sync".to_string(), ImportedNamespace::StdSync);
+            }
+            ("std", [], ImportSpec::Module { alias }) => {
+                let name = alias.clone().unwrap_or_else(|| "std".to_string());
+                env.imported_modules
+                    .insert(name, ImportedNamespace::StdRoot);
+            }
+            ("std", ["aoc"], ImportSpec::Glob) => {
+                for &b in AOC_PRELUDE {
+                    if self.builtin_allowed_by_policy(b) {
+                        env.active_builtins.insert(b.to_string());
+                    }
+                }
+            }
+            ("std", ["aoc"], ImportSpec::Module { alias }) => {
+                let name = alias.clone().unwrap_or_else(|| "aoc".to_string());
+                env.imported_modules.insert(name, ImportedNamespace::StdAoc);
+            }
+            ("std", ["aoc"], ImportSpec::Items(items)) => {
+                for item in items {
+                    let p: Vec<&str> = item.path.iter().map(String::as_str).collect();
+                    match p.as_slice() {
+                        ["axes", ax] => {
+                            self.import_axis(decl, ax, item.alias.as_deref(), env);
+                        }
+                        [name] => {
+                            self.import_builtin_item(decl, name, item.alias.as_deref(), env);
+                        }
+                        _ => {
+                            self.errors.push(CompileError::with_col(
+                                decl.line,
+                                decl.col,
+                                format!(
+                                    "неизвестный элемент импорта std::aoc::{}",
+                                    item.path.join("::")
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            ("std", ["aoc", "axes"], ImportSpec::Glob) => {
+                for ax in ["X", "Y", "Z"] {
+                    self.import_axis(decl, ax, None, env);
+                }
+            }
+            ("std", ["aoc", "axes"], ImportSpec::Module { alias }) => {
+                let name = alias.clone().unwrap_or_else(|| "axes".to_string());
+                env.imported_modules
+                    .insert(name, ImportedNamespace::StdAocAxes);
+            }
+            ("std", ["aoc", "axes"], ImportSpec::Items(items)) => {
+                for item in items {
+                    if item.path.len() == 1 {
+                        self.import_axis(decl, &item.path[0], item.alias.as_deref(), env);
+                    } else {
+                        self.errors.push(CompileError::with_col(
+                            decl.line,
+                            decl.col,
+                            format!("неизвестная ось std::aoc::axes::{}", item.path.join("::")),
+                        ));
+                    }
+                }
+            }
+            ("std", ["aoc", "axes", ax], ImportSpec::Module { alias }) => {
+                self.import_axis(decl, ax, alias.as_deref(), env);
+            }
+            ("std", ["aoc", name], ImportSpec::Module { alias }) => {
+                self.import_builtin_item(decl, name, alias.as_deref(), env);
+            }
+            ("std", ["prelude"], ImportSpec::Glob)
+                if self.opts.profile != CompileProfile::NoStd =>
+            {
+                for &b in STD_PRELUDE {
+                    env.active_builtins.insert(b.to_string());
+                }
+            }
+            ("core", ["prelude"], ImportSpec::Glob) => {
+                for &b in CORE_PRELUDE_ALWAYS {
+                    env.active_builtins.insert(b.to_string());
+                }
+            }
+            _ => {
+                self.errors.push(CompileError::with_col(
+                    decl.line,
+                    decl.col,
+                    format!(
+                        "неизвестный путь импорта {}::{}",
+                        pkg,
+                        decl.sub_path.join("::")
+                    ),
+                ));
+            }
+        }
+    }
+
+    fn import_axis(
+        &mut self,
+        decl: &ImportDecl,
+        ax: &str,
+        alias: Option<&str>,
+        env: &mut ModuleEnv,
+    ) {
+        let val = match ax {
+            "X" => Some(0),
+            "Y" => Some(1),
+            "Z" => Some(2),
+            _ => None,
+        };
+        if let Some(v) = val {
+            let bind_as = alias.unwrap_or(ax).to_string();
+            env.imported_axes.insert(bind_as, v);
+        } else {
+            self.errors.push(CompileError::with_col(
+                decl.line,
+                decl.col,
+                format!("неизвестная ось «{ax}» в std::aoc::axes (доступны X, Y, Z)"),
+            ));
+        }
+    }
+
+    fn import_builtin_item(
+        &mut self,
+        decl: &ImportDecl,
+        name: &str,
+        alias: Option<&str>,
+        env: &mut ModuleEnv,
+    ) {
+        if !AOC_PRELUDE.contains(&name)
+            && !STD_PRELUDE.contains(&name)
+            && !CORE_PRELUDE_ALWAYS.contains(&name)
+            && !CORE_PRELUDE_FPU.contains(&name)
+            && !CORE_PRELUDE_ALLOC.contains(&name)
+        {
+            self.errors.push(CompileError::with_col(
+                decl.line,
+                decl.col,
+                format!("в std::aoc нет встроенного имени «{name}»"),
+            ));
+            return;
+        }
+        if !self.builtin_allowed_by_policy(name) {
+            self.errors.push(CompileError::with_col(
+                decl.line,
+                decl.col,
+                format!("функция «{name}» запрещена текущими ограничениями профиля"),
+            ));
+            return;
+        }
+        let bind_as = alias.unwrap_or(name).to_string();
+        if bind_as == name {
+            env.active_builtins.insert(bind_as);
+        } else {
+            env.imported_builtins.insert(bind_as, name.to_string());
+        }
+    }
+
+    fn builtin_allowed_by_policy(&self, name: &str) -> bool {
+        if self.opts.fpu_forbid && CORE_PRELUDE_FPU.contains(&name) {
+            return false;
+        }
+        if !self.opts.alloc && CORE_PRELUDE_ALLOC.contains(&name) {
+            return false;
+        }
+        true
+    }
+
+    fn extract_repr_and_derives(attrs: &[Attr]) -> (Option<String>, Vec<String>) {
+        let mut repr_parts = Vec::new();
+        let mut derives = Vec::new();
+        for attr in attrs {
+            if attr.name == "repr" && !attr.args.is_empty() {
+                repr_parts.extend(attr.args.iter().cloned());
+            } else if attr.name == "derive" {
+                derives.extend(attr.args.iter().cloned());
+            }
+        }
+        let repr = (!repr_parts.is_empty()).then(|| repr_parts.join(", "));
+        (repr, derives)
+    }
+
+    fn register_module_types(&mut self, module_id: usize, program: &Program, env: &mut ModuleEnv) {
+        for item in &program.items {
+            match item {
+                TopItem::Struct(s) => {
+                    let id = self.next_type_id;
+                    self.next_type_id += 1;
+                    let (repr, derives) = Self::extract_repr_and_derives(&s.attrs);
+                    let attrs_pinned = s.attrs.iter().any(|a| a.name == "pinned");
+                    self.struct_defs.insert(
+                        id,
+                        StructDefInfo {
+                            id,
+                            module_id,
+                            is_pub: s.is_pub,
+                            name: s.name.clone(),
+                            generics: s.generics.clone(),
+                            fields: Vec::new(),
+                            repr,
+                            derives,
+                            is_union: false,
+                            is_bitfield: false,
+                            bitfield_backing: None,
+                            bitfield_fields: Vec::new(),
+                            attrs_pinned,
+                        },
+                    );
+                    self.type_names.insert(id, s.name.clone());
+                    let entry = TypeEntry::Struct(id);
+                    env.imported_types.insert(s.name.clone(), entry.clone());
+                    if s.is_pub {
+                        env.exported_types.insert(s.name.clone(), entry);
+                    }
+                }
+                TopItem::Union(u) => {
+                    let id = self.next_type_id;
+                    self.next_type_id += 1;
+                    let (repr, derives) = Self::extract_repr_and_derives(&u.attrs);
+                    self.struct_defs.insert(
+                        id,
+                        StructDefInfo {
+                            id,
+                            module_id,
+                            is_pub: u.is_pub,
+                            name: u.name.clone(),
+                            generics: u.generics.clone(),
+                            fields: Vec::new(),
+                            repr: repr.or_else(|| Some("C".to_string())),
+                            derives,
+                            is_union: true,
+                            is_bitfield: false,
+                            bitfield_backing: None,
+                            bitfield_fields: Vec::new(),
+                            attrs_pinned: false,
+                        },
+                    );
+                    self.type_names.insert(id, u.name.clone());
+                    let entry = TypeEntry::Struct(id);
+                    env.imported_types.insert(u.name.clone(), entry.clone());
+                    if u.is_pub {
+                        env.exported_types.insert(u.name.clone(), entry);
+                    }
+                }
+                TopItem::Bitfield(bf) => {
+                    let id = self.next_type_id;
+                    self.next_type_id += 1;
+                    let (repr, derives) = Self::extract_repr_and_derives(&bf.attrs);
+                    self.struct_defs.insert(
+                        id,
+                        StructDefInfo {
+                            id,
+                            module_id,
+                            is_pub: bf.is_pub,
+                            name: bf.name.clone(),
+                            generics: Vec::new(),
+                            fields: Vec::new(),
+                            repr: repr.or_else(|| Some("C".to_string())),
+                            derives,
+                            is_union: false,
+                            is_bitfield: true,
+                            bitfield_backing: None,
+                            bitfield_fields: Vec::new(),
+                            attrs_pinned: false,
+                        },
+                    );
+                    self.type_names.insert(id, bf.name.clone());
+                    let entry = TypeEntry::Struct(id);
+                    env.imported_types.insert(bf.name.clone(), entry.clone());
+                    if bf.is_pub {
+                        env.exported_types.insert(bf.name.clone(), entry);
+                    }
+                }
+                TopItem::Extern(eb) => {
+                    for ex in &eb.items {
+                        if let ExternItem::Type { name, .. } = ex {
+                            let id = self.next_type_id;
+                            self.next_type_id += 1;
+                            self.type_names.insert(id, name.clone());
+                            let entry = TypeEntry::Opaque(id);
+                            env.imported_types.insert(name.clone(), entry.clone());
+                            env.exported_types.insert(name.clone(), entry);
+                        }
+                    }
+                }
+                TopItem::Enum(e) => {
+                    let id = self.next_type_id;
+                    self.next_type_id += 1;
+                    let (repr, derives) = Self::extract_repr_and_derives(&e.attrs);
+                    self.enum_defs.insert(
+                        id,
+                        EnumDefInfo {
+                            id,
+                            module_id,
+                            is_pub: e.is_pub,
+                            name: e.name.clone(),
+                            generics: e.generics.clone(),
+                            variants: Vec::new(),
+                            repr,
+                            derives,
+                        },
+                    );
+                    self.type_names.insert(id, e.name.clone());
+                    let entry = TypeEntry::Enum(id);
+                    env.imported_types.insert(e.name.clone(), entry.clone());
+                    if e.is_pub {
+                        env.exported_types.insert(e.name.clone(), entry);
+                    }
+                }
+                TopItem::TypeAlias(ta) => {
+                    let generics: Vec<String> =
+                        ta.generics.iter().map(|g| g.name.clone()).collect();
+                    let entry = TypeEntry::Alias {
+                        module_id,
+                        name: ta.name.clone(),
+                        generics,
+                    };
+                    env.imported_types.insert(ta.name.clone(), entry.clone());
+                    if ta.is_pub {
+                        env.exported_types.insert(ta.name.clone(), entry);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn resolve_module_type_bodies(&mut self, module_id: usize, program: &Program) {
+        let env_types = self
+            .module_envs
+            .get(&module_id)
+            .map(|e| e.imported_types.clone())
+            .unwrap_or_default();
+        for item in &program.items {
+            match item {
+                TopItem::TypeAlias(ta) => {
+                    let mut gmap = HashMap::new();
+                    for g in &ta.generics {
+                        gmap.insert(g.name.clone(), Type::Generic(g.name.clone()));
+                    }
+                    let target = self.resolve_type_expr(module_id, &ta.target, &gmap, ta.line);
+                    let gnames = ta.generics.iter().map(|g| g.name.clone()).collect();
+                    self.type_aliases
+                        .insert((module_id, ta.name.clone()), (gnames, target));
+                }
+                TopItem::Struct(s) => {
+                    let Some(TypeEntry::Struct(id)) = env_types.get(&s.name).cloned() else {
+                        continue;
+                    };
+                    let mut gmap = HashMap::new();
+                    for g in &s.generics {
+                        gmap.insert(g.name.clone(), Type::Generic(g.name.clone()));
+                    }
+                    let mut fields = Vec::new();
+                    for f in &s.fields {
+                        let fty = self.resolve_type_expr(module_id, &f.ty, &gmap, f.line);
+                        fields.push((f.name.clone(), f.is_pub, fty));
+                    }
+                    if let Some(info) = self.struct_defs.get_mut(&id) {
+                        info.fields = fields;
+                    }
+                }
+                TopItem::Union(u) => {
+                    let Some(TypeEntry::Struct(id)) = env_types.get(&u.name).cloned() else {
+                        continue;
+                    };
+                    let mut gmap = HashMap::new();
+                    for g in &u.generics {
+                        gmap.insert(g.name.clone(), Type::Generic(g.name.clone()));
+                    }
+                    let mut fields = Vec::new();
+                    for f in &u.fields {
+                        let fty = self.resolve_type_expr(module_id, &f.ty, &gmap, f.line);
+                        fields.push((f.name.clone(), f.is_pub, fty));
+                    }
+                    if let Some(info) = self.struct_defs.get_mut(&id) {
+                        info.fields = fields;
+                    }
+                }
+                TopItem::Bitfield(bf) => {
+                    let Some(TypeEntry::Struct(id)) = env_types.get(&bf.name).cloned() else {
+                        continue;
+                    };
+                    let backing =
+                        self.resolve_type_expr(module_id, &bf.backing, &HashMap::new(), bf.line);
+                    let mut fields = Vec::new();
+                    let mut bf_fields = Vec::new();
+                    for f in &bf.fields {
+                        let fty = self.resolve_type_expr(module_id, &f.ty, &HashMap::new(), f.line);
+                        fields.push((f.name.clone(), true, fty.clone()));
+                        bf_fields.push((f.name.clone(), f.bits, fty));
+                    }
+                    if let Some(info) = self.struct_defs.get_mut(&id) {
+                        info.fields = fields;
+                        info.bitfield_backing = Some(backing);
+                        info.bitfield_fields = bf_fields;
+                    }
+                }
+                TopItem::Enum(e) => {
+                    let Some(TypeEntry::Enum(id)) = env_types.get(&e.name).cloned() else {
+                        continue;
+                    };
+                    let mut gmap = HashMap::new();
+                    for g in &e.generics {
+                        gmap.insert(g.name.clone(), Type::Generic(g.name.clone()));
+                    }
+                    let mut variants = Vec::new();
+                    for v in &e.variants {
+                        let vinfo = match &v.kind {
+                            crate::ast::EnumVariantKind::Unit => EnumVariantInfo::Unit,
+                            crate::ast::EnumVariantKind::Tuple(ts) => {
+                                let tys = ts
+                                    .iter()
+                                    .map(|te| self.resolve_type_expr(module_id, te, &gmap, v.line))
+                                    .collect();
+                                EnumVariantInfo::Tuple(tys)
+                            }
+                            crate::ast::EnumVariantKind::Struct(fs) => {
+                                let flds = fs
+                                    .iter()
+                                    .map(|f| {
+                                        let fty =
+                                            self.resolve_type_expr(module_id, &f.ty, &gmap, f.line);
+                                        (f.name.clone(), f.is_pub, fty)
+                                    })
+                                    .collect();
+                                EnumVariantInfo::Struct(flds)
+                            }
+                        };
+                        variants.push((v.name.clone(), vinfo));
+                    }
+                    if let Some(info) = self.enum_defs.get_mut(&id) {
+                        info.variants = variants;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn resolve_type_expr(
+        &mut self,
+        module_id: usize,
+        te: &TypeExpr,
+        generics: &HashMap<String, Type>,
+        line: u32,
+    ) -> Type {
+        match te {
+            TypeExpr::Unit => Type::Unit,
+            TypeExpr::StrSlice => Type::StrSlice,
+            TypeExpr::Ptr { mutable, inner } => Type::Ptr {
+                mutable: *mutable,
+                inner: Box::new(self.resolve_type_expr(module_id, inner, generics, line)),
+            },
+            TypeExpr::Opt(inner) => Type::Opt(Box::new(
+                self.resolve_type_expr(module_id, inner, generics, line),
+            )),
+            TypeExpr::Tuple(items) => Type::Tuple(
+                items
+                    .iter()
+                    .map(|it| self.resolve_type_expr(module_id, it, generics, line))
+                    .collect(),
+            ),
+            TypeExpr::Slice { elem, mutable } => Type::Slice {
+                elem: Box::new(self.resolve_type_expr(module_id, elem, generics, line)),
+                mutable: *mutable,
+            },
+            TypeExpr::Array { elem, len } => Type::Array {
+                elem: Box::new(self.resolve_type_expr(module_id, elem, generics, line)),
+                len: *len,
+            },
+            TypeExpr::FnPtr { tier, params, ret } => {
+                let ps = params
+                    .iter()
+                    .map(|p| self.resolve_type_expr(module_id, p, generics, line))
+                    .collect();
+                let r = match ret {
+                    Some(rt) => self.resolve_type_expr(module_id, rt, generics, line),
+                    None => Type::Unit,
+                };
+                Type::Func {
+                    tier: *tier,
+                    params: ps,
+                    ret: Box::new(r),
+                }
+            }
+            TypeExpr::Named { path, args } => {
+                let resolved_args: Vec<Type> = args
+                    .iter()
+                    .map(|a| self.resolve_type_expr(module_id, a, generics, line))
+                    .collect();
+                if path.len() == 1 {
+                    let name = path[0].as_str();
+                    if let Some(g) = generics.get(name) {
+                        if !resolved_args.is_empty() {
+                            return self.error(
+                                line,
+                                format!("типовой параметр «{name}» не принимает аргументы типа"),
+                            );
+                        }
+                        return g.clone();
+                    }
+                    if matches!(name, "float" | "f64" | "f32") && self.opts.fpu_forbid {
+                        return self.error(
+                            line,
+                            format!(
+                                "E_KERNEL_FPU_FORBIDDEN: тип «{name}» запрещён политикой fpu_forbid"
+                            ),
+                        );
+                    }
+                    if matches!(name, "str" | "Bytes" | "List" | "Set" | "Dict") && !self.opts.alloc
+                    {
+                        return self.error(
+                            line,
+                            format!("E_NO_ALLOC_TYPE: тип «{name}» требует alloc (запрещено при alloc = false)"),
+                        );
+                    }
+                    let arity_ok = |expected: usize, got: usize, this: &mut Self| -> bool {
+                        if expected == got {
+                            true
+                        } else {
+                            this.error(
+                                line,
+                                format!(
+                                    "тип «{name}» ожидает {expected} аргумент(а) типа, получено {got}"
+                                ),
+                            );
+                            false
+                        }
+                    };
+                    match name {
+                        "int" | "i64" if resolved_args.is_empty() => return Type::Int,
+                        "i8" if resolved_args.is_empty() => return Type::I8,
+                        "i16" if resolved_args.is_empty() => return Type::I16,
+                        "i32" if resolved_args.is_empty() => return Type::I32,
+                        "i128" if resolved_args.is_empty() => return Type::I128,
+                        "isize" if resolved_args.is_empty() => return Type::Isize,
+                        "u8" if resolved_args.is_empty() => return Type::U8,
+                        "u16" if resolved_args.is_empty() => return Type::U16,
+                        "u32" if resolved_args.is_empty() => return Type::U32,
+                        "u64" if resolved_args.is_empty() => return Type::U64,
+                        "u128" if resolved_args.is_empty() => return Type::U128,
+                        "usize" if resolved_args.is_empty() => return Type::Usize,
+                        "float" | "f64" if resolved_args.is_empty() => return Type::Float,
+                        "f32" if resolved_args.is_empty() => return Type::F32,
+                        "bool" if resolved_args.is_empty() => return Type::Bool,
+                        "char" if resolved_args.is_empty() => return Type::Char,
+                        "str" if resolved_args.is_empty() => return Type::Str,
+                        "Bytes" if resolved_args.is_empty() => {
+                            if let Some(ImportedNamespace::RustCrate { root, path }) = self
+                                .module_envs
+                                .get(&module_id)
+                                .and_then(|e| e.imported_modules.get("Bytes"))
+                            {
+                                let mut full = vec![root.clone()];
+                                full.extend(path.iter().cloned());
+                                return Type::ForeignRust {
+                                    path: full.join("::"),
+                                    args: Vec::new(),
+                                    copy: false,
+                                    send_sync: true,
+                                };
+                            }
+                            return Type::Bytes;
+                        }
+                        "Grid" if resolved_args.is_empty() => return Type::Grid,
+                        "RectIndex" if resolved_args.is_empty() => return Type::RectIndex,
+                        "List" => {
+                            if !arity_ok(1, resolved_args.len(), self) {
+                                return Type::Error;
+                            }
+                            return Type::List(Box::new(resolved_args.into_iter().next().unwrap()));
+                        }
+                        "Set" => {
+                            if !arity_ok(1, resolved_args.len(), self) {
+                                return Type::Error;
+                            }
+                            return Type::Set(Box::new(resolved_args.into_iter().next().unwrap()));
+                        }
+                        "Opt" | "Option" => {
+                            if !arity_ok(1, resolved_args.len(), self) {
+                                return Type::Error;
+                            }
+                            return Type::Opt(Box::new(resolved_args.into_iter().next().unwrap()));
+                        }
+                        "AABox" => {
+                            if !resolved_args.is_empty() {
+                                return self.error(line, "тип «AABox» не принимает аргументы типа");
+                            }
+                            return Type::AABox(2);
+                        }
+                        "Dict" => {
+                            if !arity_ok(2, resolved_args.len(), self) {
+                                return Type::Error;
+                            }
+                            let mut it = resolved_args.into_iter();
+                            return Type::Dict(
+                                Box::new(it.next().unwrap()),
+                                Box::new(it.next().unwrap()),
+                            );
+                        }
+                        "Result" => {
+                            if !arity_ok(2, resolved_args.len(), self) {
+                                return Type::Error;
+                            }
+                            let mut it = resolved_args.into_iter();
+                            return Type::Result(
+                                Box::new(it.next().unwrap()),
+                                Box::new(it.next().unwrap()),
+                            );
+                        }
+                        "NonNull" => {
+                            if !arity_ok(1, resolved_args.len(), self) {
+                                return Type::Error;
+                            }
+                            return Type::NonNull(Box::new(
+                                resolved_args.into_iter().next().unwrap(),
+                            ));
+                        }
+                        "CStr" if resolved_args.is_empty() => return Type::CStr,
+                        "CString" if resolved_args.is_empty() => {
+                            if !self.opts.alloc {
+                                return self.error(
+                                    line,
+                                    "тип «CString» требует alloc (запрещено при alloc = false)",
+                                );
+                            }
+                            return Type::CString;
+                        }
+                        "c_char" if resolved_args.is_empty() => {
+                            return if self.opts.target.os == "linux"
+                                && matches!(self.opts.target.arch.as_str(), "aarch64" | "arm")
+                            {
+                                Type::U8
+                            } else {
+                                Type::I8
+                            };
+                        }
+                        "c_int" if resolved_args.is_empty() => return Type::I32,
+                        "c_uint" if resolved_args.is_empty() => return Type::U32,
+                        "c_long" if resolved_args.is_empty() => {
+                            return if self.opts.target.os == "windows" {
+                                Type::I32
+                            } else {
+                                Type::Int
+                            };
+                        }
+                        "c_ulong" if resolved_args.is_empty() => {
+                            return if self.opts.target.os == "windows" {
+                                Type::U32
+                            } else {
+                                Type::U64
+                            };
+                        }
+                        "c_size_t" if resolved_args.is_empty() => return Type::Usize,
+                        "c_void" if resolved_args.is_empty() => {
+                            return Type::ForeignRust {
+                                path: "core::ffi::c_void".to_string(),
+                                args: Vec::new(),
+                                copy: false,
+                                send_sync: true,
+                            };
+                        }
+                        "CAllocated" => {
+                            if !arity_ok(1, resolved_args.len(), self) {
+                                return Type::Error;
+                            }
+                            return Type::ForeignRust {
+                                path: "CAllocated".to_string(),
+                                args: resolved_args,
+                                copy: false,
+                                send_sync: false,
+                            };
+                        }
+                        "RustBoxed" => {
+                            if !self.opts.alloc {
+                                return self.error(
+                                    line,
+                                    "тип «RustBoxed» требует alloc (запрещено при alloc = false)",
+                                );
+                            }
+                            if !arity_ok(1, resolved_args.len(), self) {
+                                return Type::Error;
+                            }
+                            return Type::ForeignRust {
+                                path: "RustBoxed".to_string(),
+                                args: resolved_args,
+                                copy: false,
+                                send_sync: false,
+                            };
+                        }
+                        "CallbackGuard" => {
+                            if !arity_ok(1, resolved_args.len(), self) {
+                                return Type::Error;
+                            }
+                            return Type::ForeignRust {
+                                path: "CallbackGuard".to_string(),
+                                args: resolved_args,
+                                copy: false,
+                                send_sync: false,
+                            };
+                        }
+                        "NonZeroU8" | "NonZeroU16" | "NonZeroU32" | "NonZeroU64"
+                        | "NonZeroU128" | "NonZeroUsize" | "NonZeroI8" | "NonZeroI16"
+                        | "NonZeroI32" | "NonZeroI64" | "NonZeroI128" | "NonZeroIsize"
+                            if resolved_args.is_empty() =>
+                        {
+                            return Type::ForeignRust {
+                                path: format!("core::num::{name}"),
+                                args: Vec::new(),
+                                copy: true,
+                                send_sync: true,
+                            };
+                        }
+                        "NonZero" => {
+                            if !arity_ok(1, resolved_args.len(), self) {
+                                return Type::Error;
+                            }
+                            return Type::ForeignRust {
+                                path: "core::num::NonZero".to_string(),
+                                args: resolved_args,
+                                copy: true,
+                                send_sync: true,
+                            };
+                        }
+                        "ReadOnly" | "WriteOnly" | "ReadWrite" if resolved_args.is_empty() => {
+                            return Type::ForeignRust {
+                                path: format!("aoclang_rt_core::mmio::{name}"),
+                                args: Vec::new(),
+                                copy: true,
+                                send_sync: true,
+                            };
+                        }
+                        "MmioReg" => {
+                            if resolved_args.is_empty() || resolved_args.len() > 2 {
+                                self.error(
+                                    line,
+                                    "тип «MmioReg» ожидает 1 или 2 аргумента (MmioReg<T, Mode>)",
+                                );
+                                return Type::Error;
+                            }
+                            let mut args = resolved_args;
+                            if args.len() == 1 {
+                                args.push(Type::ForeignRust {
+                                    path: "aoclang_rt_core::mmio::ReadWrite".to_string(),
+                                    args: Vec::new(),
+                                    copy: true,
+                                    send_sync: true,
+                                });
+                            }
+                            return Type::ForeignRust {
+                                path: "aoclang_rt_core::mmio::MmioReg".to_string(),
+                                args,
+                                copy: false,
+                                send_sync: false,
+                            };
+                        }
+                        _ => {}
+                    }
+                    let entry = self
+                        .module_envs
+                        .get(&module_id)
+                        .and_then(|env| env.imported_types.get(name))
+                        .cloned();
+                    if let Some(entry) = entry {
+                        return self.instantiate_type_entry(entry, resolved_args, line, name);
+                    }
+                    if let Some(ImportedNamespace::RustCrate { root, mut path }) = self
+                        .module_envs
+                        .get(&module_id)
+                        .and_then(|env| env.imported_modules.get(name))
+                        .cloned()
+                    {
+                        let full = if path.is_empty() {
+                            root
+                        } else {
+                            path.insert(0, root);
+                            path.join("::")
+                        };
+                        return Type::ForeignRust {
+                            path: full,
+                            args: resolved_args,
+                            copy: false,
+                            send_sync: true,
+                        };
+                    }
+                } else if path.len() >= 2 {
+                    let mod_alias = &path[0];
+                    if path.len() == 2 {
+                        let tname = &path[1];
+                        let target_id = self
+                            .module_envs
+                            .get(&module_id)
+                            .and_then(|env| env.imported_modules.get(mod_alias))
+                            .and_then(|ns| match ns {
+                                ImportedNamespace::LocalModule(id) => Some(*id),
+                                _ => None,
+                            });
+                        if let Some(tid) = target_id
+                            && let Some(entry) = self
+                                .module_envs
+                                .get(&tid)
+                                .and_then(|env| env.exported_types.get(tname))
+                                .cloned()
+                        {
+                            return self.instantiate_type_entry(
+                                entry,
+                                resolved_args,
+                                line,
+                                &path.join("::"),
+                            );
+                        }
+                    }
+                    if let Some(ns) = self
+                        .module_envs
+                        .get(&module_id)
+                        .and_then(|env| env.imported_modules.get(mod_alias))
+                        .cloned()
+                    {
+                        let full = match ns {
+                            ImportedNamespace::RustCrate {
+                                root,
+                                path: mut base,
+                            } => {
+                                let mut segs = vec![root];
+                                segs.append(&mut base);
+                                segs.extend(path[1..].iter().cloned());
+                                Some(segs.join("::"))
+                            }
+                            ImportedNamespace::CFfi(_) | ImportedNamespace::CppFfi(_) => {
+                                Some(path[1..].join("::"))
+                            }
+                            ImportedNamespace::StdFfi => {
+                                Some(format!("std::ffi::{}", path[1..].join("::")))
+                            }
+                            ImportedNamespace::CorePtr => {
+                                Some(format!("core::ptr::{}", path[1..].join("::")))
+                            }
+                            ImportedNamespace::CoreMmio => {
+                                let tail = path[1..].join("::");
+                                if tail == "MmioReg" {
+                                    let mut args = resolved_args.clone();
+                                    if args.len() == 1 {
+                                        args.push(Type::ForeignRust {
+                                            path: "aoclang_rt_core::mmio::ReadWrite".to_string(),
+                                            args: Vec::new(),
+                                            copy: true,
+                                            send_sync: true,
+                                        });
+                                    }
+                                    return Type::ForeignRust {
+                                        path: "aoclang_rt_core::mmio::MmioReg".to_string(),
+                                        args,
+                                        copy: false,
+                                        send_sync: false,
+                                    };
+                                }
+                                Some(format!("aoclang_rt_core::mmio::{tail}"))
+                            }
+                            ImportedNamespace::CoreSyncAtomic => {
+                                Some(format!("core::sync::atomic::{}", path[1..].join("::")))
+                            }
+                            ImportedNamespace::CoreNum => {
+                                Some(format!("core::num::{}", path[1..].join("::")))
+                            }
+                            ImportedNamespace::StdSync => {
+                                Some(format!("std::sync::{}", path[1..].join("::")))
+                            }
+                            _ => None,
+                        };
+                        if let Some(full) = full {
+                            return Type::ForeignRust {
+                                path: full,
+                                args: resolved_args,
+                                copy: false,
+                                send_sync: true,
+                            };
+                        }
+                    }
+                    let joined = path.join("::");
+                    if joined.starts_with("core::mmio::") {
+                        let tail = joined.strip_prefix("core::mmio::").unwrap();
+                        let mut args = resolved_args;
+                        if tail == "MmioReg" && args.len() == 1 {
+                            args.push(Type::ForeignRust {
+                                path: "aoclang_rt_core::mmio::ReadWrite".to_string(),
+                                args: Vec::new(),
+                                copy: true,
+                                send_sync: true,
+                            });
+                        }
+                        return Type::ForeignRust {
+                            path: format!("aoclang_rt_core::mmio::{tail}"),
+                            args,
+                            copy: matches!(
+                                tail,
+                                "ReadOnly" | "WriteOnly" | "ReadWrite" | "Ordering"
+                            ),
+                            send_sync: tail != "MmioReg",
+                        };
+                    }
+                    if joined.starts_with("core::num::NonZero")
+                        || joined.starts_with("core::sync::atomic::")
+                    {
+                        return Type::ForeignRust {
+                            path: joined,
+                            args: resolved_args,
+                            copy: true,
+                            send_sync: true,
+                        };
+                    }
+                }
+                self.error(line, format!("неизвестный тип «{}»", path.join("::")))
+            }
+        }
+    }
+
+    fn instantiate_type_entry(
+        &mut self,
+        entry: TypeEntry,
+        args: Vec<Type>,
+        line: u32,
+        display: &str,
+    ) -> Type {
+        match entry {
+            TypeEntry::Struct(id) => {
+                let expected = self.struct_defs.get(&id).map_or(0, |s| s.generics.len());
+                if args.len() != expected {
+                    return self.error(
+                        line,
+                        format!(
+                            "тип «{display}» ожидает {expected} аргумент(а) типа, получено {}",
+                            args.len()
+                        ),
+                    );
+                }
+                Type::Struct { id, args }
+            }
+            TypeEntry::Enum(id) => {
+                let expected = self.enum_defs.get(&id).map_or(0, |e| e.generics.len());
+                if args.len() != expected {
+                    return self.error(
+                        line,
+                        format!(
+                            "тип «{display}» ожидает {expected} аргумент(а) типа, получено {}",
+                            args.len()
+                        ),
+                    );
+                }
+                Type::Enum { id, args }
+            }
+            TypeEntry::Opaque(id) => {
+                if !args.is_empty() {
+                    return self.error(
+                        line,
+                        format!("непрозрачный тип «{display}» не принимает аргументы типа"),
+                    );
+                }
+                Type::Opaque(id)
+            }
+            TypeEntry::Alias {
+                module_id,
+                name,
+                generics,
+            } => {
+                if args.len() != generics.len() {
+                    return self.error(
+                        line,
+                        format!(
+                            "псевдоним «{display}» ожидает {} аргумент(а) типа, получено {}",
+                            generics.len(),
+                            args.len()
+                        ),
+                    );
+                }
+                let Some((gnames, target)) = self.type_aliases.get(&(module_id, name)).cloned()
+                else {
+                    return Type::Error;
+                };
+                let map: HashMap<String, Type> = gnames.into_iter().zip(args).collect();
+                Self::substitute_type(&target, &map)
+            }
+        }
+    }
+
+    fn substitute_type(ty: &Type, map: &HashMap<String, Type>) -> Type {
+        if map.is_empty() {
+            return ty.clone();
+        }
+        match ty {
+            Type::Generic(name) => map.get(name).cloned().unwrap_or_else(|| ty.clone()),
+            Type::List(t) => Type::List(Box::new(Self::substitute_type(t, map))),
+            Type::Set(t) => Type::Set(Box::new(Self::substitute_type(t, map))),
+            Type::Opt(t) => Type::Opt(Box::new(Self::substitute_type(t, map))),
+            Type::Slice { elem, mutable } => Type::Slice {
+                elem: Box::new(Self::substitute_type(elem, map)),
+                mutable: *mutable,
+            },
+            Type::Array { elem, len } => Type::Array {
+                elem: Box::new(Self::substitute_type(elem, map)),
+                len: *len,
+            },
+            Type::Tuple(ts) => {
+                Type::Tuple(ts.iter().map(|t| Self::substitute_type(t, map)).collect())
+            }
+            Type::Dict(k, v) => Type::Dict(
+                Box::new(Self::substitute_type(k, map)),
+                Box::new(Self::substitute_type(v, map)),
+            ),
+            Type::Result(ok, err) => Type::Result(
+                Box::new(Self::substitute_type(ok, map)),
+                Box::new(Self::substitute_type(err, map)),
+            ),
+            Type::Struct { id, args } => Type::Struct {
+                id: *id,
+                args: args.iter().map(|a| Self::substitute_type(a, map)).collect(),
+            },
+            Type::Enum { id, args } => Type::Enum {
+                id: *id,
+                args: args.iter().map(|a| Self::substitute_type(a, map)).collect(),
+            },
+            Type::Func { tier, params, ret } => Type::Func {
+                tier: *tier,
+                params: params
+                    .iter()
+                    .map(|p| Self::substitute_type(p, map))
+                    .collect(),
+                ret: Box::new(Self::substitute_type(ret, map)),
+            },
+            Type::Ptr { mutable, inner } => Type::Ptr {
+                mutable: *mutable,
+                inner: Box::new(Self::substitute_type(inner, map)),
+            },
+            Type::NonNull(inner) => Type::NonNull(Box::new(Self::substitute_type(inner, map))),
+            Type::Future(inner) => Type::Future(Box::new(Self::substitute_type(inner, map))),
+            Type::ForeignRust {
+                path,
+                args,
+                copy,
+                send_sync,
+            } => Type::ForeignRust {
+                path: path.clone(),
+                args: args.iter().map(|a| Self::substitute_type(a, map)).collect(),
+                copy: *copy,
+                send_sync: *send_sync,
+            },
+            _ => ty.clone(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn init_fn_signature(
+        &mut self,
+        module_id: usize,
+        program: &Program,
+        is_pub: bool,
+        name: &str,
+        stmt_id: usize,
+        line: u32,
+        params: &[String],
+        impl_self: Option<(crate::types::TypeId, &Type, &HashMap<String, Type>, &str)>,
+    ) -> (Vec<Type>, Type, bool) {
+        let sig_opt = program.fn_sigs.get(&stmt_id).cloned();
+        let mut gmap = if let Some((_, _, outer_g, _)) = impl_self {
+            outer_g.clone()
+        } else {
+            HashMap::new()
+        };
+        if let Some(sig) = &sig_opt {
+            for g in &sig.generics {
+                gmap.insert(g.name.clone(), Type::Generic(g.name.clone()));
+            }
+        }
+        let mut param_types = Vec::with_capacity(params.len());
+        for (idx, p) in params.iter().enumerate() {
+            if idx == 0
+                && p == "self"
+                && let Some((_, self_ty, _, _)) = impl_self
+            {
+                param_types.push(self_ty.clone());
+                continue;
+            }
+            let annot_ty = sig_opt
+                .as_ref()
+                .and_then(|s| s.params.iter().find(|pa| pa.name == *p))
+                .and_then(|pa| pa.ty.as_ref());
+            if let Some(te) = annot_ty {
+                param_types.push(self.resolve_type_expr(module_id, te, &gmap, line));
+            } else if is_pub {
+                self.errors.push(CompileError::new(
+                    line,
+                    format!("параметр «{p}» публичной функции «{name}» должен иметь явный тип"),
+                ));
+                param_types.push(Type::Error);
+            } else {
+                param_types.push(self.table.fresh());
+            }
+        }
+        let ret_ty = if let Some(sig) = &sig_opt {
+            if let Some(ret_te) = &sig.ret {
+                self.resolve_type_expr(module_id, ret_te, &gmap, line)
+            } else if is_pub {
+                Type::Unit
+            } else {
+                self.table.fresh()
+            }
+        } else if is_pub {
+            Type::Unit
+        } else {
+            self.table.fresh()
+        };
+        let key = if let Some((id, _, _, mname)) = impl_self {
+            (Scope::Module(module_id), format!("__impl_{id}_{mname}"))
+        } else if self.opts.profile == CompileProfile::Aoc && module_id == ROOT_MODULE_ID {
+            let in_top_items = program.items.iter().any(|it| match it {
+                TopItem::Fn { stmt, .. } => stmt.id == stmt_id,
+                _ => false,
+            });
+            if in_top_items {
+                (Scope::Module(module_id), name.to_string())
+            } else {
+                let sec = program
+                    .sections
+                    .iter()
+                    .find(|s| s.body.iter().any(|st| st.id == stmt_id))
+                    .map(|s| Scope::from_section(s.kind))
+                    .unwrap_or(Scope::Common);
+                (sec, name.to_string())
+            }
+        } else {
+            (Scope::Module(module_id), name.to_string())
+        };
+        if let Some(sig) = sig_opt {
+            if sig.is_unsafe || sig.extern_abi.is_some() {
+                self.unsafe_fns.insert(key.clone());
+            }
+            if sig.attrs.iter().any(|a| a.name == "tokio::main") && !sig.is_async {
+                self.errors.push(CompileError::new(
+                    line,
+                    "атрибут @tokio::main требует `async fn main()`",
+                ));
+            }
+            self.fn_sigs.insert(
+                key,
+                ResolvedFnSig {
+                    is_pub,
+                    sig,
+                    is_method_of: impl_self.map(|(id, _, _, mn)| (id, mn.to_string())),
+                },
+            );
+        } else if is_pub || impl_self.is_some() {
+            self.fn_sigs.insert(
+                key,
+                ResolvedFnSig {
+                    is_pub,
+                    sig: FnSig::default(),
+                    is_method_of: impl_self.map(|(id, _, _, mn)| (id, mn.to_string())),
+                },
+            );
+        }
+        (param_types, ret_ty, false)
+    }
+
+    fn register_module_functions(&mut self, module_id: usize, program: &Program) {
+        let env_types = self
+            .module_envs
+            .get(&module_id)
+            .map(|e| e.imported_types.clone())
+            .unwrap_or_default();
+        for item in &program.items {
+            match item {
+                TopItem::Fn { is_pub, stmt } => {
+                    if let StmtKind::FnDef { name, params, .. } = &stmt.kind {
+                        let key = (Scope::Module(module_id), name.clone());
+                        let (types, ret, may_return_null) = self.init_fn_signature(
+                            module_id, program, *is_pub, name, stmt.id, stmt.line, params, None,
+                        );
+                        let info = FnInfo {
+                            params: types,
+                            ret,
+                            may_return_null,
+                        };
+                        if self.functions.insert(key.clone(), info).is_some() {
+                            self.errors.push(CompileError::new(
+                                stmt.line,
+                                format!("функция «{name}» уже определена в модуле"),
+                            ));
+                        }
+                        self.fn_lines.insert(key, stmt.line);
+                    }
+                }
+                TopItem::Extern(eb) => {
+                    if module_id == ROOT_MODULE_ID {
+                        self.extern_blocks.push(eb.clone());
+                    }
+                    for ex in &eb.items {
+                        match ex {
+                            ExternItem::Fn(ef) => {
+                                let key = (Scope::Module(module_id), ef.name.clone());
+                                let ptypes: Vec<Type> = ef
+                                    .sig
+                                    .params
+                                    .iter()
+                                    .map(|pa| match &pa.ty {
+                                        Some(te) => self.resolve_type_expr(
+                                            module_id,
+                                            te,
+                                            &HashMap::new(),
+                                            ef.line,
+                                        ),
+                                        None => self.table.fresh(),
+                                    })
+                                    .collect();
+                                let ret = match &ef.sig.ret {
+                                    Some(te) => self.resolve_type_expr(
+                                        module_id,
+                                        te,
+                                        &HashMap::new(),
+                                        ef.line,
+                                    ),
+                                    None => Type::Unit,
+                                };
+                                self.unsafe_fns.insert(key.clone());
+                                self.functions.insert(
+                                    key.clone(),
+                                    FnInfo {
+                                        params: ptypes,
+                                        ret,
+                                        may_return_null: false,
+                                    },
+                                );
+                                self.fn_sigs.insert(
+                                    key.clone(),
+                                    ResolvedFnSig {
+                                        is_pub: false,
+                                        sig: ef.sig.clone(),
+                                        is_method_of: None,
+                                    },
+                                );
+                                self.fn_lines.insert(key, ef.line);
+                            }
+                            ExternItem::Static { line, name, ty, .. } => {
+                                let sty =
+                                    self.resolve_type_expr(module_id, ty, &HashMap::new(), *line);
+                                let key = (Scope::Module(module_id), name.clone());
+                                self.vars.insert(key.clone(), sty);
+                                self.var_lines.insert(key, *line);
+                                self.module_constants.insert((module_id, name.clone()));
+                            }
+                            ExternItem::Type { .. } => {}
+                        }
+                    }
+                }
+                TopItem::Impl(imp) => {
+                    let target_entry = env_types.get(&imp.target).cloned();
+                    let (id, is_enum) = match target_entry {
+                        Some(TypeEntry::Struct(id)) => (id, false),
+                        Some(TypeEntry::Enum(id)) => (id, true),
+                        _ => {
+                            self.errors.push(CompileError::new(
+                                imp.line,
+                                format!("неизвестный тип «{}» в блоке impl", imp.target),
+                            ));
+                            continue;
+                        }
+                    };
+                    self.impl_targets.insert(imp.id, id);
+                    let mut gmap = HashMap::new();
+                    for g in &imp.generics {
+                        gmap.insert(g.name.clone(), Type::Generic(g.name.clone()));
+                    }
+                    let type_args: Vec<Type> = if imp.type_args.is_empty() {
+                        let gens = if is_enum {
+                            self.enum_defs
+                                .get(&id)
+                                .map_or(vec![], |e| e.generics.clone())
+                        } else {
+                            self.struct_defs
+                                .get(&id)
+                                .map_or(vec![], |s| s.generics.clone())
+                        };
+                        gens.into_iter()
+                            .map(|g| {
+                                gmap.entry(g.name.clone())
+                                    .or_insert_with(|| Type::Generic(g.name.clone()))
+                                    .clone()
+                            })
+                            .collect()
+                    } else {
+                        imp.type_args
+                            .iter()
+                            .map(|te| self.resolve_type_expr(module_id, te, &gmap, imp.line))
+                            .collect()
+                    };
+                    let self_ty = if is_enum {
+                        Type::Enum {
+                            id,
+                            args: type_args,
+                        }
+                    } else {
+                        Type::Struct {
+                            id,
+                            args: type_args,
+                        }
+                    };
+                    for (m_pub, m_stmt) in &imp.methods {
+                        if let StmtKind::FnDef {
+                            name: mname,
+                            params,
+                            ..
+                        } = &m_stmt.kind
+                        {
+                            let internal = format!("__impl_{id}_{mname}");
+                            let key = (Scope::Module(module_id), internal.clone());
+                            let (types, ret, may_return_null) = self.init_fn_signature(
+                                module_id,
+                                program,
+                                *m_pub,
+                                mname,
+                                m_stmt.id,
+                                m_stmt.line,
+                                params,
+                                Some((id, &self_ty, &gmap, mname)),
+                            );
+                            if self
+                                .impl_methods
+                                .insert((id, mname.clone()), key.clone())
+                                .is_some()
+                            {
+                                self.errors.push(CompileError::new(
+                                    m_stmt.line,
+                                    format!("метод «{mname}» уже определён для «{}»", imp.target),
+                                ));
+                            }
+                            self.functions.insert(
+                                key.clone(),
+                                FnInfo {
+                                    params: types,
+                                    ret,
+                                    may_return_null,
+                                },
+                            );
+                            self.fn_lines.insert(key, m_stmt.line);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn analyze_module_items_only(&mut self, module_id: usize, program: &Program) {
+        let mod_scope = Scope::Module(module_id);
+        let mut const_state = FlowState::default();
+        self.building_const = true;
+        for item in &program.items {
+            if let TopItem::Const(c) = item {
+                let saved_ptr64 = self.table.pointer_width_64;
+                if self.is_ptr64_node(&mod_scope, c.value.id) {
+                    self.table.pointer_width_64 = true;
+                }
+                let val_ty = self.expr(&mod_scope, &c.value, &const_state);
+                self.table.pointer_width_64 = saved_ptr64;
+                let final_ty = if let Some(te) = &c.ty_expr {
+                    let hint_ty = self.resolve_type_expr(module_id, te, &HashMap::new(), c.line);
+                    self.unify(c.line, &hint_ty, &val_ty);
+                    hint_ty
+                } else if let Some(hint) = &c.ty_hint
+                    && let Some(hint_ty) = ty_hint_to_type(hint)
+                {
+                    self.unify(c.line, &hint_ty, &val_ty);
+                    hint_ty
+                } else {
+                    val_ty
+                };
+                self.expr_types.insert(c.value.id, final_ty.clone());
+                let key = (mod_scope.clone(), c.name.clone());
+                if self.vars.insert(key.clone(), final_ty).is_some() {
+                    self.errors.push(CompileError::new(
+                        c.line,
+                        format!("константа «{}» уже определена", c.name),
+                    ));
+                }
+                self.var_lines.insert(key, c.line);
+                self.module_constants.insert((module_id, c.name.clone()));
+                const_state.defined.insert(c.name.clone());
+                const_state.nonnull.insert(c.name.clone());
+            }
+        }
+        self.building_const = false;
+
+        for item in &program.items {
+            match item {
+                TopItem::Fn { stmt, .. } => {
+                    if let StmtKind::FnDef { name, params, body } = &stmt.kind {
+                        self.analyze_mod_fn_body(module_id, name, params, body, stmt.line);
+                    }
+                }
+                TopItem::Impl(imp) => {
+                    let env_types = self
+                        .module_envs
+                        .get(&module_id)
+                        .map(|e| e.imported_types.clone())
+                        .unwrap_or_default();
+                    let id = match env_types.get(&imp.target) {
+                        Some(TypeEntry::Struct(id)) | Some(TypeEntry::Enum(id)) => *id,
+                        _ => continue,
+                    };
+                    for (_, m_stmt) in &imp.methods {
+                        if let StmtKind::FnDef {
+                            name: mname,
+                            params,
+                            body,
+                        } = &m_stmt.kind
+                        {
+                            let internal = format!("__impl_{id}_{mname}");
+                            self.analyze_mod_fn_body(
+                                module_id,
+                                &internal,
+                                params,
+                                body,
+                                m_stmt.line,
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn analyze_mod_fn_body(
+        &mut self,
+        module_id: usize,
+        name: &str,
+        params: &[String],
+        body: &[Stmt],
+        line: u32,
+    ) {
+        let mod_scope = Scope::Module(module_id);
+        let fn_scope = Scope::ModFn {
+            module_id,
+            name: name.to_string(),
+        };
+        let key = (mod_scope, name.to_string());
+        let mut state = FlowState::default();
+        let known = self.previous.and_then(|p| p.functions.get(&key).cloned());
+        let fn_params = self.functions[&key].params.clone();
+        for (position, (param, ty)) in params.iter().cloned().zip(fn_params).enumerate() {
+            self.var_lines
+                .insert((fn_scope.clone(), param.clone()), line);
+            self.vars.insert((fn_scope.clone(), param.clone()), ty);
+            state.defined.insert(param.clone());
+            let nonnull = known.as_ref().is_none_or(|info| {
+                !matches!(info.params.get(position), Some(Type::Opt(_) | Type::Null))
+            });
+            if nonnull {
+                state.nonnull.insert(param);
+            }
+        }
+        let param_set: HashSet<String> = params.iter().cloned().collect();
+        self.fn_params.insert(fn_scope.clone(), param_set.clone());
+        let mut locals = assigned_names(body);
+        for (m_id, cname) in &self.module_constants {
+            if *m_id == module_id && !param_set.contains(cname) {
+                locals.remove(cname);
+            }
+        }
+        self.fn_locals.insert(fn_scope.clone(), locals);
+        self.block_inner(&fn_scope, body, &mut state);
+    }
+
+    fn analyze_module_program(&mut self, module_id: usize, program: &Program) {
+        self.analyze_module_items_only(module_id, program);
+        if module_id == ROOT_MODULE_ID {
+            for item in &program.items {
+                if let TopItem::Test(t) = item {
+                    let test_scope = Scope::Test(t.id);
+                    let mut state = FlowState::default();
+                    self.block_inner(&test_scope, &t.body, &mut state);
+                }
+            }
+        }
+    }
+
+    pub(super) fn is_unit_enum_variant_in_target(
+        &self,
+        scope: &Scope,
+        name: &str,
+        target: &Type,
+    ) -> bool {
+        let resolved = self.table.resolve(target);
+        if let Type::Enum { id, .. } = resolved
+            && let Some(edef) = self.enum_defs.get(&id)
+        {
+            return edef
+                .variants
+                .iter()
+                .any(|(vn, vk)| vn == name && matches!(vk, EnumVariantInfo::Unit));
+        }
+        let _ = scope;
+        false
+    }
+
+    fn resolve_enum_variant_for_pat(
+        &mut self,
+        scope: &Scope,
+        line: u32,
+        path: &[String],
+        target: &Type,
+    ) -> Option<(crate::types::TypeId, Vec<Type>, EnumVariantInfo, String)> {
+        let resolved_target = self.table.resolve(target);
+        match path {
+            [vname] => {
+                if let Type::Enum { id, args } = resolved_target {
+                    let edef = self.enum_defs.get(&id)?.clone();
+                    if let Some((_, vk)) = edef.variants.iter().find(|(vn, _)| vn == vname) {
+                        return Some((id, args, vk.clone(), edef.name));
+                    }
+                    self.error(
+                        line,
+                        format!("у перечисления «{}» нет варианта «{vname}»", edef.name),
+                    );
+                    return None;
+                }
+                self.error(
+                    line,
+                    format!(
+                        "вариант «{vname}» требует тип перечисления (используйте Enum::{vname})"
+                    ),
+                );
+                None
+            }
+            [ename, vname] => {
+                let env_id = Self::env_id_for_scope(scope);
+                let entry = self
+                    .module_envs
+                    .get(&env_id)
+                    .and_then(|e| e.imported_types.get(ename))
+                    .cloned();
+                let Some(TypeEntry::Enum(id)) = entry else {
+                    self.error(line, format!("неизвестное перечисление «{ename}»"));
+                    return None;
+                };
+                let edef = self.enum_defs.get(&id)?.clone();
+                let args: Vec<Type> = edef.generics.iter().map(|_| self.table.fresh()).collect();
+                let enum_ty = Type::Enum {
+                    id,
+                    args: args.clone(),
+                };
+                self.unify(line, target, &enum_ty);
+                let resolved_args: Vec<Type> =
+                    args.into_iter().map(|a| self.table.resolve(&a)).collect();
+                if let Some((_, vk)) = edef.variants.iter().find(|(vn, _)| vn == vname) {
+                    Some((id, resolved_args, vk.clone(), edef.name))
+                } else {
+                    self.error(
+                        line,
+                        format!("у перечисления «{}» нет варианта «{vname}»", edef.name),
+                    );
+                    None
+                }
+            }
+            [mod_alias, ename, vname] => {
+                let env_id = Self::env_id_for_scope(scope);
+                let target_mod = self
+                    .module_envs
+                    .get(&env_id)
+                    .and_then(|e| e.imported_modules.get(mod_alias))
+                    .and_then(|ns| match ns {
+                        ImportedNamespace::LocalModule(mid) => Some(*mid),
+                        _ => None,
+                    });
+                let Some(tid) = target_mod else {
+                    self.error(line, format!("неизвестный модуль «{mod_alias}»"));
+                    return None;
+                };
+                let entry = self
+                    .module_envs
+                    .get(&tid)
+                    .and_then(|e| e.exported_types.get(ename))
+                    .cloned();
+                let Some(TypeEntry::Enum(id)) = entry else {
+                    self.error(
+                        line,
+                        format!("в модуле «{mod_alias}» нет публичного перечисления «{ename}»"),
+                    );
+                    return None;
+                };
+                let edef = self.enum_defs.get(&id)?.clone();
+                let args: Vec<Type> = edef.generics.iter().map(|_| self.table.fresh()).collect();
+                let enum_ty = Type::Enum {
+                    id,
+                    args: args.clone(),
+                };
+                self.unify(line, target, &enum_ty);
+                let resolved_args: Vec<Type> =
+                    args.into_iter().map(|a| self.table.resolve(&a)).collect();
+                if let Some((_, vk)) = edef.variants.iter().find(|(vn, _)| vn == vname) {
+                    Some((id, resolved_args, vk.clone(), edef.name))
+                } else {
+                    self.error(
+                        line,
+                        format!("у перечисления «{}» нет варианта «{vname}»", edef.name),
+                    );
+                    None
+                }
+            }
+            _ => {
+                self.error(
+                    line,
+                    format!("некорректный путь варианта «{}»", path.join("::")),
+                );
+                None
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn bind_variant_pat(
+        &mut self,
+        scope: &Scope,
+        line: u32,
+        path: &[String],
+        args: &[MatchPat],
+        target: &Type,
+        arm_vars: &mut HashMap<String, String>,
+        bound: &mut Vec<(String, String, Type)>,
+    ) {
+        if path.len() == 1 && matches!(path[0].as_str(), "Ok" | "Err") {
+            let ok_ty = self.table.fresh();
+            let err_ty = self.table.fresh();
+            self.unify(
+                line,
+                target,
+                &Type::Result(Box::new(ok_ty.clone()), Box::new(err_ty.clone())),
+            );
+            if args.len() != 1 {
+                self.error(
+                    line,
+                    format!("вариант «{}» принимает ровно 1 аргумент", path[0]),
+                );
+                return;
+            }
+            let payload = if path[0] == "Ok" { ok_ty } else { err_ty };
+            self.bind_match_pat(
+                scope, line, &args[0], &payload, false, None, arm_vars, bound,
+            );
+            return;
+        }
+        let Some((id, type_args, vkind, ename)) =
+            self.resolve_enum_variant_for_pat(scope, line, path, target)
+        else {
+            return;
+        };
+        let Some(edef) = self.enum_defs.get(&id).cloned() else {
+            return;
+        };
+        let gmap: HashMap<String, Type> = edef
+            .generics
+            .iter()
+            .map(|g| g.name.clone())
+            .zip(type_args)
+            .collect();
+        match vkind {
+            EnumVariantInfo::Unit => {
+                if !args.is_empty() {
+                    self.error(
+                        line,
+                        format!(
+                            "вариант «{ename}::{}» не принимает аргументов",
+                            path.last().map(String::as_str).unwrap_or("")
+                        ),
+                    );
+                }
+            }
+            EnumVariantInfo::Tuple(tys) => {
+                if tys.len() != args.len() {
+                    self.error(
+                        line,
+                        format!(
+                            "вариант «{ename}::{}» ожидает {} аргумент(а), получено {}",
+                            path.last().map(String::as_str).unwrap_or(""),
+                            tys.len(),
+                            args.len()
+                        ),
+                    );
+                    return;
+                }
+                for (pat, fty) in args.iter().zip(tys) {
+                    let sub = Self::substitute_type(&fty, &gmap);
+                    self.bind_match_pat(scope, line, pat, &sub, false, None, arm_vars, bound);
+                }
+            }
+            EnumVariantInfo::Struct(_) => {
+                self.error(
+                    line,
+                    format!(
+                        "структурный вариант «{ename}::{}» требует синтаксиса «{{ ... }}»",
+                        path.last().map(String::as_str).unwrap_or("")
+                    ),
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn bind_struct_pat(
+        &mut self,
+        scope: &Scope,
+        line: u32,
+        path: &[String],
+        fields: &[(String, MatchPat)],
+        target: &Type,
+        arm_vars: &mut HashMap<String, String>,
+        bound: &mut Vec<(String, String, Type)>,
+    ) {
+        let env_id = Self::env_id_for_scope(scope);
+        // Попробуем вариант enum (Enum::Variant { ... } или mod::Enum::Variant { ... })
+        if path.len() >= 2 {
+            let as_enum = if path.len() == 2 {
+                self.module_envs
+                    .get(&env_id)
+                    .and_then(|e| e.imported_types.get(&path[0]))
+                    .and_then(|te| match te {
+                        TypeEntry::Enum(id) => Some(*id),
+                        _ => None,
+                    })
+            } else if path.len() == 3 {
+                self.module_envs
+                    .get(&env_id)
+                    .and_then(|e| e.imported_modules.get(&path[0]))
+                    .and_then(|ns| match ns {
+                        ImportedNamespace::LocalModule(mid) => Some(*mid),
+                        _ => None,
+                    })
+                    .and_then(|tid| self.module_envs.get(&tid))
+                    .and_then(|te| te.exported_types.get(&path[1]))
+                    .and_then(|entry| match entry {
+                        TypeEntry::Enum(id) => Some(*id),
+                        _ => None,
+                    })
+            } else {
+                None
+            };
+            if let Some(eid) = as_enum
+                && let Some(edef) = self.enum_defs.get(&eid).cloned()
+            {
+                let args: Vec<Type> = edef.generics.iter().map(|_| self.table.fresh()).collect();
+                self.unify(
+                    line,
+                    target,
+                    &Type::Enum {
+                        id: eid,
+                        args: args.clone(),
+                    },
+                );
+                let gmap: HashMap<String, Type> = edef
+                    .generics
+                    .iter()
+                    .map(|g| g.name.clone())
+                    .zip(args.into_iter().map(|a| self.table.resolve(&a)))
+                    .collect();
+                let vname = path.last().unwrap();
+                let Some((_, EnumVariantInfo::Struct(vfields))) =
+                    edef.variants.iter().find(|(n, _)| n == vname)
+                else {
+                    self.error(
+                        line,
+                        format!("у «{}» нет структурного варианта «{vname}»", edef.name),
+                    );
+                    return;
+                };
+                for (fname, fpat) in fields {
+                    let Some((_, _, fty)) = vfields.iter().find(|(n, _, _)| n == fname) else {
+                        self.error(
+                            line,
+                            format!("у варианта «{}::{vname}» нет поля «{fname}»", edef.name),
+                        );
+                        continue;
+                    };
+                    let sub = Self::substitute_type(fty, &gmap);
+                    self.bind_match_pat(scope, line, fpat, &sub, false, None, arm_vars, bound);
+                }
+                return;
+            }
+        }
+        // Структура: Point { x, y } или mod::Point { x, y }
+        let s_id = if path.len() == 1 {
+            self.module_envs
+                .get(&env_id)
+                .and_then(|e| e.imported_types.get(&path[0]))
+                .and_then(|te| match te {
+                    TypeEntry::Struct(id) => Some(*id),
+                    _ => None,
+                })
+        } else if path.len() == 2 {
+            self.module_envs
+                .get(&env_id)
+                .and_then(|e| e.imported_modules.get(&path[0]))
+                .and_then(|ns| match ns {
+                    ImportedNamespace::LocalModule(mid) => Some(*mid),
+                    _ => None,
+                })
+                .and_then(|tid| self.module_envs.get(&tid))
+                .and_then(|te| te.exported_types.get(&path[1]))
+                .and_then(|entry| match entry {
+                    TypeEntry::Struct(id) => Some(*id),
+                    _ => None,
+                })
+        } else {
+            None
+        };
+        let Some(sid) = s_id else {
+            self.error(line, format!("неизвестная структура «{}»", path.join("::")));
+            return;
+        };
+        let Some(sdef) = self.struct_defs.get(&sid).cloned() else {
+            return;
+        };
+        let args: Vec<Type> = sdef.generics.iter().map(|_| self.table.fresh()).collect();
+        self.unify(
+            line,
+            target,
+            &Type::Struct {
+                id: sid,
+                args: args.clone(),
+            },
+        );
+        let gmap: HashMap<String, Type> = sdef
+            .generics
+            .iter()
+            .map(|g| g.name.clone())
+            .zip(args.into_iter().map(|a| self.table.resolve(&a)))
+            .collect();
+        for (fname, fpat) in fields {
+            let Some((_, fpub, fty)) = sdef.fields.iter().find(|(n, _, _)| n == fname) else {
+                self.error(
+                    line,
+                    format!("у структуры «{}» нет поля «{fname}»", sdef.name),
+                );
+                continue;
+            };
+            if !*fpub && sdef.module_id != env_id {
+                self.error(
+                    line,
+                    format!("поле «{fname}» структуры «{}» закрыто (не pub)", sdef.name),
+                );
+                continue;
+            }
+            let sub = Self::substitute_type(fty, &gmap);
+            self.bind_match_pat(scope, line, fpat, &sub, false, None, arm_vars, bound);
+        }
+    }
+
+    pub(super) fn struct_attr(
+        &mut self,
+        scope: &Scope,
+        line: u32,
+        id: crate::types::TypeId,
+        type_args: &[Type],
+        field_name: &str,
+    ) -> Type {
+        let Some(sdef) = self.struct_defs.get(&id).cloned() else {
+            return self.error(line, "неизвестная структура");
+        };
+        let Some((_, fpub, fty)) = sdef.fields.iter().find(|(n, _, _)| n == field_name) else {
+            return self.error(
+                line,
+                format!("у структуры «{}» нет поля «{field_name}»", sdef.name),
+            );
+        };
+        let env_id = Self::env_id_for_scope(scope);
+        if !*fpub && sdef.module_id != env_id {
+            return self.error(
+                line,
+                format!(
+                    "поле «{field_name}» структуры «{}» закрыто (не pub)",
+                    sdef.name
+                ),
+            );
+        }
+        let gmap: HashMap<String, Type> = sdef
+            .generics
+            .iter()
+            .map(|g| g.name.clone())
+            .zip(type_args.iter().cloned())
+            .collect();
+        Self::substitute_type(fty, &gmap)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn call_impl_method(
+        &mut self,
+        scope: &Scope,
+        expr: &Expr,
+        recv: &Expr,
+        id: crate::types::TypeId,
+        type_args: &[Type],
+        mname: &str,
+        args: &[Arg],
+        state: &FlowState,
+    ) -> Type {
+        let Some(key) = self.impl_methods.get(&(id, mname.to_string())).cloned() else {
+            let tname = self
+                .type_names
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| format!("Type#{id}"));
+            return self.error_expr(expr, format!("у типа «{tname}» нет метода «{mname}»"));
+        };
+        if let Some(arg) = args.iter().find(|a| a.name.is_some()) {
+            return self.error_expr(
+                &arg.value,
+                "именованные аргументы допустимы только у методов стандартной библиотеки",
+            );
+        }
+        let env_id = Self::env_id_for_scope(scope);
+        if let Scope::Module(target_mod) = key.0
+            && target_mod != env_id
+            && let Some(sig) = self.fn_sigs.get(&key)
+            && !sig.is_pub
+        {
+            return self.error_expr(expr, format!("метод «{mname}» закрыт (не pub)"));
+        }
+        self.resolved_call_targets.insert(expr.id, key.clone());
+        if self.unsafe_fns.contains(&key) {
+            self.unsafe_calls.insert(expr.id);
+        }
+        let info = self.functions[&key].clone();
+        let sig_opt = self.fn_sigs.get(&key).cloned();
+        let has_self = sig_opt
+            .as_ref()
+            .and_then(|s| s.sig.params.first())
+            .is_some_and(|p| p.name == "self")
+            || info.params.len() == args.len() + 1;
+        let expected_args = if has_self {
+            info.params.len().saturating_sub(1)
+        } else {
+            info.params.len()
+        };
+        if args.len() != expected_args {
+            return self.error_expr(
+                expr,
+                format!(
+                    "метод «{mname}» принимает {expected_args} аргумент(а), передано {}",
+                    args.len()
+                ),
+            );
+        }
+        // Инстанцируем дженерики impl-блока / метода
+        let mut gmap: HashMap<String, Type> = HashMap::new();
+        let type_generics: Vec<GenericParam> = self
+            .struct_defs
+            .get(&id)
+            .map(|s| s.generics.clone())
+            .or_else(|| self.enum_defs.get(&id).map(|e| e.generics.clone()))
+            .unwrap_or_default();
+        for (g, targ) in type_generics.iter().zip(type_args) {
+            gmap.insert(g.name.clone(), targ.clone());
+        }
+        let mut generic_bounds: Vec<(String, Vec<String>)> = Vec::new();
+        if let Some(sig) = &sig_opt {
+            for g in &sig.sig.generics {
+                gmap.entry(g.name.clone())
+                    .or_insert_with(|| self.table.fresh());
+                generic_bounds.push((g.name.clone(), g.bounds.clone()));
+            }
+        }
+        let mut offset = 0usize;
+        if has_self {
+            if let Some(p0) = sig_opt.as_ref().and_then(|s| s.sig.params.first())
+                && p0.ownership == crate::ast::OwnershipMode::Mut
+            {
+                self.mark_mutated(scope, recv);
+            }
+            if let Some(self_param_ty) = info.params.first() {
+                let sub = Self::substitute_type(self_param_ty, &gmap);
+                let recv_ty = if self.struct_defs.contains_key(&id) {
+                    Type::Struct {
+                        id,
+                        args: type_args.to_vec(),
+                    }
+                } else {
+                    Type::Enum {
+                        id,
+                        args: type_args.to_vec(),
+                    }
+                };
+                self.unify_expr(recv, &sub, &recv_ty);
+            }
+            offset = 1;
+        }
+        for (arg, param_ty) in args.iter().zip(info.params.iter().skip(offset)) {
+            let ty = self.expr(scope, &arg.value, state);
+            if let ExprKind::Name(arg_name) = &arg.value.kind {
+                self.check_stored_lambda_use(arg.value.line, scope, arg_name, state);
+            }
+            let sub = Self::substitute_type(param_ty, &gmap);
+            self.unify_arg_to_param(&arg.value, &sub, &ty);
+        }
+        for (gname, bounds) in generic_bounds {
+            if let Some(bound_ty) = gmap.get(&gname) {
+                self.check_generic_bounds(expr.line, bound_ty, &bounds);
+            }
+        }
+        let ret = match self.table.resolve(&info.ret) {
+            Type::Var(_) => self
+                .previous
+                .and_then(|p| p.functions.get(&key))
+                .map(|f| f.ret.clone())
+                .filter(|ret| !matches!(ret, Type::Var(_) | Type::Error))
+                .unwrap_or(info.ret.clone()),
+            known => known,
+        };
+        let sub_ret = Self::substitute_type(&ret, &gmap);
+        let may_return_null = info.may_return_null
+            || self
+                .previous
+                .is_some_and(|p| p.functions.get(&key).is_some_and(|f| f.may_return_null));
+        if may_return_null && !matches!(sub_ret, Type::Opt(_)) {
+            return Type::Opt(Box::new(sub_ret));
+        }
+        sub_ret
+    }
+
+    fn check_generic_bounds(&mut self, line: u32, concrete: &Type, bounds: &[String]) {
+        if bounds.is_empty() {
+            return;
+        }
+        let resolved = self.table.resolve(concrete);
+        if matches!(
+            resolved,
+            Type::Var(_) | Type::Error | Type::Never | Type::Generic(_)
+        ) {
+            return;
+        }
+        for b in bounds {
+            if !self.type_implements_bound(&resolved, b) {
+                let what = self.type_name(&resolved);
+                self.error(
+                    line,
+                    format!("тип {what} не удовлетворяет ограничению «{b}»"),
+                );
+            }
+        }
+    }
+
+    fn type_implements_bound(&self, ty: &Type, bound: &str) -> bool {
+        match bound {
+            "Send" | "Sync" => match ty {
+                Type::Func { tier, .. } => *tier != crate::types::FuncTier::Local,
+                Type::Ptr { .. } | Type::NonNull(_) => false,
+                Type::ForeignRust { send_sync, .. } => *send_sync,
+                Type::List(t)
+                | Type::Set(t)
+                | Type::Opt(t)
+                | Type::Future(t)
+                | Type::Slice { elem: t, .. }
+                | Type::Array { elem: t, .. } => self.type_implements_bound(t, bound),
+                Type::Tuple(ts) => ts.iter().all(|t| self.type_implements_bound(t, bound)),
+                Type::Dict(k, v) | Type::Result(k, v) => {
+                    self.type_implements_bound(k, bound) && self.type_implements_bound(v, bound)
+                }
+                Type::Struct { args, .. } | Type::Enum { args, .. } => {
+                    args.iter().all(|a| self.type_implements_bound(a, bound))
+                }
+                _ => true,
+            },
+            "Clone" => match ty {
+                Type::Struct { id, .. } => self.struct_defs.get(id).is_some_and(|s| {
+                    !s.attrs_pinned && s.derives.iter().any(|d| d == "Clone" || d == "Copy")
+                }),
+                Type::Enum { id, .. } => self
+                    .enum_defs
+                    .get(id)
+                    .is_some_and(|e| e.derives.iter().any(|d| d == "Clone" || d == "Copy")),
+                Type::Func { tier, .. } => *tier != crate::types::FuncTier::Local,
+                Type::ForeignRust { copy, .. } => *copy,
+                _ => true,
+            },
+            "Copy" => Self::is_copy_type(ty, &self.struct_defs, &self.enum_defs),
+            "Eq" | "PartialEq" => match ty {
+                Type::Struct { id, .. } => self
+                    .struct_defs
+                    .get(id)
+                    .is_some_and(|s| s.derives.iter().any(|d| d == "Eq" || d == "PartialEq")),
+                Type::Enum { id, .. } => self
+                    .enum_defs
+                    .get(id)
+                    .is_some_and(|e| e.derives.iter().any(|d| d == "Eq" || d == "PartialEq")),
+                Type::Float | Type::F32 => bound == "PartialEq",
+                Type::Func { .. } => false,
+                _ => true,
+            },
+            "Ord" | "PartialOrd" => match ty {
+                Type::Struct { id, .. } => self
+                    .struct_defs
+                    .get(id)
+                    .is_some_and(|s| s.derives.iter().any(|d| d == "Ord" || d == "PartialOrd")),
+                Type::Enum { id, .. } => self
+                    .enum_defs
+                    .get(id)
+                    .is_some_and(|e| e.derives.iter().any(|d| d == "Ord" || d == "PartialOrd")),
+                Type::Float | Type::F32 => bound == "PartialOrd",
+                Type::Func { .. } => false,
+                _ => true,
+            },
+            "Hash" => match ty {
+                Type::Struct { id, .. } => self
+                    .struct_defs
+                    .get(id)
+                    .is_some_and(|s| s.derives.iter().any(|d| d == "Hash")),
+                Type::Enum { id, .. } => self
+                    .enum_defs
+                    .get(id)
+                    .is_some_and(|e| e.derives.iter().any(|d| d == "Hash")),
+                Type::Float | Type::F32 | Type::Func { .. } => false,
+                _ => true,
+            },
+            "Debug" | "Show" | "Display" => match ty {
+                Type::Struct { id, .. } => self
+                    .struct_defs
+                    .get(id)
+                    .is_some_and(|s| s.derives.iter().any(|d| d == "Debug")),
+                Type::Enum { id, .. } => self
+                    .enum_defs
+                    .get(id)
+                    .is_some_and(|e| e.derives.iter().any(|d| d == "Debug")),
+                _ => true,
+            },
+            _ => true,
+        }
     }
 
     /// Определения функций в порядке следования: в какой секции и с каким номером оператора.
@@ -1034,12 +3973,16 @@ impl<'a> Infer<'a> {
                 _ => self.unify(line, &var, &element),
             }
         }
-        for (param, arg, line, col) in std::mem::take(&mut self.pending_args) {
+        for (param, arg, line, col, ptr64) in std::mem::take(&mut self.pending_args) {
             let arg_clean = match self.table.resolve(&arg) {
                 Type::Opt(inner) => *inner,
                 Type::Null | Type::Error => continue,
                 other => other,
             };
+            let saved_ptr64 = self.table.pointer_width_64;
+            if ptr64 {
+                self.table.pointer_width_64 = true;
+            }
             match self.table.resolve(&param) {
                 Type::Opt(p_inner) => self.unify_at(line, col, &p_inner, &arg_clean),
                 Type::Null => {
@@ -1048,6 +3991,18 @@ impl<'a> Infer<'a> {
                     self.unify_at(line, col, &Type::Var(idx), &arg_clean);
                 }
                 _ => self.unify_at(line, col, &param, &arg_clean),
+            }
+            self.table.pointer_width_64 = saved_ptr64;
+        }
+        for (line, col, lit_ty, ptr64) in std::mem::take(&mut self.int_lit_exprs) {
+            if let Some(crate::types::Flex::IntLit { neg, mag }) = self.table.flex_of(&lit_ty)
+                && !crate::types::fits_int_literal(neg, mag, &Type::Int, ptr64)
+            {
+                let msg = "целый литерал выходит за пределы типа int (i64): укажите явный тип (например, u64 или u128)".to_string();
+                match col {
+                    Some(c) => self.errors.push(CompileError::with_col(line, c, msg)),
+                    None => self.errors.push(CompileError::new(line, msg)),
+                }
             }
         }
         self.table.realize_defaults();
@@ -1111,7 +4066,7 @@ impl<'a> Infer<'a> {
         for (key, ty) in &self.vars {
             let resolved = self.table.resolve(ty);
             let line = *self.var_lines.get(key).unwrap_or(&1);
-            if let Scope::Fn { name: owner, .. } = &key.0
+            if let Some(owner) = scope_fn_name(&key.0)
                 && owner.starts_with('λ')
                 && !key.1.contains('#')
                 && unresolved_func_sig(&resolved)
@@ -1133,7 +4088,7 @@ impl<'a> Infer<'a> {
         }
         for (key, resolved) in &vars {
             let line = *self.var_lines.get(key).unwrap_or(&1);
-            if let Scope::Fn { name: owner, .. } = &key.0 {
+            if let Some(owner) = scope_fn_name(&key.0) {
                 if owner.starts_with('λ')
                     && key.1.contains('#')
                     && let Type::Var(v) = resolved
@@ -1200,12 +4155,19 @@ impl<'a> Infer<'a> {
                 matches!(p, Type::Var(_))
                     || p_vars.iter().any(|v| !reported_lambda_tvars.contains(v))
             });
-            if has_unreported {
+            let has_explicit_sig = self.fn_sigs.get(key).is_some_and(|s| {
+                s.is_pub
+                    || s.sig
+                        .params
+                        .iter()
+                        .all(|p| p.ty.is_some() || p.name == "self")
+            });
+            if has_unreported && !has_explicit_sig {
                 let message = format!(
                     "не удалось вывести типы аргументов функции «{name}»: она ни разу не вызвана"
                 );
                 unresolved.push(CompileError::new(line, message));
-            } else if matches!(ret, Type::Var(_)) {
+            } else if matches!(ret, Type::Var(_)) && !has_explicit_sig {
                 if self.value_returns.contains(key) {
                     // что именно не удалось вывести — аргументы или результат — решающий должен понять из текста
                     let message = if info.may_return_null {
@@ -1258,38 +4220,82 @@ impl<'a> Infer<'a> {
             errors = unresolved;
         }
         // способ передачи параметров зависит от всех функций сразу — считается отдельно
-        let param_modes = if errors.is_empty() {
-            crate::params::analyze(
+        let root_mod_opt = matches!(
+            self.opts.profile,
+            CompileProfile::Core | CompileProfile::NoStd
+        )
+        .then_some(ROOT_MODULE_ID);
+        let mut param_modes = if errors.is_empty() {
+            crate::params::analyze_with_modules_and_impls(
                 program,
+                self.modules,
+                root_mod_opt,
                 &functions,
                 &self.mutated,
                 &self.names,
                 &self.lowered,
+                &self.resolved_call_targets,
+                &self.impl_targets,
             )
         } else {
             HashMap::new()
         };
+        for (key, resolved_sig) in &self.fn_sigs {
+            if let Some(modes) = param_modes.get_mut(key) {
+                let force_value = resolved_sig.sig.extern_abi.is_some()
+                    || resolved_sig
+                        .sig
+                        .attrs
+                        .iter()
+                        .any(|a| a.name == "wasm_bindgen");
+                for (idx, p) in resolved_sig.sig.params.iter().enumerate() {
+                    if let Some(slot) = modes.get_mut(idx) {
+                        match p.ownership {
+                            crate::ast::OwnershipMode::Mut => *slot = ParamMode::Mutate,
+                            crate::ast::OwnershipMode::Own => *slot = ParamMode::Value,
+                            crate::ast::OwnershipMode::Default => {
+                                if force_value {
+                                    *slot = ParamMode::Value;
+                                } else if matches!(
+                                    functions.get(key).and_then(|f| f.params.get(idx)),
+                                    Some(Type::Generic(_))
+                                ) {
+                                    *slot = ParamMode::Read;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // косвенные изменения общих переменных (через передачу в изменяющий параметр)
         if errors.is_empty() {
-            crate::params::record_indirect_common_mutations(
+            crate::params::record_indirect_common_mutations_with_modules(
                 program,
+                self.modules,
+                root_mod_opt,
                 &functions,
                 &param_modes,
                 &vars,
                 &self.names,
                 &self.lowered,
+                &self.resolved_call_targets,
                 &mut self.mutated_where,
             );
             // одному контейнеру нельзя занимать два аргумента вызова по ссылке
             // либо передаваться параметром функции, которая сама обращается к той же общей переменной
-            errors = crate::params::aliasing_errors(
+            errors = crate::params::aliasing_errors_with_modules_and_impls(
                 program,
+                self.modules,
+                root_mod_opt,
                 &functions,
                 &param_modes,
                 &vars,
                 &expr_types,
                 &self.names,
                 &self.lowered,
+                &self.resolved_call_targets,
+                &self.impl_targets,
                 &self.common_reads,
                 &self.mutated_where,
                 &self.lambda_roots,
@@ -1297,6 +4303,7 @@ impl<'a> Infer<'a> {
                 &self.stored_lambdas,
             );
         }
+        let aocmeta = Some(self.build_aocmeta(&vars, &functions, &param_modes));
         let loop_elements = self
             .loop_elements
             .into_iter()
@@ -1349,6 +4356,37 @@ impl<'a> Infer<'a> {
             warnings.sort_by_key(|w| (w.line, w.message.clone(), w.col.is_none()));
             warnings.dedup_by(|a, b| a.line == b.line && a.message == b.message);
         }
+        // Вычисляем уровень замыкания каждой лямбды (`FnPtr`, `Local`, `Sync`).
+        let mut lambda_tiers = HashMap::new();
+        for scope in self.lambda_roots.keys() {
+            if !is_lambda(scope) {
+                continue;
+            }
+            let expr_id = match scope {
+                Scope::Fn { name, .. } | Scope::ModFn { name, .. } => {
+                    name.strip_prefix('λ').and_then(|s| s.parse::<usize>().ok())
+                }
+                _ => None,
+            };
+            let is_sync = expr_id.and_then(|id| expr_types.get(&id)).is_some_and(|t| {
+                matches!(
+                    t,
+                    Type::Func {
+                        tier: crate::types::FuncTier::Sync,
+                        ..
+                    }
+                )
+            });
+            let has_capture = self.lambda_has_capture.get(scope).copied().unwrap_or(false);
+            let tier = if is_sync {
+                crate::types::FuncTier::Sync
+            } else if has_capture {
+                crate::types::FuncTier::Local
+            } else {
+                crate::types::FuncTier::FnPtr
+            };
+            lambda_tiers.insert(scope.clone(), tier);
+        }
         let analysis = Analysis {
             table: self.table,
             expr_types,
@@ -1380,8 +4418,364 @@ impl<'a> Infer<'a> {
             do_local_names: self.do_local_names,
             mutated_lambda_params: self.mutated_lambda_params,
             warnings,
+            profile: self.opts.profile,
+            resolved_refs: self.resolved_refs,
+            resolved_call_targets: self.resolved_call_targets,
+            var_lines: self.var_lines,
+            typed_assign_vars: self.typed_assign_vars,
+            module_constants: self.module_constants,
+            struct_defs: self.struct_defs,
+            enum_defs: self.enum_defs,
+            type_names: self.type_names,
+            fn_sigs: self.fn_sigs,
+            impl_methods: self.impl_methods,
+            lambda_tiers,
+            aocmeta,
+            unsafe_calls: self.unsafe_calls,
+            unsafe_fns: self.unsafe_fns,
+            extern_blocks: self.extern_blocks,
         };
         (analysis, errors)
+    }
+
+    fn is_copy_type(
+        ty: &Type,
+        structs: &HashMap<crate::types::TypeId, StructDefInfo>,
+        enums: &HashMap<crate::types::TypeId, EnumDefInfo>,
+    ) -> bool {
+        if ty.is_int() || ty.is_float() {
+            return true;
+        }
+        match ty {
+            Type::Bool
+            | Type::Char
+            | Type::Unit
+            | Type::StrSlice
+            | Type::CStr
+            | Type::Never
+            | Type::Null
+            | Type::Error
+            | Type::Ptr { .. }
+            | Type::NonNull(_)
+            | Type::Slice { mutable: false, .. }
+            | Type::Func {
+                tier: crate::types::FuncTier::FnPtr | crate::types::FuncTier::ExternC,
+                ..
+            } => true,
+            Type::ForeignRust { copy, .. } => *copy,
+            Type::Opaque(_) => false,
+            Type::Array { elem, .. } => Self::is_copy_type(elem, structs, enums),
+            Type::Tuple(ts) => ts.iter().all(|t| Self::is_copy_type(t, structs, enums)),
+            Type::Opt(t) => Self::is_copy_type(t, structs, enums),
+            Type::Result(ok, err) => {
+                Self::is_copy_type(ok, structs, enums) && Self::is_copy_type(err, structs, enums)
+            }
+            Type::Struct { id, .. } => structs.get(id).is_some_and(|s| {
+                s.is_bitfield
+                    || (s.is_union
+                        && s.fields
+                            .iter()
+                            .all(|(_, _, t)| Self::is_copy_type(t, structs, enums)))
+                    || s.derives.iter().any(|d| d == "Copy")
+            }),
+            Type::Enum { id, .. } => enums
+                .get(id)
+                .is_some_and(|e| e.derives.iter().any(|d| d == "Copy")),
+            _ => false,
+        }
+    }
+
+    fn build_aocmeta(
+        &self,
+        vars: &HashMap<(Scope, String), Type>,
+        functions: &HashMap<(Scope, String), FnInfo>,
+        param_modes: &HashMap<(Scope, String), Vec<ParamMode>>,
+    ) -> crate::meta::AocMeta {
+        use crate::meta::*;
+        let mut consts = Vec::new();
+        for item in &self.program.items {
+            if let TopItem::Const(c) = item
+                && c.is_pub
+            {
+                let ty = vars
+                    .get(&(Scope::Module(ROOT_MODULE_ID), c.name.clone()))
+                    .cloned()
+                    .unwrap_or(Type::Int);
+                consts.push(PubConstMeta {
+                    name: c.name.clone(),
+                    canonical_type: canonical_type_str(&ty, &self.type_names),
+                });
+            }
+        }
+        let mut fns = Vec::new();
+        for (key, rsig) in &self.fn_sigs {
+            if key.0 != Scope::Module(ROOT_MODULE_ID) || !rsig.is_pub {
+                continue;
+            }
+            let Some(finfo) = functions.get(key) else {
+                continue;
+            };
+            let modes = param_modes.get(key);
+            let mut params_meta = Vec::new();
+            for (idx, pty) in finfo.params.iter().enumerate() {
+                let pa = rsig.sig.params.get(idx);
+                let pname = pa.map_or_else(|| format!("arg{idx}"), |p| p.name.clone());
+                let own = match pa.map(|p| p.ownership) {
+                    Some(crate::ast::OwnershipMode::Mut) => "mut",
+                    Some(crate::ast::OwnershipMode::Own) => "own",
+                    _ => "default",
+                };
+                let pmode = match modes.and_then(|m| m.get(idx)) {
+                    Some(ParamMode::Value) => "value",
+                    Some(ParamMode::Read) => "read",
+                    Some(ParamMode::Mutate) => "mutate",
+                    None => "value",
+                };
+                params_meta.push(PubParamMeta {
+                    name: pname,
+                    canonical_type: canonical_type_str(pty, &self.type_names),
+                    ownership: own.to_string(),
+                    param_mode: pmode.to_string(),
+                });
+            }
+            let display_name = rsig
+                .is_method_of
+                .as_ref()
+                .map_or_else(|| key.1.clone(), |(_, m)| m.clone());
+            let method_of = rsig
+                .is_method_of
+                .as_ref()
+                .and_then(|(id, _)| self.type_names.get(id).cloned());
+            fns.push(PubFnMeta {
+                name: display_name,
+                generics: rsig
+                    .sig
+                    .generics
+                    .iter()
+                    .map(|g| GenericParamMeta {
+                        name: g.name.clone(),
+                        bounds: g.bounds.clone(),
+                    })
+                    .collect(),
+                params: params_meta,
+                ret: canonical_type_str(&finfo.ret, &self.type_names),
+                is_method_of: method_of,
+            });
+        }
+        let mut structs = Vec::new();
+        let mut layouts = Vec::new();
+        for sdef in self.struct_defs.values() {
+            if sdef.module_id != ROOT_MODULE_ID || !sdef.is_pub {
+                continue;
+            }
+            let mut pack_align: Option<usize> = None;
+            let mut explicit_align: Option<usize> = None;
+            if let Some(repr_raw) = sdef.repr.as_deref() {
+                for part in repr_raw.split(',').map(str::trim) {
+                    if part == "packed" {
+                        pack_align = Some(1);
+                    } else if let Some(n) = part
+                        .strip_prefix("packed(")
+                        .and_then(|r| r.strip_suffix(')'))
+                        && let Ok(val) = n.trim().parse::<usize>()
+                        && val > 0
+                    {
+                        pack_align = Some(val);
+                    } else if let Some(n) = part
+                        .strip_prefix("align(")
+                        .and_then(|r| r.strip_suffix(')'))
+                        && let Ok(val) = n.trim().parse::<usize>()
+                        && val > 0
+                    {
+                        explicit_align = Some(explicit_align.map_or(val, |prev| prev.max(val)));
+                    }
+                }
+            }
+            let (final_size, final_align) = if sdef.is_bitfield {
+                match sdef
+                    .bitfield_backing
+                    .as_ref()
+                    .and_then(estimated_primitive_layout)
+                {
+                    Some((sz, al)) => {
+                        let al = explicit_align.map_or(al, |a| al.max(a));
+                        (Some(sz.div_ceil(al) * al), Some(al))
+                    }
+                    None => (None, None),
+                }
+            } else if sdef.is_union {
+                let mut max_size = Some(0usize);
+                let mut max_align = 1usize;
+                for (_, _, fty) in &sdef.fields {
+                    if let Some((sz, al)) = estimated_primitive_layout(fty) {
+                        let eff_al = pack_align.map_or(al, |p| al.min(p)).max(1);
+                        max_align = max_align.max(eff_al);
+                        if let Some(cur) = max_size {
+                            max_size = Some(cur.max(sz));
+                        }
+                    } else {
+                        max_size = None;
+                    }
+                }
+                if pack_align.is_none()
+                    && let Some(a) = explicit_align
+                {
+                    max_align = max_align.max(a);
+                }
+                let final_size = max_size.map(|sz| sz.div_ceil(max_align) * max_align);
+                let final_align = final_size.map(|_| max_align);
+                (final_size, final_align)
+            } else {
+                let mut total_size = Some(0usize);
+                let mut max_align = 1usize;
+                for (_, _, fty) in &sdef.fields {
+                    if let Some((sz, al)) = estimated_primitive_layout(fty) {
+                        let eff_al = pack_align.map_or(al, |p| al.min(p)).max(1);
+                        max_align = max_align.max(eff_al);
+                        if let Some(cur) = total_size {
+                            let aligned = cur.div_ceil(eff_al) * eff_al;
+                            total_size = Some(aligned + sz);
+                        }
+                    } else {
+                        total_size = None;
+                    }
+                }
+                if pack_align.is_none()
+                    && let Some(a) = explicit_align
+                {
+                    max_align = max_align.max(a);
+                }
+                let final_size = total_size.map(|sz| sz.div_ceil(max_align) * max_align);
+                let final_align = final_size.map(|_| max_align);
+                (final_size, final_align)
+            };
+            let repr_str = sdef.repr.clone().unwrap_or_else(|| "rust".to_string());
+            layouts.push(TypeLayoutMeta {
+                name: sdef.name.clone(),
+                size: final_size,
+                align: final_align,
+                repr: repr_str,
+            });
+            structs.push(PubStructMeta {
+                name: sdef.name.clone(),
+                generics: sdef.generics.iter().map(|g| g.name.clone()).collect(),
+                fields: sdef
+                    .fields
+                    .iter()
+                    .map(|(fnm, fpub, fty)| PubFieldMeta {
+                        name: fnm.clone(),
+                        is_pub: *fpub,
+                        canonical_type: canonical_type_str(fty, &self.type_names),
+                    })
+                    .collect(),
+                repr: sdef.repr.clone(),
+                derives: sdef.derives.clone(),
+                size: final_size,
+                align: final_align,
+            });
+        }
+        let mut enums = Vec::new();
+        for edef in self.enum_defs.values() {
+            if edef.module_id != ROOT_MODULE_ID || !edef.is_pub {
+                continue;
+            }
+            enums.push(PubEnumMeta {
+                name: edef.name.clone(),
+                generics: edef.generics.iter().map(|g| g.name.clone()).collect(),
+                variants: edef
+                    .variants
+                    .iter()
+                    .map(|(vname, vk)| match vk {
+                        EnumVariantInfo::Unit => PubVariantMeta {
+                            name: vname.clone(),
+                            kind: "unit".to_string(),
+                            payload_types: Vec::new(),
+                            field_names: Vec::new(),
+                        },
+                        EnumVariantInfo::Tuple(ts) => PubVariantMeta {
+                            name: vname.clone(),
+                            kind: "tuple".to_string(),
+                            payload_types: ts
+                                .iter()
+                                .map(|t| canonical_type_str(t, &self.type_names))
+                                .collect(),
+                            field_names: Vec::new(),
+                        },
+                        EnumVariantInfo::Struct(fs) => PubVariantMeta {
+                            name: vname.clone(),
+                            kind: "struct".to_string(),
+                            payload_types: fs
+                                .iter()
+                                .map(|(_, _, t)| canonical_type_str(t, &self.type_names))
+                                .collect(),
+                            field_names: fs.iter().map(|(n, _, _)| n.clone()).collect(),
+                        },
+                    })
+                    .collect(),
+                repr: edef.repr.clone(),
+                derives: edef.derives.clone(),
+            });
+        }
+        let mut type_aliases = Vec::new();
+        for ((mid, aname), (gens, target)) in &self.type_aliases {
+            if *mid != ROOT_MODULE_ID {
+                continue;
+            }
+            let is_pub = self.program.items.iter().any(|it| match it {
+                TopItem::TypeAlias(ta) => ta.name == *aname && ta.is_pub,
+                _ => false,
+            });
+            if is_pub {
+                type_aliases.push(PubTypeAliasMeta {
+                    name: aname.clone(),
+                    generics: gens.clone(),
+                    target: canonical_type_str(target, &self.type_names),
+                });
+            }
+        }
+        consts.sort_by(|a, b| a.name.cmp(&b.name));
+        fns.sort_by(|a, b| a.name.cmp(&b.name));
+        structs.sort_by(|a, b| a.name.cmp(&b.name));
+        enums.sort_by(|a, b| a.name.cmp(&b.name));
+        type_aliases.sort_by(|a, b| a.name.cmp(&b.name));
+        layouts.sort_by(|a, b| a.name.cmp(&b.name));
+        let uses_float = !self.opts.fpu_forbid
+            && (vars.values().any(|t| t.is_float())
+                || functions.values().any(|f| f.ret.is_float()));
+        let is_unsafe = !self.unsafe_fns.is_empty() || !self.unsafe_calls.is_empty();
+        let is_async = self.fn_sigs.values().any(|s| s.sig.is_async);
+        let server_only = web_taint::compute_server_only(
+            self.program,
+            self.modules,
+            self.opts,
+            &self.resolved_refs,
+            &self.resolved_call_targets,
+        );
+        AocMeta {
+            schema_version: 2,
+            module_name: "module".to_string(),
+            profile: match self.opts.profile {
+                CompileProfile::Core => "core",
+                CompileProfile::NoStd => "no_std",
+                CompileProfile::Aoc => "aoc",
+            }
+            .to_string(),
+            effects: ModuleEffects {
+                is_no_std: self.opts.profile == CompileProfile::NoStd,
+                uses_alloc: self.opts.alloc,
+                uses_float,
+                can_panic: !self.opts.forbid_implicit_panics,
+                is_unsafe,
+                is_async,
+                server_only,
+            },
+            consts,
+            fns,
+            structs,
+            enums,
+            type_aliases,
+            layouts,
+        }
     }
 
     // ---------------------------------------------------------------- служебное
@@ -1512,8 +4906,8 @@ impl<'a> Infer<'a> {
                 let (var_ty, other_ty) = if left.is_some() { (a, b) } else { (b, a) };
                 let other = kind(other_ty);
                 let owner = var.parameter.clone().expect("проверено");
-                if matches!(self.table.resolve_default(var_ty), Type::Func(..))
-                    && !matches!(self.table.resolve_default(other_ty), Type::Func(..))
+                if matches!(self.table.resolve_default(var_ty), Type::Func { .. })
+                    && !matches!(self.table.resolve_default(other_ty), Type::Func { .. })
                     && known(&other)
                 {
                     return if owner.starts_with('λ') {
@@ -1555,11 +4949,11 @@ impl<'a> Infer<'a> {
             (Some(var), None) | (None, Some(var))
                 if matches!(
                     (self.table.resolve_default(a), self.table.resolve_default(b)),
-                    (Type::Func(p1, _), Type::Func(p2, _)) if p1.len() != p2.len()
+                    (Type::Func { params: p1, .. }, Type::Func { params: p2, .. }) if p1.len() != p2.len()
                 ) =>
             {
                 let (var_ty, other_ty) = if left.is_some() { (a, b) } else { (b, a) };
-                if let (Type::Func(p1, _), Type::Func(p2, _)) = (
+                if let (Type::Func { params: p1, .. }, Type::Func { params: p2, .. }) = (
                     self.table.resolve_default(var_ty),
                     self.table.resolve_default(other_ty),
                 ) {
@@ -1628,7 +5022,8 @@ impl<'a> Infer<'a> {
         // тип-заглушка ошибки прошлого прохода ничего не говорит о типе: он не переносится
         // подвижный литерал, взявший в прошлом проходе тип по умолчанию, остаётся подвижным:
         // `"."` рядом с символом сетки должен стать символом, а не держаться за строку
-        let literal = expr.is_some_and(|e| matches!(e.kind, ExprKind::Int(_) | ExprKind::Str(_)));
+        let literal =
+            expr.is_some_and(|e| matches!(e.kind, ExprKind::Int { .. } | ExprKind::Str(_)));
         if literal
             && let Some(flex) = self.table.flex_of(ty)
             && let Some(known) = self
@@ -1637,7 +5032,7 @@ impl<'a> Infer<'a> {
                 .and_then(|previous| previous.expr_types.get(&expr.expect("выражение есть").id))
         {
             let default = match flex {
-                Flex::IntLit => Type::Int,
+                Flex::IntLit { .. } => Type::Int,
                 _ => Type::Str,
             };
             if *known == default {
@@ -1698,7 +5093,7 @@ impl<'a> Infer<'a> {
         if expr.is_some_and(|e| {
             matches!(
                 e.kind,
-                ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_)
+                ExprKind::Int { .. } | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_)
             )
         }) {
             return false;
@@ -1712,13 +5107,14 @@ impl<'a> Infer<'a> {
             self.error_expr(expr, friendly(" или null"));
             return false;
         }
-        match self.resolved(ty, Some(expr)) {
-            Type::Int | Type::Float | Type::Var(_) | Type::Never | Type::Error => true,
-            other => {
-                let message = format!("ожидалось число, а получено {}", name(&other));
-                self.error_expr(expr, message);
-                false
-            }
+        let res = self.resolved(ty, Some(expr));
+        if res.is_int() || res.is_float() || matches!(res, Type::Var(_) | Type::Never | Type::Error)
+        {
+            true
+        } else {
+            let message = format!("ожидалось число, а получено {}", name(&res));
+            self.error_expr(expr, message);
+            false
         }
     }
 
@@ -1738,10 +5134,13 @@ impl<'a> Infer<'a> {
                     "маска — не логическое значение: сведите её через all(…), any(…) или sum(…)",
                 );
             }
+            t if t.is_int() || t.is_float() => {}
             Type::Bool
-            | Type::Int
-            | Type::Float
             | Type::Str
+            | Type::Bytes
+            | Type::StrSlice
+            | Type::Slice { .. }
+            | Type::Array { .. }
             | Type::List(_)
             | Type::Dict(..)
             | Type::Set(_)
@@ -1761,12 +5160,81 @@ impl<'a> Infer<'a> {
         }
     }
 
+    fn env_id_for_scope(scope: &Scope) -> usize {
+        Self::module_of(scope).unwrap_or(ROOT_MODULE_ID)
+    }
+
+    fn is_ptr64_node(&self, scope: &Scope, id: usize) -> bool {
+        if self.opts.target.pointer_width != 64 {
+            return false;
+        }
+        let mod_id = Self::env_id_for_scope(scope);
+        if mod_id == ROOT_MODULE_ID {
+            self.program.ptr64_ids.contains(&id)
+        } else {
+            self.modules
+                .iter()
+                .find(|m| m.id == mod_id)
+                .is_some_and(|m| m.program.ptr64_ids.contains(&id))
+        }
+    }
+
+    pub(super) fn is_module_const(&self, module_id: usize, name: &str) -> bool {
+        self.module_constants
+            .contains(&(module_id, name.to_string()))
+    }
+
+    pub(super) fn resolve_builtin_name(&self, scope: &Scope, name: &str) -> Option<String> {
+        let env = self.module_envs.get(&Self::env_id_for_scope(scope))?;
+        if env.active_builtins.contains(name) {
+            return Some(name.to_string());
+        }
+        env.imported_builtins.get(name).cloned()
+    }
+
+    pub(super) fn is_builtin_active(&self, scope: &Scope, name: &str) -> bool {
+        self.resolve_builtin_name(scope, name).is_some()
+    }
+
+    pub(super) fn is_path_callable(&self, scope: &Scope, segs: &[String]) -> bool {
+        self.resolve_path_callable(scope, segs).is_some()
+    }
+
+    fn resolve_path_callable(&self, scope: &Scope, segs: &[String]) -> Option<PathTarget> {
+        let env = self.module_envs.get(&Self::env_id_for_scope(scope))?;
+        if segs.len() == 2 {
+            let ns = env.imported_modules.get(&segs[0])?;
+            let item = &segs[1];
+            match ns {
+                ImportedNamespace::LocalModule(target_id) => {
+                    let target_env = self.module_envs.get(target_id)?;
+                    if let Some((fn_owner, fn_name)) = target_env.exported_fns.get(item) {
+                        return Some(PathTarget::ModFn(fn_owner.clone(), fn_name.clone()));
+                    }
+                }
+                ImportedNamespace::StdAoc
+                    if AOC_PRELUDE.contains(&item.as_str())
+                        && self.builtin_allowed_by_policy(item) =>
+                {
+                    return Some(PathTarget::Builtin(item.clone()));
+                }
+                _ => {}
+            }
+        } else if segs.len() == 3 && segs[0] == "std" && segs[1] == "aoc" {
+            let item = &segs[2];
+            if AOC_PRELUDE.contains(&item.as_str()) && self.builtin_allowed_by_policy(item) {
+                return Some(PathTarget::Builtin(item.clone()));
+            }
+        }
+        None
+    }
+
     fn unknown_name(&mut self, expr: &Expr, scope: &Scope, name: &str) -> Type {
         // встроенная функция без скобок: `print(bfs)` вместо `print(bfs(…))`
-        if BUILTINS.contains(&name) {
+        if let Some(canonical) = self.resolve_builtin_name(scope, name) {
             return self.error_expr(
                 expr,
-                format!("«{name}» — встроенная функция: для вызова нужны скобки, {name}(…)"),
+                format!("«{canonical}» — встроенная функция: для вызова нужны скобки, {name}(…)"),
             );
         }
         let message = match self.closest_name(scope, name) {
@@ -1777,18 +5245,31 @@ impl<'a> Infer<'a> {
     }
 
     /// Ближайшее по написанию имя среди встроенных функций, видимых функций пользователя
-    /// и переменных области. На расстоянии 2 подсказываем только длинное имя с той же первой
-    /// буквой: «cnt» — «count», но «best» — не «set» и не «bfs». Имя с той же первой буквой
-    /// предпочитается более близкому с другой, а имя пользователя — встроенному:
-    /// «cnt» — «count», а не «int» и не «crt».
+    /// и переменных области.
     fn closest_name(&self, scope: &Scope, name: &str) -> Option<String> {
-        let mut candidates: Vec<(String, bool)> =
-            BUILTINS.iter().map(|s| (s.to_string(), true)).collect();
+        let mut candidates: Vec<(String, bool)> = self
+            .module_envs
+            .get(&Self::env_id_for_scope(scope))
+            .map(|env| {
+                let mut v: Vec<(String, bool)> = env
+                    .active_builtins
+                    .iter()
+                    .map(|s| (s.clone(), true))
+                    .collect();
+                v.extend(env.imported_builtins.keys().map(|s| (s.clone(), true)));
+                v.extend(env.imported_fns.keys().map(|s| (s.clone(), false)));
+                v.extend(env.imported_consts.keys().map(|s| (s.clone(), false)));
+                v.extend(env.imported_axes.keys().map(|s| (s.clone(), false)));
+                v
+            })
+            .unwrap_or_default();
         let own = Self::section_scope(scope);
         candidates.extend(
             self.functions
                 .keys()
-                .filter(|(s, _)| *s == own || *s == Scope::Common)
+                .filter(|(s, _)| {
+                    *s == own || (Self::module_of(scope).is_none() && *s == Scope::Common)
+                })
                 .map(|(_, n)| (n.clone(), false)),
         );
         candidates.extend(
@@ -1797,7 +5278,9 @@ impl<'a> Infer<'a> {
                 .filter(|((s, _), _)| s == scope)
                 .map(|((_, n), _)| (n.clone(), false)),
         );
-        candidates.extend(self.common_names().into_iter().map(|n| (n, false)));
+        if Self::module_of(scope).is_none() {
+            candidates.extend(self.common_names().into_iter().map(|n| (n, false)));
+        }
         candidates.retain(|(c, _)| c != name);
         let first = name.chars().next();
         candidates
@@ -1816,6 +5299,193 @@ impl<'a> Infer<'a> {
             .map(|(c, _)| c.clone())
     }
 
+    fn try_unify_array_literal(
+        &mut self,
+        line: u32,
+        expected: &Type,
+        val_expr: &Expr,
+        val_ty: &Type,
+    ) -> bool {
+        let resolved_exp = self.table.resolve(expected);
+        let Type::Array { elem, len } = resolved_exp else {
+            return false;
+        };
+        let ExprKind::List(items) = &val_expr.kind else {
+            return false;
+        };
+        let resolved_val = self.table.resolve(val_ty);
+        let Type::List(list_elem) = resolved_val else {
+            return false;
+        };
+        if items.len() != len {
+            self.error_expr(
+                val_expr,
+                format!(
+                    "неверная длина массива: ожидалось {len} элементов, получено {}",
+                    items.len()
+                ),
+            );
+            return true;
+        }
+        self.unify_at_expr(line, val_expr, &elem, &list_elem);
+        self.expr_types.insert(val_expr.id, expected.clone());
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn for_slice_or_array(
+        &mut self,
+        scope: &Scope,
+        stmt: &Stmt,
+        pattern: &Pattern,
+        iter: &Expr,
+        elem_ty: &Type,
+        body: &[Stmt],
+        state: &mut FlowState,
+    ) {
+        let (names, elem) = match pattern {
+            Pattern::Wild => (
+                vec![("_".to_string(), "_".to_string(), elem_ty.clone())],
+                elem_ty.clone(),
+            ),
+            Pattern::Name(n) => {
+                let internal = self.bind_key(scope, n);
+                (
+                    vec![(n.clone(), internal, elem_ty.clone())],
+                    elem_ty.clone(),
+                )
+            }
+            Pattern::Tuple { parts, .. } if parts.len() == 2 => {
+                let mut out = Vec::new();
+                for (p, t) in parts.iter().zip([Type::Usize, elem_ty.clone()]) {
+                    match p {
+                        Pattern::Wild => out.push(("_".to_string(), "_".to_string(), t)),
+                        Pattern::Name(n) => {
+                            let internal = self.bind_key(scope, n);
+                            out.push((n.clone(), internal, t));
+                        }
+                        _ => {
+                            self.error(
+                                stmt.line,
+                                "сложный образец цикла не поддерживается для среза/массива",
+                            );
+                            return;
+                        }
+                    }
+                }
+                (out, elem_ty.clone())
+            }
+            _ => {
+                self.error(
+                    stmt.line,
+                    "образец цикла не поддерживается для среза/массива",
+                );
+                return;
+            }
+        };
+        self.loop_vars.insert(
+            stmt.id,
+            names
+                .iter()
+                .map(|(_, internal, _)| internal.clone())
+                .collect(),
+        );
+        self.loop_elements.insert(stmt.id, elem);
+        let saved: Vec<(String, bool, bool)> = names
+            .iter()
+            .filter(|(_, internal, _)| internal != "_")
+            .map(|(source, _, _)| {
+                (
+                    source.clone(),
+                    state.defined.contains(source),
+                    state.nonnull.contains(source),
+                )
+            })
+            .collect();
+        let entry = state.clone();
+        self.loop_depth += 1;
+        self.break_states.push(Vec::new());
+        let mut current = entry.clone();
+        loop {
+            let mark = self.errors.len();
+            let marks = (
+                self.unwrapped.len(),
+                self.pending_strip.len(),
+                self.element_uses.len(),
+                self.join_sites.len(),
+                self.div_var_uses.len(),
+                self.pending_args.len(),
+            );
+            let mut probe = current.clone();
+            for (source, internal, ty) in &names {
+                if internal != "_" {
+                    self.vars
+                        .insert((scope.clone(), internal.clone()), ty.clone());
+                    probe.defined.insert(source.clone());
+                    probe.nonnull.insert(source.clone());
+                }
+            }
+            self.continue_states.push(Vec::new());
+            let diverged = self.block(scope, body, &mut probe);
+            let continues = self.continue_states.pop().unwrap_or_default();
+            if let Some(exits) = self.break_states.last_mut() {
+                exits.clear();
+            }
+            self.errors.truncate(mark);
+            self.unwrapped.truncate(marks.0);
+            self.pending_strip.truncate(marks.1);
+            self.element_uses.truncate(marks.2);
+            self.join_sites.truncate(marks.3);
+            self.div_var_uses.truncate(marks.4);
+            self.pending_args.truncate(marks.5);
+            let iter_end = (!diverged)
+                .then_some(probe)
+                .into_iter()
+                .chain(continues)
+                .reduce(|a, b| FlowState::merge(&a, &b));
+            let next = match iter_end {
+                Some(end) => FlowState::merge(&entry, &end),
+                None => entry.clone(),
+            };
+            if next == current {
+                break;
+            }
+            current = next;
+        }
+        let mut body_state = current.clone();
+        for (source, internal, ty) in &names {
+            if internal != "_" {
+                self.vars
+                    .insert((scope.clone(), internal.clone()), ty.clone());
+                body_state.defined.insert(source.clone());
+                body_state.nonnull.insert(source.clone());
+            }
+        }
+        let _ = iter;
+        self.continue_states.push(Vec::new());
+        let _ = self.block(scope, body, &mut body_state);
+        let _ = self.continue_states.pop();
+        let breaks = self.break_states.pop().unwrap_or_default();
+        self.loop_depth -= 1;
+        let mut after = FlowState::merge(&entry, &current);
+        for b in breaks {
+            after = FlowState::merge(&after, &b);
+        }
+        for (source, was_defined, was_nonnull) in saved {
+            if was_defined {
+                after.defined.insert(source.clone());
+            } else {
+                after.defined.remove(&source);
+            }
+            if was_nonnull {
+                after.nonnull.insert(source);
+            } else {
+                after.nonnull.remove(&source);
+            }
+        }
+        *state = after;
+    }
+
     // ---------------------------------------------------------------- операторы
 
     /// Выводит типы в блоке; `true` — блок заканчивается выходом (`return`, `break`, `continue`).
@@ -1827,6 +5497,7 @@ impl<'a> Infer<'a> {
     }
 
     fn block_inner(&mut self, scope: &Scope, stmts: &[Stmt], state: &mut FlowState) -> bool {
+        self.let_scopes.push(Vec::new());
         let mut diverges = false;
         for stmt in stmts {
             if diverges {
@@ -1834,12 +5505,54 @@ impl<'a> Infer<'a> {
             }
             diverges = self.stmt(scope, stmt, state);
         }
+        if let Some(frame) = self.let_scopes.pop() {
+            for (bscope, bname) in frame.into_iter().rev() {
+                self.pop_binding(&bscope, &bname);
+            }
+        }
         diverges
     }
 
     fn stmt(&mut self, scope: &Scope, stmt: &Stmt, state: &mut FlowState) -> bool {
+        let saved_ptr64 = self.table.pointer_width_64;
+        if !saved_ptr64 && self.is_ptr64_node(scope, stmt.id) {
+            self.table.pointer_width_64 = true;
+        }
+        let res = self.stmt_inner(scope, stmt, state);
+        self.table.pointer_width_64 = saved_ptr64;
+        res
+    }
+
+    fn stmt_inner(&mut self, scope: &Scope, stmt: &Stmt, state: &mut FlowState) -> bool {
         match &stmt.kind {
             StmtKind::Pass => false,
+            StmtKind::Unsafe { body } => self.block(scope, body, state),
+            StmtKind::When {
+                cond,
+                body,
+                otherwise,
+                ..
+            } => {
+                let active = if crate::module_graph::eval_when_cond(cond, self.opts) {
+                    Some((
+                        body.as_slice(),
+                        crate::module_graph::cond_implies_ptr64(cond),
+                    ))
+                } else {
+                    otherwise.as_deref().map(|alt| (alt, false))
+                };
+                if let Some((branch, ptr64)) = active {
+                    let saved_ptr64 = self.table.pointer_width_64;
+                    if ptr64 && self.opts.target.pointer_width == 64 {
+                        self.table.pointer_width_64 = true;
+                    }
+                    let res = self.block(scope, branch, state);
+                    self.table.pointer_width_64 = saved_ptr64;
+                    res
+                } else {
+                    false
+                }
+            }
             StmtKind::Expr(expr) => {
                 let ty = self.expr(scope, expr, state);
                 self.is_fail_call(scope, expr) || self.table.resolve(&ty) == Type::Never
@@ -1886,29 +5599,57 @@ impl<'a> Infer<'a> {
                     );
                     return true;
                 }
-                if *scope == Scope::Common {
+                if matches!(scope, Scope::Common | Scope::Module(_)) {
                     self.error(
                         stmt.line,
                         "return допустим только внутри функции или части задачи (part1, part2)",
                     );
                     return true;
                 }
-                match (value, scope) {
+                let fn_key = match scope {
+                    Scope::Fn { section, name } => {
+                        Some((Scope::from_section(*section), name.clone()))
+                    }
+                    Scope::ModFn { module_id, name } => {
+                        Some((Scope::Module(*module_id), name.clone()))
+                    }
+                    _ => None,
+                };
+                let explicit_sig = fn_key
+                    .as_ref()
+                    .and_then(|k| self.fn_sigs.get(k))
+                    .is_some_and(|rsig| rsig.is_pub || rsig.sig.ret.is_some());
+                match (value, fn_key) {
+                    (None, Some(key)) if explicit_sig => {
+                        let ret = self.functions[&key].ret.clone();
+                        self.unify(stmt.line, &ret, &Type::Unit);
+                    }
                     (None, _) => {}
-                    (
-                        Some(expr),
-                        Scope::Fn {
-                            section,
-                            name: fname,
-                        },
-                    ) => {
-                        let key = (Scope::from_section(*section), fname.clone());
+                    (Some(expr), Some(key)) => {
                         let ty = self.expr(scope, expr, state);
                         if let ExprKind::Name(ret_name) = &expr.kind {
                             self.check_stored_lambda_use(stmt.line, scope, ret_name, state);
                         }
                         let resolved = self.resolved(&ty, Some(expr));
                         if resolved == Type::Never {
+                            return true;
+                        }
+                        if explicit_sig {
+                            self.value_returns.insert(key.clone());
+                            let ret = self.functions[&key].ret.clone();
+                            let ret_resolved = self.resolved(&ret, None);
+                            if self.check_explicit_optional(
+                                expr,
+                                Some(expr),
+                                &ret_resolved,
+                                &ty,
+                                true,
+                            ) {
+                                return true;
+                            }
+                            if !self.try_unify_array_literal(stmt.line, &ret_resolved, expr, &ty) {
+                                self.unify_expr(expr, &ret, &ty);
+                            }
                             return true;
                         }
                         if resolved == Type::Unit {
@@ -1920,12 +5661,8 @@ impl<'a> Infer<'a> {
                         }
                         self.value_returns.insert(key.clone());
                         let may_return_null = if matches!(expr.kind, ExprKind::Null) {
-                            // null не участвует в унификации, иначе необязательным стал бы тип параметра
                             true
                         } else if let Type::Opt(inner) = resolved {
-                            // возвращается значение «может отсутствовать»: null-ность уходит во флаг,
-                            // а тип результата связывается с самим значением — иначе рекурсивный вызов
-                            // дал бы «результат или null» внутри типа результата
                             let ret = self.functions[&key].ret.clone();
                             self.unify(expr.line, &ret, &inner);
                             true
@@ -1941,7 +5678,7 @@ impl<'a> Infer<'a> {
                                 .may_return_null = true;
                         }
                     }
-                    (Some(_), _) => {
+                    (Some(_), None) => {
                         self.error(
                             stmt.line,
                             "return со значением допустим только внутри функции",
@@ -1956,6 +5693,52 @@ impl<'a> Infer<'a> {
                     [target] => self.bind_target(scope, target, &ty, value, state),
                     // несколько имён: распаковка `x, y = …`
                     parts => self.unpack(scope, stmt.line, parts, &ty, value, state),
+                }
+                false
+            }
+            StmtKind::TypedAssign {
+                name,
+                is_let,
+                ty: ty_ann,
+                value,
+            } => {
+                let val_ty = self.expr(scope, value, state);
+                let resolved_name = if name == "_" {
+                    "_".to_string()
+                } else {
+                    if *is_let && self.find_var(scope, name).is_some() {
+                        self.push_binding(scope, name);
+                        if let Some(frame) = self.let_scopes.last_mut() {
+                            frame.push((scope.clone(), name.clone()));
+                        }
+                    }
+                    let key = self.bind_key(scope, name);
+                    self.typed_assign_vars.insert(stmt.id, key.clone());
+                    key
+                };
+                let target_id = self.synth_base;
+                self.synth_base += 1;
+                let target = Expr {
+                    id: target_id,
+                    line: stmt.line,
+                    col: 0,
+                    kind: ExprKind::Name(name.clone()),
+                };
+                if let Some(te) = ty_ann {
+                    let mod_id = Self::env_id_for_scope(scope);
+                    let ann_ty = self.resolve_type_expr(mod_id, te, &HashMap::new(), stmt.line);
+                    if !self.check_explicit_optional(value, Some(value), &ann_ty, &val_ty, false)
+                        && !self.try_unify_array_literal(stmt.line, &ann_ty, value, &val_ty)
+                    {
+                        self.unify_at_expr(stmt.line, value, &ann_ty, &val_ty);
+                    }
+                    self.bind_target(scope, &target, &ann_ty, value, state);
+                } else {
+                    self.bind_target(scope, &target, &val_ty, value, state);
+                }
+                if name != "_" {
+                    self.var_lines
+                        .insert((scope.clone(), resolved_name), stmt.line);
                 }
                 false
             }
@@ -2181,12 +5964,27 @@ impl<'a> Infer<'a> {
                 iter,
                 body,
             } => {
+                let saved_errs = self.errors.len();
                 self.for_statement(scope, stmt, pattern, iter, body, state);
+                if self.errors.len() > saved_errs
+                    && let Some(iter_ty) = self.expr_types.get(&iter.id).cloned()
+                {
+                    let resolved = self.table.resolve(&iter_ty);
+                    let elem_opt = match resolved {
+                        Type::Array { elem, .. } | Type::Slice { elem, .. } => Some(*elem),
+                        Type::Bytes => Some(Type::U8),
+                        _ => None,
+                    };
+                    if let Some(elem_ty) = elem_opt {
+                        self.errors.truncate(saved_errs);
+                        self.for_slice_or_array(scope, stmt, pattern, iter, &elem_ty, body, state);
+                    }
+                }
                 false // имена цикла видны только внутри тела
             }
             StmtKind::FnDef { .. } => {
-                // функции определяются только на верхнем уровне секции: не в функции и не в ветке
-                if self.block_depth > 0 || matches!(scope, Scope::Fn { .. }) {
+                // функции определяются только на верхнем уровне секции/модуля: не в функции и не в ветке
+                if self.block_depth > 0 || matches!(scope, Scope::Fn { .. } | Scope::ModFn { .. }) {
                     self.error(
                         stmt.line,
                         "функция определяется только на верхнем уровне секции",
@@ -2214,6 +6012,8 @@ impl<'a> Infer<'a> {
             ExprKind::Name(name) => {
                 // генерации нужно внутреннее имя и для цели присваивания
                 let internal = self.bind_key(scope, name);
+                let is_mod_const =
+                    Self::module_of(scope).is_some_and(|m| self.is_module_const(m, name));
                 if self.building_const && *scope == Scope::Common && internal == *name {
                     let declaration = self
                         .const_declarations
@@ -2225,7 +6025,7 @@ impl<'a> Infer<'a> {
                         self.constants.insert(name.to_string());
                     }
                 } else if internal == *name
-                    && self.constants.contains(name)
+                    && (self.constants.contains(name) || is_mod_const)
                     && !self
                         .fn_params
                         .get(&self.lambda_root(scope))
@@ -2287,8 +6087,8 @@ impl<'a> Infer<'a> {
             ExprKind::Tuple(parts) => {
                 self.unpack(scope, target.line, parts, value, value_expr, state)
             }
-            ExprKind::Attr { .. } => {
-                self.error(target.line, "запись в поле пока не поддерживается");
+            ExprKind::Attr { recv, name } => {
+                self.assign_attr(scope, target, recv, name, value, value_expr, state);
             }
             _ => {
                 self.error(
@@ -2425,7 +6225,7 @@ impl<'a> Infer<'a> {
         };
         let is_literal = matches!(
             value.kind,
-            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_)
+            ExprKind::Int { .. } | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_)
         );
         if is_literal {
             let what = self.type_name(&raw_ty);
@@ -2667,7 +6467,8 @@ impl<'a> Infer<'a> {
     }
 
     /// Переменная `name`, видимая из области `scope`: где найдена, внутреннее имя и тип.
-    /// Стрелочная функция видит переменные объемлющей области; функция пользователя и секция — общие.
+    /// Стрелочная функция видит переменные объемлющей области; функция пользователя и секция `Aoc` — общие;
+    /// модуль `Core`/`NoStd` изолирован от `Scope::Common` и видит только свои константы и импорты.
     fn find_var(&self, scope: &Scope, name: &str) -> Option<(Scope, String, Type)> {
         let mut current = scope.clone();
         loop {
@@ -2676,7 +6477,7 @@ impl<'a> Infer<'a> {
                 return Some((current, internal, ty.clone()));
             }
             // имя, которому функция присваивает, локально и не может обозначать общую переменную
-            let assigned_here = matches!(current, Scope::Fn { .. })
+            let assigned_here = matches!(current, Scope::Fn { .. } | Scope::ModFn { .. })
                 && !is_lambda(&current)
                 && self
                     .fn_locals
@@ -2686,10 +6487,36 @@ impl<'a> Infer<'a> {
                 if assigned_here {
                     return None;
                 }
-                return self
-                    .vars
-                    .get(&(Scope::Common, name.to_string()))
-                    .map(|ty| (Scope::Common, name.to_string(), ty.clone()));
+                if let Some(mod_id) = Self::module_of(&current) {
+                    if let Some(ty) = self.vars.get(&(Scope::Module(mod_id), name.to_string())) {
+                        return Some((Scope::Module(mod_id), name.to_string(), ty.clone()));
+                    }
+                    if let Some((target_id, orig_name)) = self
+                        .module_envs
+                        .get(&mod_id)
+                        .and_then(|e| e.imported_consts.get(name))
+                        && let Some(ty) = self
+                            .vars
+                            .get(&(Scope::Module(*target_id), orig_name.clone()))
+                    {
+                        return Some((Scope::Module(*target_id), orig_name.clone(), ty.clone()));
+                    }
+                    return None;
+                }
+                if let Some(ty) = self.vars.get(&(Scope::Common, name.to_string())) {
+                    return Some((Scope::Common, name.to_string(), ty.clone()));
+                }
+                if let Some((target_id, orig_name)) = self
+                    .module_envs
+                    .get(&ROOT_MODULE_ID)
+                    .and_then(|e| e.imported_consts.get(name))
+                    && let Some(ty) = self
+                        .vars
+                        .get(&(Scope::Module(*target_id), orig_name.clone()))
+                {
+                    return Some((Scope::Module(*target_id), orig_name.clone(), ty.clone()));
+                }
+                return None;
             }
             current = self.lambda_parents.get(&current)?.clone();
         }
@@ -2705,10 +6532,39 @@ impl<'a> Infer<'a> {
                 return Some(ty.clone());
             }
             if !is_lambda(&current) {
-                return previous
-                    .vars
-                    .get(&(Scope::Common, name.to_string()))
-                    .cloned();
+                if let Some(mod_id) = Self::module_of(&current) {
+                    if let Some(ty) = previous
+                        .vars
+                        .get(&(Scope::Module(mod_id), name.to_string()))
+                    {
+                        return Some(ty.clone());
+                    }
+                    if let Some((target_id, orig_name)) = self
+                        .module_envs
+                        .get(&mod_id)
+                        .and_then(|e| e.imported_consts.get(name))
+                    {
+                        return previous
+                            .vars
+                            .get(&(Scope::Module(*target_id), orig_name.clone()))
+                            .cloned();
+                    }
+                    return None;
+                }
+                if let Some(ty) = previous.vars.get(&(Scope::Common, name.to_string())) {
+                    return Some(ty.clone());
+                }
+                if let Some((target_id, orig_name)) = self
+                    .module_envs
+                    .get(&ROOT_MODULE_ID)
+                    .and_then(|e| e.imported_consts.get(name))
+                {
+                    return previous
+                        .vars
+                        .get(&(Scope::Module(*target_id), orig_name.clone()))
+                        .cloned();
+                }
+                return None;
             }
             current = self.lambda_parents.get(&current)?.clone();
         }
@@ -2806,15 +6662,43 @@ impl<'a> Infer<'a> {
         if let Some(ty) = self.pre_inferred.remove(&expr.id) {
             return ty;
         }
+        let saved_ptr64 = self.table.pointer_width_64;
+        if !saved_ptr64 && self.is_ptr64_node(scope, expr.id) {
+            self.table.pointer_width_64 = true;
+        }
         let ty = self.expr_inner(scope, expr, state);
+        self.table.pointer_width_64 = saved_ptr64;
         self.expr_types.insert(expr.id, ty.clone());
         ty
     }
 
     fn expr_inner(&mut self, scope: &Scope, expr: &Expr, state: &FlowState) -> Type {
         match &expr.kind {
-            ExprKind::Int(_) => self.table.fresh_flex(Flex::IntLit),
-            ExprKind::Float(_) => Type::Float,
+            ExprKind::Int { neg, mag } => {
+                let ty = self.table.fresh_flex(Flex::IntLit {
+                    neg: *neg,
+                    mag: *mag,
+                });
+                let ptr64 = self.is_ptr64_node(scope, expr.id);
+                self.int_lit_exprs.push((
+                    expr.line,
+                    (expr.col > 0).then_some(expr.col),
+                    ty.clone(),
+                    ptr64,
+                ));
+                ty
+            }
+            ExprKind::Float(_) => {
+                if self.opts.fpu_forbid {
+                    self.error(
+                        expr.line,
+                        "[E_KERNEL_FPU_FORBIDDEN] вещественные литералы запрещены политикой fpu_forbid",
+                    );
+                    Type::Error
+                } else {
+                    Type::Float
+                }
+            }
             ExprKind::Str(text) => {
                 if text.chars().count() == 1 {
                     self.table.fresh_flex(Flex::CharLit)
@@ -2825,7 +6709,28 @@ impl<'a> Infer<'a> {
             ExprKind::Bool(_) => Type::Bool,
             ExprKind::Null => Type::Null,
             ExprKind::Name(_) => self.name_use(scope, expr, state),
-            ExprKind::Unary { operand, .. } => {
+            ExprKind::Path(segs) => self.path_use(scope, expr, segs),
+            ExprKind::StructLit { path, fields } => {
+                self.struct_lit_expr(scope, expr, path, fields, state)
+            }
+            ExprKind::Unary { op, operand } => {
+                if *op == UnOp::Neg
+                    && let ExprKind::Int { neg, mag } = &operand.kind
+                {
+                    let folded = self.table.fresh_flex(Flex::IntLit {
+                        neg: !*neg,
+                        mag: *mag,
+                    });
+                    self.expr_types.insert(operand.id, folded.clone());
+                    let ptr64 = self.is_ptr64_node(scope, expr.id);
+                    self.int_lit_exprs.push((
+                        expr.line,
+                        (expr.col > 0).then_some(expr.col),
+                        folded.clone(),
+                        ptr64,
+                    ));
+                    return folded;
+                }
                 let ty = self.expr(scope, operand, state);
                 if self.unchecked(operand, &ty) {
                     Type::Error
@@ -2996,7 +6901,16 @@ impl<'a> Infer<'a> {
             ExprKind::Dict(pairs) => self.dict_literal(scope, expr, pairs, state),
             ExprKind::Set(items) => self.set_literal(scope, expr, items, state),
             ExprKind::Tuple(items) => self.tuple_literal(scope, expr, items, state),
-            ExprKind::Index { recv, index } => self.index(scope, expr, recv, index, state),
+            ExprKind::Index { recv, index } => {
+                let ty = self.index(scope, expr, recv, index, state);
+                if let Some(rty) = self.expr_types.get(&recv.id).cloned()
+                    && let Type::ForeignRust { path, .. } = self.table.resolve(&rty)
+                    && path == "bytes::Bytes"
+                {
+                    return Type::U8;
+                }
+                ty
+            }
             ExprKind::IndexDefault {
                 recv,
                 index,
@@ -3007,15 +6921,50 @@ impl<'a> Infer<'a> {
                 start,
                 stop,
                 step,
-            } => self.slice_of(
-                scope,
-                expr,
-                recv,
-                start.as_deref(),
-                stop.as_deref(),
-                step.as_deref(),
-                state,
-            ),
+            } => {
+                let saved_errs = self.errors.len();
+                let ty = self.slice_of(
+                    scope,
+                    expr,
+                    recv,
+                    start.as_deref(),
+                    stop.as_deref(),
+                    step.as_deref(),
+                    state,
+                );
+                if ty == Type::Error
+                    && step.is_none()
+                    && self.errors.len() > saved_errs
+                    && let Some(rty) = self.expr_types.get(&recv.id).cloned()
+                {
+                    let resolved = self.table.resolve(&rty);
+                    match resolved {
+                        Type::Bytes => {
+                            self.errors.truncate(saved_errs);
+                            return Type::Slice {
+                                elem: Box::new(Type::U8),
+                                mutable: false,
+                            };
+                        }
+                        Type::Slice { elem, .. } | Type::Array { elem, .. } => {
+                            self.errors.truncate(saved_errs);
+                            return Type::Slice {
+                                elem,
+                                mutable: false,
+                            };
+                        }
+                        Type::ForeignRust { path, .. } if path == "bytes::Bytes" => {
+                            self.errors.truncate(saved_errs);
+                            return Type::Slice {
+                                elem: Box::new(Type::U8),
+                                mutable: false,
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+                ty
+            }
             ExprKind::Range { start, stop, .. } => {
                 let s_ty = self.expr(scope, start, state);
                 self.expect_int(start.line, start, &s_ty);
@@ -3024,11 +6973,18 @@ impl<'a> Infer<'a> {
                 Type::List(Box::new(Type::Int))
             }
             ExprKind::Unwrap(inner) => self.unwrap_expr(scope, expr, inner, state),
+            ExprKind::Try(inner) => self.try_expr(scope, expr, inner, state),
             ExprKind::Coalesce { lhs, rhs } => self.coalesce_expr(scope, expr, lhs, rhs, state),
-            ExprKind::It => self.error_expr(
-                expr,
-                "«it» можно использовать только в правой части конвейера «|>»",
-            ),
+            ExprKind::It => {
+                if self.find_var(scope, "it").is_some() {
+                    self.name_use_named(scope, expr, "it", state)
+                } else {
+                    self.error_expr(
+                        expr,
+                        "«it» можно использовать только в правой части конвейера «|>»",
+                    )
+                }
+            }
             ExprKind::Pipe {
                 op,
                 lhs,
@@ -3047,7 +7003,242 @@ impl<'a> Infer<'a> {
             ),
             ExprKind::Match { subject, arms } => self.match_expr(scope, expr, subject, arms, state),
             ExprKind::Method { recv, name, args } => {
-                self.method(scope, expr, recv, name, args, state)
+                let saved_errs = self.errors.len();
+                let ty = self.method(scope, expr, recv, name, args, state);
+                for a in args {
+                    if !self.expr_types.contains_key(&a.value.id) {
+                        self.expr(scope, &a.value, state);
+                    }
+                }
+                if let Some(rty) = self.expr_types.get(&recv.id).cloned() {
+                    let resolved = self.table.resolve(&rty);
+                    match (&resolved, name.as_str()) {
+                        (
+                            Type::Slice { elem, .. } | Type::Array { elem, .. },
+                            "split_at_checked",
+                        ) => {
+                            if self.errors.len() > saved_errs {
+                                self.errors.truncate(saved_errs);
+                            }
+                            if self.arity(expr.line, name, args, 1..=1, &[]) {
+                                let (a_expr, a_ty) = self.arg(scope, args, 0, state);
+                                let idx_res = self.table.resolve(&a_ty);
+                                if idx_res.is_float() {
+                                    self.error(
+                                        a_expr.line,
+                                        "индекс — целое число, а здесь дробное",
+                                    );
+                                } else if !idx_res.is_int() {
+                                    self.unify_at_expr(a_expr.line, &a_expr, &Type::Int, &a_ty);
+                                }
+                            }
+                            let half = Type::Slice {
+                                elem: elem.clone(),
+                                mutable: false,
+                            };
+                            return Type::Opt(Box::new(Type::Tuple(vec![half.clone(), half])));
+                        }
+                        (Type::Bytes, "split_at_checked") => {
+                            if self.errors.len() > saved_errs {
+                                self.errors.truncate(saved_errs);
+                            }
+                            if self.arity(expr.line, name, args, 1..=1, &[]) {
+                                let (a_expr, a_ty) = self.arg(scope, args, 0, state);
+                                let idx_res = self.table.resolve(&a_ty);
+                                if idx_res.is_float() {
+                                    self.error(
+                                        a_expr.line,
+                                        "индекс — целое число, а здесь дробное",
+                                    );
+                                } else if !idx_res.is_int() {
+                                    self.unify_at_expr(a_expr.line, &a_expr, &Type::Int, &a_ty);
+                                }
+                            }
+                            let half = Type::Slice {
+                                elem: Box::new(Type::U8),
+                                mutable: false,
+                            };
+                            return Type::Opt(Box::new(Type::Tuple(vec![half.clone(), half])));
+                        }
+                        (int_ty, "checked_div" | "checked_rem") if int_ty.is_int() => {
+                            if self.errors.len() > saved_errs {
+                                self.errors.truncate(saved_errs);
+                            }
+                            if self.arity(expr.line, name, args, 1..=1, &[]) {
+                                let (a_expr, a_ty) = self.arg(scope, args, 0, state);
+                                self.unify_at_expr(expr.line, &a_expr, int_ty, &a_ty);
+                            }
+                            return Type::Opt(Box::new(int_ty.clone()));
+                        }
+                        (
+                            Type::ForeignRust {
+                                path, args: targs, ..
+                            },
+                            mname,
+                        ) if path == "aoclang_rt_core::mmio::MmioReg" => {
+                            if self.errors.len() > saved_errs {
+                                self.errors.truncate(saved_errs);
+                            }
+                            let reg_ty = targs.first().cloned().unwrap_or(Type::U32);
+                            let mode_path = targs
+                                .get(1)
+                                .and_then(|m| match m {
+                                    Type::ForeignRust { path, .. } => Some(path.as_str()),
+                                    _ => None,
+                                })
+                                .unwrap_or("aoclang_rt_core::mmio::ReadWrite");
+                            match mname {
+                                "read" => {
+                                    self.arity(expr.line, name, args, 0..=0, &[]);
+                                    if mode_path.ends_with("WriteOnly") {
+                                        return self.error_expr(
+                                            expr,
+                                            "MmioReg<T, WriteOnly> не поддерживает чтение `read()`",
+                                        );
+                                    }
+                                    self.unsafe_calls.insert(expr.id);
+                                    return reg_ty;
+                                }
+                                "write" => {
+                                    if mode_path.ends_with("ReadOnly") {
+                                        return self.error_expr(
+                                            expr,
+                                            "MmioReg<T, ReadOnly> не поддерживает запись `write()`",
+                                        );
+                                    }
+                                    self.unsafe_calls.insert(expr.id);
+                                    if self.arity(expr.line, name, args, 1..=1, &[]) {
+                                        let (a_expr, a_ty) = self.arg(scope, args, 0, state);
+                                        self.unify_at_expr(expr.line, &a_expr, &reg_ty, &a_ty);
+                                    }
+                                    return Type::Unit;
+                                }
+                                "as_ptr" => {
+                                    self.arity(expr.line, name, args, 0..=0, &[]);
+                                    return Type::Ptr {
+                                        mutable: true,
+                                        inner: Box::new(reg_ty),
+                                    };
+                                }
+                                _ => {}
+                            }
+                        }
+                        (Type::ForeignRust { path, .. }, "get")
+                            if nonzero_inner_type(path).is_some() =>
+                        {
+                            if self.errors.len() > saved_errs {
+                                self.errors.truncate(saved_errs);
+                            }
+                            self.arity(expr.line, name, args, 0..=0, &[]);
+                            return nonzero_inner_type(path).unwrap();
+                        }
+                        (Type::Str | Type::StrSlice | Type::Bytes, "as_bytes") => {
+                            if self.errors.len() > saved_errs {
+                                self.errors.truncate(saved_errs);
+                            }
+                            if self.arity(expr.line, name, args, 0..=0, &[]) {
+                                return Type::Slice {
+                                    elem: Box::new(Type::U8),
+                                    mutable: false,
+                                };
+                            }
+                            return Type::Error;
+                        }
+                        (Type::Str | Type::StrSlice, "as_str") => {
+                            if self.errors.len() > saved_errs {
+                                self.errors.truncate(saved_errs);
+                            }
+                            if self.arity(expr.line, name, args, 0..=0, &[]) {
+                                return Type::StrSlice;
+                            }
+                            return Type::Error;
+                        }
+                        (Type::ForeignRust { path, .. }, mname) if path == "bytes::Bytes" => {
+                            match mname {
+                                "len" => return Type::Usize,
+                                "is_empty" => return Type::Bool,
+                                "as_bytes" | "as_slice" | "as_ref" => {
+                                    return Type::Slice {
+                                        elem: Box::new(Type::U8),
+                                        mutable: false,
+                                    };
+                                }
+                                "slice" | "clone" => {
+                                    return Type::ForeignRust {
+                                        path: "bytes::Bytes".to_string(),
+                                        args: Vec::new(),
+                                        copy: false,
+                                        send_sync: true,
+                                    };
+                                }
+                                _ => {}
+                            }
+                        }
+                        (Type::ForeignRust { path, .. }, mname)
+                            if matches!(self.table.resolve(&ty), Type::Var(_)) =>
+                        {
+                            if mname == "changed" {
+                                return Type::Future(Box::new(Type::Result(
+                                    Box::new(Type::Unit),
+                                    Box::new(Type::ForeignRust {
+                                        path: "tokio::sync::watch::error::RecvError".to_string(),
+                                        args: Vec::new(),
+                                        copy: false,
+                                        send_sync: true,
+                                    }),
+                                )));
+                            }
+                            if mname == "notified" {
+                                return Type::Future(Box::new(Type::Unit));
+                            }
+                            if path != "serde_json::Value" {
+                                return Type::ForeignRust {
+                                    path: path.clone(),
+                                    args: Vec::new(),
+                                    copy: false,
+                                    send_sync: true,
+                                };
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                ty
+            }
+            ExprKind::Attr { recv, name }
+                if name == "await" && self.opts.profile != CompileProfile::Aoc =>
+            {
+                let inner_ty = self.expr(scope, recv, state);
+                match self.table.resolve(&inner_ty) {
+                    Type::Future(ret) => *ret,
+                    Type::ForeignRust { path, args, .. } => {
+                        if path.contains("JoinHandle") {
+                            let ok = args
+                                .into_iter()
+                                .next()
+                                .unwrap_or_else(|| self.table.fresh());
+                            let err = Type::ForeignRust {
+                                path: "tokio::task::JoinError".to_string(),
+                                args: Vec::new(),
+                                copy: false,
+                                send_sync: true,
+                            };
+                            Type::Result(Box::new(ok), Box::new(err))
+                        } else {
+                            self.table.fresh()
+                        }
+                    }
+                    Type::Var(_) => self.table.fresh(),
+                    Type::Never => Type::Never,
+                    Type::Error => Type::Error,
+                    other => self.error_expr(
+                        expr,
+                        format!(
+                            "«.await» ожидает Future, а получено {}",
+                            self.type_name(&other)
+                        ),
+                    ),
+                }
             }
             ExprKind::Attr { recv, name } => self.attr(scope, expr, recv, name, state),
             ExprKind::Lambda { params, body } => self.lambda(scope, expr, params, body, state),
@@ -3064,8 +7255,73 @@ impl<'a> Infer<'a> {
                 value,
                 clauses,
             } => self.dict_comp(scope, expr, key, value, clauses, state),
-            ExprKind::DoBlock { stmts, result } => {
+            ExprKind::DoBlock { stmts, result } | ExprKind::UnsafeBlock { stmts, result } => {
                 self.do_block(scope, expr, stmts, result.as_deref(), state)
+            }
+            ExprKind::AsyncBlock { stmts, result, .. } => {
+                let inner = self.do_block(scope, expr, stmts, result.as_deref(), state);
+                Type::Future(Box::new(inner))
+            }
+            ExprKind::Await(inner) => {
+                let inner_ty = self.expr(scope, inner, state);
+                match self.table.resolve(&inner_ty) {
+                    Type::Future(ret) => *ret,
+                    Type::ForeignRust { path, args, .. } => {
+                        if path.contains("JoinHandle") {
+                            let ok = args
+                                .into_iter()
+                                .next()
+                                .unwrap_or_else(|| self.table.fresh());
+                            let err = Type::ForeignRust {
+                                path: "tokio::task::JoinError".to_string(),
+                                args: Vec::new(),
+                                copy: false,
+                                send_sync: true,
+                            };
+                            Type::Result(Box::new(ok), Box::new(err))
+                        } else {
+                            self.table.fresh()
+                        }
+                    }
+                    Type::Var(_) => self.table.fresh(),
+                    Type::Never => Type::Never,
+                    Type::Error => Type::Error,
+                    other => self.error_expr(
+                        expr,
+                        format!(
+                            "«.await» ожидает Future, а получено {}",
+                            self.type_name(&other)
+                        ),
+                    ),
+                }
+            }
+            ExprKind::Cast { expr: inner, ty } => {
+                let _src_ty = self.expr(scope, inner, state);
+                let mod_id = Self::env_id_for_scope(scope);
+                let target_ty = self.resolve_type_expr(mod_id, ty, &HashMap::new(), expr.line);
+                if matches!(target_ty, Type::Float | Type::F32) && self.opts.fpu_forbid {
+                    return self.error_expr(
+                        expr,
+                        "E_KERNEL_FPU_FORBIDDEN: приведение «as» к типу с плавающей точкой запрещено при fpu_forbid",
+                    );
+                }
+                target_ty
+            }
+            ExprKind::MacroCall { path, raw_args: _ } => {
+                let joined = path.join("::");
+                match joined.as_str() {
+                    "serde_json::json" | "json" => Type::ForeignRust {
+                        path: "serde_json::Value".to_string(),
+                        args: Vec::new(),
+                        copy: false,
+                        send_sync: true,
+                    },
+                    "println" | "eprintln" | "print" | "eprint" | "write" | "writeln" => Type::Unit,
+                    "format" | "concat" | "stringify" => Type::Str,
+                    "matches" => Type::Bool,
+                    "vec" => Type::List(Box::new(self.table.fresh())),
+                    _ => self.table.fresh(),
+                }
             }
         }
     }
@@ -3081,14 +7337,20 @@ impl<'a> Infer<'a> {
         let mut candidates: Vec<String> = assigned_names(stmts).into_iter().collect();
         candidates.sort();
         let mut local_names = Vec::new();
-        let in_user_fn = matches!(self.lambda_root(scope), Scope::Fn { .. });
+        let in_user_fn = matches!(
+            self.lambda_root(scope),
+            Scope::Fn { .. } | Scope::ModFn { .. }
+        );
+        let mod_id_opt = Self::module_of(scope);
         for name in candidates {
-            let has_writable_outer = self
-                .find_var(scope, &name)
-                .is_some_and(|(owner, _, _)| owner != Scope::Common || !in_user_fn);
+            let has_writable_outer = self.find_var(scope, &name).is_some_and(|(owner, _, _)| {
+                !matches!(owner, Scope::Common | Scope::Module(_)) || !in_user_fn
+            });
+            let is_mod_const = mod_id_opt.is_some_and(|m| self.is_module_const(m, &name));
             if !state.defined.contains(&name)
                 && !has_writable_outer
                 && !self.constants.contains(&name)
+                && !is_mod_const
             {
                 self.push_binding(scope, &name);
                 local_names.push(name);
@@ -3098,7 +7360,15 @@ impl<'a> Infer<'a> {
             self.do_local_names.insert(expr.id, local_names.clone());
         }
         let mut body_state = state.clone();
-        let diverged = self.block(scope, stmts, &mut body_state);
+        self.block_depth += 1;
+        self.let_scopes.push(Vec::new());
+        let mut diverged = false;
+        for s in stmts {
+            if diverged {
+                break;
+            }
+            diverged = self.stmt(scope, s, &mut body_state);
+        }
         for outer in &state.nonnull {
             if !local_names.contains(outer) && !body_state.nonnull.contains(outer) {
                 self.error(
@@ -3113,10 +7383,354 @@ impl<'a> Infer<'a> {
             Some(tail) => self.expr(scope, tail, &body_state),
             None => Type::Unit,
         };
+        if let Some(frame) = self.let_scopes.pop() {
+            for (bscope, bname) in frame.into_iter().rev() {
+                self.pop_binding(&bscope, &bname);
+            }
+        }
+        self.block_depth -= 1;
         for name in local_names.iter().rev() {
             self.pop_binding(scope, name);
         }
         if diverged { Type::Never } else { res_ty }
+    }
+
+    fn struct_lit_expr(
+        &mut self,
+        scope: &Scope,
+        expr: &Expr,
+        path: &[String],
+        fields: &[(String, Expr)],
+        state: &FlowState,
+    ) -> Type {
+        let env_id = Self::env_id_for_scope(scope);
+        // Проверяем структурный вариант перечисления (`Enum::Variant { ... }` или `m::Enum::Variant { ... }`)
+        if path.len() >= 2 {
+            let enum_id = if path.len() == 2 {
+                self.module_envs
+                    .get(&env_id)
+                    .and_then(|e| e.imported_types.get(&path[0]))
+                    .and_then(|te| match te {
+                        TypeEntry::Enum(id) => Some(*id),
+                        _ => None,
+                    })
+            } else if path.len() == 3 {
+                self.module_envs
+                    .get(&env_id)
+                    .and_then(|e| e.imported_modules.get(&path[0]))
+                    .and_then(|ns| match ns {
+                        ImportedNamespace::LocalModule(mid) => Some(*mid),
+                        _ => None,
+                    })
+                    .and_then(|tid| self.module_envs.get(&tid))
+                    .and_then(|te| te.exported_types.get(&path[1]))
+                    .and_then(|entry| match entry {
+                        TypeEntry::Enum(id) => Some(*id),
+                        _ => None,
+                    })
+            } else {
+                None
+            };
+            if let Some(eid) = enum_id
+                && let Some(edef) = self.enum_defs.get(&eid).cloned()
+            {
+                let vname = path.last().unwrap().clone();
+                let Some((_, vkind)) = edef.variants.iter().find(|(n, _)| *n == vname).cloned()
+                else {
+                    return self.error_expr(
+                        expr,
+                        format!("у перечисления «{}» нет варианта «{vname}»", edef.name),
+                    );
+                };
+                let EnumVariantInfo::Struct(vfields) = vkind else {
+                    return self.error_expr(
+                        expr,
+                        format!("вариант «{}::{vname}» не является структурным", edef.name),
+                    );
+                };
+                self.resolved_refs.insert(
+                    expr.id,
+                    ResolvedRef::EnumVariant {
+                        type_id: eid,
+                        variant: vname,
+                    },
+                );
+                let type_args: Vec<Type> =
+                    edef.generics.iter().map(|_| self.table.fresh()).collect();
+                let gmap: HashMap<String, Type> = edef
+                    .generics
+                    .iter()
+                    .map(|g| g.name.clone())
+                    .zip(type_args.iter().cloned())
+                    .collect();
+                let mut seen = HashSet::new();
+                for (fname, val_expr) in fields {
+                    seen.insert(fname.clone());
+                    let val_ty = self.expr(scope, val_expr, state);
+                    if let Some((_, _, fty)) = vfields.iter().find(|(n, _, _)| n == fname) {
+                        let sub = Self::substitute_type(fty, &gmap);
+                        if !self.check_explicit_optional(
+                            val_expr,
+                            Some(val_expr),
+                            &sub,
+                            &val_ty,
+                            false,
+                        ) {
+                            self.unify_expr(val_expr, &sub, &val_ty);
+                        }
+                    } else {
+                        self.error_expr(
+                            val_expr,
+                            format!("неизвестное поле «{fname}» в варианте «{}»", edef.name),
+                        );
+                    }
+                }
+                for (fname, _, _) in &vfields {
+                    if !seen.contains(fname) {
+                        self.error_expr(expr, format!("пропущено обязательное поле «{fname}»"));
+                    }
+                }
+                return Type::Enum {
+                    id: eid,
+                    args: type_args,
+                };
+            }
+        }
+        // Литерал структуры: `Point { x: 1, y: 2 }` или `m::Point { x: 1, y: 2 }`
+        let sid = if path.len() == 1 {
+            self.module_envs
+                .get(&env_id)
+                .and_then(|e| e.imported_types.get(&path[0]))
+                .and_then(|te| match te {
+                    TypeEntry::Struct(id) => Some(*id),
+                    _ => None,
+                })
+        } else if path.len() == 2 {
+            self.module_envs
+                .get(&env_id)
+                .and_then(|e| e.imported_modules.get(&path[0]))
+                .and_then(|ns| match ns {
+                    ImportedNamespace::LocalModule(mid) => Some(*mid),
+                    _ => None,
+                })
+                .and_then(|tid| self.module_envs.get(&tid))
+                .and_then(|te| te.exported_types.get(&path[1]))
+                .and_then(|entry| match entry {
+                    TypeEntry::Struct(id) => Some(*id),
+                    _ => None,
+                })
+        } else {
+            None
+        };
+        let Some(sid) = sid else {
+            return self.error_expr(expr, format!("неизвестная структура «{}»", path.join("::")));
+        };
+        self.resolved_refs
+            .insert(expr.id, ResolvedRef::StructCtor { type_id: sid });
+        let Some(sdef) = self.struct_defs.get(&sid).cloned() else {
+            return Type::Error;
+        };
+        let type_args: Vec<Type> = sdef.generics.iter().map(|_| self.table.fresh()).collect();
+        let gmap: HashMap<String, Type> = sdef
+            .generics
+            .iter()
+            .map(|g| g.name.clone())
+            .zip(type_args.iter().cloned())
+            .collect();
+        let mut seen = HashSet::new();
+        for (fname, val_expr) in fields {
+            seen.insert(fname.clone());
+            let val_ty = self.expr(scope, val_expr, state);
+            if let Some((_, fpub, fty)) = sdef.fields.iter().find(|(n, _, _)| n == fname) {
+                if !*fpub && sdef.module_id != env_id {
+                    self.error_expr(
+                        val_expr,
+                        format!("поле «{fname}» структуры «{}» закрыто (не pub)", sdef.name),
+                    );
+                } else {
+                    let sub = Self::substitute_type(fty, &gmap);
+                    if !self.check_explicit_optional(val_expr, Some(val_expr), &sub, &val_ty, false)
+                        && !self.try_unify_array_literal(val_expr.line, &sub, val_expr, &val_ty)
+                    {
+                        self.unify_expr(val_expr, &sub, &val_ty);
+                    }
+                }
+            } else {
+                self.error_expr(
+                    val_expr,
+                    format!("у структуры «{}» нет поля «{fname}»", sdef.name),
+                );
+            }
+        }
+        if sdef.is_union {
+            if fields.len() != 1 {
+                self.error_expr(
+                    expr,
+                    format!(
+                        "инициализация union «{}» должна задавать ровно одно поле",
+                        sdef.name
+                    ),
+                );
+            }
+        } else {
+            for (fname, _, _) in &sdef.fields {
+                if !seen.contains(fname) {
+                    self.error_expr(
+                        expr,
+                        format!(
+                            "пропущено поле «{fname}» при создании структуры «{}»",
+                            sdef.name
+                        ),
+                    );
+                }
+            }
+        }
+        Type::Struct {
+            id: sid,
+            args: type_args,
+        }
+    }
+
+    fn try_expr(&mut self, scope: &Scope, expr: &Expr, inner: &Expr, state: &FlowState) -> Type {
+        self.null_handled_uses.insert(inner.id);
+        let inner_ty = self.expr(scope, inner, state);
+        if is_lambda(scope) {
+            let fret = self
+                .lambda_rets
+                .get(scope)
+                .cloned()
+                .unwrap_or_else(|| self.table.fresh());
+            return match self.table.resolve(&inner_ty) {
+                Type::Never => Type::Never,
+                Type::Error => Type::Error,
+                Type::Result(ok_ty, err_ty) => {
+                    let res_ok = self.table.fresh();
+                    self.unify_expr(expr, &fret, &Type::Result(Box::new(res_ok), err_ty));
+                    *ok_ty
+                }
+                Type::Opt(inner_ok) => {
+                    let res_ok = self.table.fresh();
+                    self.unify_expr(expr, &fret, &Type::Opt(Box::new(res_ok)));
+                    *inner_ok
+                }
+                Type::Null => {
+                    let res_ok = self.table.fresh();
+                    self.unify_expr(expr, &fret, &Type::Opt(Box::new(res_ok)));
+                    self.inner_type(&inner_ty, expr.line)
+                }
+                Type::Var(_) => {
+                    let fret_res = self.table.resolve(&fret);
+                    if matches!(fret_res, Type::Opt(_)) {
+                        let inner_ok = self.table.fresh();
+                        self.unify_expr(expr, &inner_ty, &Type::Opt(Box::new(inner_ok.clone())));
+                        inner_ok
+                    } else {
+                        let ok_ty = self.table.fresh();
+                        let err_ty = self.table.fresh();
+                        self.unify_expr(
+                            expr,
+                            &inner_ty,
+                            &Type::Result(Box::new(ok_ty.clone()), Box::new(err_ty.clone())),
+                        );
+                        let fret_ok = self.table.fresh();
+                        self.unify_expr(
+                            expr,
+                            &fret,
+                            &Type::Result(Box::new(fret_ok), Box::new(err_ty)),
+                        );
+                        ok_ty
+                    }
+                }
+                other => self.error_expr(
+                    expr,
+                    format!(
+                        "оператор «?» применяется к Result<T, E> или Opt<T>, а получено {}",
+                        self.type_name(&other)
+                    ),
+                ),
+            };
+        }
+        let fn_key = match scope {
+            Scope::Fn { section, name } => Some((Scope::from_section(*section), name.clone())),
+            Scope::ModFn { module_id, name } => Some((Scope::Module(*module_id), name.clone())),
+            _ => None,
+        };
+        let Some(key) = fn_key else {
+            return self.error_expr(expr, "оператор «?» допустим только внутри функции");
+        };
+        let Some(fret) = self.functions.get(&key).map(|f| f.ret.clone()) else {
+            return self.error_expr(expr, "оператор «?» допустим только внутри функции");
+        };
+        match self.table.resolve(&inner_ty) {
+            Type::Never => Type::Never,
+            Type::Error => Type::Error,
+            Type::Result(ok_ty, err_ty) => {
+                self.value_returns.insert(key.clone());
+                let res_ok = self.table.fresh();
+                self.unify_expr(expr, &fret, &Type::Result(Box::new(res_ok), err_ty));
+                *ok_ty
+            }
+            Type::Opt(inner_ok) => {
+                let explicit = self
+                    .fn_sigs
+                    .get(&key)
+                    .is_some_and(|s| s.is_pub || s.sig.ret.is_some());
+                self.value_returns.insert(key.clone());
+                if explicit {
+                    let res_ok = self.table.fresh();
+                    self.unify_expr(expr, &fret, &Type::Opt(Box::new(res_ok)));
+                } else if let Some(info) = self.functions.get_mut(&key) {
+                    info.may_return_null = true;
+                }
+                *inner_ok
+            }
+            Type::Null => {
+                let explicit = self
+                    .fn_sigs
+                    .get(&key)
+                    .is_some_and(|s| s.is_pub || s.sig.ret.is_some());
+                self.value_returns.insert(key.clone());
+                if explicit {
+                    let res_ok = self.table.fresh();
+                    self.unify_expr(expr, &fret, &Type::Opt(Box::new(res_ok)));
+                } else if let Some(info) = self.functions.get_mut(&key) {
+                    info.may_return_null = true;
+                }
+                self.inner_type(&inner_ty, expr.line)
+            }
+            Type::Var(_) => {
+                let fret_res = self.table.resolve(&fret);
+                if matches!(fret_res, Type::Opt(_)) {
+                    let inner_ok = self.table.fresh();
+                    self.unify_expr(expr, &inner_ty, &Type::Opt(Box::new(inner_ok.clone())));
+                    self.value_returns.insert(key);
+                    inner_ok
+                } else {
+                    let ok_ty = self.table.fresh();
+                    let err_ty = self.table.fresh();
+                    self.unify_expr(
+                        expr,
+                        &inner_ty,
+                        &Type::Result(Box::new(ok_ty.clone()), Box::new(err_ty.clone())),
+                    );
+                    self.value_returns.insert(key);
+                    let fret_ok = self.table.fresh();
+                    self.unify_expr(
+                        expr,
+                        &fret,
+                        &Type::Result(Box::new(fret_ok), Box::new(err_ty)),
+                    );
+                    ok_ty
+                }
+            }
+            other => self.error_expr(
+                expr,
+                format!(
+                    "оператор «?» применяется к Result<T, E> или Opt<T>, а получено {}",
+                    self.type_name(&other)
+                ),
+            ),
+        }
     }
 
     fn unwrap_expr(&mut self, scope: &Scope, expr: &Expr, inner: &Expr, state: &FlowState) -> Type {
@@ -3133,7 +7747,7 @@ impl<'a> Infer<'a> {
         };
         let is_literal = matches!(
             inner.kind,
-            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_)
+            ExprKind::Int { .. } | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_)
         );
         if is_literal {
             return self.error(
@@ -3204,7 +7818,7 @@ impl<'a> Infer<'a> {
 
         let is_literal = matches!(
             lhs.kind,
-            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_)
+            ExprKind::Int { .. } | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_)
         );
         if is_literal {
             return self.error(
@@ -3318,9 +7932,32 @@ impl<'a> Infer<'a> {
         }
         // битовые сдвиги: только целые числа
         if matches!(op, BinOp::Shl | BinOp::Shr) {
-            self.unify_expr(lhs, &Type::Int, left);
-            self.unify_expr(rhs, &Type::Int, right);
-            return Type::Int;
+            if !left_kind.is_int() && !matches!(left_kind, Type::Var(_) | Type::Never | Type::Error)
+            {
+                self.unify_expr(lhs, &Type::Int, left);
+                return Type::Error;
+            }
+            if !right_kind.is_int()
+                && !matches!(right_kind, Type::Var(_) | Type::Never | Type::Error)
+            {
+                let target = if left_kind.is_int() {
+                    left_kind.clone()
+                } else {
+                    Type::Int
+                };
+                self.unify_expr(rhs, &target, right);
+                return Type::Error;
+            }
+            if matches!(left_kind, Type::Var(_))
+                && !matches!(right_kind, Type::Var(_))
+                && right_kind.is_int()
+            {
+                self.unify_expr(lhs, left, &right_kind);
+            } else if matches!(left_kind, Type::Var(_)) && matches!(right_kind, Type::Var(_)) {
+                self.unify_expr(lhs, &Type::Int, left);
+                self.unify_expr(rhs, &Type::Int, right);
+            }
+            return self.table.resolve(left);
         }
         let text = matches!(left_kind, Type::Str | Type::Char)
             || matches!(right_kind, Type::Str | Type::Char);
@@ -3346,10 +7983,17 @@ impl<'a> Infer<'a> {
         // побитовые операции над целыми числами (списки и множества уже обработаны выше)
         if matches!(op, BinOp::Intersect | BinOp::Union | BinOp::SymDiff) {
             return match (&left_kind, &right_kind) {
-                (Type::Int, Type::Int) | (Type::Int, Type::Var(_)) | (Type::Var(_), Type::Int) => {
-                    self.unify_expr(lhs, &Type::Int, left);
-                    self.unify_expr(rhs, &Type::Int, right);
-                    Type::Int
+                (l, r) if l.is_int() && r.is_int() => {
+                    self.unify(line, left, right);
+                    left.clone()
+                }
+                (l, Type::Var(_)) if l.is_int() => {
+                    self.unify_expr(rhs, left, right);
+                    left.clone()
+                }
+                (Type::Var(_), r) if r.is_int() => {
+                    self.unify_expr(lhs, right, left);
+                    right.clone()
                 }
                 (Type::Var(_), Type::Var(_)) => self.silent(),
                 _ => self.error(
@@ -3366,6 +8010,14 @@ impl<'a> Infer<'a> {
                 line,
                 "операции ++ -- & | ^ определены для списков, множеств и строк",
             );
+        }
+        if matches!(op, BinOp::Div | BinOp::Mod)
+            && left_kind.is_int()
+            && let Type::ForeignRust { path, .. } = &right_kind
+            && let Some(nz_inner) = nonzero_inner_type(path)
+        {
+            self.unify(line, left, &nz_inner);
+            return left.clone();
         }
         if !(self.numeric(lhs, left) & self.numeric(rhs, right)) {
             return Type::Error;
@@ -3578,10 +8230,14 @@ impl<'a> Infer<'a> {
                     "сложение двух символов не определено: сделайте один из них строкой — str(…)",
                 ),
                 (Type::Char, Type::Str) | (Type::Str, Type::Char) => Type::Str,
-                (Type::Str, Type::Var(_)) if self.table.flex_of(right) != Some(Flex::IntLit) => {
+                (Type::Str, Type::Var(_))
+                    if !matches!(self.table.flex_of(right), Some(Flex::IntLit { .. })) =>
+                {
                     Type::Str
                 }
-                (Type::Var(_), Type::Str) if self.table.flex_of(left) != Some(Flex::IntLit) => {
+                (Type::Var(_), Type::Str)
+                    if !matches!(self.table.flex_of(left), Some(Flex::IntLit { .. })) =>
+                {
                     Type::Str
                 }
                 _ => {
@@ -3591,8 +8247,9 @@ impl<'a> Infer<'a> {
             },
             BinOp::Mul => {
                 let valid = (text_like(&left_kind)
-                    && matches!(right_kind, Type::Int | Type::Var(_)))
-                    || (text_like(&right_kind) && matches!(left_kind, Type::Int | Type::Var(_)));
+                    && (right_kind.is_int() || matches!(right_kind, Type::Var(_))))
+                    || (text_like(&right_kind)
+                        && (left_kind.is_int() || matches!(left_kind, Type::Var(_))));
                 if !valid {
                     return self
                         .error(line, "строку можно умножить только на целое число повторов");
@@ -3633,10 +8290,13 @@ impl<'a> Infer<'a> {
                     "маска — не логическое значение: сведите её через all(…), any(…) или sum(…)",
                 );
             }
+            t if t.is_int() || t.is_float() => {}
             Type::Bool
-            | Type::Int
-            | Type::Float
             | Type::Str
+            | Type::Bytes
+            | Type::StrSlice
+            | Type::Slice { .. }
+            | Type::Array { .. }
             | Type::List(_)
             | Type::Dict(..)
             | Type::Set(_)
@@ -3723,16 +8383,31 @@ impl<'a> Infer<'a> {
         )
     }
 
-    /// Секция, к которой относится область видимости: сама секция или секция определения функции.
+    /// Секция или модуль, к которой относится область видимости.
     fn section_scope(scope: &Scope) -> Scope {
         match scope {
             Scope::Fn { section, .. } => Scope::from_section(*section),
+            Scope::ModFn { module_id, .. } | Scope::Module(module_id) => Scope::Module(*module_id),
+            Scope::Test(_) => Scope::Module(ROOT_MODULE_ID),
             other => other.clone(),
         }
     }
 
-    /// Ключ функции, видимой из области видимости: сначала своя секция, затем common.
+    /// Ключ функции, видимой из области видимости:
+    /// - внутри модуля (`Core`/`NoStd`/импортированный модуль): только функции этого модуля и его импорты (никакого `Scope::Common`!);
+    /// - внутри AoC: своя секция -> `Scope::Common` -> импорты корневого файла.
     pub(super) fn function_key(&self, scope: &Scope, name: &str) -> Option<(Scope, String)> {
+        if let Some(mod_id) = Self::module_of(scope) {
+            let own = (Scope::Module(mod_id), name.to_string());
+            if self.functions.contains_key(&own) {
+                return Some(own);
+            }
+            return self
+                .module_envs
+                .get(&mod_id)
+                .and_then(|env| env.imported_fns.get(name))
+                .cloned();
+        }
         let own = (Self::section_scope(scope), name.to_string());
         if self.functions.contains_key(&own) {
             return Some(own);
@@ -3743,7 +8418,14 @@ impl<'a> Infer<'a> {
                 return Some(shared);
             }
         }
-        None
+        let root_mod = (Scope::Module(ROOT_MODULE_ID), name.to_string());
+        if self.functions.contains_key(&root_mod) {
+            return Some(root_mod);
+        }
+        self.module_envs
+            .get(&ROOT_MODULE_ID)
+            .and_then(|env| env.imported_fns.get(name))
+            .cloned()
     }
 
     /// Тип значения без «может отсутствовать». Если внутренний тип ещё не известен,
@@ -3758,26 +8440,359 @@ impl<'a> Infer<'a> {
         inner
     }
 
+    fn path_use(&mut self, scope: &Scope, expr: &Expr, segs: &[String]) -> Type {
+        let env_id = Self::env_id_for_scope(scope);
+        let env = self.module_envs.get(&env_id).cloned().unwrap_or_default();
+        if segs.len() == 2 {
+            // Перечисление в текущей области: `Color::Red`
+            if let Some(TypeEntry::Enum(eid)) = env.imported_types.get(&segs[0]) {
+                let eid = *eid;
+                if let Some(edef) = self.enum_defs.get(&eid).cloned() {
+                    let vname = &segs[1];
+                    if let Some((_, vk)) = edef.variants.iter().find(|(vn, _)| vn == vname) {
+                        if matches!(vk, EnumVariantInfo::Unit) {
+                            self.resolved_refs.insert(
+                                expr.id,
+                                ResolvedRef::EnumVariant {
+                                    type_id: eid,
+                                    variant: vname.clone(),
+                                },
+                            );
+                            let args: Vec<Type> =
+                                edef.generics.iter().map(|_| self.table.fresh()).collect();
+                            return Type::Enum { id: eid, args };
+                        }
+                        return self.error_expr(
+                            expr,
+                            format!("вариант «{}» требует аргументов", segs.join("::")),
+                        );
+                    }
+                    return self.error_expr(
+                        expr,
+                        format!("у перечисления «{}» нет варианта «{vname}»", edef.name),
+                    );
+                }
+            }
+            if let Some(ns) = env.imported_modules.get(&segs[0]) {
+                let item = &segs[1];
+                match ns {
+                    ImportedNamespace::LocalModule(target_id) => {
+                        let target_env =
+                            self.module_envs.get(target_id).cloned().unwrap_or_default();
+                        if let Some((c_mod, c_name)) = target_env.exported_consts.get(item)
+                            && let Some(ty) = self
+                                .vars
+                                .get(&(Scope::Module(*c_mod), c_name.clone()))
+                                .cloned()
+                        {
+                            self.resolved_refs.insert(
+                                expr.id,
+                                ResolvedRef::ModConst {
+                                    module_id: *c_mod,
+                                    name: c_name.clone(),
+                                },
+                            );
+                            return ty;
+                        }
+                        if target_env.exported_fns.contains_key(item) {
+                            return self.error_expr(
+                                expr,
+                                format!(
+                                    "«{}» — функция: для вызова нужны скобки, {}(…)",
+                                    segs.join("::"),
+                                    segs.join("::")
+                                ),
+                            );
+                        }
+                    }
+                    ImportedNamespace::StdAocAxes => {
+                        if let Some(val) = axis_value(item) {
+                            self.resolved_refs
+                                .insert(expr.id, ResolvedRef::AxisConst(val));
+                            return Type::Int;
+                        }
+                    }
+                    ImportedNamespace::StdAoc => {
+                        if let Some(ty) = self.direction_const_type(item) {
+                            self.resolved_refs
+                                .insert(expr.id, ResolvedRef::Builtin(item.clone()));
+                            return ty;
+                        }
+                    }
+                    ImportedNamespace::StdRoot => {}
+                    ImportedNamespace::RustCrate { root, path } => {
+                        let mut full = vec![root.clone()];
+                        full.extend(path.iter().cloned());
+                        full.extend(segs[1..].iter().cloned());
+                        let joined = full.join("::");
+                        self.resolved_refs
+                            .insert(expr.id, ResolvedRef::ExternalPath(joined.clone()));
+                        return Type::ForeignRust {
+                            path: joined,
+                            args: Vec::new(),
+                            copy: true,
+                            send_sync: true,
+                        };
+                    }
+                    ImportedNamespace::CFfi(base) => {
+                        let mut full = base.clone();
+                        full.extend(segs[1..].iter().cloned());
+                        let joined = full.join("::");
+                        self.resolved_refs
+                            .insert(expr.id, ResolvedRef::CFfiFn(joined.clone()));
+                        return Type::ForeignRust {
+                            path: joined,
+                            args: Vec::new(),
+                            copy: true,
+                            send_sync: true,
+                        };
+                    }
+                    ImportedNamespace::CppFfi(base) => {
+                        let mut full = base.clone();
+                        full.extend(segs[1..].iter().cloned());
+                        let joined = full.join("::");
+                        self.resolved_refs
+                            .insert(expr.id, ResolvedRef::CppFfiFn(joined.clone()));
+                        return Type::ForeignRust {
+                            path: joined,
+                            args: Vec::new(),
+                            copy: true,
+                            send_sync: true,
+                        };
+                    }
+                    ImportedNamespace::StdFfi => {
+                        let joined = format!("std::ffi::{}", segs[1..].join("::"));
+                        self.resolved_refs
+                            .insert(expr.id, ResolvedRef::ExternalPath(joined.clone()));
+                        return Type::ForeignRust {
+                            path: joined,
+                            args: Vec::new(),
+                            copy: true,
+                            send_sync: true,
+                        };
+                    }
+                    ImportedNamespace::CorePtr => {
+                        let joined = format!("core::ptr::{}", segs[1..].join("::"));
+                        self.resolved_refs
+                            .insert(expr.id, ResolvedRef::ExternalPath(joined.clone()));
+                        return Type::ForeignRust {
+                            path: joined,
+                            args: Vec::new(),
+                            copy: true,
+                            send_sync: true,
+                        };
+                    }
+                    ImportedNamespace::CoreMmio => {
+                        let tail = segs[1..].join("::");
+                        let joined = format!("aoclang_rt_core::mmio::{tail}");
+                        self.resolved_refs
+                            .insert(expr.id, ResolvedRef::ExternalPath(joined.clone()));
+                        return Type::ForeignRust {
+                            path: joined,
+                            args: Vec::new(),
+                            copy: true,
+                            send_sync: true,
+                        };
+                    }
+                    ImportedNamespace::CoreSyncAtomic => {
+                        let joined = format!("core::sync::atomic::{}", segs[1..].join("::"));
+                        self.resolved_refs
+                            .insert(expr.id, ResolvedRef::ExternalPath(joined.clone()));
+                        return Type::ForeignRust {
+                            path: joined,
+                            args: Vec::new(),
+                            copy: true,
+                            send_sync: true,
+                        };
+                    }
+                    ImportedNamespace::CoreNum => {
+                        let joined = format!("core::num::{}", segs[1..].join("::"));
+                        self.resolved_refs
+                            .insert(expr.id, ResolvedRef::ExternalPath(joined.clone()));
+                        return Type::ForeignRust {
+                            path: joined,
+                            args: Vec::new(),
+                            copy: true,
+                            send_sync: true,
+                        };
+                    }
+                    ImportedNamespace::StdSync => {
+                        let joined = format!("std::sync::{}", segs[1..].join("::"));
+                        self.resolved_refs
+                            .insert(expr.id, ResolvedRef::ExternalPath(joined.clone()));
+                        return Type::ForeignRust {
+                            path: joined,
+                            args: Vec::new(),
+                            copy: false,
+                            send_sync: true,
+                        };
+                    }
+                }
+            }
+        } else if segs.len() >= 3 {
+            if let Some(ns) = env.imported_modules.get(&segs[0]) {
+                match ns {
+                    ImportedNamespace::RustCrate { root, path } => {
+                        let mut full = vec![root.clone()];
+                        full.extend(path.iter().cloned());
+                        full.extend(segs[1..].iter().cloned());
+                        let joined = full.join("::");
+                        self.resolved_refs
+                            .insert(expr.id, ResolvedRef::ExternalPath(joined.clone()));
+                        return Type::ForeignRust {
+                            path: joined,
+                            args: Vec::new(),
+                            copy: true,
+                            send_sync: true,
+                        };
+                    }
+                    ImportedNamespace::CFfi(base) => {
+                        let mut full = base.clone();
+                        full.extend(segs[1..].iter().cloned());
+                        let joined = full.join("::");
+                        self.resolved_refs
+                            .insert(expr.id, ResolvedRef::CFfiFn(joined.clone()));
+                        return Type::ForeignRust {
+                            path: joined,
+                            args: Vec::new(),
+                            copy: true,
+                            send_sync: true,
+                        };
+                    }
+                    ImportedNamespace::CppFfi(base) => {
+                        let mut full = base.clone();
+                        full.extend(segs[1..].iter().cloned());
+                        let joined = full.join("::");
+                        self.resolved_refs
+                            .insert(expr.id, ResolvedRef::CppFfiFn(joined.clone()));
+                        return Type::ForeignRust {
+                            path: joined,
+                            args: Vec::new(),
+                            copy: true,
+                            send_sync: true,
+                        };
+                    }
+                    _ => {}
+                }
+            }
+            // Импортированное перечисление: `mod::Color::Red`
+            if segs.len() == 3
+                && let Some(ImportedNamespace::LocalModule(tid)) =
+                    env.imported_modules.get(&segs[0])
+                && let Some(TypeEntry::Enum(eid)) = self
+                    .module_envs
+                    .get(tid)
+                    .and_then(|te| te.exported_types.get(&segs[1]))
+                    .cloned()
+                && let Some(edef) = self.enum_defs.get(&eid).cloned()
+            {
+                let vname = &segs[2];
+                if let Some((_, vk)) = edef.variants.iter().find(|(vn, _)| vn == vname) {
+                    if matches!(vk, EnumVariantInfo::Unit) {
+                        self.resolved_refs.insert(
+                            expr.id,
+                            ResolvedRef::EnumVariant {
+                                type_id: eid,
+                                variant: vname.clone(),
+                            },
+                        );
+                        let args: Vec<Type> =
+                            edef.generics.iter().map(|_| self.table.fresh()).collect();
+                        return Type::Enum { id: eid, args };
+                    }
+                    return self.error_expr(
+                        expr,
+                        format!("вариант «{}» требует аргументов", segs.join("::")),
+                    );
+                }
+            }
+        }
+        if segs.len() == 4
+            && segs[0] == "std"
+            && segs[1] == "aoc"
+            && segs[2] == "axes"
+            && let Some(val) = axis_value(&segs[3])
+        {
+            self.resolved_refs
+                .insert(expr.id, ResolvedRef::AxisConst(val));
+            return Type::Int;
+        } else if segs.len() == 3
+            && segs[0] == "std"
+            && segs[1] == "aoc"
+            && let Some(ty) = self.direction_const_type(&segs[2])
+        {
+            self.resolved_refs
+                .insert(expr.id, ResolvedRef::Builtin(segs[2].clone()));
+            return ty;
+        }
+        self.error_expr(expr, format!("неизвестный путь «{}»", segs.join("::")))
+    }
+
+    fn direction_const_type(&self, name: &str) -> Option<Type> {
+        match name {
+            "DIRS4" | "DIRS8" => Some(Type::List(Box::new(Type::Tuple(vec![
+                Type::Int,
+                Type::Int,
+            ])))),
+            "NORTH" | "EAST" | "SOUTH" | "WEST" => Some(Type::Tuple(vec![Type::Int, Type::Int])),
+            "LEFT" | "RIGHT" | "FORWARD" | "BACK" => Some(Type::Int),
+            _ => None,
+        }
+    }
+
     fn name_use(&mut self, scope: &Scope, expr: &Expr, state: &FlowState) -> Type {
         let ExprKind::Name(name) = &expr.kind else {
             unreachable!("name_use вызывается только для имени");
         };
+        let name = name.clone();
+        self.name_use_named(scope, expr, &name, state)
+    }
+
+    fn name_use_named(
+        &mut self,
+        scope: &Scope,
+        expr: &Expr,
+        name: &str,
+        state: &FlowState,
+    ) -> Type {
         let Some((owner, internal, ty)) = self.find_var(scope, name) else {
+            if let Some(&axis_val) = self
+                .module_envs
+                .get(&Self::env_id_for_scope(scope))
+                .and_then(|env| env.imported_axes.get(name))
+            {
+                self.resolved_refs
+                    .insert(expr.id, ResolvedRef::AxisConst(axis_val));
+                return Type::Int;
+            }
             return self.unknown_var(scope, expr, name);
         };
+        if let Scope::Module(mod_id) = owner
+            && self.is_module_const(mod_id, &internal)
+        {
+            self.resolved_refs.insert(
+                expr.id,
+                ResolvedRef::ModConst {
+                    module_id: mod_id,
+                    name: internal.clone(),
+                },
+            );
+            self.names.insert(expr.id, internal);
+            return ty;
+        }
         if owner == Scope::Common && internal == *name {
             // функция, читающая общую переменную, получает скрытый параметр — запоминаем это
             // для генерации (стрелочная функция — и для той функции, в которой она записана)
             self.common_reads
                 .entry(scope.clone())
                 .or_default()
-                .insert(name.clone());
+                .insert(name.to_string());
             let root = self.lambda_root(scope);
             if root != *scope {
                 self.common_reads
                     .entry(root)
                     .or_default()
-                    .insert(name.clone());
+                    .insert(name.to_string());
             }
         }
         self.names.insert(expr.id, internal.clone());
@@ -3859,7 +8874,143 @@ impl<'a> Infer<'a> {
         }
     }
 
+    pub(super) fn check_explicit_optional(
+        &mut self,
+        anchor: &Expr,
+        expr: Option<&Expr>,
+        expected: &Type,
+        actual: &Type,
+        return_msg: bool,
+    ) -> bool {
+        let expected_res = self.table.resolve(expected);
+        let actual_res = match expr {
+            Some(e) => self.resolved(actual, Some(e)),
+            None => self.table.resolve(actual),
+        };
+        if matches!(actual_res, Type::Error | Type::Never) {
+            return false;
+        }
+        if let Type::Opt(exp_inner) = expected_res {
+            if actual_res == Type::Null {
+                return false;
+            }
+            if let Type::Opt(act_inner) = actual_res {
+                return self.check_explicit_optional(anchor, None, &exp_inner, &act_inner, false);
+            }
+            return self.check_explicit_optional(anchor, expr, &exp_inner, actual, false);
+        }
+        if matches!(
+            expected_res,
+            Type::Null | Type::Var(_) | Type::Error | Type::Never
+        ) {
+            return false;
+        }
+        let is_opt = match expr {
+            Some(e) => self.is_optional(actual, Some(e)),
+            None => matches!(actual_res, Type::Null | Type::Opt(_)),
+        };
+        if is_opt {
+            let err_expr = expr.unwrap_or(anchor);
+            let msg = if return_msg {
+                format!(
+                    "нельзя вернуть {} из функции с явным типом возврата {}",
+                    crate::types::name(&actual_res),
+                    crate::types::name(&expected_res)
+                )
+            } else {
+                format!(
+                    "значение типа {} несовместимо с типом {}",
+                    crate::types::name(&actual_res),
+                    crate::types::name(&expected_res)
+                )
+            };
+            self.error_expr(err_expr, msg);
+            return true;
+        }
+        match (expected_res, actual_res) {
+            (Type::Tuple(es), Type::Tuple(as_)) if es.len() == as_.len() => {
+                let item_exprs = expr.and_then(|e| match &e.kind {
+                    ExprKind::Tuple(items) if items.len() == es.len() => Some(items.as_slice()),
+                    _ => None,
+                });
+                let mut rejected = false;
+                for (i, (e_ty, a_ty)) in es.iter().zip(as_.iter()).enumerate() {
+                    let sub_expr = item_exprs.map(|items| &items[i]);
+                    if self.check_explicit_optional(anchor, sub_expr, e_ty, a_ty, false) {
+                        rejected = true;
+                    }
+                }
+                rejected
+            }
+            (Type::Result(e_ok, e_err), Type::Result(a_ok, a_err)) => {
+                let (ok_expr, err_expr) = match expr.map(|e| &e.kind) {
+                    Some(ExprKind::Call { func, args })
+                        if args.len() == 1 && args[0].name.is_none() =>
+                    {
+                        match &func.kind {
+                            ExprKind::Name(n) if n == "Ok" => (Some(&args[0].value), None),
+                            ExprKind::Name(n) if n == "Err" => (None, Some(&args[0].value)),
+                            _ => (None, None),
+                        }
+                    }
+                    _ => (None, None),
+                };
+                let ok_bad = self.check_explicit_optional(anchor, ok_expr, &e_ok, &a_ok, false);
+                let err_bad = self.check_explicit_optional(anchor, err_expr, &e_err, &a_err, false);
+                ok_bad || err_bad
+            }
+            (Type::List(e), Type::List(a))
+            | (Type::Set(e), Type::Set(a))
+            | (Type::Array { elem: e, .. }, Type::Array { elem: a, .. })
+            | (Type::Slice { elem: e, .. }, Type::Slice { elem: a, .. })
+            | (Type::Future(e), Type::Future(a))
+            | (Type::NonNull(e), Type::NonNull(a))
+            | (Type::Ptr { inner: e, .. }, Type::Ptr { inner: a, .. }) => {
+                self.check_explicit_optional(anchor, None, &e, &a, false)
+            }
+            (Type::Dict(ek, ev), Type::Dict(ak, av)) => {
+                let k_bad = self.check_explicit_optional(anchor, None, &ek, &ak, false);
+                let v_bad = self.check_explicit_optional(anchor, None, &ev, &av, false);
+                k_bad || v_bad
+            }
+            (Type::Struct { id: id1, args: a1 }, Type::Struct { id: id2, args: a2 })
+            | (Type::Enum { id: id1, args: a1 }, Type::Enum { id: id2, args: a2 })
+                if id1 == id2 && a1.len() == a2.len() =>
+            {
+                let mut rejected = false;
+                for (ea, aa) in a1.iter().zip(a2.iter()) {
+                    if self.check_explicit_optional(anchor, None, ea, aa, false) {
+                        rejected = true;
+                    }
+                }
+                rejected
+            }
+            (
+                Type::ForeignRust {
+                    path: p1, args: a1, ..
+                },
+                Type::ForeignRust {
+                    path: p2, args: a2, ..
+                },
+            ) if p1 == p2 && a1.len() == a2.len() => {
+                let mut rejected = false;
+                for (ea, aa) in a1.iter().zip(a2.iter()) {
+                    if self.check_explicit_optional(anchor, None, ea, aa, false) {
+                        rejected = true;
+                    }
+                }
+                rejected
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn unify_arg_to_param(&mut self, arg_expr: &Expr, param: &Type, arg_ty: &Type) {
+        if !matches!(param, Type::Var(_))
+            && self.check_explicit_optional(arg_expr, Some(arg_expr), param, arg_ty, false)
+        {
+            return;
+        }
         if self.is_optional(arg_ty, Some(arg_expr)) {
             let inner = self.inner_type(arg_ty, arg_expr.line);
             self.unify_expr(arg_expr, param, &Type::Opt(Box::new(inner)));
@@ -3881,6 +9032,7 @@ impl<'a> Infer<'a> {
                     arg_ty.clone(),
                     arg_expr.line,
                     (arg_expr.col > 0).then_some(arg_expr.col),
+                    self.table.pointer_width_64,
                 ));
             }
             _ => self.unify_expr(arg_expr, param, arg_ty),
@@ -3915,16 +9067,41 @@ impl<'a> Infer<'a> {
                 format!("«{name}» — функция: для вызова нужны скобки, {name}(…)"),
             );
         }
-        // встроенные константы-смещения
-        if matches!(name, "DIRS4" | "DIRS8") {
+        // встроенные константы-смещения активны только если включён aoc::prelude или импорт из std::aoc
+        if matches!(name, "DIRS4" | "DIRS8") && self.is_builtin_active(scope, name) {
+            let canonical = self
+                .resolve_builtin_name(scope, name)
+                .unwrap_or_else(|| name.to_string());
+            if canonical != name {
+                self.resolved_refs
+                    .insert(expr.id, ResolvedRef::Builtin(canonical));
+            }
             self.names.insert(expr.id, name.to_string());
             return Type::List(Box::new(Type::Tuple(vec![Type::Int, Type::Int])));
         }
-        if matches!(name, "NORTH" | "EAST" | "SOUTH" | "WEST") {
+        if matches!(name, "NORTH" | "EAST" | "SOUTH" | "WEST")
+            && self.is_builtin_active(scope, name)
+        {
+            let canonical = self
+                .resolve_builtin_name(scope, name)
+                .unwrap_or_else(|| name.to_string());
+            if canonical != name {
+                self.resolved_refs
+                    .insert(expr.id, ResolvedRef::Builtin(canonical));
+            }
             self.names.insert(expr.id, name.to_string());
             return Type::Tuple(vec![Type::Int, Type::Int]);
         }
-        if matches!(name, "LEFT" | "RIGHT" | "FORWARD" | "BACK") {
+        if matches!(name, "LEFT" | "RIGHT" | "FORWARD" | "BACK")
+            && self.is_builtin_active(scope, name)
+        {
+            let canonical = self
+                .resolve_builtin_name(scope, name)
+                .unwrap_or_else(|| name.to_string());
+            if canonical != name {
+                self.resolved_refs
+                    .insert(expr.id, ResolvedRef::Builtin(canonical));
+            }
             self.names.insert(expr.id, name.to_string());
             return Type::Int;
         }
@@ -3979,7 +9156,7 @@ impl<'a> Infer<'a> {
                 || p.vars.contains_key(&(Scope::Common, name.to_string()))
                     && matches!(scope, Scope::Part(_))
         });
-        let assigned_in_function = matches!(scope, Scope::Fn { .. })
+        let assigned_in_function = matches!(scope, Scope::Fn { .. } | Scope::ModFn { .. })
             && !is_lambda(scope)
             && self.fn_locals.get(scope).is_some_and(|l| l.contains(name));
         if assigned_in_function || assigned_later {
@@ -4023,6 +9200,46 @@ impl<'a> Infer<'a> {
         args: &[Arg],
         state: &FlowState,
     ) -> Type {
+        if let ExprKind::Path(segs) = &func.kind {
+            match self.resolve_path_callable(scope, segs) {
+                Some(PathTarget::ModFn(owner, fn_name)) => {
+                    if let Scope::Module(module_id) = owner {
+                        self.resolved_refs.insert(
+                            func.id,
+                            ResolvedRef::ModFn {
+                                module_id,
+                                name: fn_name.clone(),
+                            },
+                        );
+                    }
+                    if let Some(arg) = args.iter().find(|arg| arg.name.is_some()) {
+                        return self.error_expr(
+                            &arg.value,
+                            "именованные аргументы допустимы только у встроенных функций",
+                        );
+                    }
+                    let key = (owner, fn_name);
+                    let display = segs.join("::");
+                    return self.call_user_fn(scope, expr, func, &key, &display, args, state);
+                }
+                Some(PathTarget::Builtin(canonical)) => {
+                    self.resolved_refs
+                        .insert(func.id, ResolvedRef::Builtin(canonical.clone()));
+                    return self.call_builtin(scope, expr, func, &canonical, args, state);
+                }
+                None => {
+                    if let Some(ty) = self.call_type_path(scope, expr, func, segs, args, state) {
+                        return ty;
+                    }
+                    if let Some(ty) = self.call_external_path(scope, expr, func, segs, args, state)
+                    {
+                        return ty;
+                    }
+                    return self
+                        .error_expr(func, format!("неизвестная функция «{}»", segs.join("::")));
+                }
+            }
+        }
         let ExprKind::Name(fname) = &func.kind else {
             // (x => x * 2)(3), p |> (a, b) => a + b, f(2)(3), fs[0](1): вызов выражения-функции
             let ty = if matches!(func.kind, ExprKind::Lambda { .. })
@@ -4054,7 +9271,7 @@ impl<'a> Infer<'a> {
                     other => other,
                 };
                 match resolved {
-                    Type::Func(..) | Type::Var(_) => true,
+                    Type::Func { .. } | Type::Var(_) => true,
                     Type::Never => {
                         for arg in args {
                             self.expr(scope, &arg.value, state);
@@ -4089,73 +9306,993 @@ impl<'a> Infer<'a> {
             return self.call_value(expr, func, &ty, args, scope, state);
         }
         if let Some(key) = key {
-            if self.building_const {
-                return self.error_expr(
-                    expr,
-                    format!("в секции const нельзя вызывать пользовательскую функцию «{fname}»"),
-                );
+            return self.call_user_fn(scope, expr, func, &key, fname, args, state);
+        }
+        if matches!(
+            fname.as_str(),
+            "Ok" | "Err"
+                | "Bytes"
+                | "i8"
+                | "i16"
+                | "i32"
+                | "i64"
+                | "i128"
+                | "isize"
+                | "u8"
+                | "u16"
+                | "u32"
+                | "u64"
+                | "u128"
+                | "usize"
+                | "f32"
+                | "f64"
+        ) {
+            return self.call_builtin(scope, expr, func, fname, args, state);
+        }
+        let Some(canonical) = self.resolve_builtin_name(scope, fname) else {
+            if let Some(ty) =
+                self.call_external_path(scope, expr, func, std::slice::from_ref(fname), args, state)
+            {
+                return ty;
             }
-            let callee = Scope::Fn {
-                section: Self::owner_section(&key.0),
-                name: key.1.clone(),
+            return self.unknown_fn_error(scope, func, fname);
+        };
+        if canonical != *fname {
+            self.resolved_refs
+                .insert(func.id, ResolvedRef::Builtin(canonical.clone()));
+        }
+        self.call_builtin(scope, expr, func, &canonical, args, state)
+    }
+
+    fn call_type_path(
+        &mut self,
+        scope: &Scope,
+        expr: &Expr,
+        func: &Expr,
+        segs: &[String],
+        args: &[Arg],
+        state: &FlowState,
+    ) -> Option<Type> {
+        let env_id = Self::env_id_for_scope(scope);
+        let env = self.module_envs.get(&env_id).cloned().unwrap_or_default();
+        let bytes_is_external = matches!(
+            env.imported_modules.get("Bytes"),
+            Some(ImportedNamespace::RustCrate { .. })
+        );
+        if segs.len() == 2 && segs[0] == "Bytes" && !bytes_is_external {
+            match segs[1].as_str() {
+                "new" => {
+                    if !self.opts.alloc {
+                        return Some(self.error_expr(
+                            expr,
+                            "Bytes::new() требует alloc (запрещено при alloc = false)",
+                        ));
+                    }
+                    if !args.is_empty() {
+                        return Some(self.error_expr(expr, "Bytes::new() не принимает аргументов"));
+                    }
+                    self.resolved_refs
+                        .insert(func.id, ResolvedRef::Builtin("Bytes".to_string()));
+                    return Some(Type::Bytes);
+                }
+                "from" => {
+                    if !self.opts.alloc {
+                        return Some(self.error_expr(
+                            expr,
+                            "Bytes::from() требует alloc (запрещено при alloc = false)",
+                        ));
+                    }
+                    if args.len() != 1 {
+                        return Some(
+                            self.error_expr(expr, "Bytes::from(...) принимает один аргумент"),
+                        );
+                    }
+                    let _ = self.expr(scope, &args[0].value, state);
+                    self.resolved_refs
+                        .insert(func.id, ResolvedRef::Builtin("Bytes_from".to_string()));
+                    return Some(Type::Bytes);
+                }
+                "from_static" => {
+                    if !self.opts.alloc {
+                        return Some(self.error_expr(
+                            expr,
+                            "Bytes::from_static() требует alloc (запрещено при alloc = false)",
+                        ));
+                    }
+                    if args.len() != 1 {
+                        return Some(
+                            self.error_expr(
+                                expr,
+                                "Bytes::from_static(...) принимает один аргумент",
+                            ),
+                        );
+                    }
+                    let _ = self.expr(scope, &args[0].value, state);
+                    self.resolved_refs.insert(
+                        func.id,
+                        ResolvedRef::Builtin("Bytes_from_static".to_string()),
+                    );
+                    return Some(Type::Bytes);
+                }
+                _ => {}
+            }
+        }
+        let (target_entry, member) = if segs.len() == 2 {
+            (env.imported_types.get(&segs[0]).cloned(), &segs[1])
+        } else if segs.len() == 3 {
+            let tid = match env.imported_modules.get(&segs[0]) {
+                Some(ImportedNamespace::LocalModule(id)) => *id,
+                _ => return None,
             };
-            let caller = self.lambda_root(scope);
-            if caller == Scope::Common {
+            let entry = self
+                .module_envs
+                .get(&tid)
+                .and_then(|e| e.exported_types.get(&segs[1]))
+                .cloned();
+            (entry, &segs[2])
+        } else {
+            return None;
+        };
+        let type_id = match target_entry? {
+            TypeEntry::Struct(id) | TypeEntry::Enum(id) => id,
+            TypeEntry::Opaque(_) | TypeEntry::Alias { .. } => return None,
+        };
+        // Проверяем ассоциированную функцию `Type::method(...)` из `impl`
+        if let Some(mkey) = self.impl_methods.get(&(type_id, member.clone())).cloned() {
+            if let Scope::Module(target_mod) = mkey.0
+                && target_mod != env_id
+                && let Some(rsig) = self.fn_sigs.get(&mkey)
+                && !rsig.is_pub
+            {
+                return Some(self.error_expr(expr, format!("метод «{}» закрыт (не pub)", member)));
+            }
+            if let Some(arg) = args.iter().find(|a| a.name.is_some()) {
+                return Some(self.error_expr(
+                    &arg.value,
+                    "именованные аргументы допустимы только у встроенных функций",
+                ));
+            }
+            let display = segs.join("::");
+            return Some(self.call_user_fn(scope, expr, func, &mkey, &display, args, state));
+        }
+        // Вариант enum: `Enum::Tuple(...)`
+        if let Some(edef) = self.enum_defs.get(&type_id).cloned() {
+            let Some((_, vkind)) = edef.variants.iter().find(|(vn, _)| vn == member).cloned()
+            else {
+                return Some(self.error_expr(
+                    expr,
+                    format!("у перечисления «{}» нет варианта «{member}»", edef.name),
+                ));
+            };
+            let EnumVariantInfo::Tuple(ptys) = vkind else {
+                return Some(self.error_expr(
+                    expr,
+                    format!("вариант «{}::{member}» не является кортежным", edef.name),
+                ));
+            };
+            if ptys.len() != args.len() {
+                return Some(self.error_expr(
+                    expr,
+                    format!(
+                        "вариант «{}::{member}» ожидает {} аргумент(а), передано {}",
+                        edef.name,
+                        ptys.len(),
+                        args.len()
+                    ),
+                ));
+            }
+            self.resolved_refs.insert(
+                func.id,
+                ResolvedRef::EnumVariant {
+                    type_id,
+                    variant: member.clone(),
+                },
+            );
+            let targs: Vec<Type> = edef.generics.iter().map(|_| self.table.fresh()).collect();
+            let gmap: HashMap<String, Type> = edef
+                .generics
+                .iter()
+                .map(|g| g.name.clone())
+                .zip(targs.iter().cloned())
+                .collect();
+            for (arg, pty) in args.iter().zip(ptys) {
+                let val_ty = self.expr(scope, &arg.value, state);
+                let sub = Self::substitute_type(&pty, &gmap);
+                if !self.check_explicit_optional(&arg.value, Some(&arg.value), &sub, &val_ty, false)
+                {
+                    self.unify_expr(&arg.value, &sub, &val_ty);
+                }
+            }
+            return Some(Type::Enum {
+                id: type_id,
+                args: targs,
+            });
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_user_fn(
+        &mut self,
+        scope: &Scope,
+        expr: &Expr,
+        func: &Expr,
+        key: &(Scope, String),
+        display_name: &str,
+        args: &[Arg],
+        state: &FlowState,
+    ) -> Type {
+        if self.building_const {
+            return self.error_expr(
+                expr,
+                format!("в секции const нельзя вызывать пользовательскую функцию «{display_name}»"),
+            );
+        }
+        self.resolved_call_targets.insert(func.id, key.clone());
+        let callee = match &key.0 {
+            Scope::Module(m) => Scope::ModFn {
+                module_id: *m,
+                name: key.1.clone(),
+            },
+            owner => Scope::Fn {
+                section: Self::owner_section(owner),
+                name: key.1.clone(),
+            },
+        };
+        let caller = self.lambda_root(scope);
+        if caller == Scope::Common {
+            if matches!(callee, Scope::Fn { .. }) {
                 self.common_calls.insert(
                     expr.id,
                     (expr.line, callee, state.initialized_common.clone()),
                 );
-            } else if matches!(caller, Scope::Fn { .. }) {
-                self.call_edges.insert((caller, callee));
             }
-            let info = self.functions[&key].clone();
-            if args.len() != info.params.len() {
-                let word = match info.params.len() {
-                    1 => "аргумент",
-                    2..=4 => "аргумента",
-                    _ => "аргументов",
+        } else if matches!(caller, Scope::Fn { .. }) && matches!(callee, Scope::Fn { .. }) {
+            self.call_edges.insert((caller, callee));
+        }
+        let info = self.functions[key].clone();
+        let sig_opt = self.fn_sigs.get(key).cloned();
+        if self.unsafe_fns.contains(key) {
+            self.unsafe_calls.insert(expr.id);
+        }
+        let is_variadic = self.extern_blocks.iter().any(|eb| {
+            eb.items
+                .iter()
+                .any(|it| matches!(it, ExternItem::Fn(ef) if ef.is_variadic && ef.name == key.1))
+        });
+        if (is_variadic && args.len() < info.params.len())
+            || (!is_variadic && args.len() != info.params.len())
+        {
+            let word = match info.params.len() {
+                1 => "аргумент",
+                2..=4 => "аргумента",
+                _ => "аргументов",
+            };
+            return self.error_expr(
+                expr,
+                format!(
+                    "функция «{display_name}» принимает {} {word}, а передано {}",
+                    info.params.len(),
+                    args.len()
+                ),
+            );
+        }
+        let mut gmap: HashMap<String, Type> = HashMap::new();
+        let mut generic_bounds: Vec<(String, Vec<String>)> = Vec::new();
+        if let Some(sig) = &sig_opt {
+            for g in &sig.sig.generics {
+                gmap.insert(g.name.clone(), self.table.fresh());
+                generic_bounds.push((g.name.clone(), g.bounds.clone()));
+            }
+        }
+        for (idx, (arg, param)) in args.iter().zip(&info.params).enumerate() {
+            if sig_opt
+                .as_ref()
+                .and_then(|s| s.sig.params.get(idx))
+                .is_some_and(|p| p.ownership == crate::ast::OwnershipMode::Mut)
+            {
+                self.mark_mutated(scope, &arg.value);
+            }
+            let ty = self.expr(scope, &arg.value, state);
+            if let ExprKind::Name(arg_name) = &arg.value.kind {
+                self.check_stored_lambda_use(arg.value.line, scope, arg_name, state);
+            }
+            let inst_param = Self::substitute_type(param, &gmap);
+            self.unify_arg_to_param(&arg.value, &inst_param, &ty);
+        }
+        if is_variadic && args.len() > info.params.len() {
+            for arg in &args[info.params.len()..] {
+                let _ = self.expr(scope, &arg.value, state);
+            }
+        }
+        for (gname, bounds) in generic_bounds {
+            if let Some(bound_ty) = gmap.get(&gname) {
+                self.check_generic_bounds(expr.line, bound_ty, &bounds);
+            }
+        }
+        // тип результата мог стать известен только в первом проходе (функция определена позже);
+        // процедура (без return со значением) возвращает отсутствие значения
+        let ret = match self.table.resolve(&info.ret) {
+            Type::Var(_) => self
+                .previous
+                .and_then(|p| p.functions.get(key))
+                .map(|f| f.ret.clone())
+                // тип-заглушка ошибки первого прохода не переносится
+                .filter(|ret| !matches!(ret, Type::Var(_) | Type::Error))
+                .unwrap_or(info.ret.clone()),
+            known => known,
+        };
+        let sub_ret = Self::substitute_type(&ret, &gmap);
+        let may_return_null = info.may_return_null
+            || self
+                .previous
+                .is_some_and(|p| p.functions.get(key).is_some_and(|f| f.may_return_null));
+        let out_ret = if may_return_null && !matches!(sub_ret, Type::Opt(_)) {
+            Type::Opt(Box::new(sub_ret))
+        } else {
+            sub_ret
+        };
+        if sig_opt.as_ref().is_some_and(|s| s.sig.is_async) {
+            Type::Future(Box::new(out_ret))
+        } else {
+            out_ret
+        }
+    }
+
+    fn call_external_path(
+        &mut self,
+        scope: &Scope,
+        expr: &Expr,
+        func: &Expr,
+        segs: &[String],
+        args: &[Arg],
+        state: &FlowState,
+    ) -> Option<Type> {
+        let joined = segs.join("::");
+        // Встроенные FFI-конструкторы без явного префикса модуля
+        match joined.as_str() {
+            "NonNull::new" | "core::ptr::NonNull::new" => {
+                let ptr_ty = if let Some(a0) = args.first() {
+                    self.expr(scope, &a0.value, state)
+                } else {
+                    self.table.fresh()
                 };
-                return self.error_expr(
-                    expr,
-                    format!(
-                        "функция «{fname}» принимает {} {word}, а передано {}",
-                        info.params.len(),
-                        args.len()
+                let inner = match self.table.resolve(&ptr_ty) {
+                    Type::Ptr { inner, .. } => *inner,
+                    _ => self.table.fresh(),
+                };
+                self.resolved_refs.insert(
+                    func.id,
+                    ResolvedRef::ExternalPath("core::ptr::NonNull::new".to_string()),
+                );
+                return Some(Type::Opt(Box::new(Type::NonNull(Box::new(inner)))));
+            }
+            "NonNull::dangling" | "core::ptr::NonNull::dangling" => {
+                for a in args {
+                    self.expr(scope, &a.value, state);
+                }
+                self.resolved_refs.insert(
+                    func.id,
+                    ResolvedRef::ExternalPath("core::ptr::NonNull::dangling".to_string()),
+                );
+                return Some(Type::NonNull(Box::new(self.table.fresh())));
+            }
+            "CStr::from_ptr" | "std::ffi::CStr::from_ptr" | "core::ffi::CStr::from_ptr" => {
+                self.unsafe_calls.insert(expr.id);
+                for a in args {
+                    self.expr(scope, &a.value, state);
+                }
+                self.resolved_refs.insert(
+                    func.id,
+                    ResolvedRef::ExternalPath("core::ffi::CStr::from_ptr".to_string()),
+                );
+                return Some(Type::CStr);
+            }
+            "CString::new" | "std::ffi::CString::new" => {
+                for a in args {
+                    self.expr(scope, &a.value, state);
+                }
+                self.resolved_refs.insert(
+                    func.id,
+                    ResolvedRef::ExternalPath("std::ffi::CString::new".to_string()),
+                );
+                let err = Type::ForeignRust {
+                    path: "std::ffi::NulError".to_string(),
+                    args: Vec::new(),
+                    copy: false,
+                    send_sync: true,
+                };
+                return Some(Type::Result(Box::new(Type::CString), Box::new(err)));
+            }
+            "MmioReg::from_raw"
+            | "core::mmio::MmioReg::from_raw"
+            | "aoclang_rt_core::mmio::MmioReg::from_raw" => {
+                self.unsafe_calls.insert(expr.id);
+                let val_ty = if let Some(a0) = args.first() {
+                    let arg_ty = self.expr(scope, &a0.value, state);
+                    match self.table.resolve(&arg_ty) {
+                        Type::Ptr { inner, .. } => *inner,
+                        _ => self.table.fresh(),
+                    }
+                } else {
+                    self.table.fresh()
+                };
+                self.resolved_refs.insert(
+                    func.id,
+                    ResolvedRef::ExternalPath(
+                        "aoclang_rt_core::mmio::MmioReg::from_raw".to_string(),
                     ),
                 );
+                return Some(Type::ForeignRust {
+                    path: "aoclang_rt_core::mmio::MmioReg".to_string(),
+                    args: vec![val_ty, self.table.fresh()],
+                    copy: false,
+                    send_sync: false,
+                });
             }
-            for (arg, param) in args.iter().zip(&info.params) {
-                let ty = self.expr(scope, &arg.value, state);
-                if let ExprKind::Name(arg_name) = &arg.value.kind {
-                    self.check_stored_lambda_use(arg.value.line, scope, arg_name, state);
+            "MmioReg::from_addr"
+            | "core::mmio::MmioReg::from_addr"
+            | "aoclang_rt_core::mmio::MmioReg::from_addr" => {
+                self.unsafe_calls.insert(expr.id);
+                for a in args {
+                    self.expr(scope, &a.value, state);
                 }
-                self.unify_arg_to_param(&arg.value, param, &ty);
+                self.resolved_refs.insert(
+                    func.id,
+                    ResolvedRef::ExternalPath(
+                        "aoclang_rt_core::mmio::MmioReg::from_addr".to_string(),
+                    ),
+                );
+                return Some(Type::ForeignRust {
+                    path: "aoclang_rt_core::mmio::MmioReg".to_string(),
+                    args: vec![self.table.fresh(), self.table.fresh()],
+                    copy: false,
+                    send_sync: false,
+                });
             }
-            // тип результата мог стать известен только в первом проходе (функция определена позже);
-            // процедура (без return со значением) возвращает отсутствие значения
-            let ret = match self.table.resolve(&info.ret) {
-                Type::Var(_) => self
-                    .previous
-                    .and_then(|p| p.functions.get(&key))
-                    .map(|f| f.ret.clone())
-                    // тип-заглушка ошибки первого прохода не переносится
-                    .filter(|ret| !matches!(ret, Type::Var(_) | Type::Error))
-                    .unwrap_or(info.ret.clone()),
-                known => known,
-            };
-            let info = FnInfo { ret, ..info };
-            let may_return_null = info.may_return_null
-                || self
-                    .previous
-                    .is_some_and(|p| p.functions.get(&key).is_some_and(|f| f.may_return_null));
-            if may_return_null && !matches!(info.ret, Type::Opt(_)) {
-                return Type::Opt(Box::new(info.ret));
+            "core::sync::atomic::fence" | "core::sync::atomic::compiler_fence" => {
+                for a in args {
+                    self.expr(scope, &a.value, state);
+                }
+                self.resolved_refs
+                    .insert(func.id, ResolvedRef::ExternalPath(joined));
+                return Some(Type::Unit);
             }
-            return info.ret;
+            "core::mmio::fence"
+            | "core::mmio::compiler_fence"
+            | "core::mmio::kernel_fpu_begin"
+            | "core::mmio::kernel_fpu_end" => {
+                for a in args {
+                    self.expr(scope, &a.value, state);
+                }
+                let tail = joined.strip_prefix("core::mmio::").unwrap();
+                self.resolved_refs.insert(
+                    func.id,
+                    ResolvedRef::ExternalPath(format!("aoclang_rt_core::mmio::{tail}")),
+                );
+                return Some(Type::Unit);
+            }
+            _ => {
+                if let Some((ty_part, method)) = joined.rsplit_once("::")
+                    && method == "new"
+                    && let Some(inner_ty) = nonzero_inner_type(ty_part)
+                {
+                    if let Some(a0) = args.first() {
+                        let a_ty = self.expr(scope, &a0.value, state);
+                        self.unify_at_expr(expr.line, &a0.value, &inner_ty, &a_ty);
+                    }
+                    let tail = ty_part.rsplit("::").next().unwrap_or(ty_part);
+                    self.resolved_refs.insert(
+                        func.id,
+                        ResolvedRef::ExternalPath(format!("core::num::{tail}::new")),
+                    );
+                    return Some(Type::Opt(Box::new(Type::ForeignRust {
+                        path: format!("core::num::{tail}"),
+                        args: Vec::new(),
+                        copy: true,
+                        send_sync: true,
+                    })));
+                }
+            }
         }
 
+        let env_id = Self::env_id_for_scope(scope);
+        let ns = self
+            .module_envs
+            .get(&env_id)
+            .and_then(|env| env.imported_modules.get(&segs[0]))
+            .cloned()?;
+
+        for a in args {
+            self.expr(scope, &a.value, state);
+        }
+
+        match ns {
+            ImportedNamespace::RustCrate { root, path } => {
+                let mut parts = vec![root.clone()];
+                parts.extend(path);
+                parts.extend(segs[1..].iter().cloned());
+                let full = parts.join("::");
+                self.resolved_refs
+                    .insert(func.id, ResolvedRef::ExternalPath(full.clone()));
+
+                // Поиск в метаданных из compile_options.extern_crates
+                let mut found_fn: Option<(bool, bool, String, Vec<String>)> = None;
+                for ec in &self.opts.extern_crates {
+                    if ec.crate_name == root
+                        && let Some(fm) = ec
+                            .fns
+                            .iter()
+                            .find(|f| f.path == full)
+                            .or_else(|| {
+                                ec.fns
+                                    .iter()
+                                    .find(|f| f.path.ends_with(&format!("::{full}")))
+                            })
+                            .or_else(|| {
+                                ec.fns.iter().find(|f| {
+                                    f.path.split("::").last() == parts.last().map(String::as_str)
+                                })
+                            })
+                    {
+                        found_fn =
+                            Some((fm.is_unsafe, fm.is_async, fm.ret.clone(), fm.params.clone()));
+                        break;
+                    }
+                }
+                if let Some((is_unsafe, is_async, ret_hint, fn_params)) = found_fn {
+                    for (arg, p_hint) in args.iter().zip(&fn_params) {
+                        let trimmed = p_hint.trim();
+                        if let Some(rest) = trimmed.strip_prefix('&') {
+                            let rest = rest.trim_start();
+                            let after_lt = if rest.starts_with('\'') {
+                                rest.split_once(char::is_whitespace)
+                                    .map_or("", |(_, t)| t.trim_start())
+                            } else {
+                                rest
+                            };
+                            if after_lt.starts_with("mut ") || after_lt == "mut" {
+                                self.mark_mutated(scope, &arg.value);
+                            }
+                        }
+                    }
+                    if is_unsafe {
+                        self.unsafe_calls.insert(expr.id);
+                    }
+                    let base = if full.starts_with("bytes::")
+                        && (ret_hint == "Bytes" || ret_hint == "Self" || ret_hint == "bytes::Bytes")
+                    {
+                        Type::ForeignRust {
+                            path: "bytes::Bytes".to_string(),
+                            args: Vec::new(),
+                            copy: false,
+                            send_sync: true,
+                        }
+                    } else {
+                        ty_hint_to_type(&ret_hint).unwrap_or_else(|| {
+                            if full == "serde_json::to_string"
+                                || full == "serde_json::to_string_pretty"
+                            {
+                                Type::Result(
+                                    Box::new(Type::Str),
+                                    Box::new(Type::ForeignRust {
+                                        path: "serde_json::Error".to_string(),
+                                        args: Vec::new(),
+                                        copy: false,
+                                        send_sync: true,
+                                    }),
+                                )
+                            } else if ret_hint.starts_with("Result<") {
+                                Type::Result(
+                                    Box::new(self.table.fresh()),
+                                    Box::new(Type::ForeignRust {
+                                        path: "anyhow::Error".to_string(),
+                                        args: Vec::new(),
+                                        copy: false,
+                                        send_sync: true,
+                                    }),
+                                )
+                            } else if ret_hint == "Value" || ret_hint.ends_with("::Value") {
+                                Type::ForeignRust {
+                                    path: "serde_json::Value".to_string(),
+                                    args: Vec::new(),
+                                    copy: false,
+                                    send_sync: true,
+                                }
+                            } else if ret_hint == "Self" && parts.len() >= 2 {
+                                Type::ForeignRust {
+                                    path: parts[..parts.len() - 1].join("::"),
+                                    args: Vec::new(),
+                                    copy: false,
+                                    send_sync: true,
+                                }
+                            } else if ret_hint
+                                .chars()
+                                .next()
+                                .is_some_and(|c| c.is_ascii_uppercase())
+                                && !ret_hint.contains('<')
+                                && !ret_hint.starts_with('(')
+                            {
+                                Type::ForeignRust {
+                                    path: ret_hint.clone(),
+                                    args: Vec::new(),
+                                    copy: false,
+                                    send_sync: true,
+                                }
+                            } else {
+                                self.table.fresh()
+                            }
+                        })
+                    };
+                    return Some(if is_async {
+                        Type::Future(Box::new(base))
+                    } else {
+                        base
+                    });
+                }
+
+                // Встроенные эвристики для стандартных крейтов (`serde_json`, `tokio`, `std`)
+                if full.starts_with("serde_json::") {
+                    let last = parts.last().map(String::as_str).unwrap_or("");
+                    return Some(match last {
+                        "to_string" | "to_string_pretty" => Type::Result(
+                            Box::new(Type::Str),
+                            Box::new(Type::ForeignRust {
+                                path: "serde_json::Error".to_string(),
+                                args: Vec::new(),
+                                copy: false,
+                                send_sync: true,
+                            }),
+                        ),
+                        "from_str" | "from_slice" | "from_value" => Type::Result(
+                            Box::new(self.table.fresh()),
+                            Box::new(Type::ForeignRust {
+                                path: "serde_json::Error".to_string(),
+                                args: Vec::new(),
+                                copy: false,
+                                send_sync: true,
+                            }),
+                        ),
+                        _ => Type::ForeignRust {
+                            path: "serde_json::Value".to_string(),
+                            args: Vec::new(),
+                            copy: false,
+                            send_sync: true,
+                        },
+                    });
+                }
+                if full.starts_with("bytes::Bytes::") {
+                    return Some(Type::ForeignRust {
+                        path: "bytes::Bytes".to_string(),
+                        args: Vec::new(),
+                        copy: false,
+                        send_sync: true,
+                    });
+                }
+                if full.starts_with("tokio::") {
+                    if full.ends_with("::sleep") || full.ends_with("::yield_now") {
+                        return Some(Type::Future(Box::new(Type::Unit)));
+                    }
+                    if full.ends_with("::spawn") {
+                        return Some(Type::ForeignRust {
+                            path: "tokio::task::JoinHandle".to_string(),
+                            args: vec![self.table.fresh()],
+                            copy: false,
+                            send_sync: true,
+                        });
+                    }
+                    if full.ends_with("::watch::channel") {
+                        return Some(Type::Tuple(vec![
+                            Type::ForeignRust {
+                                path: "tokio::sync::watch::Sender".to_string(),
+                                args: Vec::new(),
+                                copy: false,
+                                send_sync: true,
+                            },
+                            Type::ForeignRust {
+                                path: "tokio::sync::watch::Receiver".to_string(),
+                                args: Vec::new(),
+                                copy: false,
+                                send_sync: true,
+                            },
+                        ]));
+                    }
+                }
+                if full == "aoclang_rt_core::mmio::MmioReg::from_raw" {
+                    self.unsafe_calls.insert(expr.id);
+                    let val_ty = args
+                        .first()
+                        .and_then(|a0| self.expr_types.get(&a0.value.id).cloned())
+                        .and_then(|ty| match self.table.resolve(&ty) {
+                            Type::Ptr { inner, .. } => Some(*inner),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| self.table.fresh());
+                    return Some(Type::ForeignRust {
+                        path: "aoclang_rt_core::mmio::MmioReg".to_string(),
+                        args: vec![val_ty, self.table.fresh()],
+                        copy: false,
+                        send_sync: false,
+                    });
+                }
+                if full == "aoclang_rt_core::mmio::MmioReg::from_addr" {
+                    self.unsafe_calls.insert(expr.id);
+                    return Some(Type::ForeignRust {
+                        path: "aoclang_rt_core::mmio::MmioReg".to_string(),
+                        args: vec![self.table.fresh(), self.table.fresh()],
+                        copy: false,
+                        send_sync: false,
+                    });
+                }
+                if matches!(
+                    full.as_str(),
+                    "aoclang_rt_core::mmio::fence"
+                        | "aoclang_rt_core::mmio::compiler_fence"
+                        | "aoclang_rt_core::mmio::kernel_fpu_begin"
+                        | "aoclang_rt_core::mmio::kernel_fpu_end"
+                ) {
+                    return Some(Type::Unit);
+                }
+                if parts.len() >= 2
+                    && parts[parts.len() - 2]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_uppercase())
+                {
+                    return Some(Type::ForeignRust {
+                        path: parts[..parts.len() - 1].join("::"),
+                        args: Vec::new(),
+                        copy: false,
+                        send_sync: true,
+                    });
+                }
+                Some(self.table.fresh())
+            }
+            ImportedNamespace::CFfi(mut path) => {
+                path.extend(segs[1..].iter().cloned());
+                let fn_name = path.join("::");
+                self.unsafe_calls.insert(expr.id);
+                self.resolved_refs
+                    .insert(func.id, ResolvedRef::CFfiFn(fn_name));
+                Some(self.table.fresh())
+            }
+            ImportedNamespace::CppFfi(mut path) => {
+                path.extend(segs[1..].iter().cloned());
+                let fn_name = path.join("::");
+                self.resolved_refs
+                    .insert(func.id, ResolvedRef::CppFfiFn(fn_name));
+                Some(self.table.fresh())
+            }
+            ImportedNamespace::StdFfi => {
+                let full = format!("std::ffi::{}", segs[1..].join("::"));
+                if segs.last().map(String::as_str) == Some("from_ptr") {
+                    self.unsafe_calls.insert(expr.id);
+                    self.resolved_refs
+                        .insert(func.id, ResolvedRef::ExternalPath(full));
+                    return Some(Type::CStr);
+                }
+                if segs.get(1).map(String::as_str) == Some("CString")
+                    && segs.get(2).map(String::as_str) == Some("new")
+                {
+                    self.resolved_refs
+                        .insert(func.id, ResolvedRef::ExternalPath(full));
+                    return Some(Type::Result(
+                        Box::new(Type::CString),
+                        Box::new(Type::ForeignRust {
+                            path: "std::ffi::NulError".to_string(),
+                            args: Vec::new(),
+                            copy: false,
+                            send_sync: true,
+                        }),
+                    ));
+                }
+                self.resolved_refs
+                    .insert(func.id, ResolvedRef::ExternalPath(full));
+                Some(self.table.fresh())
+            }
+            ImportedNamespace::CorePtr => {
+                let tail = segs[1..].join("::");
+                let full = format!("core::ptr::{tail}");
+                let fn_name = segs.last().map(String::as_str);
+                if matches!(
+                    fn_name,
+                    Some(
+                        "read"
+                            | "read_unaligned"
+                            | "read_volatile"
+                            | "write"
+                            | "write_unaligned"
+                            | "write_volatile"
+                            | "write_bytes"
+                            | "copy"
+                            | "copy_nonoverlapping"
+                            | "replace"
+                            | "swap"
+                            | "drop_in_place"
+                    )
+                ) {
+                    self.unsafe_calls.insert(expr.id);
+                }
+                let mut_ptr_arg_idx = match fn_name {
+                    Some(
+                        "write" | "write_unaligned" | "write_volatile" | "write_bytes" | "replace"
+                        | "drop_in_place",
+                    ) => vec![0usize],
+                    Some("copy" | "copy_nonoverlapping") => vec![1usize],
+                    Some("swap") => vec![0usize, 1usize],
+                    _ => Vec::new(),
+                };
+                for idx in mut_ptr_arg_idx {
+                    if let Some(a) = args.get(idx)
+                        && let Some(ty) = self.expr_types.get(&a.value.id).cloned()
+                        && matches!(self.table.resolve(&ty), Type::Ptr { mutable: false, .. })
+                    {
+                        let name_shown = fn_name.unwrap_or("write");
+                        self.error_expr(
+                            &a.value,
+                            format!(
+                                "нельзя записывать через константный указатель «*const T» в `core::ptr::{name_shown}`"
+                            ),
+                        );
+                    }
+                }
+                self.resolved_refs
+                    .insert(func.id, ResolvedRef::ExternalPath(full));
+                Some(self.table.fresh())
+            }
+            ImportedNamespace::CoreMmio => {
+                let tail = segs[1..].join("::");
+                let full = format!("aoclang_rt_core::mmio::{tail}");
+                self.resolved_refs
+                    .insert(func.id, ResolvedRef::ExternalPath(full.clone()));
+                if tail == "MmioReg::from_raw" {
+                    self.unsafe_calls.insert(expr.id);
+                    let val_ty = args
+                        .first()
+                        .and_then(|a0| self.expr_types.get(&a0.value.id).cloned())
+                        .and_then(|ty| match self.table.resolve(&ty) {
+                            Type::Ptr { inner, .. } => Some(*inner),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| self.table.fresh());
+                    return Some(Type::ForeignRust {
+                        path: "aoclang_rt_core::mmio::MmioReg".to_string(),
+                        args: vec![val_ty, self.table.fresh()],
+                        copy: false,
+                        send_sync: false,
+                    });
+                }
+                if tail == "MmioReg::from_addr" {
+                    self.unsafe_calls.insert(expr.id);
+                    return Some(Type::ForeignRust {
+                        path: "aoclang_rt_core::mmio::MmioReg".to_string(),
+                        args: vec![self.table.fresh(), self.table.fresh()],
+                        copy: false,
+                        send_sync: false,
+                    });
+                }
+                if matches!(
+                    tail.as_str(),
+                    "fence" | "compiler_fence" | "kernel_fpu_begin" | "kernel_fpu_end"
+                ) {
+                    return Some(Type::Unit);
+                }
+                Some(self.table.fresh())
+            }
+            ImportedNamespace::CoreSyncAtomic => {
+                let tail = segs[1..].join("::");
+                let full = format!("core::sync::atomic::{tail}");
+                self.resolved_refs
+                    .insert(func.id, ResolvedRef::ExternalPath(full));
+                if matches!(tail.as_str(), "fence" | "compiler_fence") {
+                    return Some(Type::Unit);
+                }
+                Some(self.table.fresh())
+            }
+            ImportedNamespace::CoreNum => {
+                let tail = segs[1..].join("::");
+                let full = format!("core::num::{tail}");
+                self.resolved_refs
+                    .insert(func.id, ResolvedRef::ExternalPath(full.clone()));
+                if let Some((ty_part, method)) = full.rsplit_once("::")
+                    && method == "new"
+                    && let Some(inner_ty) = nonzero_inner_type(ty_part)
+                {
+                    if let Some(a0) = args.first()
+                        && let Some(a_ty) = self.expr_types.get(&a0.value.id).cloned()
+                    {
+                        self.unify_at_expr(expr.line, &a0.value, &inner_ty, &a_ty);
+                    }
+                    return Some(Type::Opt(Box::new(Type::ForeignRust {
+                        path: ty_part.to_string(),
+                        args: Vec::new(),
+                        copy: true,
+                        send_sync: true,
+                    })));
+                }
+                Some(self.table.fresh())
+            }
+            ImportedNamespace::StdSync => {
+                let full = format!("std::sync::{}", segs[1..].join("::"));
+                self.resolved_refs
+                    .insert(func.id, ResolvedRef::ExternalPath(full.clone()));
+                Some(Type::ForeignRust {
+                    path: full,
+                    args: Vec::new(),
+                    copy: false,
+                    send_sync: true,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn unknown_fn_error(&mut self, scope: &Scope, func: &Expr, other: &str) -> Type {
+        // функция есть, но в другой части задачи
+        let caller = Self::section_scope(scope);
+        if Self::module_of(scope).is_none() {
+            let elsewhere = self
+                .functions
+                .keys()
+                .find(|(s, n)| *n == other && matches!(s, Scope::Part(_)) && *s != caller);
+            if let Some((Scope::Part(where_), _)) = elsewhere {
+                let here = match caller {
+                    Scope::Part(kind) => section_name(kind),
+                    _ => "common",
+                };
+                let message = format!(
+                    "функция «{other}» определена в {} и не видна в {here}",
+                    section_name(*where_)
+                );
+                return self.error_expr(func, message);
+            }
+        }
+        if AOC_PRELUDE.contains(&other) && !self.is_builtin_active(scope, other) {
+            return self.error_expr(
+                func,
+                format!(
+                    "неизвестная функция «{other}» (для std::aoc добавьте «import std::aoc::{other}» или «import std::aoc::*»)"
+                ),
+            );
+        }
+        if STD_PRELUDE.contains(&other) && !self.is_builtin_active(scope, other) {
+            return self.error_expr(
+                func,
+                format!("функция «{other}» недоступна в профиле no_std"),
+            );
+        }
+        if CORE_PRELUDE_FPU.contains(&other) && self.opts.fpu_forbid {
+            return self.error_expr(
+                func,
+                format!(
+                    "[E_KERNEL_FPU_FORBIDDEN] функция «{other}» запрещена ограничениями профиля"
+                ),
+            );
+        }
+        if CORE_PRELUDE_ALLOC.contains(&other) && !self.opts.alloc {
+            return self.error_expr(
+                func,
+                format!("[E_NO_ALLOC_TYPE] функция «{other}» запрещена без аллокатора"),
+            );
+        }
+        let hint = self
+            .closest_name(scope, other)
+            .map(|candidate| format!("; может, «{candidate}»?"))
+            .unwrap_or_default();
+        self.error_expr(func, format!("неизвестная функция «{other}»{hint}"))
+    }
+
+    fn call_builtin(
+        &mut self,
+        scope: &Scope,
+        expr: &Expr,
+        func: &Expr,
+        fname: &str,
+        args: &[Arg],
+        state: &FlowState,
+    ) -> Type {
         if matches!(
-            fname.as_str(),
+            fname,
             "print" | "dbg" | "str" | "int" | "float" | "abs" | "fail" | "len" | "reversed"
         ) && !self.check_named(fname, args, &[])
         {
@@ -4174,7 +10311,7 @@ impl<'a> Infer<'a> {
                 _ => this.error_expr(expr, format!("«{fname}» принимает один аргумент")),
             }
         };
-        match fname.as_str() {
+        match fname {
             "print" => {
                 for arg in args {
                     self.text_argument(scope, &arg.value, state);
@@ -4342,7 +10479,8 @@ impl<'a> Infer<'a> {
                     if left_kind == Type::Never || right_kind == Type::Never {
                         return Type::Never;
                     }
-                    let numeric = |t: &Type| matches!(t, Type::Int | Type::Float | Type::Var(_));
+                    let numeric =
+                        |t: &Type| t.is_int() || t.is_float() || matches!(t, Type::Var(_));
                     let pair = match (&left_kind, &right_kind) {
                         (Type::List(item), other) if numeric(other) => {
                             Some((item.clone(), 0, false))
@@ -4409,15 +10547,124 @@ impl<'a> Infer<'a> {
                 one_text(self);
                 Type::Str
             }
+            "Ok" => {
+                if !self.arity(expr.line, "Ok", args, 1..=1, &[]) {
+                    return Type::Error;
+                }
+                let (_, val_ty) = self.arg(scope, args, 0, state);
+                Type::Result(Box::new(val_ty), Box::new(self.table.fresh()))
+            }
+            "Err" => {
+                if !self.arity(expr.line, "Err", args, 1..=1, &[]) {
+                    return Type::Error;
+                }
+                let (_, err_ty) = self.arg(scope, args, 0, state);
+                Type::Result(Box::new(self.table.fresh()), Box::new(err_ty))
+            }
+            "Bytes" => {
+                if !self.opts.alloc {
+                    return self.error_expr(
+                        expr,
+                        "Bytes(...) требует alloc (запрещено при alloc = false)",
+                    );
+                }
+                if !self.arity(expr.line, "Bytes", args, 0..=1, &[]) {
+                    return Type::Error;
+                }
+                if let Some(arg) = args.first() {
+                    let _ = self.expr(scope, &arg.value, state);
+                }
+                Type::Bytes
+            }
+            "i8" => {
+                one(self);
+                Type::I8
+            }
+            "i16" => {
+                one(self);
+                Type::I16
+            }
+            "i32" => {
+                one(self);
+                Type::I32
+            }
+            "i64" => {
+                one(self);
+                Type::Int
+            }
+            "i128" => {
+                one(self);
+                Type::I128
+            }
+            "isize" => {
+                one(self);
+                Type::Isize
+            }
+            "u8" => {
+                one(self);
+                Type::U8
+            }
+            "u16" => {
+                one(self);
+                Type::U16
+            }
+            "u32" => {
+                one(self);
+                Type::U32
+            }
+            "u64" => {
+                one(self);
+                Type::U64
+            }
+            "u128" => {
+                one(self);
+                Type::U128
+            }
+            "usize" => {
+                one(self);
+                Type::Usize
+            }
+            "f32" => {
+                if self.opts.fpu_forbid {
+                    return self.error_expr(
+                        expr,
+                        "[E_KERNEL_FPU_FORBIDDEN] тип f32 запрещён политикой fpu_forbid",
+                    );
+                }
+                one(self);
+                Type::F32
+            }
+            "f64" => {
+                if self.opts.fpu_forbid {
+                    return self.error_expr(
+                        expr,
+                        "[E_KERNEL_FPU_FORBIDDEN] тип f64 запрещён политикой fpu_forbid",
+                    );
+                }
+                one(self);
+                Type::Float
+            }
             "int" => {
                 one(self);
                 Type::Int
             }
             "float" => {
+                if self.opts.fpu_forbid {
+                    return self.error_expr(
+                        expr,
+                        "[E_KERNEL_FPU_FORBIDDEN] тип float запрещён политикой fpu_forbid",
+                    );
+                }
                 one(self);
                 Type::Float
             }
             "fail" => {
+                if self.opts.forbid_implicit_panics {
+                    return self.error_expr(
+                        expr,
+                        "[E_PANIC_FREE_UNWRAP] функция «fail» запрещена политикой forbid_implicit_panics",
+                    );
+                }
                 if self.arity(expr.line, "fail", args, 1..=1, &[]) {
                     let (arg_expr, ty) = self.arg(scope, args, 0, state);
                     self.expect_str(arg_expr.line, &arg_expr, &ty);
@@ -4425,32 +10672,35 @@ impl<'a> Infer<'a> {
                 Type::Never
             }
             "range" => self.error_expr(expr, "range используется только в заголовке цикла for"),
+            "len" => {
+                let saved_errs = self.errors.len();
+                let ty = self
+                    .collection_builtin(scope, expr, "len", args, state)
+                    .unwrap_or(Type::Error);
+                if ty == Type::Error
+                    && args.len() == 1
+                    && self.errors.len() > saved_errs
+                    && let Some(arg_ty) = self.expr_types.get(&args[0].value.id).cloned()
+                {
+                    let resolved = self.table.resolve(&arg_ty);
+                    if matches!(
+                        resolved,
+                        Type::Bytes | Type::StrSlice | Type::Slice { .. } | Type::Array { .. }
+                    ) || matches!(
+                        &resolved,
+                        Type::ForeignRust { path, .. } if path == "bytes::Bytes"
+                    ) {
+                        self.errors.truncate(saved_errs);
+                        return Type::Int;
+                    }
+                }
+                ty
+            }
             other => {
                 if let Some(ty) = self.collection_builtin(scope, expr, other, args, state) {
                     return ty;
                 }
-                // функция есть, но в другой части задачи
-                let caller = Self::section_scope(scope);
-                let elsewhere = self
-                    .functions
-                    .keys()
-                    .find(|(s, n)| *n == other && matches!(s, Scope::Part(_)) && *s != caller);
-                if let Some((Scope::Part(where_), _)) = elsewhere {
-                    let here = match caller {
-                        Scope::Part(kind) => section_name(kind),
-                        _ => "common",
-                    };
-                    let message = format!(
-                        "функция «{other}» определена в {} и не видна в {here}",
-                        section_name(*where_)
-                    );
-                    return self.error_expr(func, message);
-                }
-                let hint = self
-                    .closest_name(scope, other)
-                    .map(|candidate| format!("; может, «{candidate}»?"))
-                    .unwrap_or_default();
-                self.error_expr(func, format!("неизвестная функция «{other}»{hint}"))
+                self.unknown_fn_error(scope, func, other)
             }
         }
     }
@@ -5099,5 +11349,118 @@ mod tests {
         // P3: невыведенный параметр лямбды не дублируется.
         let lam_errs = analyze_src("part1:\n    f = x => x\n").unwrap_err();
         assert_eq!(lam_errs.len(), 1, "ошибки: {lam_errs:?}");
+    }
+
+    #[test]
+    fn m1_builtins_exact_three_way_split_22_33_91_equals_146() {
+        let core_count =
+            CORE_PRELUDE_ALWAYS.len() + CORE_PRELUDE_FPU.len() + CORE_PRELUDE_ALLOC.len();
+        assert_eq!(core_count, 22, "core::prelude must have 22 items");
+        assert_eq!(STD_PRELUDE.len(), 33, "std::prelude must have 33 items");
+        assert_eq!(AOC_PRELUDE.len(), 91, "aoc::prelude must have 91 items");
+        assert_eq!(core_count + STD_PRELUDE.len() + AOC_PRELUDE.len(), 146);
+
+        let mut all = HashSet::new();
+        for &name in CORE_PRELUDE_ALWAYS
+            .iter()
+            .chain(CORE_PRELUDE_FPU)
+            .chain(CORE_PRELUDE_ALLOC)
+            .chain(STD_PRELUDE)
+            .chain(AOC_PRELUDE)
+        {
+            assert!(all.insert(name), "duplicate builtin name: {name}");
+        }
+        assert_eq!(all.len(), 146);
+    }
+
+    #[test]
+    fn m1_core_profile_frees_aoc_and_std_names_and_enforces_gates() {
+        let core_src = r#"
+const LIMIT: int = 10
+
+fn path(grid):
+    return grid + 1
+
+fn main():
+    input = 1
+    cycle = 2
+    grid = 3
+    solve = 4
+    X = 5
+    Y = 6
+    Z = 7
+    common = 8
+    part1 = 9
+    part2 = 10
+    target = 11
+    print(input + path(grid) + cycle + solve + X + Y + Z + common + part1 + part2 + target + LIMIT)
+
+test "pipe it and lexical shadowing in core":
+    a = 10 |> it + 5
+    assert a == 15
+    b = 10 |> (it => it * 3)
+    assert b == 30
+    c = [1, 2] |> [it + 100 for it in it]
+    assert all(c == [101, 102])
+    d = 7 |> match it { it => it + 1 }
+    assert d == 8
+"#;
+        let mut core_opts = CompileOptions::aoc_default();
+        core_opts.profile = CompileProfile::Core;
+        core_opts.entry_mode = crate::EntryMode::Bin;
+        let tokens = crate::lexer::lex_with_profile(core_src, core_opts.profile).unwrap();
+        let prog = crate::parser::parse_with_profile(&tokens, core_opts.profile).unwrap();
+        let analysis = analyze_with_options(&prog, &core_opts, &ModuleGraph::default()).unwrap();
+        assert_eq!(analysis.profile, CompileProfile::Core);
+
+        // `bfs` is not in Core prelude unless imported via `std::aoc`
+        let bad_core = "fn main():\n    x = bfs(0, n => [n + 1])\n";
+        let t = crate::lexer::lex_with_profile(bad_core, CompileProfile::Core).unwrap();
+        let p = crate::parser::parse_with_profile(&t, CompileProfile::Core).unwrap();
+        let errs = analyze_with_options(&p, &core_opts, &ModuleGraph::default()).unwrap_err();
+        assert!(errs[0].message.contains("неизвестн"), "{errs:?}");
+
+        // With `import std::aoc::*` and `import std::aoc::axes::{X, Y, Z}`
+        let with_aoc = "import std::aoc::*\nimport std::aoc::axes::{X, Y, Z}\nfn main():\n    d = bfs(0, n => [n + 1])\n    print(d, X, Y, Z)\n";
+        let t2 = crate::lexer::lex_with_profile(with_aoc, CompileProfile::Core).unwrap();
+        let p2 = crate::parser::parse_with_profile(&t2, CompileProfile::Core).unwrap();
+        assert!(analyze_with_options(&p2, &core_opts, &ModuleGraph::default()).is_ok());
+
+        // `NoStd` disables `print` (`std::prelude`), `!alloc` disables `list`, `fpu_forbid` disables `sqrt`, `forbid_implicit_panics` forbids `fail`
+        let mut nostd_opts = core_opts.clone();
+        nostd_opts.profile = CompileProfile::NoStd;
+        nostd_opts.alloc = false;
+        let t3 =
+            crate::lexer::lex_with_profile("fn main():\n    print(1)\n", CompileProfile::NoStd)
+                .unwrap();
+        let p3 = crate::parser::parse_with_profile(&t3, CompileProfile::NoStd).unwrap();
+        assert!(analyze_with_options(&p3, &nostd_opts, &ModuleGraph::default()).is_err());
+        let t3b = crate::lexer::lex_with_profile(
+            "fn main():\n    x = list(1..3)\n",
+            CompileProfile::NoStd,
+        )
+        .unwrap();
+        let p3b = crate::parser::parse_with_profile(&t3b, CompileProfile::NoStd).unwrap();
+        assert!(analyze_with_options(&p3b, &nostd_opts, &ModuleGraph::default()).is_err());
+
+        let mut fpu_opts = core_opts.clone();
+        fpu_opts.fpu_forbid = true;
+        let t4 = crate::lexer::lex_with_profile(
+            "fn main():\n    print(sqrt(4.0))\n",
+            CompileProfile::Core,
+        )
+        .unwrap();
+        let p4 = crate::parser::parse_with_profile(&t4, CompileProfile::Core).unwrap();
+        assert!(analyze_with_options(&p4, &fpu_opts, &ModuleGraph::default()).is_err());
+
+        let mut no_panic_opts = core_opts;
+        no_panic_opts.forbid_implicit_panics = true;
+        let t5 = crate::lexer::lex_with_profile(
+            "fn main():\n    fail(\"boom\")\n",
+            CompileProfile::Core,
+        )
+        .unwrap();
+        let p5 = crate::parser::parse_with_profile(&t5, CompileProfile::Core).unwrap();
+        assert!(analyze_with_options(&p5, &no_panic_opts, &ModuleGraph::default()).is_err());
     }
 }

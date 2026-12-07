@@ -17,6 +17,36 @@ pub(super) fn max_expr_id_in_program(program: &Program) -> usize {
     for section in &program.sections {
         walk_stmts_max_id(&section.body, &mut max_id);
     }
+    for item in &program.items {
+        match item {
+            TopItem::Const(c) => walk_expr_max_id(&c.value, &mut max_id),
+            TopItem::Fn { stmt, .. } => walk_stmts_max_id(std::slice::from_ref(stmt), &mut max_id),
+            TopItem::Impl(imp) => {
+                for (_, m_stmt) in &imp.methods {
+                    walk_stmts_max_id(std::slice::from_ref(m_stmt), &mut max_id);
+                }
+            }
+            TopItem::Struct(_)
+            | TopItem::Union(_)
+            | TopItem::Bitfield(_)
+            | TopItem::Enum(_)
+            | TopItem::TypeAlias(_)
+            | TopItem::Extern(_)
+            | TopItem::When(_) => {}
+            TopItem::Test(t) => walk_stmts_max_id(&t.body, &mut max_id),
+        }
+    }
+    max_id
+}
+
+pub(super) fn max_expr_id_in_modules(
+    program: &Program,
+    modules: &[crate::module_graph::LoadedModule],
+) -> usize {
+    let mut max_id = max_expr_id_in_program(program);
+    for m in modules {
+        max_id = max_id.max(max_expr_id_in_program(&m.program));
+    }
     max_id
 }
 
@@ -29,6 +59,7 @@ fn walk_stmts_max_id(stmts: &[Stmt], max_id: &mut usize) {
                 }
                 walk_expr_max_id(value, max_id);
             }
+            StmtKind::TypedAssign { value, .. } => walk_expr_max_id(value, max_id),
             StmtKind::AugAssign { target, value, .. } => {
                 walk_expr_max_id(target, max_id);
                 walk_expr_max_id(value, max_id);
@@ -60,7 +91,17 @@ fn walk_stmts_max_id(stmts: &[Stmt], max_id: &mut usize) {
                 walk_expr_max_id(iter, max_id);
                 walk_stmts_max_id(body, max_id);
             }
-            StmtKind::FnDef { body, .. } => walk_stmts_max_id(body, max_id),
+            StmtKind::FnDef { body, .. } | StmtKind::Unsafe { body } => {
+                walk_stmts_max_id(body, max_id)
+            }
+            StmtKind::When {
+                body, otherwise, ..
+            } => {
+                walk_stmts_max_id(body, max_id);
+                if let Some(alt) = otherwise {
+                    walk_stmts_max_id(alt, max_id);
+                }
+            }
             StmtKind::Return(val) => {
                 if let Some(e) = val {
                     walk_expr_max_id(e, max_id);
@@ -79,11 +120,271 @@ fn walk_expr_max_id(expr: &Expr, max_id: &mut usize) {
         .for_each_child(&mut |child| walk_expr_max_id(child, max_id));
 }
 
-/// Содержит ли выражение `it` на текущем уровне конвейера (не заходя в правую часть вложенных `|>`).
+fn match_pat_binds_name(pat: &MatchPat, target: &str) -> bool {
+    match pat {
+        MatchPat::Name(name) => name == target,
+        MatchPat::Tuple(parts) | MatchPat::Or(parts) => {
+            parts.iter().any(|p| match_pat_binds_name(p, target))
+        }
+        MatchPat::List { prefix, rest } => {
+            prefix.iter().any(|p| match_pat_binds_name(p, target))
+                || rest
+                    .as_deref()
+                    .is_some_and(|p| match_pat_binds_name(p, target))
+        }
+        MatchPat::Parse { inner, .. } => inner
+            .as_deref()
+            .is_some_and(|p| match_pat_binds_name(p, target)),
+        MatchPat::Variant { args, .. } => args.iter().any(|p| match_pat_binds_name(p, target)),
+        MatchPat::Struct { fields, .. } => {
+            fields.iter().any(|(_, p)| match_pat_binds_name(p, target))
+        }
+        MatchPat::Wild
+        | MatchPat::Int(_)
+        | MatchPat::Float(_)
+        | MatchPat::Bool(_)
+        | MatchPat::Str(_)
+        | MatchPat::Null
+        | MatchPat::Range { .. } => false,
+    }
+}
+
+fn pattern_binds_name(pat: &Pattern, target: &str) -> bool {
+    match pat {
+        Pattern::Wild => false,
+        Pattern::Name(name) => name == target,
+        Pattern::Tuple { parts, .. } => parts.iter().any(|p| pattern_binds_name(p, target)),
+    }
+}
+
+fn target_expr_binds_name(expr: &Expr, target: &str) -> bool {
+    match &expr.kind {
+        ExprKind::Name(n) => n == target,
+        ExprKind::Tuple(parts) | ExprKind::List(parts) => {
+            parts.iter().any(|p| target_expr_binds_name(p, target))
+        }
+        _ => false,
+    }
+}
+
+fn stmt_shadows_it(stmt: &Stmt) -> bool {
+    match &stmt.kind {
+        StmtKind::Assign { targets, .. } => targets.iter().any(|t| target_expr_binds_name(t, "it")),
+        StmtKind::TypedAssign { name, .. } => name == "it",
+        StmtKind::For { pattern, .. } => pattern_binds_name(pattern, "it"),
+        StmtKind::FnDef { name, .. } => name == "it",
+        _ => false,
+    }
+}
+
+fn contains_pipe_it_stmts(stmts: &[Stmt]) -> (bool, bool) {
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::Assign { targets, value } => {
+                if contains_pipe_it(value) {
+                    return (true, false);
+                }
+                for t in targets {
+                    if !matches!(t.kind, ExprKind::Name(_)) && contains_pipe_it(t) {
+                        return (true, false);
+                    }
+                }
+                if stmt_shadows_it(stmt) {
+                    return (false, true);
+                }
+            }
+            StmtKind::TypedAssign { value, .. } => {
+                if contains_pipe_it(value) {
+                    return (true, false);
+                }
+                if stmt_shadows_it(stmt) {
+                    return (false, true);
+                }
+            }
+            StmtKind::AugAssign { target, value, .. } => {
+                if contains_pipe_it(target) || contains_pipe_it(value) {
+                    return (true, false);
+                }
+            }
+            StmtKind::Expr(e) | StmtKind::Assert(e) => {
+                if contains_pipe_it(e) {
+                    return (true, false);
+                }
+            }
+            StmtKind::If { arms, otherwise } => {
+                for (cond, body) in arms {
+                    let cond_shadows = match cond {
+                        Cond::Expr(e) => {
+                            if contains_pipe_it(e) {
+                                return (true, false);
+                            }
+                            false
+                        }
+                        Cond::Let { pattern, value } => {
+                            if contains_pipe_it(value) {
+                                return (true, false);
+                            }
+                            pattern_binds_name(pattern, "it")
+                        }
+                    };
+                    if !cond_shadows && contains_pipe_it_stmts(body).0 {
+                        return (true, false);
+                    }
+                }
+                if let Some(body) = otherwise
+                    && contains_pipe_it_stmts(body).0
+                {
+                    return (true, false);
+                }
+            }
+            StmtKind::Match { subject, arms } => {
+                if contains_pipe_it(subject) {
+                    return (true, false);
+                }
+                for arm in arms {
+                    if !match_pat_binds_name(&arm.pat, "it")
+                        && (arm.guard.as_ref().is_some_and(contains_pipe_it)
+                            || contains_pipe_it_stmts(&arm.body).0)
+                    {
+                        return (true, false);
+                    }
+                }
+            }
+            StmtKind::While { cond, body } => {
+                let cond_shadows = match cond {
+                    Cond::Expr(e) => {
+                        if contains_pipe_it(e) {
+                            return (true, false);
+                        }
+                        false
+                    }
+                    Cond::Let { pattern, value } => {
+                        if contains_pipe_it(value) {
+                            return (true, false);
+                        }
+                        pattern_binds_name(pattern, "it")
+                    }
+                };
+                if !cond_shadows && contains_pipe_it_stmts(body).0 {
+                    return (true, false);
+                }
+            }
+            StmtKind::For {
+                pattern,
+                iter,
+                body,
+            } => {
+                if contains_pipe_it(iter) {
+                    return (true, false);
+                }
+                if !pattern_binds_name(pattern, "it") && contains_pipe_it_stmts(body).0 {
+                    return (true, false);
+                }
+            }
+            StmtKind::Unsafe { body } => {
+                if contains_pipe_it_stmts(body).0 {
+                    return (true, false);
+                }
+            }
+            StmtKind::When {
+                body, otherwise, ..
+            } => {
+                if contains_pipe_it_stmts(body).0
+                    || otherwise
+                        .as_deref()
+                        .is_some_and(|b| contains_pipe_it_stmts(b).0)
+                {
+                    return (true, false);
+                }
+            }
+            StmtKind::FnDef { name, params, body } => {
+                if name != "it"
+                    && !params.iter().any(|p| p == "it")
+                    && contains_pipe_it_stmts(body).0
+                {
+                    return (true, false);
+                }
+                if name == "it" {
+                    return (false, true);
+                }
+            }
+            StmtKind::Return(val) => {
+                if val.as_ref().is_some_and(contains_pipe_it) {
+                    return (true, false);
+                }
+            }
+            StmtKind::Break | StmtKind::Continue | StmtKind::Pass => {}
+        }
+    }
+    (false, false)
+}
+
+/// Содержит ли выражение `it` на текущем уровне конвейера (не заходя в правую часть вложенных `|>`,
+/// и уважая лексическое затенение параметрами лямбд, включений и ветвей `match`).
 pub(super) fn contains_pipe_it(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::It => true,
+        ExprKind::Name(n) if n == "it" => true,
         ExprKind::Pipe { lhs, .. } => contains_pipe_it(lhs),
+        ExprKind::PipeBind(pb) => contains_pipe_it(&pb.input),
+        ExprKind::Lambda { params, body } => {
+            !params.iter().any(|p| p == "it") && contains_pipe_it(body)
+        }
+        ExprKind::Match { subject, arms } => {
+            if contains_pipe_it(subject) {
+                return true;
+            }
+            arms.iter().any(|arm| {
+                !match_pat_binds_name(&arm.pat, "it")
+                    && (arm.guard.as_ref().is_some_and(contains_pipe_it)
+                        || contains_pipe_it(&arm.body))
+            })
+        }
+        ExprKind::Comprehension {
+            expr: item,
+            clauses,
+        }
+        | ExprKind::SetComp {
+            expr: item,
+            clauses,
+        } => {
+            for clause in clauses {
+                if contains_pipe_it(&clause.iter) {
+                    return true;
+                }
+                if pattern_binds_name(&clause.pattern, "it") {
+                    return false;
+                }
+                if clause.cond.as_ref().is_some_and(contains_pipe_it) {
+                    return true;
+                }
+            }
+            contains_pipe_it(item)
+        }
+        ExprKind::DictComp {
+            key,
+            value,
+            clauses,
+        } => {
+            for clause in clauses {
+                if contains_pipe_it(&clause.iter) {
+                    return true;
+                }
+                if pattern_binds_name(&clause.pattern, "it") {
+                    return false;
+                }
+                if clause.cond.as_ref().is_some_and(contains_pipe_it) {
+                    return true;
+                }
+            }
+            contains_pipe_it(key) || contains_pipe_it(value)
+        }
+        ExprKind::DoBlock { stmts, result }
+        | ExprKind::UnsafeBlock { stmts, result }
+        | ExprKind::AsyncBlock { stmts, result, .. } => {
+            let (found, shadowed) = contains_pipe_it_stmts(stmts);
+            found || (!shadowed && result.as_deref().is_some_and(contains_pipe_it))
+        }
         _ => {
             let mut found = false;
             expr.kind.for_each_child(&mut |child| {
@@ -96,11 +397,12 @@ pub(super) fn contains_pipe_it(expr: &Expr) -> bool {
     }
 }
 
-/// Заменяет все `ExprKind::It` на текущем уровне конвейера (входя в `Pipe.lhs`, но не в `Pipe.rhs`)
-/// на `ExprKind::Name(var_name)`, сохраняя исходные `id`, `line`, `col`.
+/// Заменяет все незатенённые вхождения `it` на текущем уровне конвейера (входя в `Pipe.lhs`,
+/// но не в `Pipe.rhs`) на `ExprKind::Name(var_name)`, сохраняя исходные `id`, `line`, `col`.
 pub(super) fn replace_pipe_it(expr: &Expr, var_name: &str) -> Expr {
     let kind = match &expr.kind {
         ExprKind::It => ExprKind::Name(var_name.to_string()),
+        ExprKind::Name(n) if n == "it" => ExprKind::Name(var_name.to_string()),
         ExprKind::Pipe {
             op,
             lhs,
@@ -125,6 +427,19 @@ pub(super) fn replace_pipe_it(expr: &Expr, var_name: &str) -> Expr {
         },
         ExprKind::Not(operand) => ExprKind::Not(Box::new(replace_pipe_it(operand, var_name))),
         ExprKind::Unwrap(operand) => ExprKind::Unwrap(Box::new(replace_pipe_it(operand, var_name))),
+        ExprKind::Try(operand) => ExprKind::Try(Box::new(replace_pipe_it(operand, var_name))),
+        ExprKind::Await(operand) => ExprKind::Await(Box::new(replace_pipe_it(operand, var_name))),
+        ExprKind::Cast { expr, ty } => ExprKind::Cast {
+            expr: Box::new(replace_pipe_it(expr, var_name)),
+            ty: ty.clone(),
+        },
+        ExprKind::StructLit { path, fields } => ExprKind::StructLit {
+            path: path.clone(),
+            fields: fields
+                .iter()
+                .map(|(k, v)| (k.clone(), replace_pipe_it(v, var_name)))
+                .collect(),
+        },
         ExprKind::Binary { op, lhs, rhs } => ExprKind::Binary {
             op: *op,
             lhs: Box::new(replace_pipe_it(lhs, var_name)),
@@ -229,7 +544,11 @@ pub(super) fn replace_pipe_it(expr: &Expr, var_name: &str) -> Expr {
         ),
         ExprKind::Lambda { params, body } => ExprKind::Lambda {
             params: params.clone(),
-            body: Box::new(replace_pipe_it(body, var_name)),
+            body: if params.iter().any(|p| p == "it") {
+                body.clone()
+            } else {
+                Box::new(replace_pipe_it(body, var_name))
+            },
         },
         ExprKind::IfExp {
             cond,
@@ -244,72 +563,224 @@ pub(super) fn replace_pipe_it(expr: &Expr, var_name: &str) -> Expr {
             subject: Box::new(replace_pipe_it(subject, var_name)),
             arms: arms
                 .iter()
-                .map(|arm| MatchExprArm {
-                    line: arm.line,
-                    pat: arm.pat.clone(),
-                    guard: arm.guard.as_ref().map(|g| replace_pipe_it(g, var_name)),
-                    body: replace_pipe_it(&arm.body, var_name),
+                .map(|arm| {
+                    if match_pat_binds_name(&arm.pat, "it") {
+                        arm.clone()
+                    } else {
+                        MatchExprArm {
+                            line: arm.line,
+                            pat: arm.pat.clone(),
+                            guard: arm.guard.as_ref().map(|g| replace_pipe_it(g, var_name)),
+                            body: replace_pipe_it(&arm.body, var_name),
+                        }
+                    }
                 })
                 .collect(),
         },
         ExprKind::Comprehension {
             expr: item,
             clauses,
-        } => ExprKind::Comprehension {
-            expr: Box::new(replace_pipe_it(item, var_name)),
-            clauses: clauses
+        } => {
+            let mut shadowed = false;
+            let new_clauses = clauses
                 .iter()
-                .map(|c| CompClause {
-                    pattern: c.pattern.clone(),
-                    iter: replace_pipe_it(&c.iter, var_name),
-                    cond: c.cond.as_ref().map(|g| replace_pipe_it(g, var_name)),
+                .map(|c| {
+                    if shadowed {
+                        return c.clone();
+                    }
+                    let iter = replace_pipe_it(&c.iter, var_name);
+                    if pattern_binds_name(&c.pattern, "it") {
+                        shadowed = true;
+                        CompClause {
+                            pattern: c.pattern.clone(),
+                            iter,
+                            cond: c.cond.clone(),
+                        }
+                    } else {
+                        CompClause {
+                            pattern: c.pattern.clone(),
+                            iter,
+                            cond: c.cond.as_ref().map(|g| replace_pipe_it(g, var_name)),
+                        }
+                    }
                 })
-                .collect(),
-        },
+                .collect();
+            ExprKind::Comprehension {
+                expr: if shadowed {
+                    item.clone()
+                } else {
+                    Box::new(replace_pipe_it(item, var_name))
+                },
+                clauses: new_clauses,
+            }
+        }
         ExprKind::SetComp {
             expr: item,
             clauses,
-        } => ExprKind::SetComp {
-            expr: Box::new(replace_pipe_it(item, var_name)),
-            clauses: clauses
+        } => {
+            let mut shadowed = false;
+            let new_clauses = clauses
                 .iter()
-                .map(|c| CompClause {
-                    pattern: c.pattern.clone(),
-                    iter: replace_pipe_it(&c.iter, var_name),
-                    cond: c.cond.as_ref().map(|g| replace_pipe_it(g, var_name)),
+                .map(|c| {
+                    if shadowed {
+                        return c.clone();
+                    }
+                    let iter = replace_pipe_it(&c.iter, var_name);
+                    if pattern_binds_name(&c.pattern, "it") {
+                        shadowed = true;
+                        CompClause {
+                            pattern: c.pattern.clone(),
+                            iter,
+                            cond: c.cond.clone(),
+                        }
+                    } else {
+                        CompClause {
+                            pattern: c.pattern.clone(),
+                            iter,
+                            cond: c.cond.as_ref().map(|g| replace_pipe_it(g, var_name)),
+                        }
+                    }
                 })
-                .collect(),
-        },
+                .collect();
+            ExprKind::SetComp {
+                expr: if shadowed {
+                    item.clone()
+                } else {
+                    Box::new(replace_pipe_it(item, var_name))
+                },
+                clauses: new_clauses,
+            }
+        }
         ExprKind::DictComp {
             key,
             value,
             clauses,
-        } => ExprKind::DictComp {
-            key: Box::new(replace_pipe_it(key, var_name)),
-            value: Box::new(replace_pipe_it(value, var_name)),
-            clauses: clauses
+        } => {
+            let mut shadowed = false;
+            let new_clauses = clauses
                 .iter()
-                .map(|c| CompClause {
-                    pattern: c.pattern.clone(),
-                    iter: replace_pipe_it(&c.iter, var_name),
-                    cond: c.cond.as_ref().map(|g| replace_pipe_it(g, var_name)),
+                .map(|c| {
+                    if shadowed {
+                        return c.clone();
+                    }
+                    let iter = replace_pipe_it(&c.iter, var_name);
+                    if pattern_binds_name(&c.pattern, "it") {
+                        shadowed = true;
+                        CompClause {
+                            pattern: c.pattern.clone(),
+                            iter,
+                            cond: c.cond.clone(),
+                        }
+                    } else {
+                        CompClause {
+                            pattern: c.pattern.clone(),
+                            iter,
+                            cond: c.cond.as_ref().map(|g| replace_pipe_it(g, var_name)),
+                        }
+                    }
                 })
-                .collect(),
-        },
-        ExprKind::DoBlock { stmts, result } => ExprKind::DoBlock {
-            stmts: stmts
-                .iter()
-                .map(|s| replace_pipe_it_stmt(s, var_name))
-                .collect(),
-            result: result
-                .as_ref()
-                .map(|e| Box::new(replace_pipe_it(e, var_name))),
-        },
-        ExprKind::Int(_)
+                .collect();
+            ExprKind::DictComp {
+                key: if shadowed {
+                    key.clone()
+                } else {
+                    Box::new(replace_pipe_it(key, var_name))
+                },
+                value: if shadowed {
+                    value.clone()
+                } else {
+                    Box::new(replace_pipe_it(value, var_name))
+                },
+                clauses: new_clauses,
+            }
+        }
+        ExprKind::DoBlock { stmts, result } => {
+            let mut shadowed = false;
+            let mut new_stmts = Vec::with_capacity(stmts.len());
+            for s in stmts {
+                if shadowed {
+                    new_stmts.push(s.clone());
+                } else {
+                    let replaced = replace_pipe_it_stmt(s, var_name);
+                    if stmt_shadows_it(s) {
+                        shadowed = true;
+                    }
+                    new_stmts.push(replaced);
+                }
+            }
+            ExprKind::DoBlock {
+                stmts: new_stmts,
+                result: if shadowed {
+                    result.clone()
+                } else {
+                    result
+                        .as_ref()
+                        .map(|e| Box::new(replace_pipe_it(e, var_name)))
+                },
+            }
+        }
+        ExprKind::UnsafeBlock { stmts, result } => {
+            let mut shadowed = false;
+            let mut new_stmts = Vec::with_capacity(stmts.len());
+            for s in stmts {
+                if shadowed {
+                    new_stmts.push(s.clone());
+                } else {
+                    let replaced = replace_pipe_it_stmt(s, var_name);
+                    if stmt_shadows_it(s) {
+                        shadowed = true;
+                    }
+                    new_stmts.push(replaced);
+                }
+            }
+            ExprKind::UnsafeBlock {
+                stmts: new_stmts,
+                result: if shadowed {
+                    result.clone()
+                } else {
+                    result
+                        .as_ref()
+                        .map(|e| Box::new(replace_pipe_it(e, var_name)))
+                },
+            }
+        }
+        ExprKind::AsyncBlock {
+            is_move,
+            stmts,
+            result,
+        } => {
+            let mut shadowed = false;
+            let mut new_stmts = Vec::with_capacity(stmts.len());
+            for s in stmts {
+                if shadowed {
+                    new_stmts.push(s.clone());
+                } else {
+                    let replaced = replace_pipe_it_stmt(s, var_name);
+                    if stmt_shadows_it(s) {
+                        shadowed = true;
+                    }
+                    new_stmts.push(replaced);
+                }
+            }
+            ExprKind::AsyncBlock {
+                is_move: *is_move,
+                stmts: new_stmts,
+                result: if shadowed {
+                    result.clone()
+                } else {
+                    result
+                        .as_ref()
+                        .map(|e| Box::new(replace_pipe_it(e, var_name)))
+                },
+            }
+        }
+        ExprKind::MacroCall { .. }
+        | ExprKind::Int { .. }
         | ExprKind::Float(_)
         | ExprKind::Str(_)
         | ExprKind::Bool(_)
         | ExprKind::Null
+        | ExprKind::Path(_)
         | ExprKind::Name(_) => expr.kind.clone(),
     };
     Expr {
@@ -337,6 +808,17 @@ fn replace_pipe_it_stmt(stmt: &Stmt, var_name: &str) -> Stmt {
                 .iter()
                 .map(|t| replace_pipe_it(t, var_name))
                 .collect(),
+            value: replace_pipe_it(value, var_name),
+        },
+        StmtKind::TypedAssign {
+            name,
+            is_let,
+            ty,
+            value,
+        } => StmtKind::TypedAssign {
+            name: name.clone(),
+            is_let: *is_let,
+            ty: ty.clone(),
             value: replace_pipe_it(value, var_name),
         },
         StmtKind::AugAssign { target, op, value } => StmtKind::AugAssign {
@@ -409,6 +891,30 @@ fn replace_pipe_it_stmt(stmt: &Stmt, var_name: &str) -> Stmt {
                 .iter()
                 .map(|s| replace_pipe_it_stmt(s, var_name))
                 .collect(),
+        },
+        StmtKind::Unsafe { body } => StmtKind::Unsafe {
+            body: body
+                .iter()
+                .map(|s| replace_pipe_it_stmt(s, var_name))
+                .collect(),
+        },
+        StmtKind::When {
+            is_cfg,
+            cond,
+            body,
+            otherwise,
+        } => StmtKind::When {
+            is_cfg: *is_cfg,
+            cond: cond.clone(),
+            body: body
+                .iter()
+                .map(|s| replace_pipe_it_stmt(s, var_name))
+                .collect(),
+            otherwise: otherwise.as_ref().map(|b| {
+                b.iter()
+                    .map(|s| replace_pipe_it_stmt(s, var_name))
+                    .collect()
+            }),
         },
         StmtKind::Break | StmtKind::Continue | StmtKind::Pass => stmt.kind.clone(),
     };
@@ -915,11 +1421,13 @@ impl<'a> Infer<'a> {
     fn is_callable_hint(&self, scope: &Scope, expr: &Expr) -> bool {
         match &expr.kind {
             ExprKind::Lambda { .. } => true,
+            ExprKind::Path(segs) => self.is_path_callable(scope, segs),
             ExprKind::Name(name) => {
                 if let Some((_, _, vty)) = self.find_var(scope, name) {
-                    return matches!(self.table.resolve_default(&vty), Type::Func(..));
+                    return matches!(self.table.resolve_default(&vty), Type::Func { .. });
                 }
-                self.function_key(scope, name).is_some() || BUILTINS.contains(&name.as_str())
+                self.function_key(scope, name).is_some()
+                    || self.resolve_builtin_name(scope, name).is_some()
             }
             _ => false,
         }
@@ -940,7 +1448,7 @@ impl<'a> Infer<'a> {
         if let Some((_, _, vty)) = self.find_var(scope, fname)
             && matches!(
                 self.table.resolve_default(&vty),
-                Type::Func(..) | Type::Var(_)
+                Type::Func { .. } | Type::Var(_)
             )
         {
             return false;
@@ -991,7 +1499,7 @@ impl<'a> Infer<'a> {
                     && self.function_key(scope, "Ray").is_none());
             if !is_value_root {
                 let is_callable_or_ufcs = self.function_key(scope, head).is_some()
-                    || BUILTINS.contains(&head.as_str())
+                    || self.is_builtin_active(scope, head)
                     || recv_kind.is_some_and(|rk| {
                         has_attr_for_type(rk, head) || has_method_for_type(rk, head, 0)
                     });
@@ -1087,7 +1595,7 @@ impl<'a> Infer<'a> {
             let target_is_pure_literal = matches!(
                 bound.target.kind,
                 ExprKind::Str(_)
-                    | ExprKind::Int(_)
+                    | ExprKind::Int { .. }
                     | ExprKind::Float(_)
                     | ExprKind::Bool(_)
                     | ExprKind::Null
@@ -1188,7 +1696,7 @@ impl<'a> Infer<'a> {
                         Type::Opt(inner) if state.nonnull.contains(head) => *inner,
                         other => other,
                     };
-                    if matches!(resolved, Type::Func(..) | Type::Var(_) | Type::Error) {
+                    if matches!(resolved, Type::Func { .. } | Type::Var(_) | Type::Error) {
                         return Expr {
                             id: self.synth_id(owner_id, slot_base),
                             line,
@@ -1240,7 +1748,8 @@ impl<'a> Infer<'a> {
                 // на первом проходе), но имя не входит в `BUILTINS`, откладываем его как метод,
                 // чтобы на следующем проходе `resolved_fresh` выбрал точное правило.
                 if has_method_for_type(&recv_kind, head, 0)
-                    || (matches!(recv_kind, Type::Var(_)) && !BUILTINS.contains(&head.as_str()))
+                    || (matches!(recv_kind, Type::Var(_))
+                        && self.resolve_builtin_name(scope, head).is_none())
                 {
                     let method = Expr {
                         id: self.synth_id(owner_id, slot_base),
@@ -1271,14 +1780,47 @@ impl<'a> Infer<'a> {
                 };
                 rewrap_postfix(call, steps)
             }
+            ExprKind::Path(_) => {
+                let call = Expr {
+                    id: self.synth_id(owner_id, slot_base),
+                    line: root.line,
+                    col: root.col,
+                    kind: ExprKind::Call {
+                        func: Box::new(root.clone()),
+                        args: vec![Arg {
+                            name: None,
+                            value: recv_expr,
+                        }],
+                    },
+                };
+                rewrap_postfix(call, steps)
+            }
             ExprKind::Call { func, args } => {
+                if matches!(func.kind, ExprKind::Path(_)) {
+                    let mut new_args = Vec::with_capacity(args.len() + 1);
+                    new_args.push(Arg {
+                        name: None,
+                        value: recv_expr,
+                    });
+                    new_args.extend(args.iter().cloned());
+                    let call = Expr {
+                        id: self.synth_id(owner_id, slot_base),
+                        line: root.line,
+                        col: root.col,
+                        kind: ExprKind::Call {
+                            func: func.clone(),
+                            args: new_args,
+                        },
+                    };
+                    return rewrap_postfix(call, steps);
+                }
                 if let ExprKind::Name(head) = &func.kind {
                     let func_var = self.find_var(scope, head).is_some_and(|(_, _, vty)| {
                         let resolved = match self.table.resolve_default(&vty) {
                             Type::Opt(inner) if state.nonnull.contains(head) => *inner,
                             other => other,
                         };
-                        matches!(resolved, Type::Func(..) | Type::Var(_))
+                        matches!(resolved, Type::Func { .. } | Type::Var(_))
                     });
                     if func_var || self.function_key(scope, head).is_some() {
                         let mut new_args = Vec::with_capacity(args.len() + 1);
@@ -1338,7 +1880,8 @@ impl<'a> Infer<'a> {
                     }
 
                     if has_method_for_type(&recv_kind, head, args.len())
-                        || (matches!(recv_kind, Type::Var(_)) && !BUILTINS.contains(&head.as_str()))
+                        || (matches!(recv_kind, Type::Var(_))
+                            && self.resolve_builtin_name(scope, head).is_none())
                     {
                         let method = Expr {
                             id: self.synth_id(owner_id, slot_base),
@@ -1480,7 +2023,10 @@ impl<'a> Infer<'a> {
                 };
                 let is_literal = matches!(
                     lhs.kind,
-                    ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_)
+                    ExprKind::Int { .. }
+                        | ExprKind::Float(_)
+                        | ExprKind::Str(_)
+                        | ExprKind::Bool(_)
                 );
                 if is_literal {
                     return self.error_expr(
@@ -1793,13 +2339,95 @@ impl<'a> Infer<'a> {
         ret: Type,
         state: &FlowState,
     ) {
+        if let ExprKind::Path(segs) = &arg_expr.kind
+            && self.is_path_callable(scope, segs)
+        {
+            if params.len() == 1 {
+                let p_name = format!("__ufcs_λ{}", arg_expr.id);
+                let recv = Expr {
+                    id: self.synth_id(arg_expr.id, 0),
+                    line: arg_expr.line,
+                    col: arg_expr.col,
+                    kind: ExprKind::Name(p_name.clone()),
+                };
+                let mut rhs_fresh = arg_expr.clone();
+                rhs_fresh.id = self.synth_id(arg_expr.id, 12);
+                let step = Expr {
+                    id: self.synth_id(arg_expr.id, 1),
+                    line: arg_expr.line,
+                    col: arg_expr.col,
+                    kind: ExprKind::Call {
+                        func: Box::new(rhs_fresh),
+                        args: vec![Arg {
+                            name: None,
+                            value: recv,
+                        }],
+                    },
+                };
+                let lam = Expr {
+                    id: self.synth_id(arg_expr.id, 6),
+                    line: arg_expr.line,
+                    col: arg_expr.col,
+                    kind: ExprKind::Lambda {
+                        params: vec![p_name],
+                        body: Box::new(step),
+                    },
+                };
+                let ty = self.eval_func_arg_expr(scope, &lam, &params, state);
+                self.expr_types.insert(arg_expr.id, ty.clone());
+                self.unify_function(scope, arg_expr.line, &lam, &ty, params, ret, state);
+                self.lowered.insert(arg_expr.id, lam);
+                return;
+            } else if params.len() >= 2 {
+                let mut p_names = Vec::with_capacity(params.len());
+                let mut call_args = Vec::with_capacity(params.len());
+                for i in 0..params.len() {
+                    let p_name = format!("__ufcs_λ{}_{i}", arg_expr.id);
+                    call_args.push(Arg {
+                        name: None,
+                        value: Expr {
+                            id: self.synth_id(arg_expr.id, i),
+                            line: arg_expr.line,
+                            col: arg_expr.col,
+                            kind: ExprKind::Name(p_name.clone()),
+                        },
+                    });
+                    p_names.push(p_name);
+                }
+                let mut fn_fresh = arg_expr.clone();
+                fn_fresh.id = self.synth_id(arg_expr.id, 12);
+                let call = Expr {
+                    id: self.synth_id(arg_expr.id, 13),
+                    line: arg_expr.line,
+                    col: arg_expr.col,
+                    kind: ExprKind::Call {
+                        func: Box::new(fn_fresh),
+                        args: call_args,
+                    },
+                };
+                let lam = Expr {
+                    id: self.synth_id(arg_expr.id, 14),
+                    line: arg_expr.line,
+                    col: arg_expr.col,
+                    kind: ExprKind::Lambda {
+                        params: p_names,
+                        body: Box::new(call),
+                    },
+                };
+                let ty = self.eval_func_arg_expr(scope, &lam, &params, state);
+                self.expr_types.insert(arg_expr.id, ty.clone());
+                self.unify_function(scope, arg_expr.line, &lam, &ty, params, ret, state);
+                self.lowered.insert(arg_expr.id, lam);
+                return;
+            }
+        }
         if let ExprKind::Name(fname) = &arg_expr.kind {
             let is_func_var = self.find_var(scope, fname).is_some_and(|(_, _, vty)| {
                 let resolved = match self.table.resolve_default(&vty) {
                     Type::Opt(inner) if state.nonnull.contains(fname) => *inner,
                     other => other,
                 };
-                matches!(resolved, Type::Func(..) | Type::Var(_))
+                matches!(resolved, Type::Func { .. } | Type::Var(_))
             });
             if !is_func_var {
                 if params.len() == 1 {
@@ -1838,7 +2466,7 @@ impl<'a> Infer<'a> {
                     return;
                 } else if params.len() >= 2
                     && (self.function_key(scope, fname).is_some()
-                        || BUILTINS.contains(&fname.as_str()))
+                        || self.resolve_builtin_name(scope, fname).is_some())
                 {
                     let mut p_names = Vec::with_capacity(params.len());
                     let mut call_args = Vec::with_capacity(params.len());
@@ -1993,7 +2621,7 @@ impl<'a> Infer<'a> {
         }
         let goal_ty = self.eval_func_arg_expr(scope, goal, std::slice::from_ref(node), state);
         let is_pred = matches!(goal.kind, ExprKind::Lambda { .. })
-            || matches!(self.resolved(&goal_ty, Some(goal)), Type::Func(..));
+            || matches!(self.resolved(&goal_ty, Some(goal)), Type::Func { .. });
         if is_pred {
             self.unify_function(
                 scope,

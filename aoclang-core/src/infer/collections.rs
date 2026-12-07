@@ -268,8 +268,25 @@ pub(super) fn plural(n: usize, one: &str, few: &str, many: &str) -> String {
 /// Может ли тип быть ключом словаря или элементом множества.
 pub(super) fn is_key_type(ty: &Type) -> bool {
     match ty {
-        Type::Int | Type::Bool | Type::Str | Type::Char | Type::AABox(_) | Type::Never => true,
+        t if t.is_int() => true,
+        Type::Bool
+        | Type::Str
+        | Type::StrSlice
+        | Type::Char
+        | Type::Bytes
+        | Type::CStr
+        | Type::CString
+        | Type::Ptr { .. }
+        | Type::NonNull(_)
+        | Type::AABox(_)
+        | Type::Never => true,
         Type::Tuple(items) => items.iter().all(is_key_type),
+        Type::Slice {
+            elem,
+            mutable: false,
+        }
+        | Type::Array { elem, .. } => is_key_type(elem),
+        Type::Result(ok, err) => is_key_type(ok) && is_key_type(err),
         _ => false,
     }
 }
@@ -295,10 +312,24 @@ fn set_flag(set: &mut std::collections::HashSet<String>, name: &str, value: bool
 pub(super) fn owner_name(ty: &Type) -> &'static str {
     match ty {
         Type::Str => "строки",
+        Type::StrSlice => "среза строки",
+        Type::Bytes => "буфера Bytes",
+        Type::Ptr { .. } => "указателя",
+        Type::NonNull(_) => "указателя NonNull",
+        Type::CStr => "строки CStr",
+        Type::CString => "строки CString",
+        Type::Opaque(_) => "непрозрачного типа",
+        Type::ForeignRust { .. } => "внешнего типа Rust",
+        Type::Future(_) => "Future",
+        Type::Slice { .. } => "среза",
+        Type::Array { .. } => "массива",
         Type::Char => "символа",
         Type::List(_) => "списка",
         Type::Dict(..) => "словаря",
         Type::Set(_) => "множества",
+        Type::Result(..) => "Result",
+        Type::Struct { .. } => "структуры",
+        Type::Enum { .. } => "перечисления",
         Type::Grid => "сетки",
         Type::RectIndex => "индекса точек",
         Type::AABox(2) => "прямоугольника",
@@ -311,7 +342,7 @@ pub(super) fn owner_name(ty: &Type) -> &'static str {
         Type::Line(_) => "3D-прямой",
         Type::Ball(2) => "окружности",
         Type::Ball(_) => "сферы",
-        Type::Int | Type::Float => "числа",
+        t if t.is_numeric() => "числа",
         Type::Bool => "логического значения",
         Type::Tuple(_) => "кортежа",
         _ => "значения",
@@ -365,15 +396,70 @@ impl<'a> Infer<'a> {
             Type::Tuple(items) => {
                 Type::Tuple(items.iter().map(|item| self.freshen_shape(item)).collect())
             }
-            Type::Func(params, ret) => Type::Func(
-                params.iter().map(|p| self.freshen_shape(p)).collect(),
-                Box::new(self.freshen_shape(ret)),
+            Type::Slice { elem, mutable } => Type::Slice {
+                elem: Box::new(self.freshen_shape(elem)),
+                mutable: *mutable,
+            },
+            Type::Array { elem, len } => Type::Array {
+                elem: Box::new(self.freshen_shape(elem)),
+                len: *len,
+            },
+            Type::Struct { id, args } => Type::Struct {
+                id: *id,
+                args: args.iter().map(|a| self.freshen_shape(a)).collect(),
+            },
+            Type::Enum { id, args } => Type::Enum {
+                id: *id,
+                args: args.iter().map(|a| self.freshen_shape(a)).collect(),
+            },
+            Type::Result(ok, err) => Type::Result(
+                Box::new(self.freshen_shape(ok)),
+                Box::new(self.freshen_shape(err)),
             ),
+            Type::Func { tier, params, ret } => Type::Func {
+                tier: *tier,
+                params: params.iter().map(|p| self.freshen_shape(p)).collect(),
+                ret: Box::new(self.freshen_shape(ret)),
+            },
             Type::Opt(inner) => Type::Opt(Box::new(self.freshen_shape(inner))),
             Type::Set(item) => Type::Set(Box::new(self.freshen_shape(item))),
+            Type::Ptr { mutable, inner } => Type::Ptr {
+                mutable: *mutable,
+                inner: Box::new(self.freshen_shape(inner)),
+            },
+            Type::NonNull(inner) => Type::NonNull(Box::new(self.freshen_shape(inner))),
+            Type::Future(inner) => Type::Future(Box::new(self.freshen_shape(inner))),
+            Type::ForeignRust {
+                path,
+                args,
+                copy,
+                send_sync,
+            } => Type::ForeignRust {
+                path: path.clone(),
+                args: args.iter().map(|a| self.freshen_shape(a)).collect(),
+                copy: *copy,
+                send_sync: *send_sync,
+            },
             Type::Str
+            | Type::StrSlice
+            | Type::Bytes
+            | Type::CStr
+            | Type::CString
+            | Type::Opaque(_)
             | Type::Int
+            | Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::I128
+            | Type::Isize
+            | Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::U64
+            | Type::U128
+            | Type::Usize
             | Type::Float
+            | Type::F32
             | Type::Bool
             | Type::Char
             | Type::Grid
@@ -384,6 +470,7 @@ impl<'a> Infer<'a> {
             | Type::Line(_)
             | Type::Ball(_)
             | Type::Unit
+            | Type::Generic(_)
             | Type::Never => ty.clone(),
             Type::Var(_) | Type::Error | Type::Null => self.table.fresh(),
         }
@@ -645,7 +732,11 @@ impl<'a> Infer<'a> {
             // Автораспаковка кортежа: слот ждёт 1 аргумент-кортеж `(T1, …, Tk)`, а лямбда имеет k >= 2 параметров.
             if params.len() == 1
                 && lparams.len() >= 2
-                && let Type::Func(l_param_tys, l_ret) = self.table.resolve(ty)
+                && let Type::Func {
+                    params: l_param_tys,
+                    ret: l_ret,
+                    ..
+                } = self.table.resolve(ty)
                 && l_param_tys.len() == lparams.len()
             {
                 self.unify_at_expr(line, arg, &params[0], &Type::Tuple(l_param_tys));
@@ -657,7 +748,16 @@ impl<'a> Infer<'a> {
         if let ExprKind::Name(fname) = &arg.kind {
             self.check_stored_lambda_use(arg.line, scope, fname, state);
         }
-        self.unify_at_expr(line, arg, ty, &Type::Func(params, Box::new(ret)));
+        self.unify_at_expr(
+            line,
+            arg,
+            ty,
+            &Type::Func {
+                tier: crate::types::FuncTier::Local,
+                params,
+                ret: Box::new(ret),
+            },
+        );
     }
 
     /// Опции `sort`/`sorted`: `key=` — функция от элемента, `reverse=` — логическое значение.
@@ -696,7 +796,9 @@ impl<'a> Infer<'a> {
                     if owner == Scope::Common && self.building_const {
                         return;
                     }
-                    if owner == Scope::Common && self.constants.contains(&internal) {
+                    let is_const = (owner == Scope::Common && self.constants.contains(&internal))
+                        || matches!(owner, Scope::Module(m) if self.is_module_const(m, &internal));
+                    if is_const {
                         self.error(
                             expr.line,
                             format!(
@@ -753,18 +855,23 @@ impl<'a> Infer<'a> {
         if !self.numeric(index, ty) {
             return false;
         }
-        if matches!(self.table.resolve(ty), Type::Float) {
+        let resolved = self.table.resolve(ty);
+        if resolved.is_float() {
             self.error(index.line, "индекс — целое число, а здесь дробное");
             return false;
         }
+        if resolved.is_int() {
+            return true;
+        }
         self.unify_expr(index, &Type::Int, ty);
-        !matches!(self.table.resolve(ty), Type::Float)
+        !self.table.resolve(ty).is_float()
     }
 
     /// Тип элемента списка должен быть числом: без подстановки типа всего выражения из прошлого прохода.
     pub(super) fn numeric_element(&mut self, line: u32, ty: &Type) -> bool {
         match self.table.resolve_default(ty) {
-            Type::Int | Type::Float | Type::Var(_) | Type::Never | Type::Error => true,
+            t if t.is_numeric() => true,
+            Type::Var(_) | Type::Never | Type::Error => true,
             other => {
                 let what = self.type_name(&other);
                 self.error(line, format!("ожидалось число, а получено {what}"));
@@ -778,6 +885,15 @@ impl<'a> Infer<'a> {
             Scope::Common => SectionKind::Common,
             Scope::Part(kind) => *kind,
             Scope::Fn { section, .. } => *section,
+            Scope::Module(_) | Scope::ModFn { .. } | Scope::Test(_) => SectionKind::Common,
+        }
+    }
+
+    pub(super) fn module_of(scope: &Scope) -> Option<usize> {
+        match scope {
+            Scope::Module(id) | Scope::ModFn { module_id: id, .. } => Some(*id),
+            Scope::Test(_) => Some(super::ROOT_MODULE_ID),
+            _ => None,
         }
     }
 
@@ -982,23 +1098,51 @@ impl<'a> Infer<'a> {
                 }
                 (**value).clone()
             }
+            Type::Bytes => {
+                if index_ok && self.integer_index(index, &index_ty) {
+                    Type::U8
+                } else {
+                    Type::Error
+                }
+            }
+            Type::Slice { elem, .. } | Type::Array { elem, .. } => {
+                if index_ok && self.integer_index(index, &index_ty) {
+                    (**elem).clone()
+                } else {
+                    Type::Error
+                }
+            }
             Type::Tuple(items) => match index.kind {
-                ExprKind::Int(n) => match items.get(n as usize) {
-                    Some(item) => item.clone(),
-                    None => self.error(
-                        expr.line,
-                        format!(
-                            "в кортеже из {} нет элемента с номером {n}",
-                            plural(items.len(), "элемента", "элементов", "элементов")
+                ExprKind::Int { neg: false, mag } => {
+                    match usize::try_from(mag).ok().and_then(|n| items.get(n)) {
+                        Some(item) => item.clone(),
+                        None => self.error(
+                            expr.line,
+                            format!(
+                                "в кортеже из {} нет элемента с номером {mag}",
+                                plural(items.len(), "элемента", "элементов", "элементов")
+                            ),
                         ),
-                    ),
-                },
+                    }
+                }
                 _ => self.error(
                     expr.line,
                     "элемент кортежа выбирается номером: t[0] (или X, Y, Z)",
                 ),
             },
             Type::Grid => self.grid_index(index, &index_ty),
+            Type::ForeignRust { path, .. } => {
+                if path == "serde_json::Value" {
+                    Type::ForeignRust {
+                        path: "serde_json::Value".to_string(),
+                        args: Vec::new(),
+                        copy: false,
+                        send_sync: true,
+                    }
+                } else {
+                    self.table.fresh()
+                }
+            }
             Type::Var(_) => {
                 // тип получателя ещё неизвестен: следующий проход возьмёт его из прошлого результата
                 self.table.fresh()
@@ -1099,9 +1243,17 @@ impl<'a> Infer<'a> {
         let index_ok = !self.unchecked(index, &index_ty);
         let item_ok = self.check_collection_item(target.line, value_expr, value);
         match &kind {
-            Type::List(item) => {
+            Type::List(item) | Type::Array { elem: item, .. } => {
                 if index_ok && self.integer_index(index, &index_ty) && item_ok {
                     self.unify_expr(value_expr, item, value);
+                    self.mark_mutated(scope, recv);
+                }
+            }
+            Type::Slice { elem, mutable } => {
+                if !*mutable {
+                    self.error(target.line, "неизменяемый срез нельзя менять по индексу");
+                } else if index_ok && self.integer_index(index, &index_ty) && item_ok {
+                    self.unify_expr(value_expr, elem, value);
                     self.mark_mutated(scope, recv);
                 }
             }
@@ -1134,6 +1286,107 @@ impl<'a> Infer<'a> {
                         "слева от «[» ожидается список, словарь или сетка, а это {}",
                         self.type_name(other)
                     ),
+                );
+            }
+        }
+    }
+
+    /// Запись в поле структуры, union, bitfield или внешнего типа Rust: `s.field = v`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn assign_attr(
+        &mut self,
+        scope: &Scope,
+        target: &Expr,
+        recv: &Expr,
+        name: &str,
+        value: &Type,
+        value_expr: &Expr,
+        state: &FlowState,
+    ) {
+        let recv_ty = self.expr(scope, recv, state);
+        if self.unchecked(recv, &recv_ty) {
+            return;
+        }
+        let kind = self.resolved_fresh(target.line, &recv_ty, Some(recv));
+        if matches!(kind, Type::Never | Type::Error) {
+            return;
+        }
+        if !matches!(
+            recv.kind,
+            ExprKind::Name(_)
+                | ExprKind::Attr { .. }
+                | ExprKind::Index { .. }
+                | ExprKind::IndexDefault { .. }
+                | ExprKind::Unwrap(_)
+        ) {
+            self.error(
+                target.line,
+                "слева от «=» при записи в поле должна стоять изменяемая переменная или место",
+            );
+            return;
+        }
+        match kind {
+            Type::Struct { id, args } => {
+                let Some(sdef) = self.struct_defs.get(&id).cloned() else {
+                    self.error(target.line, "неизвестная структура");
+                    return;
+                };
+                let Some((_, fpub, fty)) = sdef.fields.iter().find(|(n, _, _)| n == name) else {
+                    self.error(
+                        target.line,
+                        format!("у структуры «{}» нет поля «{name}»", sdef.name),
+                    );
+                    return;
+                };
+                let env_id = Self::env_id_for_scope(scope);
+                if !*fpub && sdef.module_id != env_id {
+                    self.error(
+                        target.line,
+                        format!("поле «{name}» структуры «{}» закрыто (не pub)", sdef.name),
+                    );
+                    return;
+                }
+                let gmap: HashMap<String, Type> = sdef
+                    .generics
+                    .iter()
+                    .map(|g| g.name.clone())
+                    .zip(args.iter().cloned())
+                    .collect();
+                let field_ty = Self::substitute_type(fty, &gmap);
+                self.mark_mutated(scope, recv);
+                if !self.check_explicit_optional(
+                    value_expr,
+                    Some(value_expr),
+                    &field_ty,
+                    value,
+                    false,
+                ) {
+                    self.unify_at_expr(target.line, value_expr, &field_ty, value);
+                }
+            }
+            Type::ForeignRust { .. } => {
+                self.mark_mutated(scope, recv);
+                let field_ty = self.table.fresh();
+                self.unify_at_expr(target.line, value_expr, &field_ty, value);
+            }
+            Type::Var(_) => {
+                self.mark_mutated(scope, recv);
+            }
+            Type::Grid
+            | Type::AABox(_)
+            | Type::Segment(_)
+            | Type::Ray(_)
+            | Type::Line(_)
+            | Type::Ball(_) => {
+                self.error(
+                    target.line,
+                    format!("поле «{name}» доступно только для чтения"),
+                );
+            }
+            other => {
+                self.error(
+                    target.line,
+                    format!("у {} нет изменяемых полей", self.type_name(&other)),
                 );
             }
         }
@@ -1789,7 +2042,7 @@ impl<'a> Infer<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn bind_match_pat(
+    pub(super) fn bind_match_pat(
         &mut self,
         scope: &Scope,
         line: u32,
@@ -1829,12 +2082,32 @@ impl<'a> Infer<'a> {
         match pat {
             MatchPat::Wild | MatchPat::Null => {}
             MatchPat::Name(n) => {
+                if self.is_unit_enum_variant_in_target(scope, n, target) {
+                    return;
+                }
                 let internal = self.push_binding(scope, n);
                 arm_vars.insert(n.clone(), internal.clone());
                 bound.push((n.clone(), internal, target.clone()));
             }
-            MatchPat::Int(_) | MatchPat::Range { .. } => {
-                self.unify(line, target, &Type::Int);
+            MatchPat::Int(v) => {
+                let resolved_target = self.table.resolve(target);
+                if resolved_target.is_int() {
+                    let lit = self.table.fresh_flex(Flex::int_i64(*v));
+                    self.unify(line, target, &lit);
+                } else {
+                    self.unify(line, target, &Type::Int);
+                }
+            }
+            MatchPat::Range { lo, hi, .. } => {
+                let resolved_target = self.table.resolve(target);
+                if resolved_target.is_int() {
+                    let l1 = self.table.fresh_flex(Flex::int_i64(*lo));
+                    let l2 = self.table.fresh_flex(Flex::int_i64(*hi));
+                    self.unify(line, target, &l1);
+                    self.unify(line, target, &l2);
+                } else {
+                    self.unify(line, target, &Type::Int);
+                }
             }
             MatchPat::Float(_) => {
                 self.unify(line, target, &Type::Float);
@@ -1894,6 +2167,12 @@ impl<'a> Infer<'a> {
                     );
                 }
             }
+            MatchPat::Variant { path, args } => {
+                self.bind_variant_pat(scope, line, path, args, target, arm_vars, bound);
+            }
+            MatchPat::Struct { path, fields } => {
+                self.bind_struct_pat(scope, line, path, fields, target, arm_vars, bound);
+            }
         }
     }
 
@@ -1908,7 +2187,7 @@ impl<'a> Infer<'a> {
         let subj_ty = self.expr(scope, subject, state);
         let subj_literal = matches!(
             subject.kind,
-            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_)
+            ExprKind::Int { .. } | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_)
         );
         let root_opt = !subj_literal
             && matches!(
@@ -2030,7 +2309,7 @@ impl<'a> Infer<'a> {
         let subj_ty = self.expr(scope, subject, state);
         let subj_literal = matches!(
             subject.kind,
-            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_)
+            ExprKind::Int { .. } | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_)
         );
         let root_opt = !subj_literal
             && matches!(
@@ -2178,14 +2457,23 @@ impl<'a> Infer<'a> {
         if expected.is_none() {
             self.stored_lambdas.insert(expr.id);
         }
-        let lambda_scope = Scope::Fn {
-            section: Self::owner_section(scope),
-            name: format!("λ{id}", id = expr.id),
+        let lambda_scope = match Self::module_of(scope) {
+            Some(module_id) => Scope::ModFn {
+                module_id,
+                name: format!("λ{id}", id = expr.id),
+            },
+            None => Scope::Fn {
+                section: Self::owner_section(scope),
+                name: format!("λ{id}", id = expr.id),
+            },
         };
         self.lambda_parents
             .insert(lambda_scope.clone(), scope.clone());
         self.lambda_roots
             .insert(lambda_scope.clone(), self.lambda_root(&lambda_scope));
+        let lambda_ret_var = self.table.fresh();
+        self.lambda_rets
+            .insert(lambda_scope.clone(), lambda_ret_var.clone());
         let mut types = Vec::new();
         let mut inner = state.clone();
         if !is_lambda(scope) {
@@ -2234,6 +2522,16 @@ impl<'a> Infer<'a> {
         let saved_break_states = std::mem::take(&mut self.break_states);
         let saved_continue_states = std::mem::take(&mut self.continue_states);
         let ret = self.expr(&lambda_scope, body, &inner);
+        let ret = if self.table.resolve(&ret) == Type::Never {
+            if matches!(self.table.resolve(&lambda_ret_var), Type::Var(_)) {
+                ret
+            } else {
+                lambda_ret_var
+            }
+        } else {
+            self.unify_expr(body, &lambda_ret_var, &ret);
+            lambda_ret_var
+        };
         self.loop_depth = saved_loop_depth;
         self.break_states = saved_break_states;
         self.continue_states = saved_continue_states;
@@ -2249,14 +2547,24 @@ impl<'a> Infer<'a> {
                     && !bound.iter().any(|ps| ps.iter().any(|p| p == name))
                 {
                     refs.push((sub.id, name.clone()));
+                } else if matches!(sub.kind, ExprKind::It)
+                    && !bound.iter().any(|ps| ps.iter().any(|p| p == "it"))
+                {
+                    refs.push((sub.id, "it".to_string()));
                 }
             },
         );
         let mut captured = BTreeSet::new();
+        let mut has_any_capture = false;
         for (id, name) in refs {
             let internal = self.names.get(&id).cloned().unwrap_or_else(|| name.clone());
             if self.vars.contains_key(&(lambda_scope.clone(), internal)) {
                 continue;
+            }
+            if self.find_var(&lambda_scope, &name).is_some()
+                || self.function_key(&lambda_scope, &name).is_some()
+            {
+                has_any_capture = true;
             }
             if self.name_is_optional(&lambda_scope, &name, &inner)
                 && !self.null_handled_uses.contains(&id)
@@ -2273,8 +2581,24 @@ impl<'a> Infer<'a> {
                 }
             }
         }
+        self.lambda_has_capture.insert(
+            lambda_scope.clone(),
+            has_any_capture || !captured.is_empty(),
+        );
+        let tier = if !has_any_capture && captured.is_empty() {
+            crate::types::FuncTier::FnPtr
+        } else {
+            crate::types::FuncTier::Local
+        };
         self.lambda_captures.insert(expr.id, captured);
-        Type::Func(types, Box::new(ret))
+        let fn_ty = Type::Func {
+            tier,
+            params: types,
+            ret: Box::new(ret),
+        };
+        let wrapped = self.table.fresh();
+        self.unify(expr.line, &wrapped, &fn_ty);
+        wrapped
     }
 
     /// Вызов функции-значения: стрелочной функции или переменной, в которой она сохранена.
@@ -2295,14 +2619,23 @@ impl<'a> Infer<'a> {
         }
         let kind = self.resolved_fresh(func.line, func_ty, Some(func));
         let (params, ret) = match kind {
-            Type::Func(params, ret) => (params, *ret),
+            Type::Func { tier, params, ret } => {
+                if tier == crate::types::FuncTier::ExternC {
+                    self.unsafe_calls.insert(expr.id);
+                }
+                (params, *ret)
+            }
             Type::Var(_) => {
                 let params: Vec<Type> = (0..args.len()).map(|_| self.table.fresh()).collect();
                 let ret = self.table.fresh();
                 self.unify(
                     expr.line,
                     func_ty,
-                    &Type::Func(params.clone(), Box::new(ret.clone())),
+                    &Type::Func {
+                        tier: crate::types::FuncTier::Local,
+                        params: params.clone(),
+                        ret: Box::new(ret.clone()),
+                    },
                 );
                 (params, ret)
             }
@@ -2367,6 +2700,8 @@ impl<'a> Infer<'a> {
             | Type::Ray(_)
             | Type::Line(_)
             | Type::Ball(_)) => self.geom_attr(expr.line, &other, name),
+            Type::Struct { id, args } => self.struct_attr(scope, expr.line, id, &args, name),
+            Type::ForeignRust { .. } => self.table.fresh(),
             Type::Var(_) => self.silent(),
             Type::Never => Type::Never,
             Type::Error => Type::Error,
@@ -3259,6 +3594,280 @@ impl<'a> Infer<'a> {
                 self.mark_mutated(scope, recv);
                 Type::Unit
             }
+            // ---- Result<T, E>
+            (Type::Result(ok, err), "is_ok" | "is_err") => {
+                self.arity(line, name, args, 0..=0, &[]);
+                let _ = (ok, err);
+                Type::Bool
+            }
+            (Type::Result(ok, _), "unwrap") => {
+                self.arity(line, name, args, 0..=0, &[]);
+                (**ok).clone()
+            }
+            (Type::Result(ok, _), "unwrap_or") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (def_expr, def_ty) = self.arg(scope, args, 0, state);
+                    self.unify_at_expr(line, &def_expr, ok, &def_ty);
+                }
+                (**ok).clone()
+            }
+            (Type::Result(ok, _), "ok") => {
+                self.arity(line, name, args, 0..=0, &[]);
+                Type::Opt(ok.clone())
+            }
+            (Type::Result(_, err), "err") => {
+                self.arity(line, name, args, 0..=0, &[]);
+                Type::Opt(err.clone())
+            }
+            // ---- Bytes, Slice, Array
+            (Type::Bytes, "len") => {
+                self.arity(line, name, args, 0..=0, &[]);
+                Type::Usize
+            }
+            (Type::Bytes, "is_empty") => {
+                self.arity(line, name, args, 0..=0, &[]);
+                Type::Bool
+            }
+            (Type::Bytes, "as_slice") => {
+                self.arity(line, name, args, 0..=0, &[]);
+                Type::Slice {
+                    elem: Box::new(Type::U8),
+                    mutable: false,
+                }
+            }
+            (Type::Bytes, "push") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (a_expr, a_ty) = self.arg(scope, args, 0, state);
+                    self.unify_at_expr(line, &a_expr, &Type::U8, &a_ty);
+                }
+                self.mark_mutated(scope, recv);
+                Type::Unit
+            }
+            (Type::Bytes, "get") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (a_expr, a_ty) = self.arg(scope, args, 0, state);
+                    self.integer_index(&a_expr, &a_ty);
+                }
+                Type::Opt(Box::new(Type::U8))
+            }
+            (Type::Slice { elem, .. } | Type::Array { elem, .. }, "len") => {
+                self.arity(line, name, args, 0..=0, &[]);
+                let _ = elem;
+                Type::Usize
+            }
+            (Type::Slice { elem, .. } | Type::Array { elem, .. }, "is_empty") => {
+                self.arity(line, name, args, 0..=0, &[]);
+                let _ = elem;
+                Type::Bool
+            }
+            (Type::Slice { elem, .. } | Type::Array { elem, .. }, "get") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (a_expr, a_ty) = self.arg(scope, args, 0, state);
+                    self.integer_index(&a_expr, &a_ty);
+                }
+                Type::Opt(elem.clone())
+            }
+            // ---- Размерные и знаковые целые методы
+            (int_ty, "div_trunc" | "rem_trunc") if int_ty.is_signed_int() => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (a_expr, a_ty) = self.arg(scope, args, 0, state);
+                    self.unify_at_expr(line, &a_expr, int_ty, &a_ty);
+                }
+                int_ty.clone()
+            }
+            (
+                int_ty,
+                "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "saturating_add"
+                | "saturating_sub" | "saturating_mul",
+            ) if int_ty.is_int() => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (a_expr, a_ty) = self.arg(scope, args, 0, state);
+                    self.unify_at_expr(line, &a_expr, int_ty, &a_ty);
+                }
+                int_ty.clone()
+            }
+            (int_ty, "checked_add" | "checked_sub" | "checked_mul") if int_ty.is_int() => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (a_expr, a_ty) = self.arg(scope, args, 0, state);
+                    self.unify_at_expr(line, &a_expr, int_ty, &a_ty);
+                }
+                Type::Opt(Box::new(int_ty.clone()))
+            }
+            (
+                Type::Struct {
+                    id,
+                    args: type_args,
+                }
+                | Type::Enum {
+                    id,
+                    args: type_args,
+                },
+                mname,
+            ) => {
+                let id = *id;
+                let type_args = type_args.clone();
+                self.call_impl_method(scope, expr, recv, id, &type_args, mname, args, state)
+            }
+            (Type::Ptr { mutable, inner }, mname) => {
+                let mutable = *mutable;
+                let inner = (**inner).clone();
+                match mname {
+                    "is_null" => {
+                        self.arity(line, name, args, 0..=0, &[]);
+                        Type::Bool
+                    }
+                    "add" | "sub" | "offset" | "wrapping_add" | "wrapping_sub" => {
+                        if matches!(mname, "add" | "sub" | "offset") {
+                            self.unsafe_calls.insert(expr.id);
+                        }
+                        if self.arity(line, name, args, 1..=1, &[]) {
+                            let (a_expr, a_ty) = self.arg(scope, args, 0, state);
+                            self.integer_index(&a_expr, &a_ty);
+                        }
+                        Type::Ptr {
+                            mutable,
+                            inner: Box::new(inner),
+                        }
+                    }
+                    "read" | "read_unaligned" | "read_volatile" => {
+                        self.unsafe_calls.insert(expr.id);
+                        self.arity(line, name, args, 0..=0, &[]);
+                        inner
+                    }
+                    "write" | "write_unaligned" | "write_volatile" => {
+                        self.unsafe_calls.insert(expr.id);
+                        if !mutable {
+                            self.error_expr(
+                                expr,
+                                format!(
+                                    "нельзя записывать через константный указатель «*const T» с помощью `.{mname}(...)`"
+                                ),
+                            );
+                        }
+                        if self.arity(line, name, args, 1..=1, &[]) {
+                            let (a_expr, a_ty) = self.arg(scope, args, 0, state);
+                            self.unify_at_expr(line, &a_expr, &inner, &a_ty);
+                        }
+                        Type::Unit
+                    }
+                    "cast" => {
+                        self.arity(line, name, args, 0..=0, &[]);
+                        Type::Ptr {
+                            mutable,
+                            inner: Box::new(self.table.fresh()),
+                        }
+                    }
+                    "as_ref" => {
+                        self.unsafe_calls.insert(expr.id);
+                        self.arity(line, name, args, 0..=0, &[]);
+                        Type::Opt(Box::new(inner))
+                    }
+                    _ => self.error_expr(expr, format!("у указателя нет метода «{mname}»")),
+                }
+            }
+            (Type::NonNull(inner), mname) => {
+                let inner = (**inner).clone();
+                match mname {
+                    "as_ptr" => {
+                        self.arity(line, name, args, 0..=0, &[]);
+                        Type::Ptr {
+                            mutable: true,
+                            inner: Box::new(inner),
+                        }
+                    }
+                    "as_ref" | "as_mut" => {
+                        self.unsafe_calls.insert(expr.id);
+                        self.arity(line, name, args, 0..=0, &[]);
+                        inner
+                    }
+                    "cast" => {
+                        self.arity(line, name, args, 0..=0, &[]);
+                        Type::NonNull(Box::new(self.table.fresh()))
+                    }
+                    _ => self.error_expr(expr, format!("у NonNull<T> нет метода «{mname}»")),
+                }
+            }
+            (Type::CStr, mname) => match mname {
+                "to_str" => {
+                    self.arity(line, name, args, 0..=0, &[]);
+                    Type::Result(
+                        Box::new(Type::StrSlice),
+                        Box::new(Type::ForeignRust {
+                            path: "core::str::Utf8Error".to_string(),
+                            args: Vec::new(),
+                            copy: true,
+                            send_sync: true,
+                        }),
+                    )
+                }
+                "to_string_lossy" => {
+                    self.arity(line, name, args, 0..=0, &[]);
+                    Type::Str
+                }
+                "as_ptr" => {
+                    self.arity(line, name, args, 0..=0, &[]);
+                    Type::Ptr {
+                        mutable: false,
+                        inner: Box::new(Type::I8),
+                    }
+                }
+                "to_bytes" | "to_bytes_with_nul" => {
+                    self.arity(line, name, args, 0..=0, &[]);
+                    Type::Slice {
+                        elem: Box::new(Type::U8),
+                        mutable: false,
+                    }
+                }
+                _ => self.error_expr(expr, format!("у CStr нет метода «{mname}»")),
+            },
+            (Type::CString, mname) => match mname {
+                "as_ptr" => {
+                    self.arity(line, name, args, 0..=0, &[]);
+                    Type::Ptr {
+                        mutable: false,
+                        inner: Box::new(Type::I8),
+                    }
+                }
+                "into_raw" => {
+                    self.arity(line, name, args, 0..=0, &[]);
+                    Type::Ptr {
+                        mutable: true,
+                        inner: Box::new(Type::I8),
+                    }
+                }
+                "as_c_str" => {
+                    self.arity(line, name, args, 0..=0, &[]);
+                    Type::CStr
+                }
+                _ => self.error_expr(expr, format!("у CString нет метода «{mname}»")),
+            },
+            (Type::ForeignRust { path, .. }, mname) => {
+                let path = path.clone();
+                for a in args {
+                    self.expr(scope, &a.value, state);
+                }
+                if path == "serde_json::Value" {
+                    match mname {
+                        "as_str" => Type::Opt(Box::new(Type::StrSlice)),
+                        "as_i64" => Type::Opt(Box::new(Type::Int)),
+                        "as_u64" => Type::Opt(Box::new(Type::U64)),
+                        "as_f64" => Type::Opt(Box::new(Type::Float)),
+                        "as_bool" => Type::Opt(Box::new(Type::Bool)),
+                        "is_object" | "is_array" | "is_string" | "is_null" | "is_number"
+                        | "is_boolean" => Type::Bool,
+                        "to_string" => Type::Str,
+                        "get" => Type::Opt(Box::new(Type::ForeignRust {
+                            path: "serde_json::Value".to_string(),
+                            args: Vec::new(),
+                            copy: false,
+                            send_sync: true,
+                        })),
+                        _ => self.table.fresh(),
+                    }
+                } else {
+                    self.table.fresh()
+                }
+            }
             (Type::Var(_), _) => self.silent(),
             (Type::Error, _) => Type::Error,
             (other, method) => {
@@ -3295,7 +3904,14 @@ impl<'a> Infer<'a> {
         }
         match self.resolved_fresh(expr.line, &ty, Some(&arg_expr)) {
             Type::Never => Type::Never,
-            Type::Int | Type::Float | Type::Var(_) => scalar,
+            t if t.is_numeric() => {
+                if scalar == Type::Int && t.is_int() {
+                    t
+                } else {
+                    scalar
+                }
+            }
+            Type::Var(_) => scalar,
             Type::List(item) => {
                 if !self.numeric_element(expr.line, &item) {
                     return Type::Error;

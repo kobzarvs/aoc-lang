@@ -16,20 +16,43 @@ fn element(ty: &Type) -> &Type {
 }
 
 /// Аргумент-срез: список передаётся по ссылке, множество разворачивается в список.
-fn slice(code: &Code, ty: &Type) -> String {
+fn slice(cg: &Gen<'_>, code: &Code, ty: &Type) -> String {
     match ty {
         Type::List(_) => code.refer(),
         Type::Set(item) => format!(
             "&({}.iter().cloned().collect::<Vec<{}>>())",
             code.place(),
-            rust_type(item)
+            cg.rust_type(item)
         ),
         _ => unreachable!("набор данных — список или множество"),
     }
 }
 
+fn seq_mod(opts: &crate::CompileOptions) -> &'static str {
+    if opts.standalone_rt {
+        "aoclang_rt_alloc::seq"
+    } else {
+        "aoclang::seq"
+    }
+}
+
+fn policy_expr(opts: &crate::CompileOptions) -> &'static str {
+    match opts.runtime_policy {
+        crate::RuntimePolicy::Exit101 => "aoclang_rt_core::RuntimePolicy::Exit101",
+        crate::RuntimePolicy::Panic => "aoclang_rt_core::RuntimePolicy::Panic",
+        crate::RuntimePolicy::TrapAbort => "aoclang_rt_core::RuntimePolicy::TrapAbort",
+        crate::RuntimePolicy::ReturnResult => "aoclang_rt_core::RuntimePolicy::ReturnResult",
+    }
+}
+
 /// Оба операнда вычисляются слева направо один раз, даже для пустого списка.
-fn map_scalar(list: &Code, scalar: &Code, scalar_first: bool, body: String) -> String {
+fn map_scalar(
+    list: &Code,
+    scalar: &Code,
+    scalar_first: bool,
+    body: String,
+    opts: &crate::CompileOptions,
+) -> String {
     let list = list.refer();
     let scalar = scalar.value();
     let operands = if scalar_first {
@@ -37,12 +60,53 @@ fn map_scalar(list: &Code, scalar: &Code, scalar_first: bool, body: String) -> S
     } else {
         format!("let (__items, __scalar) = ({list}, {scalar});")
     };
-    format!("{{ {operands} aoclang::seq::map(__items, |__item| {body}) }}")
+    let seq = seq_mod(opts);
+    format!("{{ {operands} {seq}::map(__items, |__item| {body}) }}")
 }
 
 /// Арифметика двух значений-выражений `a` и `b` по типу элемента.
-fn arithmetic(op: BinOp, a: &str, b: &str, item: &Type, line: u32) -> String {
+fn arithmetic(
+    op: BinOp,
+    a: &str,
+    b: &str,
+    item: &Type,
+    line: u32,
+    opts: &crate::CompileOptions,
+) -> String {
     let float = matches!(item, Type::Float);
+    if opts.standalone_rt {
+        let pol = policy_expr(opts);
+        return match op {
+            BinOp::Add => format!("({a} + {b})"),
+            BinOp::Sub => format!("({a} - {b})"),
+            BinOp::Mul => format!("({a} * {b})"),
+            BinOp::Div if float => {
+                if opts.profile == crate::CompileProfile::Core {
+                    format!("aoclang_rt_std::fdiv_policy({a}, {b}, {line}, {pol})")
+                } else {
+                    format!("({a} / {b})")
+                }
+            }
+            BinOp::Mod if float => {
+                if opts.profile == crate::CompileProfile::Core {
+                    format!("aoclang_rt_std::fmod_policy({a}, {b}, {line}, {pol})")
+                } else {
+                    format!("({a} % {b})")
+                }
+            }
+            BinOp::Pow if float => {
+                if opts.profile == crate::CompileProfile::Core {
+                    format!("aoclang_rt_std::fpow({a}, {b})")
+                } else {
+                    format!("({a}).powf({b})")
+                }
+            }
+            BinOp::Div => format!("aoclang_rt_core::idiv_policy({a}, {b}, {line}, {pol})"),
+            BinOp::Mod => format!("aoclang_rt_core::imod_policy({a}, {b}, {line}, {pol})"),
+            BinOp::Pow => format!("aoclang_rt_core::ipow_policy({a}, {b}, {line}, {pol})"),
+            _ => unreachable!("арифметическая операция"),
+        };
+    }
     match op {
         BinOp::Add => format!("({a} + {b})"),
         BinOp::Sub => format!("({a} - {b})"),
@@ -73,7 +137,9 @@ fn comparison(op: CmpOp, a: &str, b: &str) -> String {
 }
 
 /// `a op b`, где хотя бы один операнд — список или множество.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn dataset_text(
+    cg: &Gen<'_>,
     op: BinOp,
     left: &Code,
     left_ty: &Type,
@@ -82,6 +148,8 @@ pub(super) fn dataset_text(
     result: &Type,
     line: u32,
 ) -> String {
+    let opts = cg.opts;
+    let seq = seq_mod(opts);
     match (left_ty, right_ty) {
         // два множества: теоретико-множественные операции напрямую над BTreeSet
         (Type::Set(_), Type::Set(_))
@@ -97,16 +165,12 @@ pub(super) fn dataset_text(
                 BinOp::SymDiff => "set_symdiff",
                 _ => unreachable!(),
             };
-            format!(
-                "aoclang::seq::{helper}({}, {})",
-                left.refer(),
-                right.refer()
-            )
+            format!("{seq}::{helper}({}, {})", left.refer(), right.refer())
         }
         // два набора
         (Type::List(_) | Type::Set(_), Type::List(_) | Type::Set(_)) => {
-            let a = slice(left, left_ty);
-            let b = slice(right, right_ty);
+            let a = slice(cg, left, left_ty);
+            let b = slice(cg, right, right_ty);
             let helper = match op {
                 BinOp::Concat => "concat",
                 BinOp::Exclude => "exclude",
@@ -115,28 +179,35 @@ pub(super) fn dataset_text(
                 BinOp::SymDiff => "symdiff",
                 _ => {
                     let item = element(left_ty);
-                    let ty = rust_type(item);
-                    let body = arithmetic(op, "(*v_x)", "(*v_y)", item, line);
-                    return format!(
-                        "aoclang::seq::zip_with({a}, {b}, {line}, |v_x: &{ty}, v_y: &{ty}| {body})"
-                    );
+                    let ty = cg.rust_type(item);
+                    let body = arithmetic(op, "(*v_x)", "(*v_y)", item, line, opts);
+                    return if opts.standalone_rt {
+                        format!(
+                            "aoclang_rt_alloc::seq::zip_with_policy({a}, {b}, {line}, |v_x: &{ty}, v_y: &{ty}| {body}, {})",
+                            policy_expr(opts)
+                        )
+                    } else {
+                        format!(
+                            "aoclang::seq::zip_with({a}, {b}, {line}, |v_x: &{ty}, v_y: &{ty}| {body})"
+                        )
+                    };
                 }
             };
-            let call = format!("aoclang::seq::{helper}({a}, {b})");
+            let call = format!("{seq}::{helper}({a}, {b})");
             if matches!(result, Type::Set(_)) {
-                format!("aoclang::seq::to_set(&{call})")
+                format!("{seq}::to_set(&{call})")
             } else {
                 call
             }
         }
         // список и число
         (Type::List(item), _) => {
-            let body = arithmetic(op, "(*__item)", "__scalar", item, line);
-            map_scalar(left, right, false, body)
+            let body = arithmetic(op, "(*__item)", "__scalar", item, line, opts);
+            map_scalar(left, right, false, body, opts)
         }
         (_, Type::List(item)) => {
-            let body = arithmetic(op, "__scalar", "(*__item)", item, line);
-            map_scalar(right, left, true, body)
+            let body = arithmetic(op, "__scalar", "(*__item)", item, line, opts);
+            map_scalar(right, left, true, body, opts)
         }
         _ => unreachable!("хотя бы один операнд — список"),
     }
@@ -144,6 +215,7 @@ pub(super) fn dataset_text(
 
 /// Сравнение со списком — маска: `xs > 2`, `a == b`.
 pub(super) fn mask_text(
+    cg: &Gen<'_>,
     op: CmpOp,
     left: &Code,
     left_ty: &Type,
@@ -151,36 +223,68 @@ pub(super) fn mask_text(
     right_ty: &Type,
     line: u32,
 ) -> String {
+    let opts = cg.opts;
     let item = if matches!(left_ty, Type::List(_)) {
         element(left_ty)
     } else {
         element(right_ty)
     };
-    let ty = rust_type(item);
+    let ty = cg.rust_type(item);
     match (left_ty, right_ty) {
         (Type::List(_), Type::List(_)) => {
             let body = comparison(op, "(*v_x)", "(*v_y)");
-            format!(
-                "aoclang::seq::zip_with({}, {}, {line}, |v_x: &{ty}, v_y: &{ty}| {body})",
-                left.refer(),
-                right.refer()
-            )
+            if opts.standalone_rt {
+                format!(
+                    "aoclang_rt_alloc::seq::zip_with_policy({}, {}, {line}, |v_x: &{ty}, v_y: &{ty}| {body}, {})",
+                    left.refer(),
+                    right.refer(),
+                    policy_expr(opts)
+                )
+            } else {
+                format!(
+                    "aoclang::seq::zip_with({}, {}, {line}, |v_x: &{ty}, v_y: &{ty}| {body})",
+                    left.refer(),
+                    right.refer()
+                )
+            }
         }
-        (Type::List(_), _) => {
-            map_scalar(left, right, false, comparison(op, "(*__item)", "__scalar"))
-        }
-        (_, Type::List(_)) => {
-            map_scalar(right, left, true, comparison(op, "__scalar", "(*__item)"))
-        }
+        (Type::List(_), _) => map_scalar(
+            left,
+            right,
+            false,
+            comparison(op, "(*__item)", "__scalar"),
+            opts,
+        ),
+        (_, Type::List(_)) => map_scalar(
+            right,
+            left,
+            true,
+            comparison(op, "__scalar", "(*__item)"),
+            opts,
+        ),
         _ => unreachable!("хотя бы один операнд — список"),
     }
 }
 
 /// `xs[mask]`: элементы, для которых маска истинна.
-pub(super) fn mask_index(list: &Code, mask: &Code, line: u32) -> String {
-    format!(
-        "aoclang::seq::mask({}, {}, {line})",
-        list.refer(),
-        mask.refer()
-    )
+pub(super) fn mask_index(
+    list: &Code,
+    mask: &Code,
+    line: u32,
+    opts: &crate::CompileOptions,
+) -> String {
+    if opts.standalone_rt {
+        format!(
+            "aoclang_rt_alloc::seq::mask_policy({}, {}, {line}, {})",
+            list.refer(),
+            mask.refer(),
+            policy_expr(opts)
+        )
+    } else {
+        format!(
+            "aoclang::seq::mask({}, {}, {line})",
+            list.refer(),
+            mask.refer()
+        )
+    }
 }

@@ -53,40 +53,6 @@ pub(super) const MUTATING: &[&str] = &[
     "discard",
 ];
 
-/// Функция-значение в роли аргумента: встроенное замыкание передаётся само, первоклассная `FuncN` — через обёртку.
-pub(super) fn callback(code: &Code) -> String {
-    if let Val::Owned(s) = &code.val
-        && s.starts_with('|')
-    {
-        return s.clone();
-    }
-    let Type::Func(params, _) = &code.ty else {
-        return code.value();
-    };
-    let sig: Vec<String> = params
-        .iter()
-        .enumerate()
-        .map(|(i, p)| format!("__a{i}: &{}", rust_type(p)))
-        .collect();
-    let pass: Vec<String> = (0..params.len()).map(|i| format!("__a{i}")).collect();
-    match &code.val {
-        Val::Place(s) => format!("|{}| ({s}).call({})", sig.join(", "), pass.join(", ")),
-        Val::Ref(s) if s.ends_with(".as_ref().unwrap()") => {
-            format!("|{}| (*({s})).call({})", sig.join(", "), pass.join(", "))
-        }
-        Val::Ref(s) => format!(
-            "{{ let __cb = (*({s})).clone(); move |{}| (__cb).call({}) }}",
-            sig.join(", "),
-            pass.join(", ")
-        ),
-        Val::Owned(s) => format!(
-            "{{ let __cb = {s}; move |{}| (__cb).call({}) }}",
-            sig.join(", "),
-            pass.join(", ")
-        ),
-    }
-}
-
 /// Значение словаря (с путём по полям кортежа) для имени образца: `dict_at` даёт ссылку,
 /// поэтому для пустого пути она разыменовывается, а для доступа к полю Rust разыменовывает сам.
 fn dict_value_part(
@@ -95,12 +61,19 @@ fn dict_value_part(
     line: u32,
     path: &[usize],
     ty: &Type,
+    alloc_rt: &str,
+    policy: Option<&str>,
 ) -> String {
     let source = dict.expect("значение словаря бывает только при переборе словаря");
-    let base = path.iter().fold(
-        format!("aoclang::rt::dict_at(&{source}, &({key_ident}), {line})"),
-        |text, field| format!("{text}.{field}"),
-    );
+    let dict_call = match policy {
+        Some(pol) => {
+            format!("{alloc_rt}::dict_at_policy(&{source}, &({key_ident}), {line}, {pol})")
+        }
+        None => format!("{alloc_rt}::dict_at(&{source}, &({key_ident}), {line})"),
+    };
+    let base = path
+        .iter()
+        .fold(dict_call, |text, field| format!("{text}.{field}"));
     if path.is_empty() {
         if is_copy(ty) {
             format!("(*{base})")
@@ -160,6 +133,82 @@ fn pattern_parts(pattern: &Pattern, element: &Type) -> Vec<Part> {
 }
 
 impl<'a> Gen<'a> {
+    /// Функция-значение в роли аргумента: встроенное замыкание передаётся само, первоклассная `FuncN` — через обёртку.
+    pub(super) fn callback(&self, code: &Code) -> String {
+        if let Val::Owned(s) = &code.val
+            && s.starts_with('|')
+        {
+            return s.clone();
+        }
+        let Type::Func { tier, params, .. } = &code.ty else {
+            return code.value();
+        };
+        let sig: Vec<String> = params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| format!("__a{i}: &{}", self.rust_type(p)))
+            .collect();
+        let pass: Vec<String> = (0..params.len()).map(|i| format!("__a{i}")).collect();
+        let is_fn_ptr = matches!(
+            tier,
+            crate::types::FuncTier::FnPtr | crate::types::FuncTier::ExternC
+        );
+        match &code.val {
+            Val::Place(s) => {
+                if is_fn_ptr {
+                    format!("|{}| ({s})({})", sig.join(", "), pass.join(", "))
+                } else {
+                    format!("|{}| ({s}).call({})", sig.join(", "), pass.join(", "))
+                }
+            }
+            Val::Ref(s) if s.ends_with(".as_ref().unwrap()") => {
+                if is_fn_ptr {
+                    format!("|{}| (*({s}))({})", sig.join(", "), pass.join(", "))
+                } else {
+                    format!("|{}| (*({s})).call({})", sig.join(", "), pass.join(", "))
+                }
+            }
+            Val::Ref(s) => {
+                if is_fn_ptr {
+                    format!(
+                        "{{ let __cb = (*({s})); move |{}| (__cb)({}) }}",
+                        sig.join(", "),
+                        pass.join(", ")
+                    )
+                } else {
+                    format!(
+                        "{{ let __cb = (*({s})).clone(); move |{}| (__cb).call({}) }}",
+                        sig.join(", "),
+                        pass.join(", ")
+                    )
+                }
+            }
+            Val::Owned(s) => {
+                if is_fn_ptr {
+                    format!(
+                        "{{ let __cb = {s}; move |{}| (__cb)({}) }}",
+                        sig.join(", "),
+                        pass.join(", ")
+                    )
+                } else {
+                    format!(
+                        "{{ let __cb = {s}; move |{}| (__cb).call({}) }}",
+                        sig.join(", "),
+                        pass.join(", ")
+                    )
+                }
+            }
+        }
+    }
+
+    /// Аргумент `passable`: замыкание или `None`.
+    fn passable_text(&self, key: &Option<Code>) -> String {
+        match key {
+            Some(code) => format!("Some({})", self.callback(code)),
+            None => "None::<fn(&char, &char) -> bool>".to_string(),
+        }
+    }
+
     // ---------------------------------------------------------------- индекс, срез, in
 
     /// Неименованные выражения и индексы с возможной записью требуют обычного
@@ -274,51 +323,94 @@ impl<'a> Gen<'a> {
         let line = expr.line;
         let ty = self.ty(expr);
         let recv_ty = self.ty(recv);
-        let r = self.expr(recv);
-        let mut i = self.expr(index);
-        let (mut pre, [r, i]) = if i.has_effect() && self.keep_index_receiver(recv, index) {
-            let mut pre = r.pre.clone();
-            pre.append(&mut i.pre);
-            (pre, [r, i])
+        let packed_attr = if matches!(
+            &recv_ty,
+            Type::Bytes | Type::Array { .. } | Type::Slice { .. }
+        ) && let ExprKind::Attr {
+            recv: struct_recv,
+            name: field_name,
+        } = &recv.kind
+            && let Type::Struct { id, .. } = self.ty(struct_recv)
+            && self.is_packed_struct(id)
+        {
+            Some((struct_recv, field_name.as_str()))
         } else {
-            self.materialize_pair(r, i)
+            None
         };
+        let r = if let Some((struct_recv, _)) = packed_attr {
+            self.expr(struct_recv)
+        } else {
+            self.expr(recv)
+        };
+        let mut i = self.expr(index);
+        let (mut pre, [r, i]) =
+            if packed_attr.is_none() && i.has_effect() && self.keep_index_receiver(recv, index) {
+                let mut pre = r.pre.clone();
+                pre.append(&mut i.pre);
+                (pre, [r, i])
+            } else {
+                self.materialize_pair(r, i)
+            };
         if r.ty == Type::Never || i.ty == Type::Never {
             return self.never_code_from(pre, &[r, i], ty);
         }
         let deferred_effect = r.deferred_effect || i.deferred_effect;
         let val = match recv_ty {
             Type::List(_) if matches!(&i.ty, Type::List(inner) if matches!(**inner, Type::Bool)) => {
-                Val::Owned(dataset::mask_index(&r, &i, line))
+                Val::Owned(dataset::mask_index(&r, &i, line, self.opts))
             }
-            Type::List(_) => Val::Ref(format!(
-                "aoclang::rt::at({}, {}, {line})",
-                r.refer(),
-                i.value()
-            )),
-            Type::Str if let Some(cache) = self.loop_char_cache(recv) => Val::Owned(format!(
-                "(*aoclang::rt::at({cache}.get_or_init(|| ({}).chars().collect()), {}, {line}))",
-                r.place(),
-                i.value()
-            )),
-            Type::Str => Val::Owned(format!(
-                "aoclang::rt::char_at({}, {}, {line})",
-                r.refer(),
-                i.value()
-            )),
-            Type::Dict(..) => Val::Ref(format!(
-                "aoclang::rt::dict_at({}, {}, {line})",
-                r.refer(),
-                i.refer()
-            )),
+            Type::List(_) => Val::Ref(self.call_rt_at(&r.refer(), &i.value(), line)),
+            Type::Str if let Some(cache) = self.loop_char_cache(recv) => {
+                let target = format!("{cache}.get_or_init(|| ({}).chars().collect())", r.place());
+                Val::Owned(format!("(*{})", self.call_rt_at(&target, &i.value(), line)))
+            }
+            Type::Str => Val::Owned(self.call_rt_char_at(&r.refer(), &i.value(), line)),
+            Type::Dict(..) => Val::Ref(self.call_rt_dict_at(&r.refer(), &i.refer(), line)),
             Type::Tuple(items) => {
-                let ExprKind::Int(n) = index.kind else {
+                let ExprKind::Int { neg: false, mag } = index.kind else {
                     unreachable!("элемент кортежа выбирается номером")
                 };
-                if n as usize >= items.len() {
+                let Ok(idx) = usize::try_from(mag) else {
+                    unreachable!("вывод типов проверил номер элемента кортежа")
+                };
+                if idx >= items.len() {
                     unreachable!("вывод типов проверил номер элемента кортежа")
                 }
-                Val::Ref(format!("&{}.{n}", r.place()))
+                Val::Ref(format!("&{}.{idx}", r.place()))
+            }
+            Type::Bytes | Type::Array { .. } | Type::Slice { .. } => {
+                let oob = self.index_oob_fail(line);
+                let conv = if i.ty == Type::Usize {
+                    i.value()
+                } else {
+                    format!("usize::try_from({}).unwrap_or_else(|_| {oob})", i.value())
+                };
+                let cidx = self.fresh();
+                pre.push(stmt_line(format!("let {cidx}: usize = {conv};")));
+                if let Some((_, field_name)) = packed_attr {
+                    let base_place = r.place();
+                    let elem_ty = self.rust_type(&ty);
+                    let ident = super::rust_item_ident(field_name);
+                    let len_expr = match &recv_ty {
+                        Type::Array { len, .. } => format!("{len}usize"),
+                        _ => format!(
+                            "unsafe {{ core::ptr::addr_of!({base_place}.{ident}).read_unaligned() }}.len()"
+                        ),
+                    };
+                    pre.push(stmt_line(format!("if {cidx} >= {len_expr} {{ {oob} }}")));
+                    Val::Owned(format!(
+                        "unsafe {{ core::ptr::addr_of!({base_place}.{ident}).cast::<{elem_ty}>().add({cidx}).read_unaligned() }}"
+                    ))
+                } else {
+                    pre.push(stmt_line(format!(
+                        "if {cidx} >= ({}).len() {{ {oob} }}",
+                        r.place()
+                    )));
+                    Val::Ref(format!("(&({})[{cidx}])", r.place()))
+                }
+            }
+            Type::ForeignRust { .. } => {
+                Val::Owned(format!("(({})[{}]).clone()", r.place(), i.refer()))
             }
             Type::Grid => {
                 // g[x, y]: индекс — пара
@@ -385,15 +477,28 @@ impl<'a> Gen<'a> {
         }
         let val = match r.ty {
             Type::List(_) => Val::Place(format!(
-                "*aoclang::rt::at_mut(&mut {}, {}, {line})",
-                r.place(),
-                i.value()
+                "*{}",
+                self.call_rt_at_mut(&format!("&mut {}", r.place()), &i.value(), line)
             )),
             Type::Dict(..) => Val::Place(format!(
-                "*aoclang::rt::dict_at_mut(&mut {}, {}, {line})",
-                r.place(),
-                i.refer()
+                "*{}",
+                self.call_rt_dict_at_mut(&format!("&mut {}", r.place()), &i.refer(), line)
             )),
+            Type::Array { .. } | Type::Slice { mutable: true, .. } => {
+                let oob = self.index_oob_fail(line);
+                let conv = if i.ty == Type::Usize {
+                    i.value()
+                } else {
+                    format!("usize::try_from({}).unwrap_or_else(|_| {oob})", i.value())
+                };
+                let cidx = self.fresh();
+                pre.push(stmt_line(format!("let {cidx}: usize = {conv};")));
+                pre.push(stmt_line(format!(
+                    "if {cidx} >= ({}).len() {{ {oob} }}",
+                    r.place()
+                )));
+                Val::Place(format!("({})[{cidx}]", r.place()))
+            }
             _ => unreachable!("изменяемый элемент — в списке или словаре"),
         };
         Code {
@@ -439,6 +544,7 @@ impl<'a> Gen<'a> {
             Some(_) => format!("Some({})", iter.next().expect("конец среза").value()),
             None => "None".to_string(),
         };
+        let alloc_rt = self.alloc_rt_mod();
         let val_str = match step {
             None => {
                 let helper = match self.ty(recv) {
@@ -446,7 +552,7 @@ impl<'a> Gen<'a> {
                     Type::Str => "slice_str",
                     _ => unreachable!("срез у списка или строки"),
                 };
-                format!("aoclang::rt::{helper}({}, {a}, {b})", r.refer())
+                format!("{alloc_rt}::{helper}({}, {a}, {b})", r.refer())
             }
             Some(_) => {
                 let st = iter.next().expect("шаг среза").value();
@@ -455,10 +561,18 @@ impl<'a> Gen<'a> {
                     Type::Str => "slice_str_step",
                     _ => unreachable!("срез у списка или строки"),
                 };
-                format!(
-                    "aoclang::rt::{helper}({}, {a}, {b}, {st}, {line})",
-                    r.refer()
-                )
+                if self.is_standalone_core() {
+                    format!(
+                        "{alloc_rt}::{helper}_policy({}, {a}, {b}, {st}, {line}, {})",
+                        r.refer(),
+                        self.runtime_policy_expr()
+                    )
+                } else {
+                    format!(
+                        "{alloc_rt}::{helper}({}, {a}, {b}, {st}, {line})",
+                        r.refer()
+                    )
+                }
             }
         };
         Code {
@@ -491,7 +605,8 @@ impl<'a> Gen<'a> {
             }
             let deferred_effect = codes.iter().any(|c| c.deferred_effect);
             let call = format!(
-                "aoclang::rt::in_range({}, {}, {}, {inclusive})",
+                "{}::in_range({}, {}, {}, {inclusive})",
+                self.rt_mod(),
                 codes[0].value(),
                 codes[1].value(),
                 codes[2].value()
@@ -528,17 +643,18 @@ impl<'a> Gen<'a> {
             }
             _ => it.refer(),
         };
+        let alloc_rt = self.alloc_rt_mod();
         match &c.ty {
-            Type::List(_) => format!("aoclang::rt::in_list({}, {it_ref})", c.refer()),
-            Type::Set(_) => format!("aoclang::rt::in_set({}, {it_ref})", c.refer()),
-            Type::Dict(..) => format!("aoclang::rt::in_dict({}, {it_ref})", c.refer()),
+            Type::List(_) => format!("{alloc_rt}::in_list({}, {it_ref})", c.refer()),
+            Type::Set(_) => format!("{alloc_rt}::in_set({}, {it_ref})", c.refer()),
+            Type::Dict(..) => format!("{alloc_rt}::in_dict({}, {it_ref})", c.refer()),
             Type::Str => {
                 let part = if it.ty == Type::Char {
                     format!("{}.to_string()", it.value())
                 } else {
                     it.value()
                 };
-                format!("aoclang::rt::in_str({}, &({part}))", c.refer())
+                format!("{alloc_rt}::in_str({}, &({part}))", c.refer())
             }
             Type::Grid => format!(
                 "{{ let __p = {}; {}.has(__p.0, __p.1) }}",
@@ -604,7 +720,11 @@ impl<'a> Gen<'a> {
         let (pre, parts, deferred_effect) = self.values_as(items, elem);
         Code {
             pre,
-            val: Val::Owned(format!("aoclang::rt::set_from(vec![{}])", parts.join(", "))),
+            val: Val::Owned(format!(
+                "{}::set_from(vec![{}])",
+                self.alloc_rt_mod(),
+                parts.join(", ")
+            )),
             ty,
             deferred_effect,
         }
@@ -650,7 +770,8 @@ impl<'a> Gen<'a> {
         Code {
             pre,
             val: Val::Owned(format!(
-                "aoclang::rt::dict_from(vec![{}])",
+                "{}::dict_from(vec![{}])",
+                self.alloc_rt_mod(),
                 parts.join(", ")
             )),
             ty,
@@ -706,7 +827,7 @@ impl<'a> Gen<'a> {
                 let keys = self.fresh();
                 pre.push(stmt_line(format!(
                     "let {keys}: Vec<{}> = {source}.keys().cloned().collect();",
-                    rust_type(key)
+                    self.rust_type(key)
                 )));
                 (keys, Some(source))
             }
@@ -714,7 +835,7 @@ impl<'a> Gen<'a> {
                 let items = self.fresh();
                 pre.push(stmt_line(format!(
                     "let {items}: Vec<{}> = {source}.iter().cloned().collect();",
-                    rust_type(item)
+                    self.rust_type(item)
                 )));
                 (items, None)
             }
@@ -783,9 +904,10 @@ impl<'a> Gen<'a> {
         if matches!(parts.first(), Some(Part::At(_))) {
             out.push(deep(
                 level,
-                format!(
-                    "aoclang::rt::check_unpack_len({current}[{index}].len(), {}, {line});",
-                    parts.len()
+                self.call_rt_check_unpack_len(
+                    &format!("{current}[{index}].len()"),
+                    parts.len(),
+                    *line,
                 ),
             ));
         }
@@ -865,6 +987,10 @@ impl<'a> Gen<'a> {
         line: u32,
         ty: &Type,
     ) -> String {
+        let alloc_rt = self.alloc_rt_mod();
+        let pol = self
+            .is_standalone_core()
+            .then(|| self.runtime_policy_expr());
         let base = match part {
             Part::Index => return format!("{index} as i64"),
             Part::Field(path) => path
@@ -875,11 +1001,15 @@ impl<'a> Gen<'a> {
             Part::Key => return format!("{current}[{index}].clone()"),
             // значение словаря и его поля: `dict_at` даёт ссылку — копируемые типы разыменовываются
             Part::ValuePath(path) => {
-                return dict_value_part(dict, key_ident, line, path, ty);
+                return dict_value_part(dict, key_ident, line, path, ty, alloc_rt, pol);
             }
-            Part::Value => return dict_value_part(dict, key_ident, line, &[], ty),
+            Part::Value => return dict_value_part(dict, key_ident, line, &[], ty, alloc_rt, pol),
             Part::At(position) => {
-                let item = format!("aoclang::rt::at(&{current}[{index}], {position}i64, {line})");
+                let item = self.call_rt_at(
+                    &format!("&{current}[{index}]"),
+                    &format!("{position}i64"),
+                    line,
+                );
                 return if is_copy(ty) {
                     format!("(*{item})")
                 } else {
@@ -976,7 +1106,15 @@ impl<'a> Gen<'a> {
             pre.push(stmt_line(format!("let {stride} = {st_val};")));
             (
                 pre,
-                format!("aoclang::rt::step_range({first}, {last}, {stride}, {line})"),
+                if self.is_standalone_core() {
+                    format!(
+                        "{}::step_range_policy({first}, {last}, {stride}, {line}, {})",
+                        self.alloc_rt_mod(),
+                        self.runtime_policy_expr()
+                    )
+                } else {
+                    format!("aoclang::rt::step_range({first}, {last}, {stride}, {line})")
+                },
             )
         } else {
             let (mut pre, [start, stop]) = self.materialize_pair(start, stop);
@@ -1042,7 +1180,7 @@ impl<'a> Gen<'a> {
             let saved = self.fresh();
             pre.push(stmt_line(format!(
                 "let mut {saved}: Option<{}> = None;",
-                rust_type(&it.ty)
+                self.rust_type(&it.ty)
             )));
             self.loop_sources
                 .push((self.name_key(iter), it.place(), saved.clone()));
@@ -1146,7 +1284,7 @@ impl<'a> Gen<'a> {
         };
         pre.push(stmt_line(format!(
             "let mut {acc}: {} = {init};",
-            rust_type(&ty)
+            self.rust_type(&ty)
         )));
 
         let mut level = 0usize;
@@ -1270,7 +1408,12 @@ impl<'a> Gen<'a> {
     /// Замыкание: параметры — по ссылке; сохранённое замыкание захватывает снимки внешних переменных.
     pub(super) fn lambda(&mut self, expr: &Expr, params: &[String], body: &Expr) -> Code {
         let ty = self.ty(expr);
-        let Type::Func(param_types, ret_ty) = &ty else {
+        let Type::Func {
+            tier: fn_tier,
+            params: param_types,
+            ret: ret_ty,
+        } = &ty
+        else {
             unreachable!("тип стрелочной функции выведен")
         };
         // сохранённая стрелочная функция захватывает копии внешних переменных на момент создания:
@@ -1278,9 +1421,16 @@ impl<'a> Gen<'a> {
         let stored = self.analysis.stored_lambdas.contains(&expr.id);
         let mut captures: Vec<(Scope, String)> = Vec::new();
         let mut uses_common_fn = false;
+        let mut mutates_state = false;
         if stored {
             let mut bound = params.to_vec();
-            self.collect_free_captures(body, &mut bound, &mut captures, &mut uses_common_fn);
+            self.collect_free_captures_full(
+                body,
+                &mut bound,
+                &mut captures,
+                &mut uses_common_fn,
+                &mut mutates_state,
+            );
         }
 
         let saved_by_ref = self.by_ref.clone();
@@ -1328,67 +1478,106 @@ impl<'a> Gen<'a> {
             }
         }
 
-        self.scopes.push(Scope::Fn {
-            section: scope_section(&self.scope()),
-            name: format!("λ{}", expr.id),
-        });
+        let lambda_scope = match crate::codegen::module_of(&self.scope()) {
+            Some(module_id) => Scope::ModFn {
+                module_id,
+                name: format!("λ{}", expr.id),
+            },
+            None => Scope::Fn {
+                section: scope_section(&self.scope()),
+                name: format!("λ{}", expr.id),
+            },
+        };
+        self.scopes.push(lambda_scope);
+        let is_extern_c = matches!(fn_tier, crate::types::FuncTier::ExternC);
+        let wrap_catch = is_extern_c && self.opts.profile != crate::CompileProfile::NoStd;
         let tuple_unpack = self.analysis.tuple_lambdas.contains(&expr.id);
         let mut signature = Vec::new();
-        // параметры стрелочной функции — всегда по ссылке: так их передают все помощники
+        // параметры стрелочной функции — всегда по ссылке (кроме extern "C", где ABI по значению)
         if tuple_unpack {
-            signature.push(format!(
-                "__tup: &{}",
-                rust_type(&Type::Tuple(param_types.to_vec()))
-            ));
+            let tup_ty = self.rust_type(&Type::Tuple(param_types.to_vec()));
+            if is_extern_c {
+                signature.push(format!("__tup: {tup_ty}"));
+            } else {
+                signature.push(format!("__tup: &{tup_ty}"));
+            }
             for param in params {
                 if param == "_" {
                     continue;
                 }
-                self.by_ref.insert(param.clone());
+                if is_extern_c {
+                    self.by_ref.remove(param);
+                } else {
+                    self.by_ref.insert(param.clone());
+                }
                 self.by_mut.remove(param);
                 self.captured_common.remove(param);
             }
         } else {
             for (param, ty) in params.iter().zip(param_types) {
+                let rty = self.rust_type(ty);
                 if param == "_" {
-                    signature.push(format!("_: &{}", rust_type(ty)));
+                    if is_extern_c {
+                        signature.push(format!("_: {rty}"));
+                    } else {
+                        signature.push(format!("_: &{rty}"));
+                    }
                     continue;
                 }
-                signature.push(format!("v_{param}: &{}", rust_type(ty)));
-                self.by_ref.insert(param.clone());
+                if is_extern_c {
+                    signature.push(format!("mut v_{param}: {rty}"));
+                    self.by_ref.remove(param);
+                } else {
+                    signature.push(format!("v_{param}: &{rty}"));
+                    self.by_ref.insert(param.clone());
+                }
                 self.by_mut.remove(param);
                 self.captured_common.remove(param);
             }
         }
         let saved_out = std::mem::take(&mut self.out);
         let saved_indent = self.indent;
-        self.indent += 1;
+        let saved_rs_line = self.rs_line;
+        self.in_temp_buf += 1;
+        self.indent += if is_extern_c {
+            if wrap_catch { 3 } else { 2 }
+        } else {
+            1
+        };
         if tuple_unpack {
             let pats: Vec<String> = params
                 .iter()
                 .map(|p| {
                     if p == "_" {
                         "_".to_string()
+                    } else if is_extern_c {
+                        format!("mut v_{p}")
                     } else {
                         format!("ref v_{p}")
                     }
                 })
                 .collect();
-            self.line(&format!("let ({}) = *__tup;", pats.join(", ")));
+            if is_extern_c {
+                self.line(&format!("let ({}) = __tup;", pats.join(", ")));
+            } else {
+                self.line(&format!("let ({}) = *__tup;", pats.join(", ")));
+            }
         }
         let lambda_scope = self.scope();
-        for (param, ty) in params.iter().zip(param_types) {
-            if param != "_"
-                && self
-                    .analysis
-                    .mutated_lambda_params
-                    .contains(&(lambda_scope.clone(), param.clone()))
-            {
-                self.line(&format!(
-                    "let mut v_{param}: {} = (*v_{param}).clone();",
-                    rust_type(ty)
-                ));
-                self.by_ref.remove(param);
+        if !is_extern_c {
+            for (param, ty) in params.iter().zip(param_types) {
+                if param != "_"
+                    && self
+                        .analysis
+                        .mutated_lambda_params
+                        .contains(&(lambda_scope.clone(), param.clone()))
+                {
+                    self.line(&format!(
+                        "let mut v_{param}: {} = (*v_{param}).clone();",
+                        self.rust_type(ty)
+                    ));
+                    self.by_ref.remove(param);
+                }
             }
         }
         // имена включений и match внутри стрелочной функции — локальные переменные замыкания
@@ -1401,7 +1590,7 @@ impl<'a> Gen<'a> {
                 "let mut {}: {} = {};",
                 rust_ident(&key),
                 self.rust_var_type(&lambda_scope, &key, &ty),
-                default_value(&ty)
+                self.default_value(&ty)
             );
             self.line(&declaration);
         }
@@ -1410,6 +1599,8 @@ impl<'a> Gen<'a> {
         let value = self.stored(ret_ty, &code);
         self.line(&value);
         self.indent = saved_indent;
+        self.rs_line = saved_rs_line;
+        self.in_temp_buf -= 1;
         let buffer = std::mem::replace(&mut self.out, saved_out);
         self.scopes.pop();
         self.by_ref = saved_by_ref;
@@ -1418,11 +1609,112 @@ impl<'a> Gen<'a> {
         self.ctx_owned = saved_ctx_owned;
 
         let closing = INDENT.repeat(self.indent);
+        if is_extern_c {
+            let cb_name = self.fresh();
+            let ret_sig = if **ret_ty == Type::Unit {
+                String::new()
+            } else {
+                format!(" -> {}", self.rust_type(ret_ty))
+            };
+            let pad = INDENT.repeat(self.indent + 1);
+            let catch_pad = INDENT.repeat(self.indent + 2);
+            let mut block = String::from("{\n");
+            let _ = writeln!(
+                block,
+                "{pad}extern \"C\" fn {cb_name}({}){ret_sig} {{",
+                signature.join(", ")
+            );
+            if wrap_catch {
+                let _ = writeln!(
+                    block,
+                    "{catch_pad}std::panic::catch_unwind(core::panic::AssertUnwindSafe(move || {{"
+                );
+                block.push_str(&buffer);
+                let _ = writeln!(
+                    block,
+                    "{catch_pad}}})).unwrap_or_else(|_| std::process::abort())"
+                );
+            } else {
+                block.push_str(&buffer);
+            }
+            let _ = writeln!(block, "{pad}}}");
+            let _ = writeln!(block, "{pad}{cb_name}");
+            let _ = write!(block, "{closing}}}");
+            return Code::owned(block, ty);
+        }
         let closure = format!("move |{}| {{\n{buffer}{closing}}}", signature.join(", "));
         if !stored {
             return Code::owned(closure.replacen("move |", "|", 1), ty);
         }
-        let wrapped = format!("aoclang::rt::Func{}::new({closure})", params.len());
+        let wrapped = match fn_tier {
+            crate::types::FuncTier::FnPtr => {
+                if snapshot_lines.is_empty() && !uses_common_fn && !mutates_state {
+                    format!(
+                        "(({}) as {})",
+                        closure.replacen("move |", "|", 1),
+                        self.rust_type(&ty)
+                    )
+                } else if mutates_state {
+                    if !self.is_standalone_core() {
+                        format!(
+                            "aoclang::rt::LocalFunc{}::new_mut_with(aoclang::rt::reentrant_borrow_fail, {}, {closure})",
+                            params.len(),
+                            expr.line
+                        )
+                    } else {
+                        format!(
+                            "aoclang_rt_alloc::LocalFunc{}::new_mut_with(|__l| aoclang_rt_core::fail_core({}, aoclang_rt_core::RuntimeErrorKind::ReentrantBorrow, __l, \"reentrant borrow\"), {}, {closure})",
+                            params.len(),
+                            self.runtime_policy_expr(),
+                            expr.line
+                        )
+                    }
+                } else {
+                    format!(
+                        "{}::LocalFunc{}::new({closure})",
+                        self.func_mod(),
+                        params.len()
+                    )
+                }
+            }
+            crate::types::FuncTier::Local => {
+                if mutates_state {
+                    if !self.is_standalone_core() {
+                        format!(
+                            "aoclang::rt::LocalFunc{}::new_mut_with(aoclang::rt::reentrant_borrow_fail, {}, {closure})",
+                            params.len(),
+                            expr.line
+                        )
+                    } else {
+                        format!(
+                            "aoclang_rt_alloc::LocalFunc{}::new_mut_with(|__l| aoclang_rt_core::fail_core({}, aoclang_rt_core::RuntimeErrorKind::ReentrantBorrow, __l, \"reentrant borrow\"), {}, {closure})",
+                            params.len(),
+                            self.runtime_policy_expr(),
+                            expr.line
+                        )
+                    }
+                } else {
+                    format!(
+                        "{}::LocalFunc{}::new({closure})",
+                        self.func_mod(),
+                        params.len()
+                    )
+                }
+            }
+            crate::types::FuncTier::Sync => format!(
+                "{}::SyncFunc{}::new({closure})",
+                self.func_mod(),
+                params.len()
+            ),
+            crate::types::FuncTier::ExternC => closure.replacen("move |", "|", 1),
+        };
+        if snapshot_lines.is_empty()
+            && matches!(fn_tier, crate::types::FuncTier::FnPtr)
+            && !uses_common_fn
+            && !mutates_state
+        {
+            return Code::owned(wrapped, ty);
+        }
         // { let mut v_x = (v_x).clone(); …; aoclang::rt::FuncN::new(move |…| { … }) }
         let pad = INDENT.repeat(self.indent + 1);
         let mut block = String::from("{\n");
@@ -1457,23 +1749,68 @@ impl<'a> Gen<'a> {
                 return Some(scope.clone());
             }
         }
-        if self.common.iter().any(|c| c == key) {
+        if matches!(
+            self.scope(),
+            Scope::Common | Scope::Part(_) | Scope::Fn { .. }
+        ) && self.common.iter().any(|c| c == key)
+        {
             return Some(Scope::Common);
         }
         None
     }
 
+    fn push_bound_pat(pat: &Pattern, bound: &mut Vec<String>) {
+        match pat {
+            Pattern::Wild => {}
+            Pattern::Name(n) => bound.push(n.clone()),
+            Pattern::Tuple { parts, .. } => {
+                parts.iter().for_each(|p| Self::push_bound_pat(p, bound))
+            }
+        }
+    }
+
+    fn push_bound_mpat(pat: &MatchPat, bound: &mut Vec<String>) {
+        match pat {
+            MatchPat::Name(n) => bound.push(n.clone()),
+            MatchPat::Tuple(ps) | MatchPat::Or(ps) => {
+                ps.iter().for_each(|p| Self::push_bound_mpat(p, bound))
+            }
+            MatchPat::List { prefix, rest } => {
+                prefix.iter().for_each(|p| Self::push_bound_mpat(p, bound));
+                if let Some(r) = rest {
+                    Self::push_bound_mpat(r, bound);
+                }
+            }
+            MatchPat::Parse { inner: Some(p), .. } => {
+                Self::push_bound_mpat(p, bound);
+            }
+            MatchPat::Variant { args, .. } => {
+                for a in args {
+                    Self::push_bound_mpat(a, bound);
+                }
+            }
+            MatchPat::Struct { fields, .. } => {
+                for (_, p) in fields {
+                    Self::push_bound_mpat(p, bound);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Детерминированно собирает все внешние переменные, используемые в теле сохранённой лямбды,
-    /// и отмечает вызовы пользовательских функций, читающих `common`.
-    fn collect_free_captures(
+    /// отмечает вызовы пользовательских функций, читающих `common`, а также проверяет,
+    /// мутирует ли тело захваченные переменные или состояние `common`.
+    fn collect_free_captures_full(
         &self,
         expr: &Expr,
         bound: &mut Vec<String>,
         out: &mut Vec<(Scope, String)>,
         uses_common_fn: &mut bool,
+        mutates_state: &mut bool,
     ) {
         if let Some(low) = self.analysis.lowered.get(&expr.id) {
-            self.collect_free_captures(low, bound, out, uses_common_fn);
+            self.collect_free_captures_full(low, bound, out, uses_common_fn, mutates_state);
             return;
         }
         match &expr.kind {
@@ -1509,60 +1846,115 @@ impl<'a> Gen<'a> {
                 }
             }
             ExprKind::Unary { operand, .. } | ExprKind::Not(operand) => {
-                self.collect_free_captures(operand, bound, out, uses_common_fn);
+                self.collect_free_captures_full(operand, bound, out, uses_common_fn, mutates_state);
             }
             ExprKind::Binary { lhs, rhs, .. } => {
-                self.collect_free_captures(lhs, bound, out, uses_common_fn);
-                self.collect_free_captures(rhs, bound, out, uses_common_fn);
+                self.collect_free_captures_full(lhs, bound, out, uses_common_fn, mutates_state);
+                self.collect_free_captures_full(rhs, bound, out, uses_common_fn, mutates_state);
             }
             ExprKind::Compare { first, rest } => {
-                self.collect_free_captures(first, bound, out, uses_common_fn);
+                self.collect_free_captures_full(first, bound, out, uses_common_fn, mutates_state);
                 for (_, rhs) in rest {
-                    self.collect_free_captures(rhs, bound, out, uses_common_fn);
+                    self.collect_free_captures_full(rhs, bound, out, uses_common_fn, mutates_state);
                 }
             }
             ExprKind::Boolean { operands, .. } => {
                 for op in operands {
-                    self.collect_free_captures(op, bound, out, uses_common_fn);
+                    self.collect_free_captures_full(op, bound, out, uses_common_fn, mutates_state);
                 }
             }
             ExprKind::Call { func, args } => {
-                if let ExprKind::Name(name) = &func.kind
+                let mut check_fn_key = |fn_key: &(Scope, String)| {
+                    if self.ctx_parameter(fn_key).is_some() {
+                        *uses_common_fn = true;
+                    }
+                    if self.ctx_mut.contains(fn_key) {
+                        *mutates_state = true;
+                    }
+                    if let Some(modes) = self.analysis.param_modes.get(fn_key) {
+                        for (arg, mode) in args.iter().filter(|a| a.name.is_none()).zip(modes) {
+                            if *mode == ParamMode::Mutate
+                                && let Some(root) =
+                                    crate::params::place_root(&arg.value, &self.analysis.lowered)
+                                && !bound.iter().any(|b| b == root)
+                            {
+                                *mutates_state = true;
+                            }
+                        }
+                    }
+                };
+                if let Some(fn_key) = self.analysis.resolved_call_targets.get(&func.id).cloned() {
+                    check_fn_key(&fn_key);
+                } else if let ExprKind::Name(name) = &func.kind
                     && !bound.contains(name)
                     && !self.analysis.names.contains_key(&func.id)
                     && let Some(fn_key) = self.function_key(name)
                 {
-                    if self.ctx_parameter(&fn_key).is_some() {
-                        *uses_common_fn = true;
-                    }
+                    check_fn_key(&fn_key);
                 } else {
-                    self.collect_free_captures(func, bound, out, uses_common_fn);
+                    if let ExprKind::Name(name) = &func.kind
+                        && matches!(
+                            name.as_str(),
+                            "rotate!" | "roll!" | "rotate_to!" | "roll_to!" | "sorted!"
+                        )
+                        && let Some(arg0) = args.iter().find(|a| a.name.is_none())
+                        && let Some(root) =
+                            crate::params::place_root(&arg0.value, &self.analysis.lowered)
+                        && !bound.iter().any(|b| b == root)
+                    {
+                        *mutates_state = true;
+                    }
+                    self.collect_free_captures_full(
+                        func,
+                        bound,
+                        out,
+                        uses_common_fn,
+                        mutates_state,
+                    );
                 }
                 for arg in args {
-                    self.collect_free_captures(&arg.value, bound, out, uses_common_fn);
+                    self.collect_free_captures_full(
+                        &arg.value,
+                        bound,
+                        out,
+                        uses_common_fn,
+                        mutates_state,
+                    );
                 }
             }
-            ExprKind::Method { recv, args, .. } => {
-                self.collect_free_captures(recv, bound, out, uses_common_fn);
+            ExprKind::Method { recv, name, args } => {
+                if MUTATING.contains(&name.as_str())
+                    && let Some(root) = crate::params::place_root(recv, &self.analysis.lowered)
+                    && !bound.iter().any(|b| b == root)
+                {
+                    *mutates_state = true;
+                }
+                self.collect_free_captures_full(recv, bound, out, uses_common_fn, mutates_state);
                 for arg in args {
-                    self.collect_free_captures(&arg.value, bound, out, uses_common_fn);
+                    self.collect_free_captures_full(
+                        &arg.value,
+                        bound,
+                        out,
+                        uses_common_fn,
+                        mutates_state,
+                    );
                 }
             }
             ExprKind::Index { recv, index } => {
-                self.collect_free_captures(recv, bound, out, uses_common_fn);
-                self.collect_free_captures(index, bound, out, uses_common_fn);
+                self.collect_free_captures_full(recv, bound, out, uses_common_fn, mutates_state);
+                self.collect_free_captures_full(index, bound, out, uses_common_fn, mutates_state);
             }
             ExprKind::IndexDefault {
                 recv,
                 index,
                 default,
             } => {
-                self.collect_free_captures(recv, bound, out, uses_common_fn);
-                self.collect_free_captures(index, bound, out, uses_common_fn);
-                self.collect_free_captures(default, bound, out, uses_common_fn);
+                self.collect_free_captures_full(recv, bound, out, uses_common_fn, mutates_state);
+                self.collect_free_captures_full(index, bound, out, uses_common_fn, mutates_state);
+                self.collect_free_captures_full(default, bound, out, uses_common_fn, mutates_state);
             }
             ExprKind::Attr { recv, .. } => {
-                self.collect_free_captures(recv, bound, out, uses_common_fn);
+                self.collect_free_captures_full(recv, bound, out, uses_common_fn, mutates_state);
             }
             ExprKind::Slice {
                 recv,
@@ -1570,46 +1962,67 @@ impl<'a> Gen<'a> {
                 stop,
                 step,
             } => {
-                self.collect_free_captures(recv, bound, out, uses_common_fn);
+                self.collect_free_captures_full(recv, bound, out, uses_common_fn, mutates_state);
                 if let Some(s) = start {
-                    self.collect_free_captures(s, bound, out, uses_common_fn);
+                    self.collect_free_captures_full(s, bound, out, uses_common_fn, mutates_state);
                 }
                 if let Some(e) = stop {
-                    self.collect_free_captures(e, bound, out, uses_common_fn);
+                    self.collect_free_captures_full(e, bound, out, uses_common_fn, mutates_state);
                 }
                 if let Some(st) = step {
-                    self.collect_free_captures(st, bound, out, uses_common_fn);
+                    self.collect_free_captures_full(st, bound, out, uses_common_fn, mutates_state);
                 }
             }
             ExprKind::Range { start, stop, .. } => {
-                self.collect_free_captures(start, bound, out, uses_common_fn);
-                self.collect_free_captures(stop, bound, out, uses_common_fn);
+                self.collect_free_captures_full(start, bound, out, uses_common_fn, mutates_state);
+                self.collect_free_captures_full(stop, bound, out, uses_common_fn, mutates_state);
             }
             ExprKind::Unwrap(inner) => {
-                self.collect_free_captures(inner, bound, out, uses_common_fn);
+                self.collect_free_captures_full(inner, bound, out, uses_common_fn, mutates_state);
             }
             ExprKind::Coalesce { lhs, rhs } => {
-                self.collect_free_captures(lhs, bound, out, uses_common_fn);
-                self.collect_free_captures(rhs, bound, out, uses_common_fn);
+                self.collect_free_captures_full(lhs, bound, out, uses_common_fn, mutates_state);
+                self.collect_free_captures_full(rhs, bound, out, uses_common_fn, mutates_state);
             }
             ExprKind::Match { subject, arms } => {
-                self.collect_free_captures(subject, bound, out, uses_common_fn);
+                self.collect_free_captures_full(subject, bound, out, uses_common_fn, mutates_state);
                 for arm in arms {
+                    let saved = bound.len();
+                    Self::push_bound_mpat(&arm.pat, bound);
                     if let Some(guard) = &arm.guard {
-                        self.collect_free_captures(guard, bound, out, uses_common_fn);
+                        self.collect_free_captures_full(
+                            guard,
+                            bound,
+                            out,
+                            uses_common_fn,
+                            mutates_state,
+                        );
                     }
-                    self.collect_free_captures(&arm.body, bound, out, uses_common_fn);
+                    self.collect_free_captures_full(
+                        &arm.body,
+                        bound,
+                        out,
+                        uses_common_fn,
+                        mutates_state,
+                    );
+                    bound.truncate(saved);
                 }
             }
             ExprKind::List(items) | ExprKind::Set(items) | ExprKind::Tuple(items) => {
                 for item in items {
-                    self.collect_free_captures(item, bound, out, uses_common_fn);
+                    self.collect_free_captures_full(
+                        item,
+                        bound,
+                        out,
+                        uses_common_fn,
+                        mutates_state,
+                    );
                 }
             }
             ExprKind::Dict(pairs) => {
                 for (k, v) in pairs {
-                    self.collect_free_captures(k, bound, out, uses_common_fn);
-                    self.collect_free_captures(v, bound, out, uses_common_fn);
+                    self.collect_free_captures_full(k, bound, out, uses_common_fn, mutates_state);
+                    self.collect_free_captures_full(v, bound, out, uses_common_fn, mutates_state);
                 }
             }
             ExprKind::Lambda {
@@ -1618,7 +2031,24 @@ impl<'a> Gen<'a> {
             } => {
                 let saved = bound.len();
                 bound.extend(inner_params.iter().cloned());
-                self.collect_free_captures(inner_body, bound, out, uses_common_fn);
+                if self.analysis.stored_lambdas.contains(&expr.id) {
+                    let mut nested_mut = false;
+                    self.collect_free_captures_full(
+                        inner_body,
+                        bound,
+                        out,
+                        uses_common_fn,
+                        &mut nested_mut,
+                    );
+                } else {
+                    self.collect_free_captures_full(
+                        inner_body,
+                        bound,
+                        out,
+                        uses_common_fn,
+                        mutates_state,
+                    );
+                }
                 bound.truncate(saved);
             }
             ExprKind::Comprehension {
@@ -1629,71 +2059,152 @@ impl<'a> Gen<'a> {
                 expr: item,
                 clauses,
             } => {
+                let saved = bound.len();
                 for clause in clauses {
-                    self.collect_free_captures(&clause.iter, bound, out, uses_common_fn);
+                    self.collect_free_captures_full(
+                        &clause.iter,
+                        bound,
+                        out,
+                        uses_common_fn,
+                        mutates_state,
+                    );
+                    Self::push_bound_pat(&clause.pattern, bound);
                     if let Some(c) = &clause.cond {
-                        self.collect_free_captures(c, bound, out, uses_common_fn);
+                        self.collect_free_captures_full(
+                            c,
+                            bound,
+                            out,
+                            uses_common_fn,
+                            mutates_state,
+                        );
                     }
                 }
-                self.collect_free_captures(item, bound, out, uses_common_fn);
+                self.collect_free_captures_full(item, bound, out, uses_common_fn, mutates_state);
+                bound.truncate(saved);
             }
             ExprKind::DictComp {
                 key,
                 value,
                 clauses,
             } => {
+                let saved = bound.len();
                 for clause in clauses {
-                    self.collect_free_captures(&clause.iter, bound, out, uses_common_fn);
+                    self.collect_free_captures_full(
+                        &clause.iter,
+                        bound,
+                        out,
+                        uses_common_fn,
+                        mutates_state,
+                    );
+                    Self::push_bound_pat(&clause.pattern, bound);
                     if let Some(c) = &clause.cond {
-                        self.collect_free_captures(c, bound, out, uses_common_fn);
+                        self.collect_free_captures_full(
+                            c,
+                            bound,
+                            out,
+                            uses_common_fn,
+                            mutates_state,
+                        );
                     }
                 }
-                self.collect_free_captures(key, bound, out, uses_common_fn);
-                self.collect_free_captures(value, bound, out, uses_common_fn);
+                self.collect_free_captures_full(key, bound, out, uses_common_fn, mutates_state);
+                self.collect_free_captures_full(value, bound, out, uses_common_fn, mutates_state);
+                bound.truncate(saved);
             }
             ExprKind::IfExp {
                 cond,
                 then,
                 otherwise,
             } => {
-                self.collect_free_captures(cond, bound, out, uses_common_fn);
-                self.collect_free_captures(then, bound, out, uses_common_fn);
-                self.collect_free_captures(otherwise, bound, out, uses_common_fn);
+                self.collect_free_captures_full(cond, bound, out, uses_common_fn, mutates_state);
+                self.collect_free_captures_full(then, bound, out, uses_common_fn, mutates_state);
+                self.collect_free_captures_full(
+                    otherwise,
+                    bound,
+                    out,
+                    uses_common_fn,
+                    mutates_state,
+                );
             }
             ExprKind::PipeBind(pb) => {
-                self.collect_free_captures(&pb.input, bound, out, uses_common_fn);
+                self.collect_free_captures_full(
+                    &pb.input,
+                    bound,
+                    out,
+                    uses_common_fn,
+                    mutates_state,
+                );
                 let saved = bound.len();
                 bound.push(pb.var.clone());
-                self.collect_free_captures(&pb.body, bound, out, uses_common_fn);
+                self.collect_free_captures_full(
+                    &pb.body,
+                    bound,
+                    out,
+                    uses_common_fn,
+                    mutates_state,
+                );
                 bound.truncate(saved);
             }
-            ExprKind::DoBlock { stmts, result } => {
+            ExprKind::DoBlock { stmts, result }
+            | ExprKind::UnsafeBlock { stmts, result }
+            | ExprKind::AsyncBlock { stmts, result, .. } => {
                 let saved = bound.len();
                 if let Some(locals) = self.analysis.do_local_names.get(&expr.id) {
                     bound.extend(locals.iter().cloned());
                 }
-                self.collect_free_captures_stmts(stmts, bound, out, uses_common_fn);
+                self.collect_free_captures_stmts_full(
+                    stmts,
+                    bound,
+                    out,
+                    uses_common_fn,
+                    mutates_state,
+                );
                 if let Some(res) = result {
-                    self.collect_free_captures(res, bound, out, uses_common_fn);
+                    self.collect_free_captures_full(res, bound, out, uses_common_fn, mutates_state);
                 }
                 bound.truncate(saved);
             }
-            ExprKind::Int(_)
+            ExprKind::StructLit { fields, .. } => {
+                for (_, v) in fields {
+                    self.collect_free_captures_full(v, bound, out, uses_common_fn, mutates_state);
+                }
+            }
+            ExprKind::Try(inner) | ExprKind::Await(inner) | ExprKind::Cast { expr: inner, .. } => {
+                self.collect_free_captures_full(inner, bound, out, uses_common_fn, mutates_state);
+            }
+            ExprKind::It => {
+                if bound.iter().any(|b| b == "it") {
+                    return;
+                }
+                let Some(key) = self.analysis.names.get(&expr.id) else {
+                    return;
+                };
+                let Some(owner) = self.outer_owner_of(key) else {
+                    return;
+                };
+                let entry = (owner, key.clone());
+                if !out.contains(&entry) {
+                    out.push(entry);
+                }
+            }
+            ExprKind::MacroCall { .. }
+            | ExprKind::Int { .. }
             | ExprKind::Float(_)
             | ExprKind::Str(_)
             | ExprKind::Bool(_)
             | ExprKind::Null
-            | ExprKind::It
+            | ExprKind::Path(_)
             | ExprKind::Pipe { .. } => {}
         }
     }
 
-    fn collect_free_captures_stmts(
+    fn collect_free_captures_stmts_full(
         &self,
         stmts: &[Stmt],
         bound: &mut Vec<String>,
         out: &mut Vec<(Scope, String)>,
         uses_common_fn: &mut bool,
+        mutates_state: &mut bool,
     ) {
         fn push_pat(pat: &Pattern, bound: &mut Vec<String>) {
             match pat {
@@ -1717,6 +2228,16 @@ impl<'a> Gen<'a> {
                 MatchPat::Parse { inner: Some(p), .. } => {
                     push_mpat(p, bound);
                 }
+                MatchPat::Variant { args, .. } => {
+                    for a in args {
+                        push_mpat(a, bound);
+                    }
+                }
+                MatchPat::Struct { fields, .. } => {
+                    for (_, p) in fields {
+                        push_mpat(p, bound);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1724,55 +2245,152 @@ impl<'a> Gen<'a> {
             match &stmt.kind {
                 StmtKind::Assign { targets, value } => {
                     for t in targets {
-                        self.collect_free_captures(t, bound, out, uses_common_fn);
+                        if let Some(root) = crate::params::place_root(t, &self.analysis.lowered)
+                            && !bound.iter().any(|b| b == root)
+                        {
+                            *mutates_state = true;
+                        }
+                        self.collect_free_captures_full(
+                            t,
+                            bound,
+                            out,
+                            uses_common_fn,
+                            mutates_state,
+                        );
                     }
-                    self.collect_free_captures(value, bound, out, uses_common_fn);
+                    self.collect_free_captures_full(
+                        value,
+                        bound,
+                        out,
+                        uses_common_fn,
+                        mutates_state,
+                    );
+                }
+                StmtKind::TypedAssign { value, .. } => {
+                    self.collect_free_captures_full(
+                        value,
+                        bound,
+                        out,
+                        uses_common_fn,
+                        mutates_state,
+                    );
                 }
                 StmtKind::AugAssign { target, value, .. } => {
-                    self.collect_free_captures(target, bound, out, uses_common_fn);
-                    self.collect_free_captures(value, bound, out, uses_common_fn);
+                    if let Some(root) = crate::params::place_root(target, &self.analysis.lowered)
+                        && !bound.iter().any(|b| b == root)
+                    {
+                        *mutates_state = true;
+                    }
+                    self.collect_free_captures_full(
+                        target,
+                        bound,
+                        out,
+                        uses_common_fn,
+                        mutates_state,
+                    );
+                    self.collect_free_captures_full(
+                        value,
+                        bound,
+                        out,
+                        uses_common_fn,
+                        mutates_state,
+                    );
                 }
                 StmtKind::Expr(e) | StmtKind::Assert(e) => {
-                    self.collect_free_captures(e, bound, out, uses_common_fn);
+                    self.collect_free_captures_full(e, bound, out, uses_common_fn, mutates_state);
                 }
                 StmtKind::Return(opt) => {
                     if let Some(e) = opt {
-                        self.collect_free_captures(e, bound, out, uses_common_fn);
+                        self.collect_free_captures_full(
+                            e,
+                            bound,
+                            out,
+                            uses_common_fn,
+                            mutates_state,
+                        );
                     }
                 }
                 StmtKind::If { arms, otherwise } => {
                     for (cond, body) in arms {
-                        self.collect_free_captures(cond.expr(), bound, out, uses_common_fn);
+                        self.collect_free_captures_full(
+                            cond.expr(),
+                            bound,
+                            out,
+                            uses_common_fn,
+                            mutates_state,
+                        );
                         let saved = bound.len();
                         if let Cond::Let { pattern, .. } = cond {
                             push_pat(pattern, bound);
                         }
-                        self.collect_free_captures_stmts(body, bound, out, uses_common_fn);
+                        self.collect_free_captures_stmts_full(
+                            body,
+                            bound,
+                            out,
+                            uses_common_fn,
+                            mutates_state,
+                        );
                         bound.truncate(saved);
                     }
                     if let Some(body) = otherwise {
-                        self.collect_free_captures_stmts(body, bound, out, uses_common_fn);
+                        self.collect_free_captures_stmts_full(
+                            body,
+                            bound,
+                            out,
+                            uses_common_fn,
+                            mutates_state,
+                        );
                     }
                 }
                 StmtKind::Match { subject, arms } => {
-                    self.collect_free_captures(subject, bound, out, uses_common_fn);
+                    self.collect_free_captures_full(
+                        subject,
+                        bound,
+                        out,
+                        uses_common_fn,
+                        mutates_state,
+                    );
                     for arm in arms {
                         let saved = bound.len();
                         push_mpat(&arm.pat, bound);
                         if let Some(g) = &arm.guard {
-                            self.collect_free_captures(g, bound, out, uses_common_fn);
+                            self.collect_free_captures_full(
+                                g,
+                                bound,
+                                out,
+                                uses_common_fn,
+                                mutates_state,
+                            );
                         }
-                        self.collect_free_captures_stmts(&arm.body, bound, out, uses_common_fn);
+                        self.collect_free_captures_stmts_full(
+                            &arm.body,
+                            bound,
+                            out,
+                            uses_common_fn,
+                            mutates_state,
+                        );
                         bound.truncate(saved);
                     }
                 }
                 StmtKind::While { cond, body } => {
-                    self.collect_free_captures(cond.expr(), bound, out, uses_common_fn);
+                    self.collect_free_captures_full(
+                        cond.expr(),
+                        bound,
+                        out,
+                        uses_common_fn,
+                        mutates_state,
+                    );
                     let saved = bound.len();
                     if let Cond::Let { pattern, .. } = cond {
                         push_pat(pattern, bound);
                     }
-                    self.collect_free_captures_stmts(body, bound, out, uses_common_fn);
+                    self.collect_free_captures_stmts_full(
+                        body,
+                        bound,
+                        out,
+                        uses_common_fn,
+                        mutates_state,
+                    );
                     bound.truncate(saved);
                 }
                 StmtKind::For {
@@ -1780,11 +2398,52 @@ impl<'a> Gen<'a> {
                     iter,
                     body,
                 } => {
-                    self.collect_free_captures(iter, bound, out, uses_common_fn);
+                    self.collect_free_captures_full(
+                        iter,
+                        bound,
+                        out,
+                        uses_common_fn,
+                        mutates_state,
+                    );
                     let saved = bound.len();
                     push_pat(pattern, bound);
-                    self.collect_free_captures_stmts(body, bound, out, uses_common_fn);
+                    self.collect_free_captures_stmts_full(
+                        body,
+                        bound,
+                        out,
+                        uses_common_fn,
+                        mutates_state,
+                    );
                     bound.truncate(saved);
+                }
+                StmtKind::Unsafe { body } => {
+                    self.collect_free_captures_stmts_full(
+                        body,
+                        bound,
+                        out,
+                        uses_common_fn,
+                        mutates_state,
+                    );
+                }
+                StmtKind::When {
+                    body, otherwise, ..
+                } => {
+                    self.collect_free_captures_stmts_full(
+                        body,
+                        bound,
+                        out,
+                        uses_common_fn,
+                        mutates_state,
+                    );
+                    if let Some(alt) = otherwise {
+                        self.collect_free_captures_stmts_full(
+                            alt,
+                            bound,
+                            out,
+                            uses_common_fn,
+                            mutates_state,
+                        );
+                    }
                 }
                 StmtKind::FnDef { .. } | StmtKind::Break | StmtKind::Continue | StmtKind::Pass => {}
             }
@@ -1793,16 +2452,79 @@ impl<'a> Gen<'a> {
 
     // ---------------------------------------------------------------- поля
 
-    pub(super) fn attr(&mut self, expr: &Expr, recv: &Expr, name: &str, _mutate: bool) -> Code {
+    pub(super) fn attr(&mut self, expr: &Expr, recv: &Expr, name: &str, mutate: bool) -> Code {
         let ty = self.ty(expr);
         let recv_ty = self.ty(recv);
-        let r = self.expr(recv);
+        let r = if mutate {
+            self.expr_mut(recv)
+        } else {
+            self.expr(recv)
+        };
         if r.ty == Type::Never || recv_ty == Type::Never {
             let pre = r.pre.clone();
             return self.never_code_from(pre, &[r], ty);
         }
         let place = r.place();
         let text = match &recv_ty {
+            Type::Struct { id, .. } => {
+                let ident = super::rust_item_ident(name);
+                if self
+                    .analysis
+                    .struct_defs
+                    .get(id)
+                    .is_some_and(|sd| sd.is_bitfield)
+                {
+                    return Code {
+                        pre: r.pre,
+                        val: Val::Owned(format!("{place}.{ident}()")),
+                        ty,
+                        deferred_effect: r.deferred_effect,
+                    };
+                }
+                if self.is_packed_struct(*id) {
+                    return Code {
+                        pre: r.pre,
+                        val: Val::Owned(format!(
+                            "unsafe {{ core::ptr::addr_of!({place}.{ident}).read_unaligned() }}"
+                        )),
+                        ty,
+                        deferred_effect: r.deferred_effect,
+                    };
+                }
+                if self
+                    .analysis
+                    .struct_defs
+                    .get(id)
+                    .is_some_and(|sd| sd.is_union)
+                {
+                    let is_manual = !super::is_copy(&ty);
+                    let suffix = if is_manual {
+                        format!("unsafe {{ (*{place}.{ident}).clone() }}")
+                    } else {
+                        format!("unsafe {{ {place}.{ident} }}")
+                    };
+                    return Code {
+                        pre: r.pre,
+                        val: Val::Owned(suffix),
+                        ty,
+                        deferred_effect: r.deferred_effect,
+                    };
+                }
+                return Code {
+                    pre: r.pre,
+                    val: Val::Place(format!("{place}.{ident}")),
+                    ty,
+                    deferred_effect: r.deferred_effect,
+                };
+            }
+            Type::ForeignRust { .. } => {
+                return Code {
+                    pre: r.pre,
+                    val: Val::Place(format!("{place}.{}", super::rust_item_ident(name))),
+                    ty,
+                    deferred_effect: r.deferred_effect,
+                };
+            }
             Type::Grid => match name {
                 "w" | "h" => format!("({place}.{name} as i64)"),
                 "rows" | "cols" => format!("({place}).{name}()"),
@@ -1811,7 +2533,7 @@ impl<'a> Gen<'a> {
             Type::AABox(_) | Type::Segment(_) | Type::Ray(_) | Type::Line(_) | Type::Ball(_) => {
                 geom::geom_attr_text(&place, &recv_ty, name, expr.line)
             }
-            _ => unreachable!("поля у сетки или примитивов геометрии"),
+            _ => unreachable!("поля у сетки, структур или примитивов геометрии"),
         };
         Code {
             pre: r.pre,
@@ -1839,6 +2561,26 @@ impl<'a> Gen<'a> {
     pub(super) fn method(&mut self, expr: &Expr, recv: &Expr, name: &str, args: &[Arg]) -> Code {
         let ty = self.ty(expr);
         let line = expr.line;
+        if let Some(key) = self.analysis.resolved_call_targets.get(&expr.id).cloned() {
+            let has_self = self
+                .analysis
+                .fn_sigs
+                .get(&key)
+                .and_then(|s| s.sig.params.first())
+                .is_some_and(|p| p.name == "self")
+                || self.analysis.functions[&key].params.len() == args.len() + 1;
+            if has_self {
+                let mut all_args = Vec::with_capacity(args.len() + 1);
+                all_args.push(Arg {
+                    name: None,
+                    value: recv.clone(),
+                });
+                all_args.extend(args.iter().cloned());
+                return self.call_function(expr, &key, &all_args);
+            } else {
+                return self.call_function(expr, &key, args);
+            }
+        }
         if let ExprKind::Name(rname) = &recv.kind
             && rname == "Ray"
             && name == "through"
@@ -1874,7 +2616,7 @@ impl<'a> Gen<'a> {
         keep_place.push(mutating);
         for arg in args {
             let code = self.expr(&arg.value);
-            let should_snapshot = !matches!(code.ty, Type::Func(..))
+            let should_snapshot = !matches!(code.ty, Type::Func { .. })
                 && (mutating
                     || (cb_mut_ctx && self.touches_common_place(&code))
                     || self.inline_args_mutate_var(args, &arg.value));
@@ -1934,14 +2676,16 @@ impl<'a> Gen<'a> {
                 format!("{place}.split_whitespace().map(String::from).collect::<Vec<String>>()")
             }
             (Type::Str, "chars") => format!("{place}.chars().collect::<Vec<char>>()"),
-            (Type::Str, "nums") => format!("aoclang::rt::nums({refer}, {line})"),
-            (Type::Str, "blocks") => format!("aoclang::rt::blocks({refer})"),
+            (Type::Str, "nums") => self.call_rt_policy("nums", &format!("{refer}, {line}")),
+            (Type::Str, "blocks") => format!("{}::blocks({refer})", self.alloc_rt_mod()),
             (Type::List(_), "nums") => {
-                format!("aoclang::rt::nums(&({place}.join(\"\n\")), {line})")
+                self.call_rt_policy("nums", &format!("&({place}.join(\"\\n\")), {line}"))
             }
             (Type::Set(_), "nums") => {
-                format!(
-                    "aoclang::rt::nums(&(aoclang::seq::set_to_vec({refer}).join(\"\n\")), {line})"
+                let seq = self.alloc_seq_mod();
+                self.call_rt_policy(
+                    "nums",
+                    &format!("&({seq}::set_to_vec({refer}).join(\"\\n\")), {line}"),
                 )
             }
             (Type::Str, "split") => {
@@ -1954,8 +2698,8 @@ impl<'a> Gen<'a> {
                     )
                 }
             }
-            (Type::Str, "int") => format!("aoclang::rt::parse_int({refer}, {line})"),
-            (Type::Str, "float") => format!("aoclang::rt::parse_float({refer}, {line})"),
+            (Type::Str, "int") => self.call_rt_policy("parse_int", &format!("{refer}, {line}")),
+            (Type::Str, "float") => self.call_rt_policy("parse_float", &format!("{refer}, {line}")),
             (Type::Str, "strip") => format!("{place}.trim().to_string()"),
             (Type::Str, "upper") => format!("{place}.to_uppercase()"),
             (Type::Str, "lower") => format!("{place}.to_lowercase()"),
@@ -1964,61 +2708,69 @@ impl<'a> Gen<'a> {
             }
             (Type::Str, "starts") => format!("{place}.starts_with({}.as_str())", arg(0)),
             (Type::Str, "ends") => format!("{place}.ends_with({}.as_str())", arg(0)),
-            (Type::Str, "find") => format!("aoclang::rt::find_str({refer}, &({}))", arg(0)),
-            (Type::Str, "join") => match &positional[0].ty {
-                Type::List(elem) if **elem == Type::Char => format!(
-                    "aoclang::seq::join_chars({}, {refer})",
-                    positional[0].refer()
-                ),
-                Type::Set(elem) if **elem == Type::Char => format!(
-                    "aoclang::seq::join_chars(&aoclang::seq::set_to_vec({}), {refer})",
-                    positional[0].refer()
-                ),
-                Type::Set(_) => format!(
-                    "aoclang::seq::set_to_vec({}).join(({}).as_str())",
-                    positional[0].refer(),
-                    r.place()
-                ),
-                _ => format!("({}).join(({}).as_str())", positional[0].place(), r.place()),
-            },
+            (Type::Str, "find") => {
+                format!("{}::find_str({refer}, &({}))", self.alloc_rt_mod(), arg(0))
+            }
+            (Type::Str, "join") => {
+                let seq = self.alloc_seq_mod();
+                match &positional[0].ty {
+                    Type::List(elem) if **elem == Type::Char => {
+                        format!("{seq}::join_chars({}, {refer})", positional[0].refer())
+                    }
+                    Type::Set(elem) if **elem == Type::Char => format!(
+                        "{seq}::join_chars(&{seq}::set_to_vec({}), {refer})",
+                        positional[0].refer()
+                    ),
+                    Type::Set(_) => format!(
+                        "{seq}::set_to_vec({}).join(({}).as_str())",
+                        positional[0].refer(),
+                        r.place()
+                    ),
+                    _ => format!("({}).join(({}).as_str())", positional[0].place(), r.place()),
+                }
+            }
             (Type::Str, "repeat_to") => {
-                format!("aoclang::seq::repeat_to_str({refer}, {}, {line})", arg(0))
+                self.call_seq_policy("repeat_to_str", &format!("{refer}, {}, {line}", arg(0)))
             }
             (Type::Str, "period_len") => {
                 let wild = opt_char_arg(named_code("wild").as_ref());
-                format!("aoclang::seq::period_len_str({refer}, {wild})")
+                format!("{}::period_len_str({refer}, {wild})", self.alloc_seq_mod())
             }
             (Type::Str, "period") => {
                 let wild = opt_char_arg(named_code("wild").as_ref());
                 let fill = opt_char_arg(named_code("fill").as_ref());
-                format!("aoclang::seq::period_str({refer}, {wild}, {fill})")
-            }
-            (Type::Str, "rotate" | "roll") => {
-                let dir = named_text("dir", "aoclang::seq::DIR_LEFT");
                 format!(
-                    "aoclang::seq::rotate_str({refer}, {}, {dir}, {line})",
-                    arg(0)
+                    "{}::period_str({refer}, {wild}, {fill})",
+                    self.alloc_seq_mod()
                 )
             }
+            (Type::Str, "rotate" | "roll") => {
+                let dir_def = format!("{}::DIR_LEFT", self.alloc_seq_mod());
+                let dir = named_text("dir", &dir_def);
+                self.call_seq_policy("rotate_str", &format!("{refer}, {}, {dir}, {line}", arg(0)))
+            }
             (Type::Str, "rotate!" | "roll!") => {
-                let dir = named_text("dir", "aoclang::seq::DIR_LEFT");
-                format!(
-                    "aoclang::seq::rotate_str_mut(&mut {place}, {}, {dir}, {line})",
-                    arg(0)
+                let dir_def = format!("{}::DIR_LEFT", self.alloc_seq_mod());
+                let dir = named_text("dir", &dir_def);
+                self.call_seq_policy(
+                    "rotate_str_mut",
+                    &format!("&mut {place}, {}, {dir}, {line}", arg(0)),
                 )
             }
             (Type::Str, "rotate_to" | "roll_to") => {
-                let dir = named_text("dir", "aoclang::seq::DIR_LEFT");
-                format!(
-                    "aoclang::seq::rotate_to_str({refer}, {}, {dir}, {line})",
-                    char_arg(&positional[0])
+                let dir_def = format!("{}::DIR_LEFT", self.alloc_seq_mod());
+                let dir = named_text("dir", &dir_def);
+                self.call_seq_policy(
+                    "rotate_to_str",
+                    &format!("{refer}, {}, {dir}, {line}", char_arg(&positional[0])),
                 )
             }
             (Type::Str, "rotate_to!" | "roll_to!") => {
-                let dir = named_text("dir", "aoclang::seq::DIR_LEFT");
-                format!(
-                    "aoclang::seq::rotate_to_str_mut(&mut {place}, {}, {dir}, {line})",
-                    char_arg(&positional[0])
+                let dir_def = format!("{}::DIR_LEFT", self.alloc_seq_mod());
+                let dir = named_text("dir", &dir_def);
+                self.call_seq_policy(
+                    "rotate_to_str_mut",
+                    &format!("&mut {place}, {}, {dir}, {line}", char_arg(&positional[0])),
                 )
             }
             (Type::Str, "parse" | "matches" | "scan") => {
@@ -2042,20 +2794,23 @@ impl<'a> Gen<'a> {
             }
             (Type::List(_), "pop") => {
                 if positional.is_empty() {
-                    format!(
-                        "{place}.pop().unwrap_or_else(|| aoclang::rt::fail({line}, \"pop от пустого списка\"))"
-                    )
+                    let fail_call =
+                        self.fail_expr_call("UserFail", line, "\"pop от пустого списка\"");
+                    format!("{place}.pop().unwrap_or_else(|| {fail_call})")
                 } else {
-                    format!(
-                        "aoclang::seq::pop_at(&mut {place}, Some({}), {line})",
-                        arg(0)
+                    self.call_seq_policy(
+                        "pop_at",
+                        &format!("&mut {place}, Some({}), {line}", arg(0)),
                     )
                 }
             }
-            (Type::List(elem_ty), "insert") => format!(
-                "aoclang::seq::insert(&mut {place}, {}, {}, {line})",
-                arg(0),
-                self.stored(elem_ty, &positional[1])
+            (Type::List(elem_ty), "insert") => self.call_seq_policy(
+                "insert",
+                &format!(
+                    "&mut {place}, {}, {}, {line}",
+                    arg(0),
+                    self.stored(elem_ty, &positional[1])
+                ),
             ),
             (Type::List(elem_ty), "remove") => {
                 let target_ref = if is_optional(elem_ty)
@@ -2065,7 +2820,10 @@ impl<'a> Gen<'a> {
                 } else {
                     arg_ref(0)
                 };
-                format!("aoclang::seq::remove_value(&mut {place}, {target_ref}, {line})")
+                self.call_seq_policy(
+                    "remove_value",
+                    &format!("&mut {place}, {target_ref}, {line}"),
+                )
             }
             (Type::List(elem_ty), "index") => {
                 let target_ref = if is_optional(elem_ty)
@@ -2075,7 +2833,7 @@ impl<'a> Gen<'a> {
                 } else {
                     arg_ref(0)
                 };
-                format!("aoclang::seq::position({refer}, {target_ref})")
+                format!("{}::position({refer}, {target_ref})", self.alloc_seq_mod())
             }
             (Type::List(elem_ty), "count") => {
                 let target_ref = if is_optional(elem_ty)
@@ -2085,85 +2843,102 @@ impl<'a> Gen<'a> {
                 } else {
                     arg_ref(0)
                 };
-                format!("aoclang::seq::count({refer}, {target_ref})")
+                format!("{}::count({refer}, {target_ref})", self.alloc_seq_mod())
             }
             (Type::List(_), "sort") => {
+                let seq = self.alloc_seq_mod();
                 let reverse = named_text("reverse", "false");
                 match named_code("key") {
                     Some(key) => format!(
-                        "aoclang::seq::sort_by(&mut {place}, {}, {reverse})",
-                        callback(&key)
+                        "{seq}::sort_by(&mut {place}, {}, {reverse})",
+                        self.callback(&key)
                     ),
-                    None => format!("aoclang::seq::sort(&mut {place}, {reverse})"),
+                    None => format!("{seq}::sort(&mut {place}, {reverse})"),
                 }
             }
             (Type::List(_), "sorted") => {
+                let seq = self.alloc_seq_mod();
                 let reverse = named_text("reverse", "false");
                 match (named_code("key"), named_code("first")) {
-                    (Some(key), Some(n)) => format!(
-                        "aoclang::seq::sorted_by_first({refer}, {}, {}, {reverse}, {line})",
-                        callback(&key),
-                        n.value()
+                    (Some(key), Some(n)) => self.call_seq_policy(
+                        "sorted_by_first",
+                        &format!(
+                            "{refer}, {}, {}, {reverse}, {line}",
+                            self.callback(&key),
+                            n.value()
+                        ),
                     ),
-                    (None, Some(n)) => format!(
-                        "aoclang::seq::sorted_first({refer}, {}, {reverse}, {line})",
-                        n.value()
+                    (None, Some(n)) => self.call_seq_policy(
+                        "sorted_first",
+                        &format!("{refer}, {}, {reverse}, {line}", n.value()),
                     ),
-                    (Some(key), None) => format!(
-                        "aoclang::seq::sorted_by({refer}, {}, {reverse})",
-                        callback(&key)
-                    ),
-                    (None, None) => format!("aoclang::seq::sorted({refer}, {reverse})"),
+                    (Some(key), None) => {
+                        format!(
+                            "{seq}::sorted_by({refer}, {}, {reverse})",
+                            self.callback(&key)
+                        )
+                    }
+                    (None, None) => format!("{seq}::sorted({refer}, {reverse})"),
                 }
             }
             (Type::List(_), "sorted!") => {
+                let seq = self.alloc_seq_mod();
                 let reverse = named_text("reverse", "false");
                 match (named_code("key"), named_code("first")) {
-                    (Some(key), Some(n)) => format!(
-                        "aoclang::seq::sort_by_first(&mut {place}, {}, {}, {reverse}, {line})",
-                        callback(&key),
-                        n.value()
+                    (Some(key), Some(n)) => self.call_seq_policy(
+                        "sort_by_first",
+                        &format!(
+                            "&mut {place}, {}, {}, {reverse}, {line}",
+                            self.callback(&key),
+                            n.value()
+                        ),
                     ),
-                    (None, Some(n)) => format!(
-                        "aoclang::seq::sort_first(&mut {place}, {}, {reverse}, {line})",
-                        n.value()
+                    (None, Some(n)) => self.call_seq_policy(
+                        "sort_first",
+                        &format!("&mut {place}, {}, {reverse}, {line}", n.value()),
                     ),
                     (Some(key), None) => format!(
-                        "aoclang::seq::sort_by(&mut {place}, {}, {reverse})",
-                        callback(&key)
+                        "{seq}::sort_by(&mut {place}, {}, {reverse})",
+                        self.callback(&key)
                     ),
-                    (None, None) => format!("aoclang::seq::sort(&mut {place}, {reverse})"),
+                    (None, None) => format!("{seq}::sort(&mut {place}, {reverse})"),
                 }
             }
             (Type::List(_), "reverse") => format!("{place}.reverse()"),
             (Type::List(_), "repeat_to") => {
-                format!("aoclang::seq::repeat_to_list({refer}, {}, {line})", arg(0))
+                self.call_seq_policy("repeat_to_list", &format!("{refer}, {}, {line}", arg(0)))
             }
             (Type::List(elem_ty), "period_len") => {
                 let wild = self.opt_elem_arg(named_code("wild").as_ref(), elem_ty);
-                format!("aoclang::seq::period_len_list({refer}, {wild})")
+                format!("{}::period_len_list({refer}, {wild})", self.alloc_seq_mod())
             }
             (Type::List(elem_ty), "period") => {
                 let wild = self.opt_elem_arg(named_code("wild").as_ref(), elem_ty);
                 let fill = self.opt_elem_arg(named_code("fill").as_ref(), elem_ty);
-                format!("aoclang::seq::period_list({refer}, {wild}, {fill})")
+                format!(
+                    "{}::period_list({refer}, {wild}, {fill})",
+                    self.alloc_seq_mod()
+                )
             }
             (Type::List(_), "rotate" | "roll") => {
-                let dir = named_text("dir", "aoclang::seq::DIR_LEFT");
-                format!(
-                    "aoclang::seq::rotate_list({refer}, {}, {dir}, {line})",
-                    arg(0)
+                let dir_def = format!("{}::DIR_LEFT", self.alloc_seq_mod());
+                let dir = named_text("dir", &dir_def);
+                self.call_seq_policy(
+                    "rotate_list",
+                    &format!("{refer}, {}, {dir}, {line}", arg(0)),
                 )
             }
             (Type::List(_), "rotate!" | "roll!") => {
-                let dir = named_text("dir", "aoclang::seq::DIR_LEFT");
-                format!(
-                    "aoclang::seq::rotate_list_mut(&mut {place}, {}, {dir}, {line})",
-                    arg(0)
+                let dir_def = format!("{}::DIR_LEFT", self.alloc_seq_mod());
+                let dir = named_text("dir", &dir_def);
+                self.call_seq_policy(
+                    "rotate_list_mut",
+                    &format!("&mut {place}, {}, {dir}, {line}", arg(0)),
                 )
             }
             (Type::List(elem_ty), "rotate_to" | "roll_to") => {
-                let dir = named_text("dir", "aoclang::seq::DIR_LEFT");
+                let dir_def = format!("{}::DIR_LEFT", self.alloc_seq_mod());
+                let dir = named_text("dir", &dir_def);
                 let target_ref = if is_optional(elem_ty)
                     && (positional[0].ty == Type::Null || !is_optional(&positional[0].ty))
                 {
@@ -2171,10 +2946,14 @@ impl<'a> Gen<'a> {
                 } else {
                     arg_ref(0)
                 };
-                format!("aoclang::seq::rotate_to_list({refer}, {target_ref}, {dir}, {line})")
+                self.call_seq_policy(
+                    "rotate_to_list",
+                    &format!("{refer}, {target_ref}, {dir}, {line}"),
+                )
             }
             (Type::List(elem_ty), "rotate_to!" | "roll_to!") => {
-                let dir = named_text("dir", "aoclang::seq::DIR_LEFT");
+                let dir_def = format!("{}::DIR_LEFT", self.alloc_seq_mod());
+                let dir = named_text("dir", &dir_def);
                 let target_ref = if is_optional(elem_ty)
                     && (positional[0].ty == Type::Null || !is_optional(&positional[0].ty))
                 {
@@ -2182,109 +2961,127 @@ impl<'a> Gen<'a> {
                 } else {
                     arg_ref(0)
                 };
-                format!(
-                    "aoclang::seq::rotate_to_list_mut(&mut {place}, {target_ref}, {dir}, {line})"
+                self.call_seq_policy(
+                    "rotate_to_list_mut",
+                    &format!("&mut {place}, {target_ref}, {dir}, {line}"),
                 )
             }
             (Type::List(_), "map") => {
-                format!("aoclang::seq::map({refer}, {})", callback(&positional[0]))
+                format!(
+                    "{}::map({refer}, {})",
+                    self.alloc_seq_mod(),
+                    self.callback(&positional[0])
+                )
             }
             (Type::List(_), "filter") => {
                 format!(
-                    "aoclang::seq::filter({refer}, {})",
-                    callback(&positional[0])
+                    "{}::filter({refer}, {})",
+                    self.alloc_seq_mod(),
+                    self.callback(&positional[0])
                 )
             }
             (Type::List(_), "reduce") => format!(
-                "aoclang::seq::reduce({refer}, {}, {})",
+                "{}::reduce({refer}, {}, {})",
+                self.alloc_seq_mod(),
                 arg(1),
-                callback(&positional[0])
+                self.callback(&positional[0])
             ),
             (Type::List(_), "fold") => format!(
-                "aoclang::seq::fold({refer}, {}, {})",
+                "{}::fold({refer}, {}, {})",
+                self.alloc_seq_mod(),
                 arg(0),
-                callback(&positional[1])
+                self.callback(&positional[1])
             ),
             (Type::List(_), "scan") => format!(
-                "aoclang::seq::scan({refer}, {}, {})",
+                "{}::scan({refer}, {}, {})",
+                self.alloc_seq_mod(),
                 arg(0),
-                callback(&positional[1])
+                self.callback(&positional[1])
             ),
             (Type::List(_), "windows") => {
-                format!("aoclang::seq::windows({refer}, {}, {line})", arg(0))
+                self.call_seq_policy("windows", &format!("{refer}, {}, {line}", arg(0)))
             }
             (Type::List(_), "chunks") => {
-                format!("aoclang::seq::chunks({refer}, {}, {line})", arg(0))
+                self.call_seq_policy("chunks", &format!("{refer}, {}, {line}", arg(0)))
             }
             (Type::List(_), "take") => {
-                format!("aoclang::seq::take({refer}, {}, {line})", arg(0))
+                self.call_seq_policy("take", &format!("{refer}, {}, {line}", arg(0)))
             }
             (Type::List(_), "drop") => {
-                format!("aoclang::seq::drop({refer}, {}, {line})", arg(0))
+                self.call_seq_policy("drop", &format!("{refer}, {}, {line}", arg(0)))
             }
-            (Type::List(_), "enumerate") => format!("aoclang::seq::enumerate({refer})"),
-            (Type::List(_), "indices") => format!("aoclang::seq::indices({refer})"),
+            (Type::List(_), "enumerate") => {
+                format!("{}::enumerate({refer})", self.alloc_seq_mod())
+            }
+            (Type::List(_), "indices") => {
+                format!("{}::indices({refer})", self.alloc_seq_mod())
+            }
             (Type::List(_), "flat_map") => format!(
-                "aoclang::seq::flat_map({refer}, {})",
-                callback(&positional[0])
+                "{}::flat_map({refer}, {})",
+                self.alloc_seq_mod(),
+                self.callback(&positional[0])
             ),
             (Type::List(_), "filter_map") => {
+                let seq = self.alloc_seq_mod();
                 let is_null_ret = matches!(
                     &positional[0].ty,
-                    Type::Func(_, ret) if matches!(**ret, Type::Null)
+                    Type::Func { ret, .. } if matches!(**ret, Type::Null)
                 );
                 if is_null_ret {
                     let elem = match &ty {
-                        Type::List(item) => rust_type(item),
+                        Type::List(item) => self.rust_type(item),
                         _ => "()".to_string(),
                     };
                     let cb = self.fresh();
                     pre.push(stmt_line(format!(
                         "let mut {cb} = {};",
-                        callback(&positional[0])
+                        self.callback(&positional[0])
                     )));
                     format!(
-                        "aoclang::seq::filter_map({refer}, |__x| {{ let _ = ({cb})(__x); None::<{elem}> }})"
+                        "{seq}::filter_map({refer}, |__x| {{ let _ = ({cb})(__x); None::<{elem}> }})"
                     )
                 } else {
                     format!(
-                        "aoclang::seq::filter_map({refer}, {})",
-                        callback(&positional[0])
+                        "{seq}::filter_map({refer}, {})",
+                        self.callback(&positional[0])
                     )
                 }
             }
             (Type::List(_), "find") => format!(
-                "aoclang::seq::find_first({refer}, {})",
-                callback(&positional[0])
+                "{}::find_first({refer}, {})",
+                self.alloc_seq_mod(),
+                self.callback(&positional[0])
             ),
             (Type::List(_), "partition") => format!(
-                "aoclang::seq::partition({refer}, {})",
-                callback(&positional[0])
+                "{}::partition({refer}, {})",
+                self.alloc_seq_mod(),
+                self.callback(&positional[0])
             ),
-            (Type::List(_), "rle") => format!("aoclang::seq::rle({refer})"),
-            (Type::List(_), "any") => {
-                format!(
-                    "aoclang::seq::any_by({refer}, {})",
-                    callback(&positional[0])
-                )
-            }
-            (Type::List(_), "all") => {
-                format!(
-                    "aoclang::seq::all_by({refer}, {})",
-                    callback(&positional[0])
-                )
-            }
+            (Type::List(_), "rle") => format!("{}::rle({refer})", self.alloc_seq_mod()),
+            (Type::List(_), "any") => format!(
+                "{}::any_by({refer}, {})",
+                self.alloc_seq_mod(),
+                self.callback(&positional[0])
+            ),
+            (Type::List(_), "all") => format!(
+                "{}::all_by({refer}, {})",
+                self.alloc_seq_mod(),
+                self.callback(&positional[0])
+            ),
             (Type::List(_), "count_if") => format!(
-                "aoclang::seq::count_if({refer}, {})",
-                callback(&positional[0])
+                "{}::count_if({refer}, {})",
+                self.alloc_seq_mod(),
+                self.callback(&positional[0])
             ),
             (Type::List(_), "count_distinct_by") => format!(
-                "aoclang::seq::count_distinct_by({refer}, {})",
-                callback(&positional[0])
+                "{}::count_distinct_by({refer}, {})",
+                self.alloc_seq_mod(),
+                self.callback(&positional[0])
             ),
-            (Type::List(_), "to_set") => format!("aoclang::seq::to_set({refer})"),
+            (Type::List(_), "to_set") => format!("{}::to_set({refer})", self.alloc_seq_mod()),
             (Type::List(_), "to_list") => format!("({place}).clone()"),
             (Type::List(elem), "join") => {
+                let seq = self.alloc_seq_mod();
                 let sep_expr = if positional.is_empty() {
                     "\"\"".to_string()
                 } else {
@@ -2292,8 +3089,8 @@ impl<'a> Gen<'a> {
                 };
                 match elem.as_ref() {
                     Type::Str => format!("({place}).join({sep_expr})"),
-                    Type::Char => format!("aoclang::seq::join_chars({refer}, {sep_expr})"),
-                    _ => format!("aoclang::seq::join_any({refer}, {sep_expr})"),
+                    Type::Char => format!("{seq}::join_chars({refer}, {sep_expr})"),
+                    _ => format!("{seq}::join_any({refer}, {sep_expr})"),
                 }
             }
             // ---- словари
@@ -2311,7 +3108,8 @@ impl<'a> Gen<'a> {
                     arg_ref(1)
                 };
                 let text = format!(
-                    "aoclang::seq::get_or({refer}, {}, {default_ref})",
+                    "{}::get_or({refer}, {}, {default_ref})",
+                    self.alloc_seq_mod(),
                     arg_ref(0),
                 );
                 return Code {
@@ -2323,25 +3121,32 @@ impl<'a> Gen<'a> {
             }
             (Type::Dict(key, _), "keys") => format!(
                 "{place}.keys().cloned().collect::<Vec<{}>>()",
-                rust_type(key)
+                self.rust_type(key)
             ),
             (Type::Dict(_, value), "values") => format!(
                 "{place}.values().cloned().collect::<Vec<{}>>()",
-                rust_type(value)
+                self.rust_type(value)
             ),
-            (Type::Dict(..), "items") => format!("aoclang::seq::dict_items({refer})"),
+            (Type::Dict(..), "items") => format!("{}::dict_items({refer})", self.alloc_seq_mod()),
             (Type::Dict(..), "most_common" | "least_common") => {
                 let limit = if positional.len() == 1 {
                     format!("Some({})", arg(0))
                 } else {
                     "None".to_string()
                 };
-                format!("aoclang::seq::{name}_dict({refer}, {limit}, {line})")
+                self.call_seq_policy(
+                    &format!("{name}_dict"),
+                    &format!("{refer}, {limit}, {line}"),
+                )
             }
-            (Type::Dict(..), "pop") => format!(
-                "{place}.remove({}).unwrap_or_else(|| aoclang::rt::fail({line}, \"pop: ключа нет в словаре\"))",
-                arg_ref(0)
-            ),
+            (Type::Dict(..), "pop") => {
+                let fail_call =
+                    self.fail_expr_call("UserFail", line, "\"pop: ключа нет в словаре\"");
+                format!(
+                    "{place}.remove({}).unwrap_or_else(|| {fail_call})",
+                    arg_ref(0)
+                )
+            }
             (Type::Dict(..), "update") => format!(
                 "{place}.extend({}.iter().map(|(k, v)| (k.clone(), v.clone())))",
                 arg(0)
@@ -2368,7 +3173,7 @@ impl<'a> Gen<'a> {
                 } else {
                     arg_ref(0)
                 };
-                format!("aoclang::seq::set_remove(&mut {place}, {target_ref}, {line})")
+                self.call_seq_policy("set_remove", &format!("&mut {place}, {target_ref}, {line}"))
             }
             (Type::Set(elem_ty), "count") => {
                 let target_ref = if is_optional(elem_ty)
@@ -2378,151 +3183,179 @@ impl<'a> Gen<'a> {
                 } else {
                     arg_ref(0)
                 };
-                format!("aoclang::seq::set_count({refer}, {target_ref})")
+                format!("{}::set_count({refer}, {target_ref})", self.alloc_seq_mod())
             }
             (Type::Set(_), "sorted") => {
+                let seq = self.alloc_seq_mod();
                 let reverse = named_text("reverse", "false");
-                let vec_ref = format!("&aoclang::seq::set_to_vec({refer})");
+                let vec_ref = format!("&{seq}::set_to_vec({refer})");
                 match (named_code("key"), named_code("first")) {
-                    (Some(key), Some(n)) => format!(
-                        "aoclang::seq::sorted_by_first({vec_ref}, {}, {}, {reverse}, {line})",
-                        callback(&key),
-                        n.value()
+                    (Some(key), Some(n)) => self.call_seq_policy(
+                        "sorted_by_first",
+                        &format!(
+                            "{vec_ref}, {}, {}, {reverse}, {line}",
+                            self.callback(&key),
+                            n.value()
+                        ),
                     ),
-                    (None, Some(n)) => format!(
-                        "aoclang::seq::sorted_first({vec_ref}, {}, {reverse}, {line})",
-                        n.value()
+                    (None, Some(n)) => self.call_seq_policy(
+                        "sorted_first",
+                        &format!("{vec_ref}, {}, {reverse}, {line}", n.value()),
                     ),
-                    (Some(key), None) => format!(
-                        "aoclang::seq::sorted_by({vec_ref}, {}, {reverse})",
-                        callback(&key)
-                    ),
-                    (None, None) => format!("aoclang::seq::sorted({vec_ref}, {reverse})"),
+                    (Some(key), None) => {
+                        format!(
+                            "{seq}::sorted_by({vec_ref}, {}, {reverse})",
+                            self.callback(&key)
+                        )
+                    }
+                    (None, None) => format!("{seq}::sorted({vec_ref}, {reverse})"),
                 }
             }
-            (Type::Set(_), "map") => {
-                format!(
-                    "aoclang::seq::set_map({refer}, {})",
-                    callback(&positional[0])
-                )
-            }
-            (Type::Set(_), "filter") => {
-                format!(
-                    "aoclang::seq::set_filter({refer}, {})",
-                    callback(&positional[0])
-                )
-            }
+            (Type::Set(_), "map") => format!(
+                "{}::set_map({refer}, {})",
+                self.alloc_seq_mod(),
+                self.callback(&positional[0])
+            ),
+            (Type::Set(_), "filter") => format!(
+                "{}::set_filter({refer}, {})",
+                self.alloc_seq_mod(),
+                self.callback(&positional[0])
+            ),
             (Type::Set(_), "reduce") => format!(
-                "aoclang::seq::set_reduce({refer}, {}, {})",
+                "{}::set_reduce({refer}, {}, {})",
+                self.alloc_seq_mod(),
                 arg(1),
-                callback(&positional[0])
+                self.callback(&positional[0])
             ),
             (Type::Set(_), "fold") => format!(
-                "aoclang::seq::set_fold({refer}, {}, {})",
+                "{}::set_fold({refer}, {}, {})",
+                self.alloc_seq_mod(),
                 arg(0),
-                callback(&positional[1])
+                self.callback(&positional[1])
             ),
             (Type::Set(_), "scan") => format!(
-                "aoclang::seq::set_scan({refer}, {}, {})",
+                "{}::set_scan({refer}, {}, {})",
+                self.alloc_seq_mod(),
                 arg(0),
-                callback(&positional[1])
+                self.callback(&positional[1])
             ),
-            (Type::Set(_), "windows") => format!(
-                "aoclang::seq::windows(&aoclang::seq::set_to_vec({refer}), {}, {line})",
-                arg(0)
-            ),
-            (Type::Set(_), "chunks") => format!(
-                "aoclang::seq::chunks(&aoclang::seq::set_to_vec({refer}), {}, {line})",
-                arg(0)
-            ),
-            (Type::Set(_), "take") => format!(
-                "aoclang::seq::take(&aoclang::seq::set_to_vec({refer}), {}, {line})",
-                arg(0)
-            ),
-            (Type::Set(_), "drop") => format!(
-                "aoclang::seq::drop(&aoclang::seq::set_to_vec({refer}), {}, {line})",
-                arg(0)
-            ),
+            (Type::Set(_), "windows") => {
+                let seq = self.alloc_seq_mod();
+                self.call_seq_policy(
+                    "windows",
+                    &format!("&{seq}::set_to_vec({refer}), {}, {line}", arg(0)),
+                )
+            }
+            (Type::Set(_), "chunks") => {
+                let seq = self.alloc_seq_mod();
+                self.call_seq_policy(
+                    "chunks",
+                    &format!("&{seq}::set_to_vec({refer}), {}, {line}", arg(0)),
+                )
+            }
+            (Type::Set(_), "take") => {
+                let seq = self.alloc_seq_mod();
+                self.call_seq_policy(
+                    "take",
+                    &format!("&{seq}::set_to_vec({refer}), {}, {line}", arg(0)),
+                )
+            }
+            (Type::Set(_), "drop") => {
+                let seq = self.alloc_seq_mod();
+                self.call_seq_policy(
+                    "drop",
+                    &format!("&{seq}::set_to_vec({refer}), {}, {line}", arg(0)),
+                )
+            }
             (Type::Set(_), "enumerate") => {
-                format!("aoclang::seq::enumerate(&aoclang::seq::set_to_vec({refer}))")
+                let seq = self.alloc_seq_mod();
+                format!("{seq}::enumerate(&{seq}::set_to_vec({refer}))")
             }
             (Type::Set(_), "flat_map") => format!(
-                "aoclang::seq::set_flat_map({refer}, {})",
-                callback(&positional[0])
+                "{}::set_flat_map({refer}, {})",
+                self.alloc_seq_mod(),
+                self.callback(&positional[0])
             ),
             (Type::Set(_), "filter_map") => {
+                let seq = self.alloc_seq_mod();
                 let is_null_ret = matches!(
                     &positional[0].ty,
-                    Type::Func(_, ret) if matches!(**ret, Type::Null)
+                    Type::Func { ret, .. } if matches!(**ret, Type::Null)
                 );
                 if is_null_ret {
                     let elem = match &ty {
-                        Type::List(item) => rust_type(item),
+                        Type::List(item) => self.rust_type(item),
                         _ => "()".to_string(),
                     };
                     let cb = self.fresh();
                     pre.push(stmt_line(format!(
                         "let mut {cb} = {};",
-                        callback(&positional[0])
+                        self.callback(&positional[0])
                     )));
                     format!(
-                        "aoclang::seq::set_filter_map({refer}, |__x| {{ let _ = ({cb})(__x); None::<{elem}> }})"
+                        "{seq}::set_filter_map({refer}, |__x| {{ let _ = ({cb})(__x); None::<{elem}> }})"
                     )
                 } else {
                     format!(
-                        "aoclang::seq::set_filter_map({refer}, {})",
-                        callback(&positional[0])
+                        "{seq}::set_filter_map({refer}, {})",
+                        self.callback(&positional[0])
                     )
                 }
             }
             (Type::Set(_), "find") => format!(
-                "aoclang::seq::set_find_first({refer}, {})",
-                callback(&positional[0])
+                "{}::set_find_first({refer}, {})",
+                self.alloc_seq_mod(),
+                self.callback(&positional[0])
             ),
             (Type::Set(_), "partition") => format!(
-                "aoclang::seq::set_partition({refer}, {})",
-                callback(&positional[0])
+                "{}::set_partition({refer}, {})",
+                self.alloc_seq_mod(),
+                self.callback(&positional[0])
             ),
             (Type::Set(_), "rle") => {
-                format!("aoclang::seq::rle(&aoclang::seq::set_to_vec({refer}))")
+                let seq = self.alloc_seq_mod();
+                format!("{seq}::rle(&{seq}::set_to_vec({refer}))")
             }
             (Type::Set(_), "any") => format!(
-                "aoclang::seq::set_any_by({refer}, {})",
-                callback(&positional[0])
+                "{}::set_any_by({refer}, {})",
+                self.alloc_seq_mod(),
+                self.callback(&positional[0])
             ),
             (Type::Set(_), "all") => format!(
-                "aoclang::seq::set_all_by({refer}, {})",
-                callback(&positional[0])
+                "{}::set_all_by({refer}, {})",
+                self.alloc_seq_mod(),
+                self.callback(&positional[0])
             ),
             (Type::Set(_), "count_if") => format!(
-                "aoclang::seq::set_count_if({refer}, {})",
-                callback(&positional[0])
+                "{}::set_count_if({refer}, {})",
+                self.alloc_seq_mod(),
+                self.callback(&positional[0])
             ),
             (Type::Set(_), "count_distinct_by") => format!(
-                "aoclang::seq::set_count_distinct_by({refer}, {})",
-                callback(&positional[0])
+                "{}::set_count_distinct_by({refer}, {})",
+                self.alloc_seq_mod(),
+                self.callback(&positional[0])
             ),
             (Type::Set(_), "to_set") => format!("({place}).clone()"),
-            (Type::Set(_), "to_list") => format!("aoclang::seq::set_to_vec({refer})"),
+            (Type::Set(_), "to_list") => format!("{}::set_to_vec({refer})", self.alloc_seq_mod()),
             (Type::Set(elem), "join") => {
+                let seq = self.alloc_seq_mod();
                 let sep_expr = if positional.is_empty() {
                     "\"\"".to_string()
                 } else {
                     format!("({}).as_str()", positional[0].place())
                 };
                 match elem.as_ref() {
-                    Type::Str => format!("aoclang::seq::set_to_vec({refer}).join({sep_expr})"),
-                    Type::Char => format!(
-                        "aoclang::seq::join_chars(&aoclang::seq::set_to_vec({refer}), {sep_expr})"
-                    ),
-                    _ => format!(
-                        "aoclang::seq::join_any(&aoclang::seq::set_to_vec({refer}), {sep_expr})"
-                    ),
+                    Type::Str => format!("{seq}::set_to_vec({refer}).join({sep_expr})"),
+                    Type::Char => {
+                        format!("{seq}::join_chars(&{seq}::set_to_vec({refer}), {sep_expr})")
+                    }
+                    _ => format!("{seq}::join_any(&{seq}::set_to_vec({refer}), {sep_expr})"),
                 }
             }
-            (Type::Str, "code") => format!("aoclang::rt::code_str({refer}, {line})"),
+            (Type::Str, "code") => self.call_rt_policy("code_str", &format!("{refer}, {line}")),
             (Type::Char, "code") => format!("({} as u32 as i64)", arg_of(&r)),
-            (Type::Int, "chr") => format!("aoclang::rt::chr({}, {line})", arg_of(&r)),
+            (Type::Int, "chr") => self.call_rt_policy("chr", &format!("{}, {line}", arg_of(&r))),
             // ---- сетка
             (Type::Grid, "find") => format!("{place}.find({})", char_arg(&positional[0])),
             (Type::Grid, "find_all") => format!("{place}.find_all({})", char_arg(&positional[0])),
@@ -2551,12 +3384,12 @@ impl<'a> Gen<'a> {
             (Type::Grid, "show") => format!("{place}.show()"),
             (Type::Grid, "rotate" | "flip" | "transpose") => format!("{place}.{name}()"),
             (Type::Grid, "bfs") => {
-                let passable = passable_text(&named_code("passable"));
+                let passable = self.passable_text(&named_code("passable"));
                 let diag = named_text("diag", "false");
                 format!("{place}.bfs({}, {passable}, {diag})", arg(0))
             }
             (Type::Grid, "bfs_multi") => {
-                let passable = passable_text(&named_code("passable"));
+                let passable = self.passable_text(&named_code("passable"));
                 let diag = named_text("diag", "false");
                 let starts_arg = if matches!(positional[0].ty, Type::Set(_)) {
                     format!("&aoclang::seq::set_to_vec({})", arg_ref(0))
@@ -2568,12 +3401,14 @@ impl<'a> Gen<'a> {
             (Type::Grid, "dijkstra") => {
                 let diag = named_text("diag", "false");
                 let cost_fn = match &positional[1].ty {
-                    Type::Func(_, ret) if matches!(**ret, Type::Opt(_)) => callback(&positional[1]),
-                    Type::Func(_, ret) if matches!(**ret, Type::Null) => {
+                    Type::Func { ret, .. } if matches!(**ret, Type::Opt(_)) => {
+                        self.callback(&positional[1])
+                    }
+                    Type::Func { ret, .. } if matches!(**ret, Type::Null) => {
                         let cb = self.fresh();
                         pre.push(stmt_line(format!(
                             "let mut {cb} = {};",
-                            callback(&positional[1])
+                            self.callback(&positional[1])
                         )));
                         format!(
                             "|__a: &char, __b: &char| {{ let _ = ({cb})(__a, __b); None::<i64> }}"
@@ -2583,7 +3418,7 @@ impl<'a> Gen<'a> {
                         let cb = self.fresh();
                         pre.push(stmt_line(format!(
                             "let mut {cb} = {};",
-                            callback(&positional[1])
+                            self.callback(&positional[1])
                         )));
                         format!("|__a: &char, __b: &char| Some(({cb})(__a, __b))")
                     }
@@ -2591,7 +3426,7 @@ impl<'a> Gen<'a> {
                 format!("{place}.dijkstra({}, {cost_fn}, {diag}, {line})", arg(0))
             }
             (Type::Grid, "path") => {
-                let passable = passable_text(&named_code("passable"));
+                let passable = self.passable_text(&named_code("passable"));
                 let diag = named_text("diag", "false");
                 format!("{place}.path({}, {}, {passable}, {diag})", arg(0), arg(1))
             }
@@ -2613,6 +3448,96 @@ impl<'a> Gen<'a> {
             ) => {
                 let border = named_text("border", "true");
                 geom::geom_method_text(&r, &place, name, &positional, &border, line)
+            }
+            (Type::Result(..), "is_ok" | "is_err") => format!("{place}.{name}()"),
+            (Type::Result(..), "ok" | "err") => format!("({}).{name}()", r.value()),
+            (Type::Result(..), "unwrap") => {
+                let fail_call = self.fail_expr_call("UnwrapNull", line, "\"unwrap on Err\"");
+                format!("({}).unwrap_or_else(|_| {fail_call})", r.value())
+            }
+            (Type::Result(..), "unwrap_or") => {
+                format!("({}).unwrap_or({})", r.value(), arg(0))
+            }
+            (Type::Result(..), "expect") => {
+                let fail_call = self.fail_expr_call("UserFail", line, &arg_ref(0));
+                format!("({}).unwrap_or_else(|_| {fail_call})", r.value())
+            }
+            (Type::Bytes, "len") => format!("({place}.len() as i64)"),
+            (Type::Bytes, "is_empty") => format!("{place}.is_empty()"),
+            (Type::Bytes, "append" | "push") => format!("{place}.push({})", arg(0)),
+            (Type::Bytes, "clear") => format!("{place}.clear()"),
+            (Type::Bytes, "to_list") => format!("{place}.clone()"),
+            (Type::Bytes, "to_str" | "decode") => {
+                format!("String::from_utf8_lossy(&{place}).into_owned()")
+            }
+            (Type::Array { .. } | Type::Slice { .. }, "len") => format!("({place}.len() as i64)"),
+            (Type::Array { .. } | Type::Slice { .. }, "is_empty") => format!("{place}.is_empty()"),
+            (Type::Array { .. } | Type::Slice { .. }, "contains") => {
+                format!("{place}.contains({})", arg_ref(0))
+            }
+            (Type::Array { .. } | Type::Slice { .. }, "to_list") => format!("{place}.to_vec()"),
+            (t, "div_trunc" | "rem_trunc") if t.is_signed_int() => {
+                let sfx = super::rust_int_suffix(t).unwrap_or("i64");
+                self.call_rt_core_bin(&format!("{name}_{sfx}"), &r.value(), &arg(0), line)
+            }
+            (
+                t,
+                "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "saturating_add"
+                | "saturating_sub" | "saturating_mul" | "checked_add" | "checked_sub"
+                | "checked_mul",
+            ) if t.is_int() => {
+                format!("({}).{name}({})", r.value(), arg(0))
+            }
+            (t, "abs") if t.is_signed_int() => {
+                if self.opts.forbid_implicit_panics {
+                    format!("({}).wrapping_abs()", r.value())
+                } else {
+                    format!(
+                        "({}).checked_abs().unwrap_or_else(|| {})",
+                        r.value(),
+                        self.checked_overflow_fail(line, "переполнение при взятии модуля")
+                    )
+                }
+            }
+            (Type::Ptr { .. }, "is_null") => format!("({}).is_null()", r.value()),
+            (Type::Ptr { .. }, "add" | "sub" | "offset" | "wrapping_add" | "wrapping_sub") => {
+                format!("unsafe {{ ({}).{name}(({}) as usize) }}", r.value(), arg(0))
+            }
+            (Type::Ptr { .. }, "read" | "read_unaligned" | "read_volatile") => {
+                format!("unsafe {{ ({}).{name}() }}", r.value())
+            }
+            (Type::Ptr { .. }, "write" | "write_unaligned" | "write_volatile") => {
+                format!("unsafe {{ ({}).{name}({}) }}", r.value(), arg(0))
+            }
+            (Type::Ptr { .. }, "cast") => format!("({}).cast()", r.value()),
+            (Type::Ptr { .. }, "as_ref") => {
+                format!("unsafe {{ ({}).as_ref().cloned() }}", r.value())
+            }
+            (Type::NonNull(_), "as_ptr") => format!("({}).as_ptr()", r.value()),
+            (Type::NonNull(_), "as_ref") => {
+                format!("unsafe {{ ({}).as_ref().clone() }}", r.value())
+            }
+            (Type::NonNull(_), "as_mut") => {
+                format!("unsafe {{ ({}).as_mut().clone() }}", r.value())
+            }
+            (Type::NonNull(_), "cast") => format!("({}).cast()", r.value()),
+            (Type::CStr, "to_str") => format!("({}).to_str().map(|s| s.to_string())", r.value()),
+            (Type::CStr, "to_string_lossy") => {
+                format!("({}).to_string_lossy().into_owned()", r.value())
+            }
+            (Type::CStr, "as_ptr" | "to_bytes" | "to_bytes_with_nul") => {
+                format!("({}).{name}()", r.value())
+            }
+            (Type::CString, "as_ptr" | "into_raw" | "as_c_str") => {
+                format!("({}).{name}()", r.value())
+            }
+            (Type::ForeignRust { .. }, _) => {
+                let args_joined = positional
+                    .iter()
+                    .map(|p| p.value())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("({place}).{name}({args_joined})")
             }
             _ => unreachable!("метод «{name}» проверен выводом типов"),
         };
@@ -2664,7 +3589,7 @@ impl<'a> Gen<'a> {
                 self.expr_mut(&arg.value)
             } else {
                 let code = self.expr(&arg.value);
-                let should_snapshot = !matches!(code.ty, Type::Func(..))
+                let should_snapshot = !matches!(code.ty, Type::Func { .. })
                     && (mutating
                         || (cb_mut_ctx && self.touches_common_place(&code))
                         || self.inline_args_mutate_var(args, &arg.value));
@@ -2686,7 +3611,7 @@ impl<'a> Gen<'a> {
         let mut key: Option<Code> = None;
         let mut first: Option<Code> = None;
         let mut reverse = "false".to_string();
-        let mut dir = "aoclang::seq::DIR_LEFT".to_string();
+        let mut dir = format!("{}::DIR_LEFT", self.alloc_seq_mod());
         let mut dir_code: Option<Code> = None;
         let mut through_code: Option<Code> = None;
         let mut wild_code: Option<Code> = None;
@@ -2730,9 +3655,10 @@ impl<'a> Gen<'a> {
         };
         let value = |index: usize| codes[index].value();
         let refer = |index: usize| codes[index].refer();
+        let seq = self.alloc_seq_mod();
         let slice_ref = |index: usize| -> String {
             match &codes[index].ty {
-                Type::Set(_) => format!("&aoclang::seq::set_to_vec({})", codes[index].refer()),
+                Type::Set(_) => format!("&{seq}::set_to_vec({})", codes[index].refer()),
                 _ => codes[index].refer(),
             }
         };
@@ -2743,57 +3669,232 @@ impl<'a> Gen<'a> {
                 Type::Str => format!("({}.chars().count() as i64)", codes[0].place()),
                 _ => format!("({}.len() as i64)", codes[0].place()),
             },
-            "sum" => match &codes[0].ty {
-                Type::Set(_) => {
-                    let kind = if element(0) == Type::Bool {
-                        "bool"
+            "sum" => {
+                let elem_ty = element(0);
+                let is_set = matches!(&codes[0].ty, Type::Set(_));
+                if elem_ty == Type::Bool {
+                    if is_set {
+                        format!("{seq}::sum_set_bool({})", refer(0))
                     } else {
-                        "int"
-                    };
-                    format!("aoclang::seq::sum_set_{kind}({})", refer(0))
-                }
-                _ => {
-                    let kind = if element(0) == Type::Bool {
-                        "bool"
+                        format!("{seq}::sum_bool({})", refer(0))
+                    }
+                } else if elem_ty == Type::Float {
+                    format!("{seq}::sum_float({})", refer(0))
+                } else if elem_ty == Type::F32 {
+                    format!("({}).iter().copied().sum::<f32>()", codes[0].place())
+                } else if elem_ty == Type::Int
+                    && self.opts.overflow != crate::OverflowPolicy::Checked
+                {
+                    if is_set {
+                        format!("{seq}::sum_set_int({})", refer(0))
                     } else {
-                        suffix(0)
-                    };
-                    format!("aoclang::seq::sum_{kind}({})", refer(0))
-                }
-            },
-            "prod" => match &codes[0].ty {
-                Type::Set(_) => format!("aoclang::seq::prod_set_int({})", refer(0)),
-                _ => format!("aoclang::seq::prod_{}({})", suffix(0), refer(0)),
-            },
-            "mean" => format!("aoclang::seq::mean_{}({}, {line})", suffix(0), slice_ref(0)),
-            "median" => {
-                if element(0) == Type::Float {
-                    format!("aoclang::seq::median_float({}, {line})", slice_ref(0))
+                        format!("{seq}::sum_int({})", refer(0))
+                    }
+                } else if elem_ty.is_int() {
+                    let rs_ty = self.rust_type(&elem_ty);
+                    match self.opts.overflow {
+                        crate::OverflowPolicy::Checked => {
+                            let fail = self.checked_overflow_fail(line, "переполнение в sum");
+                            format!(
+                                "({}).iter().copied().try_fold(0 as {rs_ty}, |__acc, __x| __acc.checked_add(__x)).unwrap_or_else(|| {fail})",
+                                codes[0].place()
+                            )
+                        }
+                        crate::OverflowPolicy::Wrapping => format!(
+                            "({}).iter().copied().fold(0 as {rs_ty}, |__acc, __x| __acc.wrapping_add(__x))",
+                            codes[0].place()
+                        ),
+                        crate::OverflowPolicy::Saturating => format!(
+                            "({}).iter().copied().fold(0 as {rs_ty}, |__acc, __x| __acc.saturating_add(__x))",
+                            codes[0].place()
+                        ),
+                        crate::OverflowPolicy::CargoDefault => {
+                            format!("({}).iter().copied().sum::<{rs_ty}>()", codes[0].place())
+                        }
+                    }
+                } else if is_set {
+                    format!("{seq}::sum_set_int({})", refer(0))
                 } else {
-                    format!("aoclang::seq::median({}, {line})", slice_ref(0))
+                    format!("{seq}::sum_{}({})", suffix(0), refer(0))
                 }
             }
-            "cumsum" | "diff" => format!("aoclang::seq::{name}_{}({})", suffix(0), slice_ref(0)),
-            "find" => format!("aoclang::seq::find({})", refer(0)),
+            "prod" => {
+                let elem_ty = element(0);
+                let is_set = matches!(&codes[0].ty, Type::Set(_));
+                if elem_ty == Type::Float {
+                    format!("{seq}::prod_float({})", refer(0))
+                } else if elem_ty == Type::F32 {
+                    format!("({}).iter().copied().product::<f32>()", codes[0].place())
+                } else if elem_ty == Type::Int
+                    && self.opts.overflow != crate::OverflowPolicy::Checked
+                {
+                    if is_set {
+                        format!("{seq}::prod_set_int({})", refer(0))
+                    } else {
+                        format!("{seq}::prod_int({})", refer(0))
+                    }
+                } else if elem_ty.is_int() {
+                    let rs_ty = self.rust_type(&elem_ty);
+                    match self.opts.overflow {
+                        crate::OverflowPolicy::Checked => {
+                            let fail = self.checked_overflow_fail(line, "переполнение в prod");
+                            format!(
+                                "({}).iter().copied().try_fold(1 as {rs_ty}, |__acc, __x| __acc.checked_mul(__x)).unwrap_or_else(|| {fail})",
+                                codes[0].place()
+                            )
+                        }
+                        crate::OverflowPolicy::Wrapping => format!(
+                            "({}).iter().copied().fold(1 as {rs_ty}, |__acc, __x| __acc.wrapping_mul(__x))",
+                            codes[0].place()
+                        ),
+                        crate::OverflowPolicy::Saturating => format!(
+                            "({}).iter().copied().fold(1 as {rs_ty}, |__acc, __x| __acc.saturating_mul(__x))",
+                            codes[0].place()
+                        ),
+                        crate::OverflowPolicy::CargoDefault => {
+                            format!(
+                                "({}).iter().copied().product::<{rs_ty}>()",
+                                codes[0].place()
+                            )
+                        }
+                    }
+                } else if is_set {
+                    format!("{seq}::prod_set_int({})", refer(0))
+                } else {
+                    format!("{seq}::prod_{}({})", suffix(0), refer(0))
+                }
+            }
+            "mean" => {
+                let elem_ty = element(0);
+                if matches!(elem_ty, Type::Float | Type::Int) {
+                    self.call_seq_policy(
+                        &format!("mean_{}", suffix(0)),
+                        &format!("{}, {line}", slice_ref(0)),
+                    )
+                } else {
+                    let empty_fail = self.user_fail_call(line, "среднее пустого списка");
+                    format!(
+                        "{{ let __xs = {}; if __xs.is_empty() {{ {empty_fail} }} __xs.iter().map(|&__x| __x as f64).sum::<f64>() / (__xs.len() as f64) }}",
+                        refer(0)
+                    )
+                }
+            }
+            "median" => {
+                let elem_ty = element(0);
+                if elem_ty == Type::Float {
+                    self.call_seq_policy("median_float", &format!("{}, {line}", slice_ref(0)))
+                } else if elem_ty == Type::Int {
+                    self.call_seq_policy("median", &format!("{}, {line}", slice_ref(0)))
+                } else if elem_ty == Type::F32 {
+                    let empty_fail = self.user_fail_call(line, "медиана пустого списка");
+                    format!(
+                        "{{ let mut __xs = ({}).clone(); if __xs.is_empty() {{ {empty_fail} }} __xs.sort_by(f32::total_cmp); let __n = __xs.len(); if __n % 2 == 1 {{ __xs[__n / 2] }} else {{ (__xs[__n / 2 - 1] + __xs[__n / 2]) / 2.0f32 }} }}",
+                        codes[0].place()
+                    )
+                } else {
+                    let empty_fail = self.user_fail_call(line, "медиана пустого списка");
+                    let iter_src = if matches!(&codes[0].ty, Type::Set(_)) {
+                        format!("{}.iter().copied().collect::<Vec<_>>()", codes[0].place())
+                    } else {
+                        format!("({}).clone()", codes[0].place())
+                    };
+                    format!(
+                        "{{ let mut __xs = {iter_src}; if __xs.is_empty() {{ {empty_fail} }} __xs.sort(); __xs[(__xs.len() - 1) / 2] }}"
+                    )
+                }
+            }
+            "cumsum" => {
+                let elem_ty = element(0);
+                if elem_ty == Type::Float {
+                    format!("{seq}::cumsum_float({})", slice_ref(0))
+                } else if elem_ty == Type::F32 {
+                    format!(
+                        "{{ let mut __acc = 0.0f32; ({}).iter().copied().map(|__x| {{ __acc += __x; __acc }}).collect::<Vec<f32>>() }}",
+                        codes[0].place()
+                    )
+                } else if elem_ty == Type::Int
+                    && self.opts.overflow != crate::OverflowPolicy::Checked
+                {
+                    format!("{seq}::cumsum_int({})", slice_ref(0))
+                } else if elem_ty.is_int() {
+                    let rs_ty = self.rust_type(&elem_ty);
+                    let step = match self.opts.overflow {
+                        crate::OverflowPolicy::Checked => format!(
+                            "__acc.checked_add(__x).unwrap_or_else(|| {})",
+                            self.checked_overflow_fail(line, "переполнение в cumsum")
+                        ),
+                        crate::OverflowPolicy::Wrapping => "__acc.wrapping_add(__x)".to_string(),
+                        crate::OverflowPolicy::Saturating => {
+                            "__acc.saturating_add(__x)".to_string()
+                        }
+                        crate::OverflowPolicy::CargoDefault => "(__acc + __x)".to_string(),
+                    };
+                    format!(
+                        "{{ let mut __acc: {rs_ty} = 0 as {rs_ty}; ({}).iter().copied().map(|__x| {{ __acc = {step}; __acc }}).collect::<Vec<{rs_ty}>>() }}",
+                        codes[0].place()
+                    )
+                } else {
+                    format!("{seq}::cumsum_{}({})", suffix(0), slice_ref(0))
+                }
+            }
+            "diff" => {
+                let elem_ty = element(0);
+                if elem_ty == Type::Float {
+                    format!("{seq}::diff_float({})", slice_ref(0))
+                } else if elem_ty == Type::F32 {
+                    format!(
+                        "({}).windows(2).map(|__w| __w[1] - __w[0]).collect::<Vec<f32>>()",
+                        slice_ref(0)
+                    )
+                } else if elem_ty == Type::Int
+                    && self.opts.overflow != crate::OverflowPolicy::Checked
+                {
+                    format!("{seq}::diff_int({})", slice_ref(0))
+                } else if elem_ty.is_int() {
+                    let rs_ty = self.rust_type(&elem_ty);
+                    let sub = match self.opts.overflow {
+                        crate::OverflowPolicy::Checked => format!(
+                            "__w[1].checked_sub(__w[0]).unwrap_or_else(|| {})",
+                            self.checked_overflow_fail(line, "переполнение в diff")
+                        ),
+                        crate::OverflowPolicy::Wrapping => {
+                            "__w[1].wrapping_sub(__w[0])".to_string()
+                        }
+                        crate::OverflowPolicy::Saturating => {
+                            "__w[1].saturating_sub(__w[0])".to_string()
+                        }
+                        crate::OverflowPolicy::CargoDefault => "(__w[1] - __w[0])".to_string(),
+                    };
+                    format!(
+                        "({}).windows(2).map(|__w| {sub}).collect::<Vec<{rs_ty}>>()",
+                        slice_ref(0)
+                    )
+                } else {
+                    format!("{seq}::diff_{}({})", suffix(0), slice_ref(0))
+                }
+            }
+            "find" => format!("{seq}::find({})", refer(0)),
             "all" | "any" => format!("({}).iter().{name}(|b| *b)", codes[0].place()),
             "sorted" => match (&key, &first) {
-                (Some(key), Some(n)) => format!(
-                    "aoclang::seq::sorted_by_first({}, {}, {}, {reverse}, {line})",
-                    slice_ref(0),
-                    callback(key),
-                    n.value()
+                (Some(key), Some(n)) => self.call_seq_policy(
+                    "sorted_by_first",
+                    &format!(
+                        "{}, {}, {}, {reverse}, {line}",
+                        slice_ref(0),
+                        self.callback(key),
+                        n.value()
+                    ),
                 ),
-                (None, Some(n)) => format!(
-                    "aoclang::seq::sorted_first({}, {}, {reverse}, {line})",
-                    slice_ref(0),
-                    n.value()
+                (None, Some(n)) => self.call_seq_policy(
+                    "sorted_first",
+                    &format!("{}, {}, {reverse}, {line}", slice_ref(0), n.value()),
                 ),
                 (Some(key), None) => format!(
-                    "aoclang::seq::sorted_by({}, {}, {reverse})",
+                    "{seq}::sorted_by({}, {}, {reverse})",
                     slice_ref(0),
-                    callback(key)
+                    self.callback(key)
                 ),
-                (None, None) => format!("aoclang::seq::sorted({}, {reverse})", slice_ref(0)),
+                (None, None) => format!("{seq}::sorted({}, {reverse})", slice_ref(0)),
             },
             "sorted!" => {
                 let mut taken: Vec<(String, String)> = Vec::new();
@@ -2812,20 +3913,23 @@ impl<'a> Gen<'a> {
                     place0 = local;
                 }
                 let call = match (&key, &first) {
-                    (Some(key), Some(n)) => format!(
-                        "aoclang::seq::sort_by_first(&mut {place0}, {}, {}, {reverse}, {line})",
-                        callback(key),
-                        n.value()
+                    (Some(key), Some(n)) => self.call_seq_policy(
+                        "sort_by_first",
+                        &format!(
+                            "&mut {place0}, {}, {}, {reverse}, {line}",
+                            self.callback(key),
+                            n.value()
+                        ),
                     ),
-                    (None, Some(n)) => format!(
-                        "aoclang::seq::sort_first(&mut {place0}, {}, {reverse}, {line})",
-                        n.value()
+                    (None, Some(n)) => self.call_seq_policy(
+                        "sort_first",
+                        &format!("&mut {place0}, {}, {reverse}, {line}", n.value()),
                     ),
                     (Some(key), None) => format!(
-                        "aoclang::seq::sort_by(&mut {place0}, {}, {reverse})",
-                        callback(key)
+                        "{seq}::sort_by(&mut {place0}, {}, {reverse})",
+                        self.callback(key)
                     ),
-                    (None, None) => format!("aoclang::seq::sort(&mut {place0}, {reverse})"),
+                    (None, None) => format!("{seq}::sort(&mut {place0}, {reverse})"),
                 };
                 if taken.is_empty() {
                     call
@@ -2846,28 +3950,26 @@ impl<'a> Gen<'a> {
                     "({}).iter().rev().cloned().collect::<Vec<_>>()",
                     codes[0].place()
                 ),
-                _ => format!("aoclang::seq::reversed({})", refer(0)),
+                _ => format!("{seq}::reversed({})", refer(0)),
             },
             "repeat_to" => match &codes[0].ty {
-                Type::Str => format!(
-                    "aoclang::seq::repeat_to_str({}, {}, {line})",
-                    refer(0),
-                    value(1)
+                Type::Str => self.call_seq_policy(
+                    "repeat_to_str",
+                    &format!("{}, {}, {line}", refer(0), value(1)),
                 ),
-                _ => format!(
-                    "aoclang::seq::repeat_to_list({}, {}, {line})",
-                    refer(0),
-                    value(1)
+                _ => self.call_seq_policy(
+                    "repeat_to_list",
+                    &format!("{}, {}, {line}", refer(0), value(1)),
                 ),
             },
             "period_len" => match &codes[0].ty {
                 Type::Str => {
                     let wild = opt_char_arg(wild_code.as_ref());
-                    format!("aoclang::seq::period_len_str({}, {wild})", refer(0))
+                    format!("{seq}::period_len_str({}, {wild})", refer(0))
                 }
                 Type::List(elem_ty) => {
                     let wild = self.opt_elem_arg(wild_code.as_ref(), elem_ty);
-                    format!("aoclang::seq::period_len_list({}, {wild})", refer(0))
+                    format!("{seq}::period_len_list({}, {wild})", refer(0))
                 }
                 _ => unreachable!("period_len у списка или строки"),
             },
@@ -2875,25 +3977,23 @@ impl<'a> Gen<'a> {
                 Type::Str => {
                     let wild = opt_char_arg(wild_code.as_ref());
                     let fill = opt_char_arg(fill_code.as_ref());
-                    format!("aoclang::seq::period_str({}, {wild}, {fill})", refer(0))
+                    format!("{seq}::period_str({}, {wild}, {fill})", refer(0))
                 }
                 Type::List(elem_ty) => {
                     let wild = self.opt_elem_arg(wild_code.as_ref(), elem_ty);
                     let fill = self.opt_elem_arg(fill_code.as_ref(), elem_ty);
-                    format!("aoclang::seq::period_list({}, {wild}, {fill})", refer(0))
+                    format!("{seq}::period_list({}, {wild}, {fill})", refer(0))
                 }
                 _ => unreachable!("period у списка или строки"),
             },
             "rotate" | "roll" => match &codes[0].ty {
-                Type::Str => format!(
-                    "aoclang::seq::rotate_str({}, {}, {dir}, {line})",
-                    refer(0),
-                    value(1)
+                Type::Str => self.call_seq_policy(
+                    "rotate_str",
+                    &format!("{}, {}, {dir}, {line}", refer(0), value(1)),
                 ),
-                _ => format!(
-                    "aoclang::seq::rotate_list({}, {}, {dir}, {line})",
-                    refer(0),
-                    value(1)
+                _ => self.call_seq_policy(
+                    "rotate_list",
+                    &format!("{}, {}, {dir}, {line}", refer(0), value(1)),
                 ),
             },
             "rotate!" | "roll!" => {
@@ -2902,21 +4002,20 @@ impl<'a> Gen<'a> {
                     _ => codes[0].place(),
                 };
                 match &codes[0].ty {
-                    Type::Str => format!(
-                        "aoclang::seq::rotate_str_mut(&mut {place0}, {}, {dir}, {line})",
-                        value(1)
+                    Type::Str => self.call_seq_policy(
+                        "rotate_str_mut",
+                        &format!("&mut {place0}, {}, {dir}, {line}", value(1)),
                     ),
-                    _ => format!(
-                        "aoclang::seq::rotate_list_mut(&mut {place0}, {}, {dir}, {line})",
-                        value(1)
+                    _ => self.call_seq_policy(
+                        "rotate_list_mut",
+                        &format!("&mut {place0}, {}, {dir}, {line}", value(1)),
                     ),
                 }
             }
             "rotate_to" | "roll_to" => match &codes[0].ty {
-                Type::Str => format!(
-                    "aoclang::seq::rotate_to_str({}, {}, {dir}, {line})",
-                    refer(0),
-                    char_arg(&codes[1])
+                Type::Str => self.call_seq_policy(
+                    "rotate_to_str",
+                    &format!("{}, {}, {dir}, {line}", refer(0), char_arg(&codes[1])),
                 ),
                 Type::List(elem_ty) => {
                     let target_ref = if is_optional(elem_ty)
@@ -2926,15 +4025,14 @@ impl<'a> Gen<'a> {
                     } else {
                         refer(1)
                     };
-                    format!(
-                        "aoclang::seq::rotate_to_list({}, {target_ref}, {dir}, {line})",
-                        refer(0)
+                    self.call_seq_policy(
+                        "rotate_to_list",
+                        &format!("{}, {target_ref}, {dir}, {line}", refer(0)),
                     )
                 }
-                _ => format!(
-                    "aoclang::seq::rotate_to_list({}, {}, {dir}, {line})",
-                    refer(0),
-                    refer(1)
+                _ => self.call_seq_policy(
+                    "rotate_to_list",
+                    &format!("{}, {}, {dir}, {line}", refer(0), refer(1)),
                 ),
             },
             "rotate_to!" | "roll_to!" => {
@@ -2943,9 +4041,9 @@ impl<'a> Gen<'a> {
                     _ => codes[0].place(),
                 };
                 match &codes[0].ty {
-                    Type::Str => format!(
-                        "aoclang::seq::rotate_to_str_mut(&mut {place0}, {}, {dir}, {line})",
-                        char_arg(&codes[1])
+                    Type::Str => self.call_seq_policy(
+                        "rotate_to_str_mut",
+                        &format!("&mut {place0}, {}, {dir}, {line}", char_arg(&codes[1])),
                     ),
                     Type::List(elem_ty) => {
                         let target_ref = if is_optional(elem_ty)
@@ -2955,49 +4053,53 @@ impl<'a> Gen<'a> {
                         } else {
                             refer(1)
                         };
-                        format!(
-                            "aoclang::seq::rotate_to_list_mut(&mut {place0}, {target_ref}, {dir}, {line})"
+                        self.call_seq_policy(
+                            "rotate_to_list_mut",
+                            &format!("&mut {place0}, {target_ref}, {dir}, {line}"),
                         )
                     }
-                    _ => format!(
-                        "aoclang::seq::rotate_to_list_mut(&mut {place0}, {}, {dir}, {line})",
-                        refer(1)
+                    _ => self.call_seq_policy(
+                        "rotate_to_list_mut",
+                        &format!("&mut {place0}, {}, {dir}, {line}", refer(1)),
                     ),
                 }
             }
             "zip" => {
                 let count = codes.len();
                 let refs = (0..count).map(slice_ref).collect::<Vec<_>>();
-                format!("aoclang::seq::zip{count}({})", refs.join(", "))
+                format!("{seq}::zip{count}({})", refs.join(", "))
             }
-            "pairs" => format!("aoclang::seq::pairs({})", slice_ref(0)),
-            "triples" => format!("aoclang::seq::triples({})", slice_ref(0)),
-            "windows" => format!(
-                "aoclang::seq::windows({}, {}, {line})",
-                slice_ref(0),
-                value(1)
+            "pairs" => format!("{seq}::pairs({})", slice_ref(0)),
+            "triples" => format!("{seq}::triples({})", slice_ref(0)),
+            "windows" => self.call_seq_policy(
+                "windows",
+                &format!("{}, {}, {line}", slice_ref(0), value(1)),
             ),
-            "chunks" => format!(
-                "aoclang::seq::chunks({}, {}, {line})",
-                slice_ref(0),
-                value(1)
-            ),
-            "take" => format!("aoclang::seq::take({}, {}, {line})", slice_ref(0), value(1)),
-            "drop" => format!("aoclang::seq::drop({}, {}, {line})", slice_ref(0), value(1)),
-            "enumerate" => format!("aoclang::seq::enumerate({})", slice_ref(0)),
-            "rle" => format!("aoclang::seq::rle({})", slice_ref(0)),
+            "chunks" => {
+                self.call_seq_policy("chunks", &format!("{}, {}, {line}", slice_ref(0), value(1)))
+            }
+            "take" => {
+                self.call_seq_policy("take", &format!("{}, {}, {line}", slice_ref(0), value(1)))
+            }
+            "drop" => {
+                self.call_seq_policy("drop", &format!("{}, {}, {line}", slice_ref(0), value(1)))
+            }
+            "enumerate" => format!("{seq}::enumerate({})", slice_ref(0)),
+            "rle" => format!("{seq}::rle({})", slice_ref(0)),
             "count" => match (&codes[0].ty, codes.len()) {
-                (Type::Set(_), 1) => format!("aoclang::seq::sum_set_bool({})", refer(0)),
-                (Type::Set(_), _) => format!(
-                    "aoclang::seq::set_count_if({}, {})",
-                    refer(0),
-                    callback(&codes[1])
-                ),
-                (_, 1) => format!("aoclang::seq::sum_bool({})", refer(0)),
+                (Type::Set(_), 1) => format!("{seq}::sum_set_bool({})", refer(0)),
+                (Type::Set(_), _) => {
+                    format!(
+                        "{seq}::set_count_if({}, {})",
+                        refer(0),
+                        self.callback(&codes[1])
+                    )
+                }
+                (_, 1) => format!("{seq}::sum_bool({})", refer(0)),
                 _ => format!(
-                    "aoclang::seq::count_if({}, {})",
+                    "{seq}::count_if({}, {})",
                     refer(0),
-                    callback(&codes[1])
+                    self.callback(&codes[1])
                 ),
             },
             "most_common" | "least_common" => {
@@ -3007,57 +4109,56 @@ impl<'a> Gen<'a> {
                     "None".to_string()
                 };
                 match &codes[0].ty {
-                    Type::Dict(..) => {
-                        format!("aoclang::seq::{name}_dict({}, {limit}, {line})", refer(0))
-                    }
-                    _ => format!(
-                        "aoclang::seq::{name}_list({}, {limit}, {line})",
-                        slice_ref(0)
+                    Type::Dict(..) => self.call_seq_policy(
+                        &format!("{name}_dict"),
+                        &format!("{}, {limit}, {line}", refer(0)),
+                    ),
+                    _ => self.call_seq_policy(
+                        &format!("{name}_list"),
+                        &format!("{}, {limit}, {line}", slice_ref(0)),
                     ),
                 }
             }
-            "count_by" => format!("aoclang::seq::count_by({})", slice_ref(0)),
+            "count_by" => format!("{seq}::count_by({})", slice_ref(0)),
             "group_by" => format!(
-                "aoclang::seq::group_by({}, {})",
+                "{seq}::group_by({}, {})",
                 slice_ref(0),
-                callback(&codes[1])
+                self.callback(&codes[1])
             ),
-            "unique" => format!("aoclang::seq::unique({})", slice_ref(0)),
-            "transpose" => format!("aoclang::seq::transpose({}, {line})", refer(0)),
+            "unique" => format!("{seq}::unique({})", slice_ref(0)),
+            "transpose" => self.call_seq_policy("transpose", &format!("{}, {line}", refer(0))),
             "flatten" => match &codes[0].ty {
                 Type::List(inner) if matches!(**inner, Type::List(_)) => {
                     format!("({}).concat()", codes[0].place())
                 }
-                _ => format!("aoclang::seq::flatten_iter({})", slice_ref(0)),
+                _ => format!("{seq}::flatten_iter({})", slice_ref(0)),
             },
             "repeat" if codes.len() == 3 => format!(
                 "aoclang::sim::repeat({}, {}, {})",
                 value(0),
-                callback(&codes[1]),
+                self.callback(&codes[1]),
                 value(2)
             ),
-            "repeat" => format!(
-                "aoclang::seq::repeat_at({}, {}, {line})",
-                refer(0),
-                value(1)
-            ),
+            "repeat" => {
+                self.call_seq_policy("repeat_at", &format!("{}, {}, {line}", refer(0), value(1)))
+            }
             "set" => {
                 if codes.is_empty() {
                     let elem_ty = match &ty {
-                        Type::Set(item) => rust_type(item),
+                        Type::Set(item) => self.rust_type(item),
                         _ => "()".to_string(),
                     };
                     format!("std::collections::BTreeSet::<{elem_ty}>::new()")
                 } else if matches!(codes[0].ty, Type::Set(_)) {
                     format!("({}).clone()", codes[0].place())
                 } else {
-                    format!("aoclang::seq::to_set({})", refer(0))
+                    format!("{seq}::to_set({})", refer(0))
                 }
             }
             "list" => {
                 if codes.is_empty() {
                     let elem_ty = match &ty {
-                        Type::List(item) => rust_type(item),
+                        Type::List(item) => self.rust_type(item),
                         _ => "()".to_string(),
                     };
                     format!("Vec::<{elem_ty}>::new()")
@@ -3066,7 +4167,7 @@ impl<'a> Gen<'a> {
                         Type::Str => {
                             format!("({}).chars().collect::<Vec<char>>()", codes[0].place())
                         }
-                        Type::Set(_) => format!("aoclang::seq::set_to_vec({})", refer(0)),
+                        Type::Set(_) => format!("{seq}::set_to_vec({})", refer(0)),
                         _ => format!("({}).clone()", codes[0].place()),
                     }
                 }
@@ -3120,20 +4221,18 @@ impl<'a> Gen<'a> {
             "factorial" => format!("aoclang::comb::factorial({}, {line})", value(0)),
             // ---- математика и направления
             "sign" | "sqrt" | "floor" | "ceil" | "round" => self.math_text(name, &codes[0], line),
-            "mod_pow" => format!(
-                "aoclang::seq::mod_pow({}, {}, {}, {line})",
-                value(0),
-                value(1),
-                value(2)
+            "mod_pow" => self.call_seq_policy(
+                "mod_pow",
+                &format!("{}, {}, {}, {line}", value(0), value(1), value(2)),
             ),
-            "mod_inv" => format!("aoclang::seq::mod_inv({}, {})", value(0), value(1)),
+            "mod_inv" => format!("{seq}::mod_inv({}, {})", value(0), value(1)),
             "digits" => {
                 let base = if codes.len() == 2 {
                     value(1)
                 } else {
                     "10i64".to_string()
                 };
-                format!("aoclang::seq::digits({}, {base}, {line})", value(0))
+                self.call_seq_policy("digits", &format!("{}, {base}, {line}", value(0)))
             }
             "from_digits" => {
                 let base = if codes.len() == 2 {
@@ -3141,26 +4240,79 @@ impl<'a> Gen<'a> {
                 } else {
                     "10i64".to_string()
                 };
-                format!("aoclang::seq::from_digits({}, {base}, {line})", refer(0))
+                self.call_seq_policy("from_digits", &format!("{}, {base}, {line}", refer(0)))
             }
-            "isqrt" => format!("aoclang::seq::isqrt({}, {line})", value(0)),
-            "divisors" => format!("aoclang::seq::divisors({}, {line})", value(0)),
-            "divmod" => format!("aoclang::seq::divmod({}, {}, {line})", value(0), value(1)),
-            "clamp" => {
-                let helper = if ty == Type::Float {
-                    "clamp_float"
+            "isqrt" => self.call_seq_policy("isqrt", &format!("{}, {line}", value(0))),
+            "divisors" => self.call_seq_policy("divisors", &format!("{}, {line}", value(0))),
+            "divmod" => {
+                if self.is_standalone_core() && !self.opts.alloc {
+                    let pol = self.runtime_policy_expr();
+                    format!(
+                        "(aoclang_rt_core::idiv_policy({}, {}, {line}, {pol}), aoclang_rt_core::imod_policy({}, {}, {line}, {pol}))",
+                        value(0),
+                        value(1),
+                        value(0),
+                        value(1)
+                    )
                 } else {
-                    "clamp_int"
-                };
-                format!(
-                    "aoclang::seq::{helper}({}, {}, {}, {line})",
-                    value(0),
-                    value(1),
-                    value(2)
-                )
+                    self.call_seq_policy("divmod", &format!("{}, {}, {line}", value(0), value(1)))
+                }
             }
-            "shoelace" => format!("aoclang::seq::shoelace({})", refer(0)),
-            "shoelace2" => format!("aoclang::seq::shoelace2_at({}, {line})", refer(0)),
+            "clamp" => {
+                if ty == Type::F32 {
+                    let fail_bounds =
+                        self.user_fail_call(line, "clamp: нижняя граница больше верхней");
+                    let fail_nan = self.user_fail_call(line, "clamp: границы не могут быть NaN");
+                    format!(
+                        "{{ let (__cx, __clo, __chi): (f32, f32, f32) = ({}, {}, {}); if __clo > __chi {{ {fail_bounds} }} if __clo.is_nan() || __chi.is_nan() {{ {fail_nan} }} if __cx < __clo {{ __clo }} else if __cx > __chi {{ __chi }} else {{ __cx }} }}",
+                        value(0),
+                        value(1),
+                        value(2)
+                    )
+                } else if ty != Type::Int && ty != Type::Float && ty.is_int() {
+                    let rs_ty = self.rust_type(&ty);
+                    let fail_bounds =
+                        self.user_fail_call(line, "clamp: нижняя граница больше верхней");
+                    format!(
+                        "{{ let (__cx, __clo, __chi): ({rs_ty}, {rs_ty}, {rs_ty}) = ({}, {}, {}); if __clo > __chi {{ {fail_bounds} }} __cx.clamp(__clo, __chi) }}",
+                        value(0),
+                        value(1),
+                        value(2)
+                    )
+                } else if self.is_standalone_core() && !self.opts.alloc {
+                    let fail_bounds =
+                        self.user_fail_call(line, "clamp: нижняя граница больше верхней");
+                    if ty == Type::Float {
+                        let fail_nan =
+                            self.user_fail_call(line, "clamp: границы не могут быть NaN");
+                        format!(
+                            "{{ let (__cx, __clo, __chi): (f64, f64, f64) = ({}, {}, {}); if __clo > __chi {{ {fail_bounds} }} if __clo.is_nan() || __chi.is_nan() {{ {fail_nan} }} if __cx < __clo {{ __clo }} else if __cx > __chi {{ __chi }} else {{ __cx }} }}",
+                            value(0),
+                            value(1),
+                            value(2)
+                        )
+                    } else {
+                        format!(
+                            "{{ let (__cx, __clo, __chi) = ({}, {}, {}); if __clo > __chi {{ {fail_bounds} }} __cx.clamp(__clo, __chi) }}",
+                            value(0),
+                            value(1),
+                            value(2)
+                        )
+                    }
+                } else {
+                    let helper = if ty == Type::Float {
+                        "clamp_float"
+                    } else {
+                        "clamp_int"
+                    };
+                    self.call_seq_policy(
+                        helper,
+                        &format!("{}, {}, {}, {line}", value(0), value(1), value(2)),
+                    )
+                }
+            }
+            "shoelace" => format!("{seq}::shoelace({})", refer(0)),
+            "shoelace2" => format!("{seq}::shoelace2_at({}, {line})", refer(0)),
             "turn_left" | "turn_right" | "turn_back" => {
                 format!("aoclang::grid::{name}({})", value(0))
             }
@@ -3316,38 +4468,46 @@ impl<'a> Gen<'a> {
                     }
                 }
             }
-            "bfs" => format!("aoclang::algo::bfs({}, {})", value(0), callback(&codes[1])),
+            "bfs" => format!(
+                "aoclang::algo::bfs({}, {})",
+                value(0),
+                self.callback(&codes[1])
+            ),
             "bfs_multi" => format!(
                 "aoclang::algo::bfs_multi({}, {})",
                 slice_ref(0),
-                callback(&codes[1])
+                self.callback(&codes[1])
             ),
-            "dfs" => format!("aoclang::algo::dfs({}, {})", value(0), callback(&codes[1])),
+            "dfs" => format!(
+                "aoclang::algo::dfs({}, {})",
+                value(0),
+                self.callback(&codes[1])
+            ),
             "dijkstra" => format!(
                 "aoclang::algo::dijkstra_at({}, {}, {line})",
                 value(0),
-                callback(&codes[1])
+                self.callback(&codes[1])
             ),
             "path" => {
-                if matches!(codes[1].ty, Type::Func(..)) {
+                if matches!(codes[1].ty, Type::Func { .. }) {
                     format!(
                         "aoclang::algo::path_by({}, {}, {})",
                         value(0),
-                        callback(&codes[1]),
-                        callback(&codes[2])
+                        self.callback(&codes[1]),
+                        self.callback(&codes[2])
                     )
                 } else {
                     format!(
                         "aoclang::algo::path({}, {}, {})",
                         value(0),
                         value(1),
-                        callback(&codes[2])
+                        self.callback(&codes[2])
                     )
                 }
             }
             "dijkstra_path" | "dijkstra_best" => {
-                let goal_fn = if matches!(codes[1].ty, Type::Func(..)) {
-                    callback(&codes[1])
+                let goal_fn = if matches!(codes[1].ty, Type::Func { .. }) {
+                    self.callback(&codes[1])
                 } else {
                     let g = self.fresh();
                     pre.push(stmt_line(format!("let {g} = {};", value(1))));
@@ -3356,12 +4516,12 @@ impl<'a> Gen<'a> {
                 format!(
                     "aoclang::algo::{name}({}, {goal_fn}, {}, {line})",
                     value(0),
-                    callback(&codes[2])
+                    self.callback(&codes[2])
                 )
             }
             "astar" => {
-                let goal_fn = if matches!(codes[1].ty, Type::Func(..)) {
-                    callback(&codes[1])
+                let goal_fn = if matches!(codes[1].ty, Type::Func { .. }) {
+                    self.callback(&codes[1])
                 } else {
                     let g = self.fresh();
                     pre.push(stmt_line(format!("let {g} = {};", value(1))));
@@ -3370,8 +4530,8 @@ impl<'a> Gen<'a> {
                 format!(
                     "aoclang::algo::astar({}, {goal_fn}, {}, {}, {line})",
                     value(0),
-                    callback(&codes[2]),
-                    callback(&codes[3])
+                    self.callback(&codes[2]),
+                    self.callback(&codes[3])
                 )
             }
             "graph" | "digraph" | "wgraph" | "wdigraph" => {
@@ -3381,20 +4541,29 @@ impl<'a> Gen<'a> {
                 "aoclang::algo::count_paths({}, {}, {}, {line})",
                 value(0),
                 value(1),
-                callback(&codes[2])
+                self.callback(&codes[2])
             ),
             "max_clique" => format!("aoclang::algo::max_clique({})", refer(0)),
             "bsearch" => {
                 let pred_var = self.fresh();
                 pre.push(stmt_line(format!(
                     "let mut {pred_var} = {};",
-                    callback(&codes[2])
+                    self.callback(&codes[2])
                 )));
-                format!(
-                    "aoclang::algo::bsearch({}, {}, |__x| ({pred_var})(&__x))",
-                    value(0),
-                    value(1)
-                )
+                if self.is_standalone_core() {
+                    let seq = self.alloc_seq_mod();
+                    format!(
+                        "{seq}::bsearch({}, {}, |__x| ({pred_var})(&__x))",
+                        value(0),
+                        value(1)
+                    )
+                } else {
+                    format!(
+                        "aoclang::algo::bsearch({}, {}, |__x| ({pred_var})(&__x))",
+                        value(0),
+                        value(1)
+                    )
+                }
             }
             "merge_intervals" => format!("aoclang::algo::merge_intervals({})", slice_ref(0)),
             "subtract_intervals" => format!(
@@ -3406,15 +4575,19 @@ impl<'a> Gen<'a> {
             "components" => format!(
                 "aoclang::algo::components({}, {})",
                 slice_ref(0),
-                callback(&codes[1])
+                self.callback(&codes[1])
             ),
             "toposort" => format!("aoclang::algo::toposort({}, {})", refer(0), refer(1)),
             "fixpoint" => format!(
                 "aoclang::sim::fixpoint({}, {})",
                 value(0),
-                callback(&codes[1])
+                self.callback(&codes[1])
             ),
-            "cycle" => format!("aoclang::sim::cycle({}, {})", value(0), callback(&codes[1])),
+            "cycle" => format!(
+                "aoclang::sim::cycle({}, {})",
+                value(0),
+                self.callback(&codes[1])
+            ),
             "crt" => format!(
                 "aoclang::sim::crt({}, {}, {}, {})",
                 value(0),
@@ -3434,8 +4607,8 @@ impl<'a> Gen<'a> {
                     value(1)
                 )
             }
-            "gcd" => format!("aoclang::seq::gcd_at({}, {}, {line})", value(0), value(1)),
-            "lcm" => format!("aoclang::seq::lcm_at({}, {line})", slice_ref(0)),
+            "gcd" => self.call_seq_policy("gcd_at", &format!("{}, {}, {line}", value(0), value(1))),
+            "lcm" => self.call_seq_policy("lcm_at", &format!("{}, {line}", slice_ref(0))),
             _ => geom::geom_builtin_text(
                 name,
                 &codes,
@@ -3451,17 +4624,62 @@ impl<'a> Gen<'a> {
 
     /// Математическая функция от числа или от каждого элемента списка.
     fn math_text(&self, name: &str, code: &Code, line: u32) -> String {
-        let scalar = |x: &str, ty: &Type| -> String {
+        let sign_f64 = |val: &str| -> String {
+            if self.is_standalone_core() && !self.opts.alloc {
+                format!(
+                    "{{ let __x = {val}; if __x > 0.0 {{ 1i64 }} else if __x < 0.0 {{ -1i64 }} else {{ 0i64 }} }}"
+                )
+            } else {
+                format!("{}::sign_float({val})", self.alloc_rt_mod())
+            }
+        };
+        let scalar = |x: &str, ty: &Type, preserve_int: bool| -> String {
             match (name, ty) {
-                ("sign", Type::Float) => format!("aoclang::rt::sign_float({x})"),
-                ("sign", _) => format!("({x}).signum()"),
+                ("sign", Type::Float) => sign_f64(x),
+                ("sign", Type::F32) => sign_f64(&format!("({x}) as f64")),
+                ("sign", t) if t.is_unsigned_int() => {
+                    if preserve_int {
+                        let rs_ty = self.rust_type(t);
+                        format!("(if ({x}) > 0 {{ 1 as {rs_ty} }} else {{ 0 as {rs_ty} }})")
+                    } else {
+                        format!("(if ({x}) > 0 {{ 1i64 }} else {{ 0i64 }})")
+                    }
+                }
+                ("sign", _) => {
+                    if preserve_int {
+                        format!("({x}).signum()")
+                    } else {
+                        format!("(({x}).signum() as i64)")
+                    }
+                }
                 ("sqrt", Type::Float) => format!("({x}.sqrt())"),
                 ("sqrt", _) => format!("((({x}) as f64).sqrt())"),
-                ("floor", Type::Float) => format!("aoclang::rt::rounded_int({x}.floor(), {line})"),
-                ("ceil", Type::Float) => format!("aoclang::rt::rounded_int({x}.ceil(), {line})"),
-                ("round", Type::Float) => format!("aoclang::rt::rounded_int({x}.round(), {line})"),
-                // целое остаётся целым
-                _ => x.to_string(),
+                ("floor", Type::Float) => {
+                    self.call_std_policy("rounded_int", &format!("{x}.floor()"), line)
+                }
+                ("floor", Type::F32) => {
+                    self.call_std_policy("rounded_int", &format!("(({x}).floor()) as f64"), line)
+                }
+                ("ceil", Type::Float) => {
+                    self.call_std_policy("rounded_int", &format!("{x}.ceil()"), line)
+                }
+                ("ceil", Type::F32) => {
+                    self.call_std_policy("rounded_int", &format!("(({x}).ceil()) as f64"), line)
+                }
+                ("round", Type::Float) => {
+                    self.call_std_policy("rounded_int", &format!("{x}.round()"), line)
+                }
+                ("round", Type::F32) => {
+                    self.call_std_policy("rounded_int", &format!("(({x}).round()) as f64"), line)
+                }
+                // целое остаётся целым (для списка/множества math1 выводит Int = i64)
+                _ => {
+                    if preserve_int || *ty == Type::Int {
+                        x.to_string()
+                    } else {
+                        format!("(({x}) as i64)")
+                    }
+                }
             }
         };
         match &code.ty {
@@ -3469,7 +4687,7 @@ impl<'a> Gen<'a> {
                 format!(
                     "({}).iter().copied().map(|x| {}).collect::<Vec<_>>()",
                     code.place(),
-                    scalar("x", item)
+                    scalar("x", item, false)
                 )
             }
             Type::Set(item) => {
@@ -3477,17 +4695,17 @@ impl<'a> Gen<'a> {
                     format!(
                         "({}).iter().copied().map(|x| {}).collect::<Vec<_>>()",
                         code.place(),
-                        scalar("x", item)
+                        scalar("x", item, false)
                     )
                 } else {
                     format!(
                         "({}).iter().copied().map(|x| {}).collect::<std::collections::BTreeSet<_>>()",
                         code.place(),
-                        scalar("x", item)
+                        scalar("x", item, false)
                     )
                 }
             }
-            _ => scalar(&code.value(), &code.ty),
+            _ => scalar(&code.value(), &code.ty, true),
         }
     }
 }
@@ -3510,14 +4728,6 @@ fn opt_char_arg(code: Option<&Code>) -> String {
     match code {
         Some(c) => format!("Some({})", char_arg(c)),
         None => "None".to_string(),
-    }
-}
-
-/// Аргумент `passable`: замыкание или `None`.
-fn passable_text(key: &Option<Code>) -> String {
-    match key {
-        Some(code) => format!("Some({})", callback(code)),
-        None => "None::<fn(&char, &char) -> bool>".to_string(),
     }
 }
 

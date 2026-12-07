@@ -5,52 +5,201 @@
 
 #[proc_macro]
 pub fn aoc(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
-    let input: proc_macro2::TokenStream = input.into();
-    match aoclang_core::extract_source_with_spans(input) {
-        Ok((name, source, spans)) => match aoclang_core::compile(&name, &source) {
-            Ok(code) => {
-                dump(&name, &code);
-                match code.parse::<proc_macro2::TokenStream>() {
-                    Ok(tokens) => tokens.into(),
-                    // сгенерированный код не разбирается — дефект компилятора языка, а не программы
-                    Err(error) => emit_errors([(
-                        spans.body_span(),
-                        format!(
-                            "внутренняя ошибка aoclang: сгенерированный код не разбирается: {error}"
-                        ),
-                    )]),
-                }
-            }
-            Err(errors) => {
-                let items = errors.iter().map(|err| {
-                    let span = spans.span_for(err.line, err.col);
-                    let message = if spans.has_inner_spans() {
-                        aoclang_core::diag::format_header(&name, err)
-                    } else {
-                        aoclang_core::diag::render_one(&name, &source, err)
-                    };
-                    (span, message)
-                });
-                emit_errors(items)
-            }
-        },
-        Err(message) if message == aoclang_core::SOURCE_TEXT_UNAVAILABLE && in_rust_analyzer() => {
-            // В rust-analyzer-proc-macro-srv метод Span::source_text() для блока `{ ... }` возвращает
-            // None (как и start()/end()/local_file()). Отдаём пустой main(), чтобы не показывать
-            // ложную ошибку; настоящую компиляцию и ошибки с точными позициями токенов проверяет
-            // rustc (в т. ч. через cargo check при сохранении в rust-analyzer).
-            "fn main() {}".parse().unwrap()
+    expand_macro(input, MacroKind::Aoc)
+}
+
+#[proc_macro]
+pub fn program(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    expand_macro(input, MacroKind::Program)
+}
+
+#[proc_macro]
+pub fn module(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    expand_macro(input, MacroKind::Module)
+}
+
+#[proc_macro]
+pub fn tests(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    expand_macro(input, MacroKind::Tests)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MacroKind {
+    Aoc,
+    Program,
+    Module,
+    Tests,
+}
+
+impl MacroKind {
+    fn stub_tokens(self, name: &str) -> String {
+        match self {
+            Self::Aoc | Self::Program => "fn main() {}".to_string(),
+            Self::Module => format!("pub mod {name} {{}}"),
+            Self::Tests => format!("#[cfg(test)] mod {name} {{}}"),
         }
-        Err(message) => emit_errors([(proc_macro2::Span::call_site(), message)]),
     }
 }
 
-/// Выдаёт `fn main() {}` и отдельный `compile_error!` для каждой ошибки в её точном спане.
-/// `main` нужен и при ошибке, иначе rustc добавит своё «main function not found».
+fn first_local_file(raw: &proc_macro::TokenStream) -> Option<std::path::PathBuf> {
+    for tt in raw.clone() {
+        if let Some(path) = tt.span().local_file() {
+            if path.is_relative()
+                && !path.exists()
+                && let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR")
+            {
+                let cand = std::path::Path::new(&manifest_dir).join(&path);
+                if cand.exists() {
+                    return Some(cand);
+                }
+            }
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn fallback_block_name(input: &proc_macro2::TokenStream) -> String {
+    match input.clone().into_iter().next() {
+        Some(proc_macro2::TokenTree::Ident(id)) => id.to_string(),
+        _ => "__aoc_block".to_string(),
+    }
+}
+
+fn expand_macro(raw_input: proc_macro::TokenStream, kind: MacroKind) -> proc_macro::TokenStream {
+    let entry_file = first_local_file(&raw_input);
+    let input: proc_macro2::TokenStream = raw_input.into();
+    let fallback_name = fallback_block_name(&input);
+    match aoclang_core::extract_source_with_spans(input) {
+        Ok((name, source, spans)) => {
+            let mut opts = match kind {
+                MacroKind::Aoc => aoclang_core::CompileOptions::aoc_default(),
+                MacroKind::Program => {
+                    let mut opts = aoclang_core::CompileOptions::core_default();
+                    opts.entry_mode = aoclang_core::EntryMode::ProgramBlock;
+                    opts
+                }
+                MacroKind::Module => {
+                    let mut opts = aoclang_core::CompileOptions::core_default();
+                    opts.entry_mode = aoclang_core::EntryMode::Lib;
+                    opts
+                }
+                MacroKind::Tests => {
+                    let mut opts = aoclang_core::CompileOptions::core_default();
+                    opts.entry_mode = aoclang_core::EntryMode::Tests;
+                    opts
+                }
+            };
+            if let Some(dir) = entry_file.as_ref().and_then(|p| p.parent()) {
+                opts.import_roots.push(dir.to_path_buf());
+            }
+            let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
+                .ok()
+                .map(std::path::PathBuf::from);
+            if let Some(mdir) = &manifest_dir {
+                let src_dir = mdir.join("src");
+                if src_dir.is_dir() && !opts.import_roots.contains(&src_dir) {
+                    opts.import_roots.push(src_dir);
+                }
+                if !opts.import_roots.contains(mdir) {
+                    opts.import_roots.push(mdir.clone());
+                }
+            }
+            match aoclang_core::compile_with_options_and_entry(
+                &name,
+                &source,
+                &opts,
+                entry_file.as_deref(),
+            ) {
+                Ok(artifact) => {
+                    let mut track_lines = String::new();
+                    let entry_canon = entry_file
+                        .as_ref()
+                        .and_then(|p| std::fs::canonicalize(p).ok());
+                    for tracked in &artifact.tracked_files {
+                        if entry_canon.as_ref() == Some(tracked) {
+                            continue;
+                        }
+                        if let Some(mdir) = &manifest_dir {
+                            match aoclang_core::module_graph::relative_path_for_include_bytes(
+                                mdir, tracked,
+                            ) {
+                                Ok(rel) => {
+                                    let with_slash = format!("/{rel}");
+                                    track_lines.push_str(&format!(
+                                        "const _: &[u8] = include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), {with_slash:?}));\n"
+                                    ));
+                                }
+                                Err(msg) => {
+                                    return emit_errors(kind, &name, [(spans.body_span(), msg)]);
+                                }
+                            }
+                        }
+                    }
+                    let full_code = match kind {
+                        MacroKind::Aoc => format!("{track_lines}{}", artifact.rust_code),
+                        MacroKind::Program => format!(
+                            "mod {name} {{\n{track_lines}{}\n}}\nfn main() {{ {name}::main(); }}\n",
+                            artifact.rust_code
+                        ),
+                        MacroKind::Module => format!(
+                            "pub mod {name} {{\n{track_lines}{}\n}}\n",
+                            artifact.rust_code
+                        ),
+                        MacroKind::Tests => format!(
+                            "#[cfg(test)]\nmod {name} {{\n{track_lines}{}\n}}\n",
+                            artifact.rust_code
+                        ),
+                    };
+                    dump(&name, &full_code);
+                    match full_code.parse::<proc_macro2::TokenStream>() {
+                        Ok(tokens) => tokens.into(),
+                        Err(error) => emit_errors(
+                            kind,
+                            &name,
+                            [(
+                                spans.body_span(),
+                                format!(
+                                    "внутренняя ошибка aoclang: сгенерированный код не разбирается: {error}"
+                                ),
+                            )],
+                        ),
+                    }
+                }
+                Err(errors) => {
+                    let items = errors.iter().map(|err| {
+                        let span = spans.span_for(err.line, err.col);
+                        let message = if spans.has_inner_spans() {
+                            aoclang_core::diag::format_header(&name, err)
+                        } else {
+                            aoclang_core::diag::render_one(&name, &source, err)
+                        };
+                        (span, message)
+                    });
+                    emit_errors(kind, &name, items)
+                }
+            }
+        }
+        Err(message) if message == aoclang_core::SOURCE_TEXT_UNAVAILABLE && in_rust_analyzer() => {
+            // В rust-analyzer-proc-macro-srv метод Span::source_text() для блока `{ ... }` возвращает
+            // None (как и start()/end()/local_file()). Отдаём чистую заглушку без ложных ошибок.
+            kind.stub_tokens(&fallback_name).parse().unwrap()
+        }
+        Err(message) => emit_errors(
+            kind,
+            &fallback_name,
+            [(proc_macro2::Span::call_site(), message)],
+        ),
+    }
+}
+
+/// Выдаёт заглушку модуля/main и отдельный `compile_error!` для каждой ошибки в её точном спане.
 fn emit_errors(
+    kind: MacroKind,
+    name: &str,
     errors: impl IntoIterator<Item = (proc_macro2::Span, String)>,
 ) -> proc_macro::TokenStream {
-    let mut out: proc_macro2::TokenStream = "fn main() {}".parse().unwrap();
+    let mut out: proc_macro2::TokenStream = kind.stub_tokens(name).parse().unwrap();
     for (span, message) in errors {
         out.extend(compile_error_at(span, &message));
     }

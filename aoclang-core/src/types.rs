@@ -4,20 +4,61 @@
 //! равенство типов, а `TypeTable` связывает их унификацией. Два расширения против классической схемы:
 //!
 //! * **подвижные литералы** — переменная типа, созданная литералом, помечается: `1` может стать
-//!   дробным, `"a"` — символом; пометка снимается, когда тип стал конкретным;
+//!   размерным целым или дробным, `"a"` — символом; пометка снимается, когда тип стал конкретным;
 //! * **`null`** — сам является типом, а при встрече с другим типом превращает переменную в «может
 //!   отсутствовать».
 
 /// Номер переменной типа в таблице.
 pub type TVar = usize;
 
+/// Идентификатор номинального типа (`struct` / `enum`).
+pub type TypeId = usize;
+
+/// Уровень замыкания / вызываемого типа (4-уровневая модель).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum FuncTier {
+    /// Указатель на функцию без захватов (`fn(...) -> R`).
+    FnPtr,
+    /// Однопоточное замыкание (`Rc<dyn Fn(...) -> R>`).
+    #[default]
+    Local,
+    /// Потокобезопасное замыкание (`Arc<dyn Fn(...) -> R + Send + Sync>`).
+    Sync,
+    /// C ABI коллбэк (`extern "C" fn(...) -> R`).
+    ExternC,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Type {
+    /// Стандартное целое AoC и Core по умолчанию (`i64`).
     Int,
+    I8,
+    I16,
+    I32,
+    I128,
+    Isize,
+    U8,
+    U16,
+    U32,
+    U64,
+    U128,
+    Usize,
+    /// Стандартное дробное (`f64`).
     Float,
+    F32,
     Bool,
     Char,
     Str,
+    Bytes,
+    Slice {
+        elem: Box<Type>,
+        mutable: bool,
+    },
+    StrSlice,
+    Array {
+        elem: Box<Type>,
+        len: usize,
+    },
     Grid,
     RectIndex,
     AABox(u8),
@@ -36,20 +77,167 @@ pub enum Type {
     Tuple(Vec<Type>),
     Dict(Box<Type>, Box<Type>),
     Set(Box<Type>),
-    Func(Vec<Type>, Box<Type>),
+    Struct {
+        id: TypeId,
+        args: Vec<Type>,
+    },
+    Enum {
+        id: TypeId,
+        args: Vec<Type>,
+    },
+    Result(Box<Type>, Box<Type>),
+    Ptr {
+        mutable: bool,
+        inner: Box<Type>,
+    },
+    NonNull(Box<Type>),
+    CStr,
+    CString,
+    Opaque(TypeId),
+    ForeignRust {
+        path: String,
+        args: Vec<Type>,
+        copy: bool,
+        send_sync: bool,
+    },
+    Future(Box<Type>),
+    Generic(String),
+    Func {
+        tier: FuncTier,
+        params: Vec<Type>,
+        ret: Box<Type>,
+    },
     /// «Может отсутствовать»: либо `T`, либо `null`.
     Opt(Box<Type>),
     Var(TVar),
+}
+
+impl Type {
+    pub fn is_signed_int(&self) -> bool {
+        matches!(
+            self,
+            Self::Int | Self::I8 | Self::I16 | Self::I32 | Self::I128 | Self::Isize
+        )
+    }
+
+    pub fn is_unsigned_int(&self) -> bool {
+        matches!(
+            self,
+            Self::U8 | Self::U16 | Self::U32 | Self::U64 | Self::U128 | Self::Usize
+        )
+    }
+
+    pub fn is_int(&self) -> bool {
+        self.is_signed_int() || self.is_unsigned_int()
+    }
+
+    pub fn is_float(&self) -> bool {
+        matches!(self, Self::Float | Self::F32)
+    }
+
+    pub fn is_numeric(&self) -> bool {
+        self.is_int() || self.is_float()
+    }
 }
 
 /// Подвижность переменной типа, созданной литералом.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Flex {
     None,
-    /// Целочисленный литерал: по умолчанию целое, может стать дробным.
-    IntLit,
+    /// Целочисленный литерал со знаком и модулем (вплоть до `u128::MAX` и `i128::MIN`).
+    IntLit {
+        neg: bool,
+        mag: u128,
+    },
     /// Строковый литерал из одного символа: по умолчанию строка, может стать символом.
     CharLit,
+}
+
+impl Flex {
+    pub fn int_i64(n: i64) -> Self {
+        Self::IntLit {
+            neg: n < 0,
+            mag: u128::from(n.unsigned_abs()),
+        }
+    }
+
+    pub fn is_int_lit(&self) -> bool {
+        matches!(self, Self::IntLit { .. })
+    }
+}
+
+pub fn fits_int_literal(neg: bool, mag: u128, target: &Type, ptr_width_64: bool) -> bool {
+    match target {
+        Type::I8 => {
+            if neg {
+                mag <= 128
+            } else {
+                mag <= i8::MAX as u128
+            }
+        }
+        Type::I16 => {
+            if neg {
+                mag <= 32768
+            } else {
+                mag <= i16::MAX as u128
+            }
+        }
+        Type::I32 => {
+            if neg {
+                mag <= (i32::MAX as u128) + 1
+            } else {
+                mag <= i32::MAX as u128
+            }
+        }
+        Type::Int => {
+            if neg {
+                mag <= (i64::MAX as u128) + 1
+            } else {
+                mag <= i64::MAX as u128
+            }
+        }
+        Type::I128 => {
+            if neg {
+                mag <= (1u128 << 127)
+            } else {
+                mag <= i128::MAX as u128
+            }
+        }
+        Type::Isize => {
+            if ptr_width_64 {
+                if neg {
+                    mag <= (i64::MAX as u128) + 1
+                } else {
+                    mag <= i64::MAX as u128
+                }
+            } else if neg {
+                mag <= (i32::MAX as u128) + 1
+            } else {
+                mag <= i32::MAX as u128
+            }
+        }
+        Type::U8 => !neg && mag <= u8::MAX as u128,
+        Type::U16 => !neg && mag <= u16::MAX as u128,
+        Type::U32 => !neg && mag <= u32::MAX as u128,
+        Type::U64 => !neg && mag <= u64::MAX as u128,
+        Type::U128 => !neg,
+        Type::Usize => {
+            if ptr_width_64 {
+                !neg && mag <= u64::MAX as u128
+            } else {
+                !neg && mag <= u32::MAX as u128
+            }
+        }
+        _ => false,
+    }
+}
+
+pub fn format_int_literal(neg: bool, mag: u128) -> String {
+    if neg && mag > 0 {
+        format!("-{mag}")
+    } else {
+        mag.to_string()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +248,9 @@ pub struct TypeTable {
     /// `None` — свободная переменная; `Some(Var(j))` — ссылка на другую переменную; `Some(t)` — конкретный тип.
     links: Vec<Option<Type>>,
     flex: Vec<Flex>,
+    /// Дополнительные целочисленные литералы, склеенные через `link`, чтобы все ветви проверялись по границам типа.
+    extra_lits: Vec<Vec<(bool, u128)>>,
+    pub pointer_width_64: bool,
 }
 
 impl TypeTable {
@@ -71,6 +262,7 @@ impl TypeTable {
         let var = self.links.len();
         self.links.push(None);
         self.flex.push(flex);
+        self.extra_lits.push(Vec::new());
         Type::Var(var)
     }
 
@@ -122,7 +314,45 @@ impl TypeTable {
             Type::Tuple(xs) => Type::Tuple(xs.iter().map(resolve).collect()),
             Type::Dict(k, v) => Type::Dict(Box::new(resolve(k)), Box::new(resolve(v))),
             Type::Set(x) => Type::Set(Box::new(resolve(x))),
-            Type::Func(ps, r) => Type::Func(ps.iter().map(resolve).collect(), Box::new(resolve(r))),
+            Type::Slice { elem, mutable } => Type::Slice {
+                elem: Box::new(resolve(elem)),
+                mutable: *mutable,
+            },
+            Type::Array { elem, len } => Type::Array {
+                elem: Box::new(resolve(elem)),
+                len: *len,
+            },
+            Type::Struct { id, args } => Type::Struct {
+                id: *id,
+                args: args.iter().map(resolve).collect(),
+            },
+            Type::Enum { id, args } => Type::Enum {
+                id: *id,
+                args: args.iter().map(resolve).collect(),
+            },
+            Type::Result(ok, err) => Type::Result(Box::new(resolve(ok)), Box::new(resolve(err))),
+            Type::Ptr { mutable, inner } => Type::Ptr {
+                mutable: *mutable,
+                inner: Box::new(resolve(inner)),
+            },
+            Type::NonNull(inner) => Type::NonNull(Box::new(resolve(inner))),
+            Type::ForeignRust {
+                path,
+                args,
+                copy,
+                send_sync,
+            } => Type::ForeignRust {
+                path: path.clone(),
+                args: args.iter().map(resolve).collect(),
+                copy: *copy,
+                send_sync: *send_sync,
+            },
+            Type::Future(inner) => Type::Future(Box::new(resolve(inner))),
+            Type::Func { tier, params, ret } => Type::Func {
+                tier: *tier,
+                params: params.iter().map(resolve).collect(),
+                ret: Box::new(resolve(ret)),
+            },
             Type::Opt(x) => Type::Opt(Box::new(resolve(x))),
             _ => t.clone(),
         }
@@ -132,14 +362,15 @@ impl TypeTable {
     pub fn realize_defaults(&mut self) {
         for i in 0..self.links.len() {
             if self.links[i].is_none() && self.flex[i] != Flex::None {
-                self.links[i] = Some(Self::default_type(self.flex[i]));
+                let default = Self::default_type(self.flex[i]);
+                self.links[i] = Some(default);
             }
         }
     }
 
     fn default_type(flex: Flex) -> Type {
         match flex {
-            Flex::IntLit => Type::Int,
+            Flex::IntLit { .. } => Type::Int,
             Flex::CharLit => Type::Str,
             Flex::None => Type::Unit,
         }
@@ -227,12 +458,48 @@ impl TypeTable {
             return Ok(());
         }
         self.flex[a] = match (self.flex[a], self.flex[b]) {
-            (Flex::None, other) | (other, Flex::None) => other,
-            (Flex::IntLit, Flex::IntLit) => Flex::IntLit,
+            (Flex::None, other) | (other, Flex::None) => {
+                let mut extra = core::mem::take(&mut self.extra_lits[b]);
+                self.extra_lits[a].append(&mut extra);
+                other
+            }
+            (lit_a @ Flex::IntLit { neg: n1, mag: m1 }, Flex::IntLit { neg: n2, mag: m2 }) => {
+                self.extra_lits[a].push((n2, m2));
+                let mut extra = core::mem::take(&mut self.extra_lits[b]);
+                self.extra_lits[a].append(&mut extra);
+                let _ = (n1, m1);
+                lit_a
+            }
             (Flex::CharLit, Flex::CharLit) => Flex::CharLit,
             _ => return Err(UnifyError("число и строка".to_string())),
         };
         self.links[b] = Some(Type::Var(a));
+        Ok(())
+    }
+
+    fn check_int_lit_bounds(
+        &self,
+        var: TVar,
+        neg: bool,
+        mag: u128,
+        target: &Type,
+    ) -> Result<(), UnifyError> {
+        if !fits_int_literal(neg, mag, target, self.pointer_width_64) {
+            return Err(UnifyError(format!(
+                "литерал {} не помещается в {}",
+                format_int_literal(neg, mag),
+                name(target)
+            )));
+        }
+        for &(eneg, emag) in &self.extra_lits[var] {
+            if !fits_int_literal(eneg, emag, target, self.pointer_width_64) {
+                return Err(UnifyError(format!(
+                    "литерал {} не помещается в {}",
+                    format_int_literal(eneg, emag),
+                    name(target)
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -245,6 +512,9 @@ impl TypeTable {
         null: Type,
     ) -> Result<(), UnifyError> {
         let default = Self::default_type(self.flex[var]);
+        if let Flex::IntLit { neg, mag } = self.flex[var] {
+            self.check_int_lit_bounds(var, neg, mag, &default)?;
+        }
         match other {
             // рядом есть переменная, равная null: она и станет «может отсутствовать»
             Some(other) => {
@@ -264,6 +534,16 @@ impl TypeTable {
         if let Type::Opt(inner) = &t
             && self.flex[var] != Flex::None
         {
+            if let Flex::IntLit { neg, mag } = self.flex[var] {
+                let resolved_inner = self.resolve(inner);
+                if resolved_inner.is_int() || resolved_inner.is_float() {
+                    if resolved_inner.is_int() {
+                        self.check_int_lit_bounds(var, neg, mag, &resolved_inner)?;
+                    }
+                    self.links[var] = Some(Type::Opt(Box::new(resolved_inner.clone())));
+                    return self.unify(&resolved_inner, inner);
+                }
+            }
             // литерал встретил «может отсутствовать»: он принимает тип по умолчанию и становится таким же
             let default = Self::default_type(self.flex[var]);
             self.links[var] = Some(Type::Opt(Box::new(default.clone())));
@@ -285,15 +565,18 @@ impl TypeTable {
         }
         match (self.flex[var], &t) {
             // заглушка ошибки сочетается с любым литералом: она сама — следствие найденной ошибки
-            (Flex::IntLit | Flex::CharLit, Type::Error) => {}
-            (Flex::IntLit, Type::Int | Type::Float) => {}
-            (Flex::IntLit, _) => {
+            (Flex::IntLit { .. } | Flex::CharLit, Type::Error) => {}
+            (Flex::IntLit { .. }, Type::Float | Type::F32) => {}
+            (Flex::IntLit { neg, mag }, other) if other.is_int() => {
+                self.check_int_lit_bounds(var, neg, mag, other)?;
+            }
+            (Flex::IntLit { .. }, _) => {
                 return Err(UnifyError(format!(
                     "числовой литерал не может быть {}",
                     name(&self.resolve_default(&t))
                 )));
             }
-            (Flex::CharLit, Type::Char | Type::Str) => {}
+            (Flex::CharLit, Type::Char | Type::Str | Type::StrSlice) => {}
             (Flex::CharLit, _) => {
                 return Err(UnifyError(format!(
                     "строковый литерал не может быть {}",
@@ -352,7 +635,22 @@ impl TypeTable {
                 Ok(())
             }
             (Null, Null) => Ok(()),
+            (Null, Opt(_)) => {
+                rebind(self, var_a, b.clone());
+                Ok(())
+            }
+            (Opt(_), Null) => {
+                rebind(self, var_b, a.clone());
+                Ok(())
+            }
             (Null, _) => {
+                if var_a.is_none() && var_b.is_none() {
+                    return Err(UnifyError(format!(
+                        "{} и {}",
+                        name(&self.resolve_default(a)),
+                        name(&self.resolve_default(b))
+                    )));
+                }
                 // «может отсутствовать» не вкладывается: готовый Opt не заворачивается ещё раз
                 let optional = match b {
                     Opt(_) => b.clone(),
@@ -363,6 +661,13 @@ impl TypeTable {
                 Ok(())
             }
             (_, Null) => {
+                if var_a.is_none() && var_b.is_none() {
+                    return Err(UnifyError(format!(
+                        "{} и {}",
+                        name(&self.resolve_default(a)),
+                        name(&self.resolve_default(b))
+                    )));
+                }
                 let optional = match a {
                     Opt(_) => a.clone(),
                     _ => Opt(Box::new(a.clone())),
@@ -396,11 +701,103 @@ impl TypeTable {
                 self.unify(v1, v2)
             }
             (Set(x), Set(y)) => self.unify(x, y),
-            (Func(p1, r1), Func(p2, r2)) if p1.len() == p2.len() => {
+            (
+                Slice {
+                    elem: e1,
+                    mutable: m1,
+                },
+                Slice {
+                    elem: e2,
+                    mutable: m2,
+                },
+            ) if m1 == m2 => self.unify(e1, e2),
+            (Array { elem: e1, len: l1 }, Array { elem: e2, len: l2 }) if l1 == l2 => {
+                self.unify(e1, e2)
+            }
+            (Struct { id: id1, args: a1 }, Struct { id: id2, args: a2 })
+                if id1 == id2 && a1.len() == a2.len() =>
+            {
+                for (x, y) in a1.iter().zip(a2.iter()) {
+                    self.unify(x, y)?;
+                }
+                Ok(())
+            }
+            (Enum { id: id1, args: a1 }, Enum { id: id2, args: a2 })
+                if id1 == id2 && a1.len() == a2.len() =>
+            {
+                for (x, y) in a1.iter().zip(a2.iter()) {
+                    self.unify(x, y)?;
+                }
+                Ok(())
+            }
+            (Result(ok1, err1), Result(ok2, err2)) => {
+                self.unify(ok1, ok2)?;
+                self.unify(err1, err2)
+            }
+            (
+                Ptr {
+                    mutable: m1,
+                    inner: i1,
+                },
+                Ptr {
+                    mutable: m2,
+                    inner: i2,
+                },
+            ) if m1 == m2 => self.unify(i1, i2),
+            (NonNull(i1), NonNull(i2)) | (Future(i1), Future(i2)) => self.unify(i1, i2),
+            (
+                ForeignRust {
+                    path: p1, args: a1, ..
+                },
+                ForeignRust {
+                    path: p2, args: a2, ..
+                },
+            ) if p1 == p2 && a1.len() == a2.len() => {
+                for (x, y) in a1.iter().zip(a2.iter()) {
+                    self.unify(x, y)?;
+                }
+                Ok(())
+            }
+            (
+                Func {
+                    tier: t1,
+                    params: p1,
+                    ret: r1,
+                },
+                Func {
+                    tier: t2,
+                    params: p2,
+                    ret: r2,
+                },
+            ) if p1.len() == p2.len() && tiers_compatible(*t1, *t2) => {
                 for (x, y) in p1.iter().zip(p2.iter()) {
                     self.unify(x, y)?;
                 }
-                self.unify(r1, r2)
+                self.unify(r1, r2)?;
+                let promoted = if *t1 == FuncTier::FnPtr { *t2 } else { *t1 };
+                if *t1 != promoted {
+                    rebind(
+                        self,
+                        var_a,
+                        Func {
+                            tier: promoted,
+                            params: p1.iter().map(|x| self.resolve(x)).collect(),
+                            ret: Box::new(self.resolve(r1)),
+                        },
+                    );
+                }
+                if *t2 != promoted {
+                    rebind(
+                        self,
+                        var_b,
+                        Func {
+                            tier: promoted,
+                            params: p2.iter().map(|y| self.resolve(y)).collect(),
+                            ret: Box::new(self.resolve(r2)),
+                        },
+                    );
+                }
+                Ok(())
             }
             (x, y) if x == y => Ok(()),
             (x, y) => Err(UnifyError(format!(
@@ -410,6 +807,7 @@ impl TypeTable {
             ))),
         }
     }
+
     /// Ещё не решённая переменная (без конкретного типа).
     pub fn is_free(&self, t: &Type) -> bool {
         match t {
@@ -434,6 +832,7 @@ impl TypeTable {
         let var = self.links.len();
         self.links.push(None);
         self.flex.push(Flex::None);
+        self.extra_lits.push(Vec::new());
         var
     }
 
@@ -490,13 +889,57 @@ impl TypeTable {
     fn occurs(&self, t: &Type, var: TVar) -> bool {
         match t {
             Type::Var(v) => self.root_index(*v) == self.root_index(var),
-            Type::List(x) | Type::Set(x) | Type::Opt(x) => self.occurs(x, var),
+            Type::List(x)
+            | Type::Set(x)
+            | Type::Opt(x)
+            | Type::Slice { elem: x, .. }
+            | Type::Array { elem: x, .. }
+            | Type::Ptr { inner: x, .. }
+            | Type::NonNull(x)
+            | Type::Future(x) => self.occurs(x, var),
             Type::Tuple(xs) => xs.iter().any(|x| self.occurs(x, var)),
-            Type::Dict(k, v) => self.occurs(k, var) || self.occurs(v, var),
-            Type::Func(ps, r) => ps.iter().any(|p| self.occurs(p, var)) || self.occurs(r, var),
+            Type::Dict(k, v) | Type::Result(k, v) => self.occurs(k, var) || self.occurs(v, var),
+            Type::Struct { args, .. }
+            | Type::Enum { args, .. }
+            | Type::ForeignRust { args, .. } => args.iter().any(|a| self.occurs(a, var)),
+            Type::Func { params, ret, .. } => {
+                params.iter().any(|p| self.occurs(p, var)) || self.occurs(ret, var)
+            }
             _ => false,
         }
     }
+}
+
+/// Совместимость уровней замыканий при унификации.
+/// Более строгая проверка (`Local` не уходит в `Sync`/`FnPtr`) выполняется в `infer`/`hir`.
+fn tiers_compatible(a: FuncTier, b: FuncTier) -> bool {
+    if a == b {
+        return true;
+    }
+    matches!(
+        (a, b),
+        (
+            FuncTier::FnPtr,
+            FuncTier::Local | FuncTier::Sync | FuncTier::ExternC
+        ) | (
+            FuncTier::Local | FuncTier::Sync | FuncTier::ExternC,
+            FuncTier::FnPtr
+        )
+    )
+}
+
+/// Можно ли передать замыкание уровня `from` туда, где ожидается `to`.
+pub fn can_coerce_func_tier(from: FuncTier, to: FuncTier) -> bool {
+    if from == to {
+        return true;
+    }
+    matches!(
+        (from, to),
+        (
+            FuncTier::FnPtr,
+            FuncTier::Local | FuncTier::Sync | FuncTier::ExternC
+        )
+    )
 }
 
 /// Название типа для сообщений об ошибках.
@@ -504,10 +947,32 @@ pub fn name(t: &Type) -> String {
     use Type::*;
     match t {
         Int => "целое число".to_string(),
+        I8 => "i8".to_string(),
+        I16 => "i16".to_string(),
+        I32 => "i32".to_string(),
+        I128 => "i128".to_string(),
+        Isize => "isize".to_string(),
+        U8 => "u8".to_string(),
+        U16 => "u16".to_string(),
+        U32 => "u32".to_string(),
+        U64 => "u64".to_string(),
+        U128 => "u128".to_string(),
+        Usize => "usize".to_string(),
         Float => "дробное число".to_string(),
+        F32 => "f32".to_string(),
         Bool => "логическое значение".to_string(),
         Char => "символ".to_string(),
         Str => "строка".to_string(),
+        Bytes => "Bytes".to_string(),
+        Slice { elem, mutable } => {
+            if *mutable {
+                format!("&mut [{}]", name(elem))
+            } else {
+                format!("&[{}]", name(elem))
+            }
+        }
+        StrSlice => "&str".to_string(),
+        Array { elem, len } => format!("[{}; {len}]", name(elem)),
         Grid => "сетка".to_string(),
         RectIndex => "индекс точек".to_string(),
         AABox(2) => "прямоугольник".to_string(),
@@ -533,10 +998,54 @@ pub fn name(t: &Type) -> String {
         ),
         Dict(k, v) => format!("словарь «{} — {}»", name(k), name(v)),
         Set(x) => format!("множество из {}", name(x)),
-        Func(ps, r) => format!(
+        Struct { id, args } => {
+            if args.is_empty() {
+                format!("структура #{id}")
+            } else {
+                format!(
+                    "структура #{id}<{}>",
+                    args.iter().map(name).collect::<Vec<_>>().join(", ")
+                )
+            }
+        }
+        Enum { id, args } => {
+            if args.is_empty() {
+                format!("перечисление #{id}")
+            } else {
+                format!(
+                    "перечисление #{id}<{}>",
+                    args.iter().map(name).collect::<Vec<_>>().join(", ")
+                )
+            }
+        }
+        Result(ok, err) => format!("Result<{}, {}>", name(ok), name(err)),
+        Ptr { mutable, inner } => {
+            if *mutable {
+                format!("*mut {}", name(inner))
+            } else {
+                format!("*const {}", name(inner))
+            }
+        }
+        NonNull(inner) => format!("NonNull<{}>", name(inner)),
+        CStr => "CStr".to_string(),
+        CString => "CString".to_string(),
+        Opaque(id) => format!("Opaque#{id}"),
+        ForeignRust { path, args, .. } => {
+            if args.is_empty() {
+                path.clone()
+            } else {
+                format!(
+                    "{path}<{}>",
+                    args.iter().map(name).collect::<Vec<_>>().join(", ")
+                )
+            }
+        }
+        Future(inner) => format!("Future<{}>", name(inner)),
+        Generic(n) => n.clone(),
+        Func { params, ret, .. } => format!(
             "функция ({}) -> {}",
-            ps.iter().map(name).collect::<Vec<_>>().join(", "),
-            name(r)
+            params.iter().map(name).collect::<Vec<_>>().join(", "),
+            name(ret)
         ),
         Opt(x) => format!("{} или null", name(x)),
         Var(_) => "тип, который не удалось вывести".to_string(),
@@ -564,7 +1073,7 @@ mod tests {
     #[test]
     fn integer_literal_becomes_float_when_needed() {
         let mut t = TypeTable::new();
-        let lit = t.fresh_flex(Flex::IntLit);
+        let lit = t.fresh_flex(Flex::int_i64(1));
         let n = t.fresh();
         t.unify(&n, &lit).unwrap(); // n = 1
         let ratio = t.fresh();
@@ -576,11 +1085,50 @@ mod tests {
     #[test]
     fn literal_defaults() {
         let mut t = TypeTable::new();
-        let int = t.fresh_flex(Flex::IntLit);
+        let int = t.fresh_flex(Flex::int_i64(1));
         let one_char = t.fresh_flex(Flex::CharLit);
         t.realize_defaults();
         assert_eq!(resolved(&t, &int), Type::Int);
         assert_eq!(resolved(&t, &one_char), Type::Str);
+    }
+
+    #[test]
+    fn sized_integer_bounds_and_negative_u8_rejected() {
+        let mut t = TypeTable::new();
+        let neg_one = t.fresh_flex(Flex::IntLit { neg: true, mag: 1 });
+        let err = t.unify(&neg_one, &Type::U8).unwrap_err();
+        assert!(err.0.contains("-1"), "{}", err.0);
+        assert!(err.0.contains("u8"), "{}", err.0);
+
+        let mut t2 = TypeTable::new();
+        let huge = t2.fresh_flex(Flex::IntLit {
+            neg: false,
+            mag: u128::MAX,
+        });
+        assert!(t2.unify(&huge, &Type::U128).is_ok());
+
+        let mut t3 = TypeTable::new();
+        let min_i128 = t3.fresh_flex(Flex::IntLit {
+            neg: true,
+            mag: 1u128 << 127,
+        });
+        assert!(t3.unify(&min_i128, &Type::I128).is_ok());
+
+        // Портативный предел usize/isize без 64-битного target = 32 бита
+        let mut t4 = TypeTable::new();
+        let too_big_usize = t4.fresh_flex(Flex::IntLit {
+            neg: false,
+            mag: 1u128 << 32,
+        });
+        assert!(t4.unify(&too_big_usize, &Type::Usize).is_err());
+
+        let mut t5 = TypeTable::new();
+        t5.pointer_width_64 = true;
+        let big_usize = t5.fresh_flex(Flex::IntLit {
+            neg: false,
+            mag: 1u128 << 32,
+        });
+        assert!(t5.unify(&big_usize, &Type::Usize).is_ok());
     }
 
     #[test]
@@ -594,7 +1142,7 @@ mod tests {
     #[test]
     fn literal_mismatch_messages() {
         let mut t = TypeTable::new();
-        let int = t.fresh_flex(Flex::IntLit);
+        let int = t.fresh_flex(Flex::int_i64(1));
         assert_eq!(
             t.unify(&int, &Type::Str).unwrap_err().0,
             "числовой литерал не может быть строка"
@@ -612,13 +1160,13 @@ mod tests {
         let mut t = TypeTable::new();
         let x = t.fresh();
         t.unify(&x, &Type::Null).unwrap();
-        let lit = t.fresh_flex(Flex::IntLit);
+        let lit = t.fresh_flex(Flex::int_i64(5));
         t.unify(&x, &lit).unwrap();
         assert_eq!(resolved(&t, &x), Type::Opt(Box::new(Type::Int)));
 
         // y = 5; y = null
         let y = t.fresh();
-        let lit = t.fresh_flex(Flex::IntLit);
+        let lit = t.fresh_flex(Flex::int_i64(5));
         t.unify(&y, &lit).unwrap();
         t.unify(&y, &Type::Null).unwrap();
         assert_eq!(resolved(&t, &y), Type::Opt(Box::new(Type::Int)));
@@ -643,7 +1191,7 @@ mod tests {
         let y = t.fresh();
         t.unify(&x, &Type::Null).unwrap();
         t.unify(&y, &x).unwrap();
-        let lit = t.fresh_flex(Flex::IntLit);
+        let lit = t.fresh_flex(Flex::int_i64(5));
         t.unify(&x, &lit).unwrap();
         assert_eq!(resolved(&t, &x), Type::Opt(Box::new(Type::Int)));
         assert_eq!(resolved(&t, &y), Type::Opt(Box::new(Type::Int)));
@@ -698,7 +1246,7 @@ mod tests {
     }
 
     #[test]
-    fn structural_types() {
+    fn structural_types_and_nominal_unification() {
         let mut t = TypeTable::new();
         let e = t.fresh();
         t.unify(
@@ -709,32 +1257,51 @@ mod tests {
         assert_eq!(resolved(&t, &e), Type::Int);
 
         let mut t = TypeTable::new();
-        let err = t
-            .unify(
-                &Type::List(Box::new(Type::Int)),
-                &Type::List(Box::new(Type::Str)),
-            )
-            .unwrap_err();
-        assert_eq!(err.0, "целое число и строка");
-
-        let mut t = TypeTable::new();
-        let err = t
-            .unify(
-                &Type::Tuple(vec![Type::Int, Type::Int]),
-                &Type::Tuple(vec![Type::Int]),
-            )
-            .unwrap_err();
+        let s1 = Type::Struct {
+            id: 0,
+            args: vec![t.fresh()],
+        };
+        let s2 = Type::Struct {
+            id: 0,
+            args: vec![Type::U32],
+        };
+        t.unify(&s1, &s2).unwrap();
         assert_eq!(
-            err.0,
-            "кортеж из целое число, целое число и кортеж из целое число"
+            resolved(&t, &s1),
+            Type::Struct {
+                id: 0,
+                args: vec![Type::U32]
+            }
         );
+
+        let s_other = Type::Struct {
+            id: 1,
+            args: vec![Type::U32],
+        };
+        assert!(t.unify(&s2, &s_other).is_err());
+
+        // Null не превращает Result без Option
+        let r = Type::Result(Box::new(Type::Int), Box::new(Type::Str));
+        let mut t2 = TypeTable::new();
+        let v = t2.fresh();
+        t2.unify(&v, &Type::Null).unwrap();
+        t2.unify(&v, &r).unwrap();
+        assert_eq!(resolved(&t2, &v), Type::Opt(Box::new(r)));
     }
 
     #[test]
     fn function_arity_must_match() {
         let mut t = TypeTable::new();
-        let one = Type::Func(vec![Type::Int], Box::new(Type::Int));
-        let two = Type::Func(vec![Type::Int, Type::Int], Box::new(Type::Int));
+        let one = Type::Func {
+            tier: FuncTier::Local,
+            params: vec![Type::Int],
+            ret: Box::new(Type::Int),
+        };
+        let two = Type::Func {
+            tier: FuncTier::Local,
+            params: vec![Type::Int, Type::Int],
+            ret: Box::new(Type::Int),
+        };
         let err = t.unify(&one, &two).unwrap_err();
         assert_eq!(
             err.0,
@@ -755,7 +1322,7 @@ mod tests {
         // (1 if cond else fail("x")) * 0.5
         let mut t = TypeTable::new();
         let res = t.fresh();
-        let lit = t.fresh_flex(Flex::IntLit);
+        let lit = t.fresh_flex(Flex::int_i64(1));
         t.unify(&res, &lit).unwrap();
         t.unify(&res, &Type::Never).unwrap();
         t.unify(&res, &Type::Float).unwrap();
@@ -765,7 +1332,7 @@ mod tests {
         // (fail("x") if cond else 1) * 0.5
         let mut t = TypeTable::new();
         let res = t.fresh();
-        let lit = t.fresh_flex(Flex::IntLit);
+        let lit = t.fresh_flex(Flex::int_i64(1));
         t.unify(&res, &Type::Never).unwrap();
         t.unify(&res, &lit).unwrap();
         t.unify(&res, &Type::Float).unwrap();
@@ -783,9 +1350,9 @@ mod tests {
     #[test]
     fn mismatch_formats_flex_defaults() {
         let mut t = TypeTable::new();
-        let elem = t.fresh_flex(Flex::IntLit);
+        let elem = t.fresh_flex(Flex::int_i64(1));
         let list = Type::List(Box::new(elem));
-        let lit = t.fresh_flex(Flex::IntLit);
+        let lit = t.fresh_flex(Flex::int_i64(1));
         let err = t.unify(&lit, &list).unwrap_err();
         assert_eq!(
             err.0,

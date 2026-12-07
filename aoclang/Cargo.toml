@@ -8,4 +8,8 @@ default = ["macros"]
 macros = ["dep:aoclang-macros"]
 
 [dependencies]
+aoclang-aoc = { path = "../aoclang-aoc" }
 aoclang-macros = { path = "../aoclang-macros", optional = true }
+aoclang-rt-alloc = { path = "../aoclang-rt-alloc" }
+aoclang-rt-core = { path = "../aoclang-rt-core" }
+aoclang-rt-std = { path = "../aoclang-rt-std" }

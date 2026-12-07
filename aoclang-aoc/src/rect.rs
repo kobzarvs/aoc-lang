@@ -244,8 +244,12 @@ impl RectIndex {
             let stride = w + 1;
             let mut pref = vec![0u32; dense_cells];
             for &(x, y) in pts {
-                let ix = (i128::from(x) - i128::from(min_x)) as usize + 1;
-                let iy = (i128::from(y) - i128::from(min_y)) as usize + 1;
+                let ix = usize::try_from(i128::from(x) - i128::from(min_x))
+                    .expect("dense rect x offset fits usize")
+                    + 1;
+                let iy = usize::try_from(i128::from(y) - i128::from(min_y))
+                    .expect("dense rect y offset fits usize")
+                    + 1;
                 pref[iy * stride + ix] += 1;
             }
             finish_prefix_2d(&mut pref, w, h, stride);
@@ -384,10 +388,16 @@ impl RectIndex {
                 let cx1 = x_hi.min(*max_x);
                 let cy0 = y_lo.max(*min_y);
                 let cy1 = y_hi.min(*max_y);
-                let ix0 = (i128::from(cx0) - i128::from(*min_x)) as usize;
-                let ix1 = (i128::from(cx1) - i128::from(*min_x)) as usize + 1;
-                let iy0 = (i128::from(cy0) - i128::from(*min_y)) as usize;
-                let iy1 = (i128::from(cy1) - i128::from(*min_y)) as usize + 1;
+                let ix0 = usize::try_from(i128::from(cx0) - i128::from(*min_x))
+                    .expect("dense rect x0 offset fits usize");
+                let ix1 = usize::try_from(i128::from(cx1) - i128::from(*min_x))
+                    .expect("dense rect x1 offset fits usize")
+                    + 1;
+                let iy0 = usize::try_from(i128::from(cy0) - i128::from(*min_y))
+                    .expect("dense rect y0 offset fits usize");
+                let iy1 = usize::try_from(i128::from(cy1) - i128::from(*min_y))
+                    .expect("dense rect y1 offset fits usize")
+                    + 1;
                 rect_sum_2d(pref, *stride, ix0, ix1, iy0, iy1)
             }
             Storage::Compressed {
@@ -864,5 +874,17 @@ mod tests {
         assert!(set_cache.index.get().is_none());
         assert_eq!(set_cache.count_set(&set, (0, 0), (10, 10), false), 2);
         assert!(set_cache.index.get().is_some());
+    }
+
+    #[test]
+    fn large_u32_overflow_coordinate_spans_stay_safe() {
+        let big = 1i64 << 33;
+        let pts = vec![(0, 0), (big, big), (-big, 5)];
+        for max_cells in [64, 1] {
+            let idx = RectIndex::build(&pts, max_cells);
+            assert_eq!(idx.count((-big, 0), (big, big), true), 3);
+            assert_eq!(idx.count((1, 0), (big - 1, big), true), 0);
+            assert!(idx.contains((big, big)));
+        }
     }
 }

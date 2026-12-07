@@ -681,18 +681,7 @@ pub fn max_clique<T: Ord + Clone>(adj: &BTreeMap<T, Vec<T>>) -> Vec<T> {
     best.into_iter().map(|i| nodes[i].clone()).collect()
 }
 
-/// Первый индекс в `[lo, hi)`, где монотонный предикат `pred` истинен, или `hi` (если `lo >= hi`, то `lo`).
-pub fn bsearch(mut lo: i64, mut hi: i64, mut pred: impl FnMut(i64) -> bool) -> i64 {
-    while lo < hi {
-        let mid = (lo as i128 + (hi as i128 - lo as i128) / 2) as i64;
-        if pred(mid) {
-            hi = mid;
-        } else {
-            lo = mid + 1;
-        }
-    }
-    lo
-}
+pub use aoclang_rt_alloc::seq::bsearch;
 
 /// Слияние полуоткрытых интервалов `[lo, hi)`: пустые (`lo >= hi`) пропускаются, результат отсортирован.
 pub fn merge_intervals(ivs: &[(i64, i64)]) -> Vec<(i64, i64)> {

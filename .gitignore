@@ -1,5 +1,6 @@
 # Сборка Cargo, временные проекты тестов и пакеты расширения
 target/
+/node_modules/
 .aocbuild/
 .worktrees/
 *.vsix
@@ -56,12 +57,12 @@ input.txt
 *.txt.*.tmp
 
 # Входы из условий задач для штатных сквозных тестов
-!/examples/y2015d0[12].txt
-!/examples/y2020d03.txt
-!/examples/y2020d10.txt
-!/examples/y2021d0[126].txt
-!/examples/y2022d01.txt
-!/examples/y2022d12.txt
+!/examples/aoc/y2015d0[12].txt
+!/examples/aoc/y2020d03.txt
+!/examples/aoc/y2020d10.txt
+!/examples/aoc/y2021d0[126].txt
+!/examples/aoc/y2022d01.txt
+!/examples/aoc/y2022d12.txt
 
 # Локальные отчёты код-ревью
 /review/

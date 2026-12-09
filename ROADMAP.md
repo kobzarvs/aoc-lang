@@ -65,7 +65,7 @@
    - `aoclang-core` (`aoclang-core/Cargo.toml:1-7`): единственная зависимость — `proc-macro2 = { version = "1", features = ["span-locations"] }`. В компиляторе полностью отсутствуют сторонние фронтенд/бэкенд-крейты (`syn`, `quote`, `cranelift`, `inkwell`, `swc`): транслятор напрямую порождает текст Rust-модуля (`String`).
    - `aoclang-macros` (`aoclang-macros/Cargo.toml:1-11`, `proc-macro = true`): зависит от `aoclang-core` и `proc-macro2` (`span-locations`). Экспортирует единственный процедурный макрос `aoc!`.
    - `aoclang` (`aoclang/Cargo.toml:1-7`): зависит **только** от `aoclang-macros`. Не использует `libc`, `tokio`, `reqwest`, `serde` или другие внешние крейты.
-   - `examples` (`examples/Cargo.toml:1-43`): 9 бинарных целей (`y2015d01`, `y2015d02`, `y2020d03`, `y2020d10`, `y2021d01`, `y2021d02`, `y2021d06`, `y2022d01`, `y2022d12`), зависящих от `aoclang = { path = "../aoclang" }`.
+   - `examples` (`examples/aoc/Cargo.toml`): 9 бинарных целей (`y2015d01`, `y2015d02`, `y2020d03`, `y2020d10`, `y2021d01`, `y2021d02`, `y2021d06`, `y2022d01`, `y2022d12`), зависящих от `aoclang = { path = "../../aoclang" }`.
    - `kb/rust`: вспомогательный крейт базы знаний в составе workspace.
 2. **Изолированный WASM-workspace** (`aoclang-wasm/Cargo.toml:1-26`, `crate-type = ["cdylib", "rlib"]`):
    - Отдельный `[workspace]`, `edition = "2024"`, зависит от `aoclang-core` (path), `proc-macro2` (`span-locations`), `serde`, `serde_json`, `wasm-bindgen = "0.2"`.
@@ -130,7 +130,7 @@ aoclang-wasm (playground + eval) ───────────────�
 - **`docs/`**: Astro Starlight; все сниппеты `.mdx` в `docs/src/content/docs/` и 16 пресетов в `docs/src/data/presets.json` автоматически проверяются тестами `runs_all_docs_playground_presets` (`aoclang-wasm/tests/integration.rs:442`) и `docs_mdx_code_blocks_and_try_in_playground_compile` (`integration.rs:659`).
 - **Подсветка синтаксиса**: дублируется в 4 местах — `docs/src/grammars/aoclang.tmLanguage.json`, `docs/src/data/highlight.ts`, `devtools/src/editor/aoclangLanguage.ts`, `editors/vscode/syntaxes/aoclang.injection.json`.
 
-### 1.1.5 Паттерны во внешнем корпусе `../src/2026` (`day01`..`day05`) и эталоне `examples/src/bin/y2022d12.rs`
+### 1.1.5 Паттерны во внешнем корпусе `../src/2026` (`day01`..`day05`) и эталоне `examples/aoc/src/bin/y2022d12.rs`
 
 | Файл | Используемые конструкции | Зависимость от текущей архитектуры |
 |---|---|---|
@@ -139,7 +139,7 @@ aoclang-wasm (playground + eval) ───────────────�
 | `../src/2026/src/bin/day03.rs` | `grid = input(2026) \|> Grid`, хранимая лямбда `is_forest = (x) => x == '#'`, `rect.corners() \|>> grid[it] \|> all(is_forest)`, ось `X` (`b[X] > a[X]`), `all_pairs`, `perp`, `count_if` | Хранимая лямбда `LocalFunc1` в `AocCommon`; `it` как контекстное ключевое слово внутри `\|>>`; `X` как синтаксическая константа-индекс `0` (§1.3); `Grid` и `Rectangle` в AoC-прелюдии. |
 | `../src/2026/src/bin/day04.rs` | `fn solve_one(s)` с многострочным конвейером `\|>` / `\|>>`, `1..=len(s) -- it`, `lines \|>> solve_one \|>> min \|> sum \|> print` | UFCS и zero-arg функции (`min`, `sum`, `join`, `print`) в шагах конвейера; `Flex::IntLit` в диапазонах и разности `--`. |
 | `../src/2026/src/bin/day05.rs` | `all_combo = 1..4 \|>> choices(buttons, it) \|> flatten`, `fn press` с `match button:` + `parse("[{int}->{int}]", (a, b))`, тернарный `if..else`, `fold`, `dfs(0, d => ...)` | Шаблонный `parse(...)` с генерацией парсера; `div` (`display / val` → Pythonic `idiv`); `Opt` + `match` + рекурсивный `dfs`. |
-| `examples/src/bin/y2022d12.rs` *(внутри репозитория)* | `g = Grid(input())`, `if start != null and goal != null:`, `g[start] = "a"`, `for x, y in g:`, `if goal == null: return` | Потокочувствительное сужение `null` (`FlowState::nonnull`) в `common` и `part1`/`part2`; `return` без значения для досрочного выхода. |
+| `examples/aoc/src/bin/y2022d12.rs` *(внутри репозитория)* | `g = Grid(input())`, `if start != null and goal != null:`, `g[start] = "a"`, `for x, y in g:`, `if goal == null: return` | Потокочувствительное сужение `null` (`FlowState::nonnull`) в `common` и `part1`/`part2`; `return` без значения для досрочного выхода. |
 
 ---
 
@@ -229,7 +229,7 @@ aoclang-wasm (playground + eval) ───────────────�
 
 ## 1.5 Гарантии обратной совместимости AoC-решений
 
-Все существующие программы из набора тестов `aoclang-core/tests/cases/*`, 9 бинарников `examples/src/bin/` (`y2015d01`, `y2015d02`, `y2020d03`, `y2020d10`, `y2021d01`, `y2021d02`, `y2021d06`, `y2022d01`, `y2022d12`), 16 пресетов `docs/src/data/presets.json`, а также внешний локальный корпус `../src/2026/src/bin/day01.rs`..`day05.rs` обязаны собираться и давать идентичный вывод **без правки исходного кода**:
+Все существующие программы из набора тестов `aoclang-core/tests/cases/*`, 9 бинарников `examples/aoc/src/bin/` (`y2015d01`, `y2015d02`, `y2020d03`, `y2020d10`, `y2021d01`, `y2021d02`, `y2021d06`, `y2022d01`, `y2022d12`), 16 пресетов `docs/src/data/presets.json`, а также внешний локальный корпус `../src/2026/src/bin/day01.rs`..`day05.rs` обязаны собираться и давать идентичный вывод **без правки исходного кода**:
 
 1. **Автоактивация AoC-профиля**: `use aoclang::aoc;` + `aoc! { name { ... } }` всегда выставляет `profile = CompileProfile::Aoc`, `entry = EntryMode::AocBinary`, `runtime_policy = RuntimePolicy::Exit101`, `overflow = OverflowPolicy::CargoDefault`, `prelude = [Core, Std, Aoc]`. Ни `aoclang.toml`, ни `import std::aoc::*` для существующих решений не требуются.
 2. **Неприкосновенность синтаксиса и арифметики `Profile::Aoc`**:

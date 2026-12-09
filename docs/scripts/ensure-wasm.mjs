@@ -21,6 +21,8 @@ const SOURCE_INPUTS = [
   'aoclang-core/src',
   'aoclang-wasm/Cargo.toml',
   'aoclang-wasm/build.rs',
+  'aoclang-wasm/build-web.sh',
+  'aoclang-wasm/Cargo.lock',
   'aoclang-wasm/src',
 ];
 
@@ -122,7 +124,7 @@ if (!forceSync && targetValid) {
     console.warn(
       `[ensure-wasm] WARNING: docs/public/wasm/ (${label}) may be stale compared to ` +
         `aoclang-core/aoclang-wasm sources (${currentSrcSha.slice(0, 12)}).\n` +
-        '  Rebuild & sync with: (cd aoclang-wasm && wasm-pack build --target web --release --out-dir ../docs/public/wasm --out-name aoclang_wasm) && npm --prefix devtools run sync:wasm'
+        '  Rebuild & sync with: make build-wasm'
     );
   }
   process.exit(0);
@@ -135,7 +137,7 @@ if (!fallbackValid) {
       'Build it first with:',
       '  npm --prefix docs run build:wasm',
       'or:',
-      '  cd aoclang-wasm && wasm-pack build --target web --release --out-dir ../docs/public/wasm --out-name aoclang_wasm',
+      '  make build-wasm',
     ].join('\n')
   );
   process.exit(1);

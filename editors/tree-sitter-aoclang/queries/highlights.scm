@@ -28,15 +28,34 @@
 (identifier) @variable
 (mut_identifier) @function
 
-; ALL_CAPS constants and PascalCase types
+; Contextual and Core keywords (placed before field_access / method_call so `.type` / `.use` stay members)
+((identifier) @keyword.control.import
+  (#match? @keyword.control.import "^(use|import)$"))
+
+((identifier) @keyword.storage.type
+  (#match? @keyword.storage.type "^(struct|enum|union|bitfield|impl|type|let)$"))
+
+((identifier) @keyword.storage.modifier
+  (#match? @keyword.storage.modifier "^(pub|mut|unsafe|extern|async)$"))
+
+((identifier) @keyword.control
+  (#match? @keyword.control "^(when|await|test)$"))
+
+((identifier) @keyword.operator
+  (#match? @keyword.operator "^as$"))
+
+; ALL_CAPS constants, PascalCase types, builtin constants and primitive/builtin types
 ((identifier) @constant
   (#match? @constant "^[A-Z][A-Z0-9_]+$"))
 
 ((identifier) @type
   (#match? @type "^[A-Z][A-Za-z0-9_]*$"))
 
+((identifier) @constant.builtin
+  (#match? @constant.builtin "^(Ok|Err)$"))
+
 ((identifier) @type.builtin
-  (#match? @type.builtin "^(Grid|RectIndex|Rectangle|Rect|Box|Segment|Ray|Line|Circle|Sphere)$"))
+  (#match? @type.builtin "^(int|float|bool|char|str|i8|i16|i32|i64|i128|isize|u8|u16|u32|u64|u128|usize|f32|f64|Bytes|Result|List|Dict|Set|Opt|Grid|RectIndex|Rectangle|Rect|Box|Segment|Ray|Line|Circle|Sphere|VisScene)$"))
 
 ; Functions, methods, fields, lambda parameters, pipe targets
 (field_access
@@ -63,14 +82,18 @@
 (pipe_call
   function: (mut_identifier) @function)
 
-; Keep builtin types highlighted as types even after `|>` or in constructor calls
+; Keep builtin types and Result constructors highlighted as types/constants in calls and after `|>`
 (pipe_call
   function: ((identifier) @type.builtin
-    (#match? @type.builtin "^(Grid|RectIndex|Rectangle|Rect|Box|Segment|Ray|Line|Circle|Sphere)$")))
+    (#match? @type.builtin "^(Bytes|Result|List|Dict|Set|Opt|Grid|RectIndex|Rectangle|Rect|Box|Segment|Ray|Line|Circle|Sphere|VisScene)$")))
 
 (call_expression
   function: ((identifier) @type.builtin
-    (#match? @type.builtin "^(Grid|RectIndex|Rectangle|Rect|Box|Segment|Ray|Line|Circle|Sphere)$")))
+    (#match? @type.builtin "^(Bytes|Result|List|Dict|Set|Opt|Grid|RectIndex|Rectangle|Rect|Box|Segment|Ray|Line|Circle|Sphere|VisScene)$")))
+
+(call_expression
+  function: ((identifier) @constant.builtin
+    (#match? @constant.builtin "^(Ok|Err)$")))
 
 (lambda_param
   param: (identifier) @variable.parameter)

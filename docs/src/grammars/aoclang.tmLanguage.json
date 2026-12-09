@@ -142,6 +142,13 @@
           "match": "(?<!\\.)\\bconst\\b"
         },
         {
+          "match": "(?:^|(?<=\\{))\\s*(?:(pub)\\s+)?(use)(?=\\s+(?:\\.\\.?/|(?!if\\b|elif\\b|else\\b|and\\b|or\\b|not\\b|in\\b)[A-Za-z_][A-Za-z0-9_]*))",
+          "captures": {
+            "1": { "name": "keyword.declaration.aoclang" },
+            "2": { "name": "keyword.declaration.aoclang" }
+          }
+        },
+        {
           "name": "keyword.declaration.aoclang",
           "match": "(?<!\\.)\\b(import|pub|struct|enum|impl|unsafe|extern|when|type|as|let|mut|async|await|test)\\b"
         },
@@ -240,7 +247,7 @@
         },
         {
           "name": "support.class.builtin.aoclang entity.name.type.aoclang",
-          "match": "\\b(Grid|RectIndex|Rectangle|Rect|Box|Segment|Ray|Line|Circle|Sphere)\\b"
+          "match": "(?<!\\.)\\b(Grid|RectIndex|Rectangle|Rect|Box|Segment|Ray|Line|Circle|Sphere|VisScene)\\b"
         },
         {
           "name": "entity.name.type.aoclang",

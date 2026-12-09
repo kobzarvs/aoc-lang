@@ -22,10 +22,10 @@ import { withBase } from '../../../data/paths';
 | Переполнение целых | По умолчанию как в Cargo (`wrapping` в `release`) | По умолчанию **`checked`** (безопасная остановка при переполнении) |
 | Ошибки | `Opt<T>` (`null`, `!`, `??`) | `Opt<T>` для отсутствия + `Result<T, E>` (`Ok`, `Err`, `?`) для ошибок |
 | Стандартная библиотека | `core` + `std` + все 91 алгоритмов AoC (`Grid`, `bfs`, ...) | `core` + `std` (алгоритмы AoC подключаются через `import std::aoc::*`) |
-| Ключевые слова | 21 общее слово (`import` доступен в начале файла) | +15 слов: `import`, `pub`, `struct`, `enum`, `impl`, `unsafe`, `extern`, `when`, `type`, `as`, `let`, `mut`, `async`, `await`, `test` |
+| Ключевые слова | 21 общее слово (`import`/`use` в прологе; `struct`/`enum`/`type`/`impl` и `pub` на уровне файла и в теле секции) | +15 слов: `import`, `pub`, `struct`, `enum`, `impl`, `unsafe`, `extern`, `when`, `type`, `as`, `let`, `mut`, `async`, `await`, `test` |
 
 <Aside type="tip" title="Собственный профиль не ломает старые AoC-решения">
-  Запуск `aoc file.aoc` без файла `aoclang.toml` по-прежнему использует профиль `AoC`, а ключевые слова `Core` (например `type`, `mut`, `test`) внутри секций `common:` / `part1:` / `part2:` остаются обычными именами переменных.
+  Запуск `aoc file.aoc` без файла `aoclang.toml` по-прежнему использует профиль `AoC`: на уровне файла и непосредственно в теле секций можно объявлять `struct`, `enum`, `type` и `impl` (с необязательным `pub`), а в выражениях эти слова и остальные ключевые слова `Core` (например `type`, `mut`, `test`) по-прежнему остаются обычными именами переменных.
 </Aside>
 
 ---

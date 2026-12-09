@@ -179,16 +179,14 @@ export interface PlaygroundPreset {
       2. Запустите тесты нативного вычислителя и соберите WASM-бандл в `docs/public/wasm/`:
 
          ```bash
-         cd aoclang-wasm
-         cargo test
-         wasm-pack build --target web --release --out-dir ../docs/public/wasm --out-name aoclang_wasm
+         cargo test --manifest-path aoclang-wasm/Cargo.toml
+         make build-wasm
          ```
 
       3. Проверьте сборку портала:
 
          ```bash
-         cd ../docs
-         npm run build
+         npm --prefix docs run build:pages
          ```
     </Steps>
   </TabItem>

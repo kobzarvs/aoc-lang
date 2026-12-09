@@ -96,6 +96,7 @@ const AOC_TYPES = new Set([
   'Dict',
   'Set',
   'Opt',
+  'VisScene',
 ]);
 
 const RUST_KEYWORDS = new Set([
@@ -159,7 +160,7 @@ const RUST_PRIMITIVES = new Set([
   'f64',
 ]);
 
-function highlightAocLineRaw(line: string): string {
+export function highlightAocLineRaw(line: string): string {
   let out = '';
   let i = 0;
   const n = line.length;
@@ -210,16 +211,16 @@ function highlightAocLineRaw(line: string): string {
     // Attributes like @repr(C), @derive(Clone)
     if (line[i] === '@') {
       let j = i + 1;
-      while (j < n && /[A-Za-z0-9_]/.test(line[j])) j += 1;
+      while (j < n && /[A-Za-z0-9_]/.test(line[j]!)) j += 1;
       out += `<span class="tok-sec">${escapeHtml(line.slice(i, j))}</span>`;
       i = j;
       continue;
     }
 
     // Numeric literals (stop before `..` range operator or method call like `10.chr()`)
-    if (/[0-9]/.test(line[i])) {
+    if (/[0-9]/.test(line[i]!)) {
       let j = i;
-      while (j < n && /[0-9._eE]/.test(line[j])) {
+      while (j < n && /[0-9._eE]/.test(line[j]!)) {
         if (line[j] === '.' && (line[j + 1] === '.' || !/[0-9]/.test(line[j + 1] || ''))) break;
         if ((line[j] === 'e' || line[j] === 'E') && (line[j + 1] === '+' || line[j + 1] === '-')) {
           j += 2;
@@ -233,9 +234,9 @@ function highlightAocLineRaw(line: string): string {
     }
 
     // Identifiers, keywords, constants, functions, types
-    if (/[A-Za-z_]/.test(line[i])) {
+    if (/[A-Za-z_]/.test(line[i]!)) {
       let j = i;
-      while (j < n && /[A-Za-z0-9_]/.test(line[j])) j += 1;
+      while (j < n && /[A-Za-z0-9_]/.test(line[j]!)) j += 1;
       const baseWord = line.slice(i, j);
       if (
         j < n &&
@@ -255,12 +256,23 @@ function highlightAocLineRaw(line: string): string {
       const afterDot = i > 0 && line[i - 1] === '.';
       const afterPipe = /(?:\|\?>>|\|\?>|\|>>|\|>)\s*$/.test(line.slice(0, i));
       const isMutatorStep = word.endsWith('!') && AOC_MUT_FNS.has(baseWord);
+      const isContextualUse =
+        word === 'use' &&
+        /^(?:(?:aoc|program|module|tests)!\s*\{\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*\{\s*)?)?(?:pub\s*)?$/.test(
+          beforeTrim
+        ) &&
+        /^\s+(?:\.\.?\/|(?!if\b|elif\b|else\b|and\b|or\b|not\b|in\b)[A-Za-z_][A-Za-z0-9_]*)/.test(
+          restAfter
+        );
 
       if (word === 'aoc!' || word === 'program!' || word === 'module!' || word === 'tests!') {
         out += `<span class="tok-sec">${escapeHtml(word)}</span>`;
       } else if (!afterDot && AOC_KW_SECTIONS.has(word) && beforeTrim === '' && /^\s*:(?!:)/.test(restAfter)) {
         out += `<span class="tok-sec">${escapeHtml(word)}</span>`;
-      } else if (!afterDot && (AOC_KW_FLOW.has(word) || (word === 'do' && /^\s*\{/.test(restAfter)))) {
+      } else if (
+        !afterDot &&
+        (AOC_KW_FLOW.has(word) || isContextualUse || (word === 'do' && /^\s*\{/.test(restAfter)))
+      ) {
         out += `<span class="tok-kw">${escapeHtml(word)}</span>`;
       } else if (!afterDot && AOC_KW_CONST.has(word)) {
         out += `<span class="tok-const">${escapeHtml(word)}</span>`;
@@ -321,13 +333,13 @@ function highlightAocLineRaw(line: string): string {
       continue;
     }
 
-    if (/[+\-*/%<>=&|^!?:]/.test(line[i])) {
-      out += `<span class="tok-op">${escapeHtml(line[i])}</span>`;
+    if (/[+\-*/%<>=&|^!?:]/.test(line[i]!)) {
+      out += `<span class="tok-op">${escapeHtml(line[i]!)}</span>`;
       i += 1;
       continue;
     }
 
-    out += escapeHtml(line[i]);
+    out += escapeHtml(line[i]!);
     i += 1;
   }
 
@@ -445,9 +457,9 @@ export function highlightRustCode(code: string): string {
         out += `<span class="tok-str">${escapeHtml(code.slice(i, i + 3))}</span>`;
         i += 3;
         continue;
-      } else if (i + 1 < n && /[A-Za-z_]/.test(code[i + 1])) {
+      } else if (i + 1 < n && /[A-Za-z_]/.test(code[i + 1]!)) {
         let j = i + 1;
-        while (j < n && /[A-Za-z0-9_]/.test(code[j])) j += 1;
+        while (j < n && /[A-Za-z0-9_]/.test(code[j]!)) j += 1;
         out += `<span class="tok-const">${escapeHtml(code.slice(i, j))}</span>`;
         i = j;
         continue;
@@ -455,9 +467,9 @@ export function highlightRustCode(code: string): string {
     }
 
     // Numbers (including 1_000i64, 0xff, 3.14f64)
-    if (/[0-9]/.test(code[i])) {
+    if (/[0-9]/.test(code[i]!)) {
       let j = i;
-      while (j < n && /[0-9A-Za-z_.]/.test(code[j])) {
+      while (j < n && /[0-9A-Za-z_.]/.test(code[j]!)) {
         if (code[j] === '.' && (code[j + 1] === '.' || !/[0-9]/.test(code[j + 1] || ''))) break;
         j += 1;
       }
@@ -467,9 +479,9 @@ export function highlightRustCode(code: string): string {
     }
 
     // Identifiers, keywords, macros, types, functions
-    if (/[A-Za-z_]/.test(code[i])) {
+    if (/[A-Za-z_]/.test(code[i]!)) {
       let j = i;
-      while (j < n && /[A-Za-z0-9_]/.test(code[j])) j += 1;
+      while (j < n && /[A-Za-z0-9_]/.test(code[j]!)) j += 1;
       const isMacro = j < n && code[j] === '!';
       if (isMacro) j += 1;
       const word = code.slice(i, j);
@@ -520,23 +532,48 @@ export function highlightRustCode(code: string): string {
       two === '/=' ||
       two === '%=' ||
       two === '<<' ||
-      two === '>>' ||
-      two === '::'
+      two === '>>'
     ) {
       out += `<span class="tok-op">${escapeHtml(two)}</span>`;
       i += 2;
       continue;
     }
 
-    if (/[+\-*/%<>=&|^!?:]/.test(code[i])) {
-      out += `<span class="tok-op">${escapeHtml(code[i])}</span>`;
+    if (/[+\-*/%<>=&|^!?:]/.test(code[i]!)) {
+      out += `<span class="tok-op">${escapeHtml(code[i]!)}</span>`;
       i += 1;
       continue;
     }
 
-    out += escapeHtml(code[i]);
+    out += escapeHtml(code[i]!);
     i += 1;
   }
 
   return out;
+}
+
+/**
+ * Split highlighted Rust HTML safely into per-line HTML strings, preserving open span tags across
+ * multi-line tokens (block comments, raw strings).
+ */
+export function highlightRustLines(code: string): string[] {
+  const fullHtml = highlightRustCode(code);
+  const rawLines = fullHtml.split('\n');
+  const openTagStack: string[] = [];
+
+  return rawLines.map((line) => {
+    const prefix = openTagStack.join('');
+    // Scan tags in this line to update stack
+    const tagRe = /<\/?span(?:\s+class="[^"]*")?>/g;
+    let match: RegExpExecArray | null;
+    while ((match = tagRe.exec(line)) !== null) {
+      if (match[0] === '</span>') {
+        openTagStack.pop();
+      } else {
+        openTagStack.push(match[0]);
+      }
+    }
+    const suffix = '</span>'.repeat(openTagStack.length);
+    return prefix + line + suffix;
+  });
 }

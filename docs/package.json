@@ -12,7 +12,7 @@
     "build": "astro build",
     "prebuild:pages": "node ./scripts/ensure-wasm.mjs",
     "build:pages": "DOCS_BASE=/aoc-lang astro build",
-    "build:wasm": "wasm-pack build ../aoclang-wasm --target web --release --out-dir ../docs/public/wasm --out-name aoclang_wasm",
+    "build:wasm": "make -C .. build-wasm",
     "sync:wasm": "node ./scripts/ensure-wasm.mjs --sync",
     "preview": "astro preview",
     "check": "astro check"

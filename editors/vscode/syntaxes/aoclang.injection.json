@@ -277,7 +277,7 @@
       }
     },
     "aoc-sections": {
-      "match": "(?:^|(?<=\\{))\\s*(const|common|part1|part2)(?=\\s*:)",
+      "match": "(?:^|(?<=\\{))\\s*(const|common|part1|part2)(?=\\s*:(?!:))",
       "captures": {
         "1": {
           "name": "keyword.other.section.aoclang storage.type.aoclang"
@@ -305,6 +305,14 @@
           "comment": "word operators",
           "name": "keyword.other.logical.aoclang",
           "match": "(?<!\\.)\\b(in|and|or|not)\\b"
+        },
+        {
+          "comment": "contextual top-level use import synonym",
+          "match": "(?:^|(?<=\\{))\\s*(?:(pub)\\s+)?(use)(?=\\s+(?:\\.\\.?/|(?!if\\b|elif\\b|else\\b|and\\b|or\\b|not\\b|in\\b)[A-Za-z_][A-Za-z0-9_]*))",
+          "captures": {
+            "1": { "name": "keyword.declaration.aoclang" },
+            "2": { "name": "keyword.declaration.aoclang" }
+          }
         },
         {
           "comment": "core module keywords",
@@ -409,7 +417,7 @@
         },
         {
           "name": "support.class.builtin.aoclang entity.name.type.aoclang",
-          "match": "(?<!\\.)\\b(Ok|Err|Grid|RectIndex|Rectangle|Rect|Box|Segment|Ray|Line|Circle|Sphere)\\b"
+          "match": "(?<!\\.)\\b(Ok|Err|Grid|RectIndex|Rectangle|Rect|Box|Segment|Ray|Line|Circle|Sphere|VisScene)\\b"
         },
         {
           "name": "entity.name.type.aoclang",

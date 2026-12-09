@@ -17,7 +17,7 @@ description: >-
 `aoclang-wasm` reuses `aoclang-core` (`lexer`, `parser`, `infer`, `codegen`) for diagnostics and Rust generation, and executes `ast::Program` in browser WASM. Whenever editing `aoclang-wasm`, `aoclang-core`, or `aoclang`:
 
 1. **Golden Test Suite Parity (`aoclang-core/tests/cases/`)**:
-   - Do not rely solely on `examples/src/bin/y*.rs`. Validate `aoclang-wasm` against the golden specification cases in `aoclang-core/tests/cases/` (`review.rs`, `revision_flow.rs`, etc.) so output and runtime-stop messages match native Rust execution.
+   - Do not rely solely on `examples/aoc/src/bin/y*.rs`. Validate `aoclang-wasm` against the golden specification cases in `aoclang-core/tests/cases/` (`review.rs`, `revision_flow.rs`, etc.) so output and runtime-stop messages match native Rust execution.
 2. **Critical Semantic Invariants**:
    - **`common` initialization**: In `assign_var`, `scopes[1..]` catches loop/match pattern bindings (`bind_local`); any remaining `!is_function` assignment in `SectionKind::Common` must write directly to `common_vars` immediately (do **not** gate on `scopes.len() == 1`, since `common` variables initialized inside `if`/`for` blocks are also `AocCommon` fields) so functions called later inside `common` can read and mutate them.
    - **Stored lambdas (`x => ...` assigned to a variable)**: Keep `captured_locals` (visible only inside the lambda body, cleared to `None` in `call_user_fn`) separate from `captured_common` (a snapshot of `common_vars` propagated across `call_user_fn`), matching native `AocCommon` capture semantics in `aoclang-core/src/codegen/mod.rs`.
@@ -46,10 +46,7 @@ cargo test --offline --manifest-path aoclang-wasm/Cargo.toml
 Note: Keep `docs/public/wasm-worker.js` outside `docs/public/wasm/` so `wasm-pack` never overwrites it.
 Chrome loads the unpacked extension from `devtools/.output/chrome-mv3/` (NOT `devtools/public/`), so `sync:wasm` alone is NEVER enough — always run `npm --prefix devtools run build` (`wxt build`) after syncing WASM or editing `devtools/`!
 ```bash
-cd aoclang-wasm
-wasm-pack build --target web --release --out-dir ../docs/public/wasm --out-name aoclang_wasm
-cd ..
-npm --prefix devtools run sync:wasm
+make build-wasm
 npm --prefix devtools run typecheck
 npm --prefix devtools run test
 npm --prefix devtools run build

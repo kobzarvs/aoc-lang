@@ -7,14 +7,21 @@ on:
       - 'docs/**'
       - 'devtools/**'
       - 'aoclang/**'
+      - 'aoclang-aoc/**'
       - 'aoclang-cli/**'
       - 'aoclang-core/**'
+      - 'aoclang-lsp/**'
       - 'aoclang-macros/**'
+      - 'aoclang-rt-alloc/**'
+      - 'aoclang-rt-core/**'
+      - 'aoclang-rt-std/**'
+      - 'aoclang-rustmeta/**'
       - 'aoclang-wasm/**'
       - 'examples/**'
       - 'kb/**'
       - 'editors/**'
       - 'SPEC.md'
+      - 'Makefile'
       - '.devcontainer/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -25,14 +32,21 @@ on:
       - 'docs/**'
       - 'devtools/**'
       - 'aoclang/**'
+      - 'aoclang-aoc/**'
       - 'aoclang-cli/**'
       - 'aoclang-core/**'
+      - 'aoclang-lsp/**'
       - 'aoclang-macros/**'
+      - 'aoclang-rt-alloc/**'
+      - 'aoclang-rt-core/**'
+      - 'aoclang-rt-std/**'
+      - 'aoclang-rustmeta/**'
       - 'aoclang-wasm/**'
       - 'examples/**'
       - 'kb/**'
       - 'editors/**'
       - 'SPEC.md'
+      - 'Makefile'
       - '.devcontainer/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -94,8 +108,7 @@ jobs:
         run: python3 editors/vscode/install.py --verify-only
 
       - name: Build aoclang-wasm bundle
-        working-directory: aoclang-wasm
-        run: wasm-pack build --target web --release --out-dir ../docs/public/wasm --out-name aoclang_wasm
+        run: make build-wasm-bundle
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -109,7 +122,7 @@ jobs:
       - name: Verify devtools WASM bundle freshness and bindings parity
         run: |
           npm --prefix devtools run verify:wasm
-          git diff --exit-code devtools/src/adapters/wasm-pkg/aoclang_wasm.d.ts devtools/src/adapters/wasm-pkg/aoclang_wasm.js devtools/public/wasm/aoclang_wasm.js devtools/public/wasm/aoclang_wasm.src-sha256
+          git diff --exit-code devtools/src/adapters/wasm-pkg/aoclang_wasm.d.ts devtools/src/adapters/wasm-pkg/aoclang_wasm.js devtools/public/wasm/aoclang_wasm.js devtools/public/wasm/aoclang_wasm.src-sha256 devtools/public/wasm/aoclang_wasm_bg.wasm
 
       - name: Install, typecheck, test, and build DevTools Studio
         working-directory: devtools

@@ -1,5 +1,7 @@
 use std::env;
 use std::fs;
+use std::io::ErrorKind;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
@@ -30,6 +32,7 @@ pub struct FullstackSidePlan {
     pub triple: String,
     pub features: Vec<String>,
     pub crate_kind: String,
+    pub cargo_offline: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,6 +86,7 @@ pub fn prepare_fullstack_plan(
         &server_entry,
         false,
         opts.release,
+        opts.dry_run,
     )?;
 
     let frontend_side = prepare_side_crate(
@@ -95,6 +99,7 @@ pub fn prepare_fullstack_plan(
         &frontend_entry,
         true,
         opts.release,
+        opts.dry_run,
     )?;
 
     let server_addr = opts
@@ -138,6 +143,29 @@ pub fn prepare_fullstack_plan(
     Ok(plan)
 }
 
+pub(crate) fn check_server_addr_available(addr: &str) -> Result<(), (ExitCode, String)> {
+    // Порт `:0` запрашивает случайный свободный порт у ОС — предварительная проверка не нужна.
+    if addr.trim().ends_with(":0") {
+        return Ok(());
+    }
+    match TcpListener::bind(addr) {
+        Ok(listener) => {
+            drop(listener);
+            Ok(())
+        }
+        Err(err) if err.kind() == ErrorKind::AddrInUse => Err((
+            ExitCode::from(2),
+            format!(
+                "ошибка: адрес {addr} уже занят; укажите другой порт через `--addr <хост:порт>` или переменную `AOC_DEV_ADDR`"
+            ),
+        )),
+        Err(err) => Err((
+            ExitCode::from(2),
+            format!("ошибка: не удалось занять адрес {addr}: {err}"),
+        )),
+    }
+}
+
 fn run_fullstack_dev(cwd: &Path, opts: &DevOpts) -> Result<(), (ExitCode, String)> {
     let plan = prepare_fullstack_plan(cwd, opts)?;
 
@@ -163,6 +191,7 @@ fn run_fullstack_dev(cwd: &Path, opts: &DevOpts) -> Result<(), (ExitCode, String
             Some(&plan.frontend.triple),
             opts.release,
             opts.verbose || opts.verbose_rustc,
+            plan.frontend.cargo_offline,
         )?;
         run_cargo_step(
             &plan.server.crate_dir,
@@ -170,6 +199,7 @@ fn run_fullstack_dev(cwd: &Path, opts: &DevOpts) -> Result<(), (ExitCode, String
             None,
             opts.release,
             opts.verbose || opts.verbose_rustc,
+            plan.server.cargo_offline,
         )?;
         println!(
             "fullstack check ok: frontend ({}) + server ({})",
@@ -178,12 +208,15 @@ fn run_fullstack_dev(cwd: &Path, opts: &DevOpts) -> Result<(), (ExitCode, String
         return Ok(());
     }
 
+    check_server_addr_available(&plan.server_addr)?;
+
     run_cargo_step(
         &plan.frontend.crate_dir,
         "build",
         Some(&plan.frontend.triple),
         opts.release,
         opts.verbose || opts.verbose_rustc,
+        plan.frontend.cargo_offline,
     )?;
     run_cargo_step(
         &plan.server.crate_dir,
@@ -191,12 +224,15 @@ fn run_fullstack_dev(cwd: &Path, opts: &DevOpts) -> Result<(), (ExitCode, String
         None,
         opts.release,
         opts.verbose || opts.verbose_rustc,
+        plan.server.cargo_offline,
     )?;
 
-    let mut run_cmd = Command::new("cargo");
+    let mut run_cmd = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    run_cmd.arg("run");
+    if plan.server.cargo_offline {
+        run_cmd.arg("--offline");
+    }
     run_cmd
-        .arg("run")
-        .arg("--offline")
         .arg("--manifest-path")
         .arg(plan.server.crate_dir.join("Cargo.toml"))
         .env("AOC_DEV_ADDR", &plan.server_addr)
@@ -228,12 +264,14 @@ fn run_cargo_step(
     target_triple: Option<&str>,
     release: bool,
     verbose: bool,
+    cargo_offline: bool,
 ) -> Result<(), (ExitCode, String)> {
-    let mut cmd = Command::new("cargo");
-    cmd.arg(subcmd)
-        .arg("--offline")
-        .arg("--manifest-path")
-        .arg(crate_dir.join("Cargo.toml"));
+    let mut cmd = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    cmd.arg(subcmd);
+    if cargo_offline {
+        cmd.arg("--offline");
+    }
+    cmd.arg("--manifest-path").arg(crate_dir.join("Cargo.toml"));
     if let Some(triple) = target_triple
         && !triple.is_empty()
         && triple != host_triple_hint()
@@ -350,6 +388,7 @@ fn prepare_side_crate(
     entry_file: &Path,
     is_frontend: bool,
     is_release: bool,
+    dry_run: bool,
 ) -> Result<FullstackSidePlan, (ExitCode, String)> {
     let mut opts = manifest
         .to_compile_options(project_root)
@@ -433,25 +472,6 @@ fn prepare_side_crate(
     let mod_name = crate::program_name(entry_file).map_err(|e| (ExitCode::from(2), e))?;
     let label = crate::display_path(cwd, entry_file);
 
-    let rustmeta_cache = crate_dir.join("rustmeta");
-    rustmeta::populate_extern_crates(
-        &source,
-        &mut opts,
-        Some(entry_file),
-        Some(&merged_manifest),
-        Some(project_root),
-        &rustmeta_cache,
-    );
-
-    let artifact =
-        aoclang_core::compile_with_options_and_entry(&mod_name, &source, &opts, Some(entry_file))
-            .map_err(|errors| {
-            (
-                ExitCode::from(1),
-                crate::render_diagnostics(&label, &source, &errors),
-            )
-        })?;
-
     let runtime_path = crate::resolve_runtime_path().map_err(|e| (ExitCode::from(2), e))?;
     let runtime_toml = crate::escape_toml_string(&runtime_path.to_string_lossy());
     let rt_workspace = runtime_path.parent().unwrap_or(&runtime_path);
@@ -462,14 +482,14 @@ fn prepare_side_crate(
         .replace('-', "_");
     let crate_pkg_name = format!("{base_pkg}_{role}");
 
-    let extra_deps = manifest.render_rust_dependencies_for_target(role);
+    let extra_deps = manifest.render_build_rust_dependencies(project_root, Some(role));
     let (ffi_deps, ffi_build_deps) =
         ffi_build::render_ffi_cargo_sections(Some(manifest), opts.profile);
 
     let lib_section = if is_lib {
-        format!("[lib]\ncrate-type = [\"{crate_kind_str}\"]\n\n")
+        format!("[lib]\npath = \"src/lib.rs\"\ncrate-type = [\"{crate_kind_str}\"]\n\n")
     } else {
-        String::new()
+        format!("[[bin]]\nname = \"{crate_pkg_name}\"\npath = \"src/main.rs\"\n\n")
     };
 
     let rt_deps = if opts.standalone_rt {
@@ -513,8 +533,9 @@ fn prepare_side_crate(
 
     let release_profile_section = targets_sys::render_release_profile_toml(Some(manifest));
 
-    let cargo_toml = format!(
-        "# AUTO-GENERATED BY aoclangc dev --fullstack — DO NOT EDIT\n\
+    let render_manifest = |domain_dep: &str| {
+        format!(
+            "# AUTO-GENERATED BY aoclangc dev --fullstack — DO NOT EDIT\n\
          [workspace]\n\n\
          [package]\n\
          name = \"{crate_pkg_name}\"\n\
@@ -524,11 +545,75 @@ fn prepare_side_crate(
          {lib_section}\
          [dependencies]\n\
          {rt_deps}\
+         {domain_dep}\
          {extra_deps}\
          {ffi_deps}\
          {ffi_build_deps}\
          {release_profile_section}"
-    );
+        )
+    };
+
+    let manifest_path = crate_dir.join("Cargo.toml");
+    crate::project_lock::sync_project_lock(project_root, crate_dir)
+        .map_err(|e| (ExitCode::from(2), e))?;
+    let cargo_offline = if !extra_deps.is_empty() && !dry_run {
+        crate::write_if_changed(&manifest_path, &render_manifest(""))
+            .map_err(|e| (ExitCode::from(2), e))?;
+        Some(
+            rustmeta::populate_build_extern_crates(
+                &source,
+                &mut opts,
+                entry_file,
+                &merged_manifest,
+                crate_dir,
+                Some(&triple),
+            )
+            .map_err(|e| (ExitCode::from(2), e))?,
+        )
+    } else if !extra_deps.is_empty() {
+        rustmeta::populate_manifest_extern_crates(
+            &source,
+            &mut opts,
+            Some(entry_file),
+            manifest,
+            project_root,
+            crate_dir,
+            Some(role),
+            Some(&triple),
+        )
+        .map_err(|e| (ExitCode::from(2), e))?;
+        None
+    } else {
+        crate::forced_cargo_offline().map_err(|e| (ExitCode::from(2), e))?;
+        let rustmeta_cache = crate_dir.join("rustmeta");
+        rustmeta::populate_extern_crates(
+            &source,
+            &mut opts,
+            Some(entry_file),
+            Some(&merged_manifest),
+            Some(project_root),
+            &rustmeta_cache,
+        );
+
+        None
+    };
+
+    let artifact =
+        aoclang_core::compile_with_options_and_entry(&mod_name, &source, &opts, Some(entry_file))
+            .map_err(|errors| {
+            (
+                ExitCode::from(1),
+                crate::render_diagnostics(&label, &source, &errors),
+            )
+        })?;
+
+    let domain_dep =
+        if artifact.needs_aoc_runtime && opts.standalone_rt && opts.profile == CompileProfile::Core
+        {
+            format!("aoclang = {{ path = \"{runtime_toml}\", default-features = false }}\n")
+        } else {
+            String::new()
+        };
 
     let build_rs = ffi_build::render_build_rs(
         Some(&project_root.join("aoclang.toml")),
@@ -547,16 +632,8 @@ fn prepare_side_crate(
 
     crate::write_if_changed(&crate_dir.join(".gitignore"), "*\n")
         .map_err(|e| (ExitCode::from(2), e))?;
-    crate::write_if_changed(&crate_dir.join("Cargo.toml"), &cargo_toml)
+    crate::write_if_changed(&manifest_path, &render_manifest(&domain_dep))
         .map_err(|e| (ExitCode::from(2), e))?;
-    let project_lock = project_root.join("Cargo.lock");
-    let crate_lock = crate_dir.join("Cargo.lock");
-    if project_lock.is_file()
-        && !crate_lock.exists()
-        && let Ok(lock_text) = fs::read_to_string(&project_lock)
-    {
-        let _ = crate::write_if_changed(&crate_lock, &lock_text);
-    }
     crate::write_if_changed(&crate_dir.join("build.rs"), &build_rs)
         .map_err(|e| (ExitCode::from(2), e))?;
     crate::write_if_changed(&rust_source_path, &artifact.rust_code)
@@ -577,14 +654,22 @@ fn prepare_side_crate(
         let _ = fs::remove_file(&cargo_cfg_path);
     }
 
+    let resolved_offline = match cargo_offline {
+        Some(v) => v,
+        None if dry_run => false,
+        None => crate::should_pass_cargo_offline(&manifest_path, Some(&triple))
+            .map_err(|e| (ExitCode::from(2), e))?,
+    };
+
     Ok(FullstackSidePlan {
         role: role.to_string(),
         entry_file: entry_file.to_path_buf(),
         crate_dir: crate_dir.to_path_buf(),
         rust_source_path,
-        triple,
         features,
         crate_kind: crate_kind_str,
+        cargo_offline: resolved_offline,
+        triple,
     })
 }
 
@@ -601,5 +686,24 @@ fn host_triple_hint() -> &'static str {
         "x86_64-pc-windows-msvc"
     } else {
         "host"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preflight_detects_busy_port_without_panicking() {
+        let occupied = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = occupied.local_addr().unwrap().to_string();
+
+        let err = check_server_addr_available(&addr).expect_err("occupied port must fail");
+        assert_eq!(err.0, ExitCode::from(2));
+        assert!(err.1.contains("уже занят"), "{}", err.1);
+        assert!(check_server_addr_available("127.0.0.1:0").is_ok());
+
+        drop(occupied);
+        assert!(check_server_addr_available(&addr).is_ok());
     }
 }

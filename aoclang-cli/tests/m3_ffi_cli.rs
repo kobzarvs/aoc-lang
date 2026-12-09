@@ -1,3 +1,5 @@
+mod tools;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -26,6 +28,139 @@ fn temp_dir(tag: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+fn check_c11(source: &std::path::Path) {
+    if let Some(cc) = tools::c_compiler() {
+        let out = Command::new(cc)
+            .args([
+                "-x",
+                "c",
+                "-fsyntax-only",
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+            ])
+            .arg(source)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{cc}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn uart_example_header_matches_the_export() {
+    use aoclang_cli::header_export::{extract_no_mangle_c_fns, render_c_header_with_warnings};
+    use aoclang_core::{CompileOptions, EntryMode, compile_with_options_and_entry, meta::AocMeta};
+    let mut opts = CompileOptions::nostd_default();
+    opts.entry_mode = EntryMode::Lib;
+    opts.alloc = false;
+    let source = include_str!("../../examples/05_nostd_driver/src/lib.aoc");
+    let artifact = compile_with_options_and_entry("uart_drv", source, &opts, None).unwrap();
+    let meta = AocMeta::from_json(artifact.aocmeta.as_ref().unwrap()).unwrap();
+    let exports = extract_no_mangle_c_fns(&artifact.rust_code);
+    let rendered = render_c_header_with_warnings("uart_drv", &meta, Some(&exports));
+    assert!(
+        rendered.warnings.is_empty(),
+        "uart_drv must produce zero header warnings: {:?}",
+        rendered.warnings
+    );
+    assert_eq!(
+        rendered.content,
+        include_str!("../../examples/05_nostd_driver/include/uart_drv.h")
+    );
+}
+
+#[test]
+fn exported_header_with_unsupported_fields_warns_and_compiles_cleanly_in_c11() {
+    let dir = temp_dir("header_opaque_c11");
+    let proj = dir.join("opaque_lib");
+    fs::create_dir_all(proj.join("src")).unwrap();
+
+    fs::write(
+        proj.join("aoclang.toml"),
+        "\
+lang_edition = \"1\"
+profile = \"core\"
+lib = \"src/lib.aoc\"
+
+[package]
+name = \"opaque_lib\"
+version = \"0.1.0\"
+
+[codegen]
+crate_type = \"staticlib\"
+",
+    )
+    .unwrap();
+
+    fs::write(
+        proj.join("src/lib.aoc"),
+        "\
+@repr(C)
+pub struct WithOpt:
+    pub val: i32?
+
+@repr(C)
+pub struct ValidHolder:
+    pub ptr: *const WithOpt
+    pub count: u32
+
+@no_mangle
+pub extern \"C\" fn holder_count(h: ValidHolder) -> u32:
+    return h.count
+
+@no_mangle
+pub extern \"C\" fn bad_opt_export(x: i32?) -> i32:
+    return match x:
+        v => v
+        null => 0
+",
+    )
+    .unwrap();
+
+    let build = Command::new(aoclangc_bin())
+        .current_dir(&proj)
+        .args(["build"])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "build failed:\nstderr: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&build.stderr);
+    assert!(
+        stderr.contains("предупреждение") && stderr.contains("WithOpt"),
+        "expected WithOpt warning on stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("bad_opt_export"),
+        "expected bad_opt_export warning on stderr:\n{stderr}"
+    );
+
+    let proj_header = proj.join("include/opaque_lib.h");
+    let h_text = fs::read_to_string(&proj_header).unwrap();
+    assert!(!h_text.contains("#error"), "{h_text}");
+    assert!(
+        h_text.contains("typedef struct WithOpt WithOpt; /* opaque:"),
+        "{h_text}"
+    );
+    assert!(h_text.contains("const WithOpt* ptr;"), "{h_text}");
+    assert!(
+        h_text.contains("uint32_t holder_count(ValidHolder h);"),
+        "{h_text}"
+    );
+    assert!(!h_text.contains("bad_opt_export"), "{h_text}");
+
+    check_c11(&proj_header);
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -115,37 +250,89 @@ fn main():
     )
     .unwrap();
 
-    let run = Command::new(aoclangc_bin())
-        .current_dir(&proj)
-        .args(["run"])
-        .output()
-        .unwrap();
-    assert!(
-        run.status.success(),
-        "C FFI offline build/run failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&run.stdout),
-        String::from_utf8_lossy(&run.stderr)
-    );
-    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "75 0 107");
+    let c_ffi_cached = aoclang_rustmeta::find_cached_crate_root("bindgen", &[]).is_some()
+        && aoclang_rustmeta::find_cached_crate_root("cc", &[]).is_some();
 
-    let build_rs = fs::read_to_string(proj.join(".aocbuild/build.rs")).unwrap();
-    assert!(
-        build_rs.contains("bindgen::Builder::default()"),
-        "{build_rs}"
-    );
-    assert!(build_rs.contains(".use_core()"), "{build_rs}");
-    assert!(
-        build_rs.contains(".ctypes_prefix(\"core::ffi\")"),
-        "{build_rs}"
-    );
-    assert!(build_rs.contains(".layout_tests(false)"), "{build_rs}");
-    assert!(build_rs.contains("cc::Build::new()"), "{build_rs}");
-    assert!(build_rs.contains("cargo:rerun-if-changed="), "{build_rs}");
+    if c_ffi_cached && tools::c_compiler().is_some() {
+        let run = Command::new(aoclangc_bin())
+            .current_dir(&proj)
+            .args(["run"])
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "C FFI offline build/run failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "75 0 107");
 
-    let gen_toml = fs::read_to_string(proj.join(".aocbuild/Cargo.toml")).unwrap();
-    assert!(gen_toml.contains("[build-dependencies]"), "{gen_toml}");
-    assert!(gen_toml.contains("bindgen ="), "{gen_toml}");
-    assert!(gen_toml.contains("cc ="), "{gen_toml}");
+        let build_rs = fs::read_to_string(proj.join(".aocbuild/build.rs")).unwrap();
+        assert!(
+            build_rs.contains("bindgen::Builder::default()"),
+            "{build_rs}"
+        );
+        assert!(build_rs.contains(".use_core()"), "{build_rs}");
+        assert!(
+            build_rs.contains(".ctypes_prefix(\"core::ffi\")"),
+            "{build_rs}"
+        );
+        assert!(build_rs.contains(".layout_tests(false)"), "{build_rs}");
+        assert!(build_rs.contains("cc::Build::new()"), "{build_rs}");
+        assert!(build_rs.contains("cargo:rerun-if-changed="), "{build_rs}");
+
+        let gen_toml = fs::read_to_string(proj.join(".aocbuild/Cargo.toml")).unwrap();
+        assert!(gen_toml.contains("[build-dependencies]"), "{gen_toml}");
+        assert!(gen_toml.contains("bindgen ="), "{gen_toml}");
+        assert!(gen_toml.contains("cc ="), "{gen_toml}");
+    } else {
+        let emit = Command::new(aoclangc_bin())
+            .current_dir(&proj)
+            .args(["emit"])
+            .output()
+            .unwrap();
+        assert!(
+            emit.status.success(),
+            "C FFI emit failed:\nstderr: {}",
+            String::from_utf8_lossy(&emit.stderr)
+        );
+        let emitted = String::from_utf8_lossy(&emit.stdout);
+        assert!(emitted.contains("#[repr(packed)]"), "{emitted}");
+        assert!(emitted.contains("read_unaligned()"), "{emitted}");
+        assert!(
+            emitted.contains("extern \"C\" fn aoc_trampoline"),
+            "{emitted}"
+        );
+        assert!(emitted.contains("NonNull::new"), "{emitted}");
+
+        let mf = aoclang_cli::manifest::load_manifest(&proj.join("aoclang.toml")).unwrap();
+        let entry = proj.join("src/main.aoc");
+        let build_rs = render_build_rs(
+            Some(&proj.join("aoclang.toml")),
+            Some(&mf),
+            CompileProfile::Core,
+            &proj,
+            &entry,
+            &[],
+        );
+        assert!(
+            build_rs.contains("bindgen::Builder::default()"),
+            "{build_rs}"
+        );
+        assert!(build_rs.contains(".use_core()"), "{build_rs}");
+        assert!(
+            build_rs.contains(".ctypes_prefix(\"core::ffi\")"),
+            "{build_rs}"
+        );
+        assert!(build_rs.contains(".layout_tests(false)"), "{build_rs}");
+        assert!(build_rs.contains("cc::Build::new()"), "{build_rs}");
+        assert!(build_rs.contains("cargo:rerun-if-changed="), "{build_rs}");
+
+        let (_, bdeps) = render_ffi_cargo_sections(Some(&mf), CompileProfile::Core);
+        assert!(bdeps.contains("[build-dependencies]"), "{bdeps}");
+        assert!(bdeps.contains("bindgen ="), "{bdeps}");
+        assert!(bdeps.contains("cc ="), "{bdeps}");
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -186,6 +373,29 @@ pub struct Vec2i:
     pub x: i32
     pub y: i32
 
+@repr(C, packed)
+pub union Packed:
+    a: u32
+    b: u8
+
+@repr(C, packed(2))
+pub struct Pack2:
+    a: u8
+    b: u32
+
+@repr(C)
+pub struct Container:
+    pub parts: [Pack2; 2]
+    pub next: *mut Container
+
+@repr(C, align(32))
+pub struct Aligned:
+    a: u8
+
+@repr(C)
+pub bitfield Wide(u128):
+    top: u128 : 128
+
 @no_mangle
 pub extern \"C\" fn vec2_dot(a: Vec2i, b: Vec2i) -> i32:
     return a.x * b.x + a.y * b.y
@@ -221,16 +431,17 @@ pub extern \"C\" fn vec2_dot(a: Vec2i, b: Vec2i) -> i32:
         "{h_text}"
     );
 
-    let clang = Command::new("/usr/bin/clang")
-        .args(["-fsyntax-only", "-std=c11", "-Wall", "-Wextra", "-Werror"])
-        .arg(&proj_header)
-        .output()
-        .unwrap();
-    assert!(
-        clang.status.success(),
-        "clang failed on exported header:\nstderr: {}",
-        String::from_utf8_lossy(&clang.stderr)
-    );
+    let probe = proj.join("layout.c");
+    fs::write(&probe, r#"#include "include/mylib.h"
+_Static_assert(sizeof(Packed) == 4 && _Alignof(Packed) == 1, "packed union");
+_Static_assert(offsetof(Packed, b) == 0, "union offset");
+_Static_assert(sizeof(Pack2) == 6 && _Alignof(Pack2) == 2, "packed(2)");
+_Static_assert(offsetof(Pack2, b) == 2, "packed(2) field offset");
+_Static_assert(offsetof(Container, next) >= sizeof(Pack2) * 2, "nested array and self pointer");
+_Static_assert(sizeof(Aligned) == 32 && _Alignof(Aligned) == 32, "explicit alignment");
+_Static_assert(sizeof(Wide) == 16 && _Alignof(Wide) == _Alignof(unsigned __int128), "128-bit bitfield");
+"#).unwrap();
+    check_c11(&probe);
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -573,16 +784,7 @@ pub extern \"C\" fn pick_ptr(k: Kind, p: NonNull<i32>?) -> NonNull<i32>?:
         "{h_text}"
     );
 
-    let clang = Command::new("/usr/bin/clang")
-        .args(["-fsyntax-only", "-std=c11", "-Wall", "-Wextra", "-Werror"])
-        .arg(&proj_header)
-        .output()
-        .unwrap();
-    assert!(
-        clang.status.success(),
-        "clang failed on exported header:\nstderr: {}",
-        String::from_utf8_lossy(&clang.stderr)
-    );
+    check_c11(&proj_header);
 
     let _ = fs::remove_dir_all(&dir);
 }

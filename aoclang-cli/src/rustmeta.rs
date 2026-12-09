@@ -1,15 +1,15 @@
 //! Разрешение метаданных внешних Rust-крейтов (`import rust::...` и `[rust-dependencies]`)
 //! через `aoclang-rustmeta` с кэшированием в `<build_dir>/rustmeta/`.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use aoclang_core::ast::ImportRoot;
 use aoclang_core::meta::{ExternCrateMeta, ExternFnMeta, ExternStructMeta};
 use aoclang_core::{CompileOptions, lexer, module_graph, parser};
 use aoclang_rustmeta::{
-    RustCrateMeta, builtin_std_meta, cargo_check_json_manifest_paths, extract_with_cache,
-    find_cached_crate_root,
+    CfgContext, RustCrateMeta, builtin_std_meta, cargo_check_json_manifest_paths,
+    extract_with_cache_for_cfg, find_cached_crate_root,
 };
 
 use crate::manifest::AocManifest;
@@ -199,12 +199,29 @@ pub fn to_extern_crate_meta(rm: &RustCrateMeta) -> ExternCrateMeta {
         }
     }
 
+    let active_fn_paths: HashSet<&str> = fns.iter().map(|f| f.path.as_str()).collect();
+    let mut cfg_out_fns = BTreeSet::new();
+    for path in &rm.cfg_out_fns {
+        if !active_fn_paths.contains(path.as_str()) {
+            cfg_out_fns.insert(path.clone());
+        }
+    }
+    for (alias_path, target_path) in &rm.reexports {
+        if !alias_path.ends_with("::*")
+            && !active_fn_paths.contains(alias_path.as_str())
+            && rm.cfg_out_fns.contains(target_path)
+        {
+            cfg_out_fns.insert(alias_path.clone());
+        }
+    }
+
     ExternCrateMeta {
         crate_name: rm.crate_name.clone(),
         fns,
         structs,
         macros: rm.macros.clone(),
         traits: rm.traits.iter().map(|t| t.path.clone()).collect(),
+        cfg_out_fns,
     }
 }
 
@@ -252,10 +269,40 @@ pub fn resolve_extern_crates(
     manifest_dir: Option<&Path>,
     cache_dir: &Path,
 ) -> Vec<ExternCrateMeta> {
+    resolve_extern_crates_with_cfg(
+        crate_names,
+        manifest,
+        manifest_dir,
+        cache_dir,
+        &CfgContext::host(),
+        true,
+    )
+}
+
+fn cfg_context_for_opts(opts: &CompileOptions, features: Option<BTreeSet<String>>) -> CfgContext {
+    CfgContext::from_target_parts(
+        &opts.target.os,
+        &opts.target.arch,
+        &opts.target.family,
+        &opts.target.env,
+        opts.target.pointer_width,
+        features,
+    )
+}
+
+fn resolve_extern_crates_with_cfg(
+    crate_names: &[String],
+    manifest: Option<&AocManifest>,
+    manifest_dir: Option<&Path>,
+    cache_dir: &Path,
+    cfg: &CfgContext,
+    allow_registry_scan: bool,
+) -> Vec<ExternCrateMeta> {
     let mut out = Vec::new();
-    let cargo_roots = if crate_names
-        .iter()
-        .any(|n| builtin_std_meta(&normalize_crate_name(n)).is_none())
+    let cargo_roots = if allow_registry_scan
+        && crate_names
+            .iter()
+            .any(|n| builtin_std_meta(&normalize_crate_name(n)).is_none())
     {
         discover_cargo_check_crate_roots(manifest_dir, cache_dir)
     } else {
@@ -289,14 +336,297 @@ pub fn resolve_extern_crates(
             extra_roots.push(checked_root.clone());
         }
 
-        let Some(crate_root) = find_cached_crate_root(&norm, &extra_roots) else {
+        let crate_root = if allow_registry_scan {
+            find_cached_crate_root(&norm, &extra_roots)
+        } else {
+            extra_roots
+                .into_iter()
+                .find(|r| r.join("src").join("lib.rs").is_file() || r.join("Cargo.toml").is_file())
+        };
+        let Some(crate_root) = crate_root else {
             continue;
         };
-        if let Ok(rmeta) = extract_with_cache(&norm, &crate_root, Some(cache_dir)) {
+        if let Ok(rmeta) =
+            extract_with_cache_for_cfg(&norm, &crate_root, Some(cache_dir), cfg, None)
+        {
             out.push(to_extern_crate_meta(&rmeta));
         }
     }
     out
+}
+
+#[derive(serde::Deserialize)]
+struct CargoMetadata {
+    packages: Vec<CargoPackage>,
+    resolve: CargoResolve,
+}
+
+#[derive(serde::Deserialize)]
+struct CargoTarget {
+    #[serde(default)]
+    kind: Vec<String>,
+    src_path: PathBuf,
+}
+
+#[derive(serde::Deserialize)]
+struct CargoPackage {
+    id: String,
+    manifest_path: PathBuf,
+    #[serde(default)]
+    targets: Vec<CargoTarget>,
+}
+
+#[derive(serde::Deserialize)]
+struct CargoResolve {
+    root: String,
+    nodes: Vec<CargoNode>,
+}
+
+#[derive(serde::Deserialize)]
+struct CargoNode {
+    id: String,
+    deps: Vec<CargoDep>,
+    #[serde(default)]
+    features: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct CargoDep {
+    name: String,
+    pkg: String,
+}
+
+fn package_lib_entry(pkg: &CargoPackage) -> Option<&Path> {
+    pkg.targets
+        .iter()
+        .find(|t| {
+            t.kind.iter().any(|k| {
+                matches!(
+                    k.as_str(),
+                    "lib" | "rlib" | "cdylib" | "staticlib" | "proc-macro"
+                )
+            })
+        })
+        .map(|t| t.src_path.as_path())
+}
+
+fn apply_cargo_metadata_extern_crates(
+    metadata: &CargoMetadata,
+    cargo_toml: &Path,
+    source: &str,
+    opts: &mut CompileOptions,
+    entry_file: Option<&Path>,
+    manifest: &AocManifest,
+    cache_dir: &Path,
+) -> Result<(), String> {
+    let root = metadata
+        .resolve
+        .nodes
+        .iter()
+        .find(|node| node.id == metadata.resolve.root)
+        .ok_or_else(|| {
+            format!(
+                "cargo metadata: отсутствует корневой пакет {}",
+                cargo_toml.display()
+            )
+        })?;
+    let packages_by_id: HashMap<&str, &CargoPackage> = metadata
+        .packages
+        .iter()
+        .map(|package| (package.id.as_str(), package))
+        .collect();
+    let nodes_by_id: HashMap<&str, &CargoNode> = metadata
+        .resolve
+        .nodes
+        .iter()
+        .map(|node| (node.id.as_str(), node))
+        .collect();
+    let names = collect_rust_crate_names(source, opts, entry_file, Some(manifest));
+    for name in names {
+        let meta = if let Some(meta) = builtin_std_meta(&name) {
+            meta
+        } else {
+            let Some(dep) = root.deps.iter().find(|d| d.name == name) else {
+                continue;
+            };
+            let Some(pkg) = packages_by_id.get(dep.pkg.as_str()) else {
+                continue;
+            };
+            let Some(dir) = pkg.manifest_path.parent() else {
+                continue;
+            };
+            let features = nodes_by_id
+                .get(dep.pkg.as_str())
+                .map(|node| node.features.iter().cloned().collect::<BTreeSet<String>>());
+            let cfg_ctx = cfg_context_for_opts(opts, features);
+            let lib_entry = package_lib_entry(pkg);
+            let Ok(meta) =
+                extract_with_cache_for_cfg(&name, dir, Some(cache_dir), &cfg_ctx, lib_entry)
+            else {
+                continue;
+            };
+            meta
+        };
+        if !opts.extern_crates.iter().any(|m| m.crate_name == name) {
+            opts.extern_crates.push(to_extern_crate_meta(&meta));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve the *generated* crate before codegen. The root node names each imported
+/// library, including renamed dependencies, and identifies its exact package version.
+pub(crate) fn populate_build_extern_crates(
+    source: &str,
+    opts: &mut CompileOptions,
+    entry_file: &Path,
+    manifest: &AocManifest,
+    build_dir: &Path,
+    triple: Option<&str>,
+) -> Result<bool, String> {
+    let cargo_toml = build_dir.join("Cargo.toml");
+    let resolve = |offline| {
+        crate::cargo_metadata_command(&cargo_toml, triple, offline)
+            .output()
+            .map_err(|e| {
+                format!(
+                    "не удалось запустить cargo metadata для {}: {e}",
+                    cargo_toml.display()
+                )
+            })
+    };
+    let forced = crate::forced_cargo_offline()?;
+    let mut offline = forced.unwrap_or(true);
+    let mut output = resolve(offline)?;
+    if !output.status.success() && forced.is_none() {
+        offline = false;
+        output = resolve(false)?;
+    }
+    if !output.status.success() {
+        return Err(format!(
+            "cargo metadata для {}:\n{}",
+            cargo_toml.display(),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let metadata: CargoMetadata = serde_json::from_slice(&output.stdout).map_err(|e| {
+        format!(
+            "не удалось прочитать вывод cargo metadata для {}: {e}",
+            cargo_toml.display()
+        )
+    })?;
+    let cache_dir = build_dir.join("rustmeta");
+    apply_cargo_metadata_extern_crates(
+        &metadata,
+        &cargo_toml,
+        source,
+        opts,
+        Some(entry_file),
+        manifest,
+        &cache_dir,
+    )?;
+    Ok(offline)
+}
+
+/// Разрешает `[rust-dependencies]` для `check`, `emit` и `dev --fullstack --dry-run` через
+/// минимальный манифест + `cargo metadata` (строго оффлайн, если не задано `AOCLANG_OFFLINE=0`).
+/// При недоступности кэша в оффлайн-режиме разрешает только встроенные std/core/alloc и явные
+/// локальные `path`-зависимости, никогда не подставляя произвольную старшую версию из реестра.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn populate_manifest_extern_crates(
+    source: &str,
+    opts: &mut CompileOptions,
+    entry_file: Option<&Path>,
+    manifest: &AocManifest,
+    project_root: &Path,
+    build_dir: &Path,
+    target_key: Option<&str>,
+    triple: Option<&str>,
+) -> Result<(), String> {
+    let forced = crate::forced_cargo_offline()?;
+    let extra_deps = manifest.render_build_rust_dependencies(project_root, target_key);
+    let cache_dir = build_dir.join("rustmeta");
+    let merged_manifest = if let Some(key) = target_key
+        && let Some(tcfg) = manifest.target_config(key)
+    {
+        let mut m = manifest.clone();
+        for (k, v) in tcfg.rust_dependencies {
+            m.rust_dependencies.insert(k, v);
+        }
+        m
+    } else {
+        manifest.clone()
+    };
+
+    if extra_deps.is_empty() {
+        populate_extern_crates(
+            source,
+            opts,
+            entry_file,
+            Some(&merged_manifest),
+            Some(project_root),
+            &cache_dir,
+        );
+        return Ok(());
+    }
+
+    let resolve_dir = build_dir.join("rustmeta-resolve");
+    let cargo_toml = resolve_dir.join("Cargo.toml");
+    let stub_manifest = format!(
+        "# AUTO-GENERATED BY aoclangc (rustmeta resolve) — DO NOT EDIT\n\
+         [workspace]\n\n\
+         [package]\n\
+         name = \"aoclang_rustmeta_resolve\"\n\
+         version = \"0.1.0\"\n\
+         edition = \"2024\"\n\n\
+         [lib]\n\
+         path = \"stub.rs\"\n\n\
+         [dependencies]\n\
+         {extra_deps}"
+    );
+    crate::write_if_changed(&cargo_toml, &stub_manifest)?;
+    crate::project_lock::sync_project_lock(project_root, &resolve_dir)?;
+
+    let offline = forced.unwrap_or(true);
+    if let Ok(output) = crate::cargo_metadata_command(&cargo_toml, triple, offline).output()
+        && output.status.success()
+        && let Ok(metadata) = serde_json::from_slice::<CargoMetadata>(&output.stdout)
+    {
+        apply_cargo_metadata_extern_crates(
+            &metadata,
+            &cargo_toml,
+            source,
+            opts,
+            entry_file,
+            &merged_manifest,
+            &cache_dir,
+        )?;
+        return Ok(());
+    }
+
+    // Оффлайн-fallback без сканирования реестра: только std/core/alloc и явные локальные path-зависимости.
+    let crate_names = collect_rust_crate_names(source, opts, entry_file, Some(&merged_manifest));
+    if !crate_names.is_empty() {
+        let cfg_ctx = cfg_context_for_opts(opts, None);
+        let resolved = resolve_extern_crates_with_cfg(
+            &crate_names,
+            Some(&merged_manifest),
+            Some(project_root),
+            &cache_dir,
+            &cfg_ctx,
+            false,
+        );
+        for meta in resolved {
+            if !opts
+                .extern_crates
+                .iter()
+                .any(|existing| existing.crate_name == meta.crate_name)
+            {
+                opts.extern_crates.push(meta);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Сканирует проект и заполняет `opts.extern_crates` при наличии `import rust::...` или `[rust-dependencies]`.
@@ -312,7 +642,15 @@ pub fn populate_extern_crates(
     if crate_names.is_empty() {
         return;
     }
-    let resolved = resolve_extern_crates(&crate_names, manifest, manifest_dir, cache_dir);
+    let cfg_ctx = cfg_context_for_opts(opts, None);
+    let resolved = resolve_extern_crates_with_cfg(
+        &crate_names,
+        manifest,
+        manifest_dir,
+        cache_dir,
+        &cfg_ctx,
+        true,
+    );
     for meta in resolved {
         if !opts
             .extern_crates
@@ -396,23 +734,77 @@ mod tests {
     }
 
     #[test]
-    fn resolves_serde_json_and_tokio_from_offline_cache() {
+    fn build_uses_the_package_version_of_each_direct_dependency_alias() {
+        let dir = tmp_dir("resolved_versions");
+        for (alias, version, param) in [("old", "1.0.0", "i64"), ("new", "2.0.0", "&i64")] {
+            let dep = dir.join(alias);
+            fs::create_dir_all(dep.join("src")).unwrap();
+            fs::write(
+                dep.join("Cargo.toml"),
+                format!("[package]\nname = 'probe'\nversion = '{version}'\nedition = '2024'\n"),
+            )
+            .unwrap();
+            fs::write(
+                dep.join("src/lib.rs"),
+                format!("pub fn measure(value: {param}) {{}}"),
+            )
+            .unwrap();
+        }
+        let deps =
+            "old = { package = 'probe', path = 'old' }\nnew = { package = 'probe', path = 'new' }";
+        let manifest: AocManifest =
+            toml::from_str(&format!("[rust-dependencies]\n{deps}")).unwrap();
+        fs::write(dir.join("Cargo.toml"), format!("[workspace]\nexclude = ['old', 'new']\n[package]\nname = 'consumer'\nversion = '0.1.0'\nedition = '2024'\n[lib]\npath = 'generated.rs'\n[dependencies]\n{deps}")).unwrap();
+        let mut opts = CompileOptions::core_default();
+        populate_build_extern_crates(
+            "import rust::old\nimport rust::new\nfn main():\n    pass\n",
+            &mut opts,
+            &dir.join("main.aoc"),
+            &manifest,
+            &dir,
+            None,
+        )
+        .unwrap();
+        for (alias, borrowed) in [("old", false), ("new", true)] {
+            let krate = opts
+                .extern_crates
+                .iter()
+                .find(|c| c.crate_name == alias)
+                .unwrap();
+            let func = krate
+                .fns
+                .iter()
+                .find(|f| f.path.ends_with("::measure"))
+                .unwrap();
+            assert_eq!(func.params[0].starts_with('&'), borrowed, "{alias}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resolves_serde_json_and_toml_from_offline_cache() {
         let dir = tmp_dir("offline_crates");
         let cache_dir = dir.join("rustmeta");
-        let resolved = resolve_extern_crates(
-            &["serde_json".to_string(), "tokio".to_string()],
-            None,
-            None,
-            &cache_dir,
-        );
+        let mut requested = vec!["serde_json".to_string(), "toml".to_string()];
+        let tokio_cached = find_cached_crate_root("tokio", &[]).is_some();
+        if tokio_cached {
+            requested.push("tokio".to_string());
+        }
+        let resolved = resolve_extern_crates(&requested, None, None, &cache_dir);
         assert!(
             resolved.iter().any(|c| c.crate_name == "serde_json"),
             "serde_json должен извлекаться оффлайн"
         );
         assert!(
-            resolved.iter().any(|c| c.crate_name == "tokio"),
-            "tokio должен извлекаться оффлайн"
+            resolved.iter().any(|c| c.crate_name == "toml"),
+            "toml должен извлекаться оффлайн"
         );
+        if tokio_cached {
+            assert!(
+                resolved.iter().any(|c| c.crate_name == "tokio"),
+                "tokio должен извлекаться оффлайн при наличии в кэше"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

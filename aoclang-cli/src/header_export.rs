@@ -1,9 +1,9 @@
 //! Экспорт C99/C11 заголовков (`include/<pkg>.h`) и C++ заголовков (`include/<pkg>.hpp`)
 //! из метаданных `.aocmeta` (`AocMeta`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use aoclang_core::meta::{AocMeta, PubEnumMeta, PubFnMeta, PubStructMeta};
+use aoclang_core::meta::{AocMeta, PubEnumMeta, PubFnMeta, PubStructMeta, ReprAlignment};
 
 /// Извлекает имена `@no_mangle extern "C"` функций из сгенерированного Rust-кода.
 pub fn extract_no_mangle_c_fns(rust_code: &str) -> HashSet<String> {
@@ -50,24 +50,41 @@ pub fn has_c_exports(meta: &AocMeta, no_mangle_fns: Option<&HashSet<String>>) ->
     has_c_struct || has_c_enum || has_c_fn
 }
 
+/// Результат генерации C-заголовка вместе со списком предупреждений об исключённых элементах.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RenderedHeader {
+    pub content: String,
+    pub warnings: Vec<String>,
+}
+
+struct KnownCTypes<'a> {
+    complete: &'a HashSet<String>,
+    opaque: &'a HashSet<String>,
+}
+
+fn has_c_repr_attr(repr: Option<&str>) -> bool {
+    repr.is_some_and(|r| r.contains('C') || r.contains("transparent"))
+}
+
+fn has_c_enum_repr_attr(repr: Option<&str>) -> bool {
+    repr.is_some_and(|r| {
+        r.contains('C')
+            || matches!(
+                r,
+                "u8" | "i8" | "u16" | "i16" | "u32" | "i32" | "u64" | "i64"
+            )
+    })
+}
+
 fn is_c_repr_struct(s: &PubStructMeta) -> bool {
-    s.generics.is_empty()
-        && s.repr
-            .as_deref()
-            .is_some_and(|r| r.contains('C') || r.contains("transparent"))
+    s.generics.is_empty() && has_c_repr_attr(s.repr.as_deref())
 }
 
 fn is_c_repr_enum(e: &PubEnumMeta) -> bool {
     e.generics.is_empty()
         && !e.variants.is_empty()
         && e.variants.iter().all(|v| v.kind == "unit")
-        && e.repr.as_deref().is_some_and(|r| {
-            r.contains('C')
-                || matches!(
-                    r,
-                    "u8" | "i8" | "u16" | "i16" | "u32" | "i32" | "u64" | "i64"
-                )
-        })
+        && has_c_enum_repr_attr(e.repr.as_deref())
 }
 
 fn header_guard(pkg_name: &str, suffix: &str) -> String {
@@ -129,16 +146,16 @@ fn fixed_width_c_int_type(repr: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
-fn map_nonnull_inner(t: &str, known_types: &HashSet<String>) -> Option<String> {
+fn map_nonnull_inner(t: &str, known_types: &KnownCTypes<'_>) -> Option<String> {
     let inner = t.strip_prefix("NonNull<")?.strip_suffix('>')?.trim();
     if inner == "()" || inner == "c_void" {
         Some("void*".to_string())
     } else {
-        Some(format!("{}*", map_c_type(inner, known_types)?))
+        Some(format!("{}*", map_c_type(inner, known_types, true)?))
     }
 }
 
-fn map_c_type(ty: &str, known_types: &HashSet<String>) -> Option<String> {
+fn map_c_type(ty: &str, known_types: &KnownCTypes<'_>, allow_incomplete: bool) -> Option<String> {
     let t = ty.trim();
     match t {
         "()" | "c_void" => Some("void".to_string()),
@@ -151,6 +168,8 @@ fn map_c_type(ty: &str, known_types: &HashSet<String>) -> Option<String> {
         "u32" => Some("uint32_t".to_string()),
         "i64" => Some("int64_t".to_string()),
         "u64" => Some("uint64_t".to_string()),
+        "u128" => Some("unsigned __int128".to_string()),
+        "i128" => Some("__int128".to_string()),
         "isize" => Some("intptr_t".to_string()),
         "usize" => Some("uintptr_t".to_string()),
         "f32" => Some("float".to_string()),
@@ -162,7 +181,7 @@ fn map_c_type(ty: &str, known_types: &HashSet<String>) -> Option<String> {
             if inner == "()" || inner == "c_void" {
                 Some("const void*".to_string())
             } else {
-                Some(format!("const {}*", map_c_type(inner, known_types)?))
+                Some(format!("const {}*", map_c_type(inner, known_types, true)?))
             }
         }
         _ if t.starts_with("*mut ") => {
@@ -170,7 +189,7 @@ fn map_c_type(ty: &str, known_types: &HashSet<String>) -> Option<String> {
             if inner == "()" || inner == "c_void" {
                 Some("void*".to_string())
             } else {
-                Some(format!("{}*", map_c_type(inner, known_types)?))
+                Some(format!("{}*", map_c_type(inner, known_types, true)?))
             }
         }
         _ if t.starts_with("NonNull<") && t.ends_with('>') => map_nonnull_inner(t, known_types),
@@ -181,59 +200,96 @@ fn map_c_type(ty: &str, known_types: &HashSet<String>) -> Option<String> {
             let inner = t.strip_prefix("Option<")?.strip_suffix('>')?.trim();
             map_nonnull_inner(inner, known_types)
         }
-        _ if t.starts_with("Opaque#") || known_types.contains(t) => Some(t.to_string()),
+        _ if known_types.complete.contains(t) => Some(t.to_string()),
+        _ if allow_incomplete && known_types.opaque.contains(t) => Some(t.to_string()),
         _ => None,
     }
 }
 
 /// Форматирует объявление поля/параметра C (`uint8_t data[16]`, `int32_t (*cb)(int32_t)` и т.д.).
-fn map_c_decl(ty: &str, name: &str, known_types: &HashSet<String>) -> Option<String> {
+fn map_c_decl(ty: &str, name: &str, known_types: &KnownCTypes<'_>) -> Option<String> {
     let t = ty.trim();
     if let Some(inner) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
         && let Some((elem, len)) = inner.rsplit_once(';')
     {
-        let elem_c = map_c_type(elem, known_types)?;
+        let elem_c = map_c_type(elem, known_types, false)?;
+        if elem_c == "void" {
+            return None;
+        }
         return Some(format!("{elem_c} {name}[{}]", len.trim()));
     }
     if let Some(rest) = t.strip_prefix("extern_c_fn(")
         && let Some((params_raw, ret_raw)) = rest.rsplit_once(") -> ")
     {
-        let ret_c = map_c_type(ret_raw, known_types)?;
+        let ret_c = map_c_type(ret_raw, known_types, false)?;
         let params_list = split_top_level_comma(params_raw);
         let params_c = if params_list.is_empty() {
             "void".to_string()
         } else {
             let mut mapped = Vec::new();
             for p in params_list {
-                mapped.push(map_c_type(p, known_types)?);
+                let p_c = map_c_type(p, known_types, false)?;
+                if p_c == "void" {
+                    return None;
+                }
+                mapped.push(p_c);
             }
             mapped.join(", ")
         };
         return Some(format!("{ret_c} (*{name})({params_c})"));
     }
-    let c_ty = map_c_type(t, known_types)?;
+    let c_ty = map_c_type(t, known_types, false)?;
+    if c_ty == "void" {
+        return None;
+    }
     Some(format!("{c_ty} {name}"))
 }
 
-fn is_c_exportable_fn(
-    f: &PubFnMeta,
-    no_mangle_fns: Option<&HashSet<String>>,
-    known_types: &HashSet<String>,
-) -> bool {
-    if !f.generics.is_empty() || f.is_method_of.is_some() {
-        return false;
+fn c_export_fn_issue(f: &PubFnMeta, known_types: &KnownCTypes<'_>) -> Option<String> {
+    if !f.generics.is_empty() {
+        return Some(format!(
+            "функция «{}» пропущена в C-заголовке: обобщённые функции не поддерживаются в C ABI",
+            f.name
+        ));
     }
-    if let Some(set) = no_mangle_fns
-        && !set.contains(&f.name)
-    {
-        return false;
+    if map_c_type(&f.ret, known_types, false).is_none() {
+        return Some(format!(
+            "функция «{}» пропущена в C-заголовке: непредставимый в C тип возвращаемого значения «{}»",
+            f.name, f.ret
+        ));
     }
-    if map_c_type(&f.ret, known_types).is_none() {
-        return false;
+    for p in &f.params {
+        if map_c_decl(&p.canonical_type, &p.name, known_types).is_none() {
+            return Some(format!(
+                "функция «{}» пропущена в C-заголовке: параметр «{}» имеет непредставимый в C тип «{}»",
+                f.name, p.name, p.canonical_type
+            ));
+        }
     }
-    f.params
-        .iter()
-        .all(|p| map_c_decl(&p.canonical_type, &p.name, known_types).is_some())
+    None
+}
+
+/// A pointer can use a forward declaration, but an embedded aggregate (also in an array)
+/// must be complete before its container is defined.
+fn order_aggregate<'a>(
+    aggregate: &'a PubStructMeta,
+    by_name: &HashMap<&str, &'a PubStructMeta>,
+    visited: &mut HashSet<&'a str>,
+    ordered: &mut Vec<&'a PubStructMeta>,
+) {
+    if !visited.insert(&aggregate.name) {
+        return;
+    }
+    for field in &aggregate.fields {
+        let mut ty = field.canonical_type.as_str();
+        while let Some((element, _)) = ty.strip_prefix('[').and_then(|s| s.rsplit_once(';')) {
+            ty = element.trim();
+        }
+        if let Some(dep) = by_name.get(ty) {
+            order_aggregate(dep, by_name, visited, ordered);
+        }
+    }
+    ordered.push(aggregate);
 }
 
 /// Генерирует C99/C11 заголовок `include/<pkg>.h` из `AocMeta`.
@@ -242,17 +298,149 @@ pub fn render_c_header(
     meta: &AocMeta,
     no_mangle_fns: Option<&HashSet<String>>,
 ) -> String {
+    render_c_header_with_warnings(pkg_name, meta, no_mangle_fns).content
+}
+
+/// Генерирует C99/C11 заголовок `include/<pkg>.h` из `AocMeta` и собирает предупреждения
+/// для всех C-экспортируемых типов и функций, которые не удалось представить полностью.
+pub fn render_c_header_with_warnings(
+    pkg_name: &str,
+    meta: &AocMeta,
+    no_mangle_fns: Option<&HashSet<String>>,
+) -> RenderedHeader {
     let guard = header_guard(pkg_name, "H");
-    let mut known_types: HashSet<String> = HashSet::new();
-    for s in &meta.structs {
-        if is_c_repr_struct(s) {
-            known_types.insert(s.name.clone());
-        }
-    }
+    let mut warnings: Vec<String> = Vec::new();
+    let mut complete_types: HashSet<String> = HashSet::new();
+    let mut opaque_types: HashSet<String> = HashSet::new();
+    let mut demoted_reasons: HashMap<String, String> = HashMap::new();
+
     for e in &meta.enums {
         if is_c_repr_enum(e) {
-            known_types.insert(e.name.clone());
+            complete_types.insert(e.name.clone());
+        } else if has_c_enum_repr_attr(e.repr.as_deref()) {
+            let reason = if !e.generics.is_empty() {
+                "обобщённое перечисление"
+            } else if e.variants.is_empty() {
+                "пустое перечисление"
+            } else {
+                "перечисление содержит варианты с полями"
+            };
+            warnings.push(format!(
+                "перечисление «{}» пропущено в C-заголовке: {reason}",
+                e.name
+            ));
         }
+    }
+
+    let empty_set = HashSet::new();
+    let empty_known = KnownCTypes {
+        complete: &empty_set,
+        opaque: &empty_set,
+    };
+    for s in &meta.structs {
+        if !s.generics.is_empty() && has_c_repr_attr(s.repr.as_deref()) {
+            let kind_ru = if s.is_union {
+                "объединение"
+            } else {
+                "структура"
+            };
+            warnings.push(format!(
+                "{kind_ru} «{}» пропущена в C-заголовке: обобщённые типы не поддерживаются в C ABI",
+                s.name
+            ));
+            continue;
+        }
+        if !is_c_repr_struct(s) {
+            continue;
+        }
+        if let Some(ref backing) = s.bitfield_backing {
+            if map_c_type(backing, &empty_known, false).is_some_and(|c_ty| c_ty != "void") {
+                complete_types.insert(s.name.clone());
+            } else {
+                opaque_types.insert(s.name.clone());
+                let comment = format!("unsupported bitfield backing: {backing}");
+                demoted_reasons.insert(s.name.clone(), comment);
+                warnings.push(format!(
+                    "bitfield «{}» экспортирован как непрозрачный тип (opaque): неподдерживаемый базовый тип «{backing}»",
+                    s.name
+                ));
+            }
+        } else if s.fields.is_empty() {
+            opaque_types.insert(s.name.clone());
+        } else {
+            complete_types.insert(s.name.clone());
+        }
+    }
+
+    // Неподвижная точка: структура/объединение с непредставимым полем или полем по значению
+    // из непрозрачного типа переводится в непрозрачный (opaque) тип; указатели на opaque допустимы.
+    loop {
+        let mut demoted_this_round: Vec<(String, bool, String, String)> = Vec::new();
+        {
+            let known = KnownCTypes {
+                complete: &complete_types,
+                opaque: &opaque_types,
+            };
+            for s in meta
+                .structs
+                .iter()
+                .filter(|s| is_c_repr_struct(s) && s.bitfield_backing.is_none())
+            {
+                if !complete_types.contains(&s.name) {
+                    continue;
+                }
+                if let Some(bad) = s
+                    .fields
+                    .iter()
+                    .find(|f| map_c_decl(&f.canonical_type, &f.name, &known).is_none())
+                {
+                    demoted_this_round.push((
+                        s.name.clone(),
+                        s.is_union,
+                        bad.name.clone(),
+                        bad.canonical_type.clone(),
+                    ));
+                }
+            }
+        }
+        if demoted_this_round.is_empty() {
+            break;
+        }
+        for (sname, is_union, fname, fty) in demoted_this_round {
+            complete_types.remove(&sname);
+            opaque_types.insert(sname.clone());
+            demoted_reasons.insert(sname.clone(), format!("unsupported C field {fname}: {fty}"));
+            let kind_ru = if is_union {
+                "объединение"
+            } else {
+                "структура"
+            };
+            warnings.push(format!(
+                "{kind_ru} «{sname}» экспортирована как непрозрачный тип (opaque): поле «{fname}» имеет непредставимый в C тип «{fty}»"
+            ));
+        }
+    }
+
+    let known = KnownCTypes {
+        complete: &complete_types,
+        opaque: &opaque_types,
+    };
+
+    let aggregates: Vec<&PubStructMeta> = meta
+        .structs
+        .iter()
+        .filter(|s| {
+            is_c_repr_struct(s)
+                && s.bitfield_backing.is_none()
+                && !s.fields.is_empty()
+                && complete_types.contains(&s.name)
+        })
+        .collect();
+    let by_name = aggregates.iter().map(|s| (s.name.as_str(), *s)).collect();
+    let mut ordered = Vec::new();
+    let mut visited = HashSet::new();
+    for s in aggregates {
+        order_aggregate(s, &by_name, &mut visited, &mut ordered);
     }
 
     let mut out = String::new();
@@ -263,6 +451,15 @@ pub fn render_c_header(
     out.push_str("#include <stdint.h>\n\n");
     out.push_str("#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n");
 
+    let align_macro = header_guard(pkg_name, "ALIGN");
+    let needs_align_macro = ordered.iter().any(|s| {
+        ReprAlignment::from_repr(s.repr.as_deref())
+            .aligned
+            .is_some()
+    });
+    if needs_align_macro {
+        out.push_str(&format!("#if defined(_MSC_VER)\n#define {align_macro}(n) __declspec(align(n))\n#elif defined(__GNUC__) || defined(__clang__)\n#define {align_macro}(n) __attribute__((aligned(n)))\n#else\n#error \"Compiler support for explicit type alignment required\"\n#endif\n\n"));
+    }
     for e in &meta.enums {
         if !is_c_repr_enum(e) {
             continue;
@@ -286,47 +483,85 @@ pub fn render_c_header(
         }
     }
 
-    for s in &meta.structs {
-        if !is_c_repr_struct(s) {
-            continue;
-        }
-        if s.fields.is_empty() {
-            out.push_str(&format!("typedef struct {} {};\n\n", s.name, s.name));
-            continue;
-        }
-        let is_packed = s.repr.as_deref().is_some_and(|r| r.contains("packed"));
-        if is_packed {
-            out.push_str("#pragma pack(push, 1)\n");
-        }
-        out.push_str(&format!("typedef struct {} {{\n", s.name));
-        for f in &s.fields {
-            if let Some(decl) = map_c_decl(&f.canonical_type, &f.name, &known_types) {
-                out.push_str(&format!("    {decl};\n"));
+    for s in meta.structs.iter().filter(|s| is_c_repr_struct(s)) {
+        if let Some(ref backing) = s.bitfield_backing {
+            if let Some(c_ty) = map_c_type(backing, &known, false)
+                && c_ty != "void"
+            {
+                out.push_str(&format!("typedef {c_ty} {};\n", s.name));
             } else {
+                let reason = demoted_reasons
+                    .get(&s.name)
+                    .map(String::as_str)
+                    .unwrap_or("unsupported bitfield backing");
                 out.push_str(&format!(
-                    "    /* unsupported field {}: {} */\n",
-                    f.name, f.canonical_type
+                    "typedef struct {} {}; /* opaque: {reason} */\n",
+                    s.name, s.name
                 ));
             }
+        } else {
+            let kind = if s.is_union { "union" } else { "struct" };
+            if let Some(reason) = demoted_reasons.get(&s.name) {
+                out.push_str(&format!(
+                    "typedef {kind} {} {}; /* opaque: {reason} */\n",
+                    s.name, s.name
+                ));
+            } else {
+                out.push_str(&format!("typedef {kind} {} {};\n", s.name, s.name));
+            }
         }
-        out.push_str(&format!("}} {};\n", s.name));
-        if is_packed {
+    }
+    if !complete_types.is_empty() || !opaque_types.is_empty() {
+        out.push('\n');
+    }
+
+    for s in ordered {
+        let kind = if s.is_union { "union" } else { "struct" };
+        let layout = ReprAlignment::from_repr(s.repr.as_deref());
+        if let Some(n) = layout.packed {
+            out.push_str(&format!("#pragma pack(push, {n})\n"));
+        }
+        let align = layout
+            .aligned
+            .map(|n| format!("{align_macro}({n}) "))
+            .unwrap_or_default();
+        out.push_str(&format!("{kind} {align}{} {{\n", s.name));
+        for f in &s.fields {
+            if let Some(decl) = map_c_decl(&f.canonical_type, &f.name, &known) {
+                out.push_str(&format!("    {decl};\n"));
+            }
+        }
+        out.push_str("};\n");
+        if layout.packed.is_some() {
             out.push_str("#pragma pack(pop)\n");
         }
         out.push('\n');
     }
 
+    if needs_align_macro {
+        out.push_str(&format!("#undef {align_macro}\n\n"));
+    }
+
     for f in &meta.fns {
-        if !is_c_exportable_fn(f, no_mangle_fns, &known_types) {
+        if f.is_method_of.is_some() {
             continue;
         }
-        let ret_c = map_c_type(&f.ret, &known_types).unwrap_or_else(|| "void".to_string());
+        if let Some(set) = no_mangle_fns
+            && !set.contains(&f.name)
+        {
+            continue;
+        }
+        if let Some(issue) = c_export_fn_issue(f, &known) {
+            warnings.push(issue);
+            continue;
+        }
+        let ret_c = map_c_type(&f.ret, &known, false).unwrap_or_else(|| "void".to_string());
         let params_c = if f.params.is_empty() {
             "void".to_string()
         } else {
             f.params
                 .iter()
-                .filter_map(|p| map_c_decl(&p.canonical_type, &p.name, &known_types))
+                .filter_map(|p| map_c_decl(&p.canonical_type, &p.name, &known))
                 .collect::<Vec<_>>()
                 .join(", ")
         };
@@ -335,7 +570,10 @@ pub fn render_c_header(
 
     out.push_str("\n#ifdef __cplusplus\n}\n#endif\n\n");
     out.push_str(&format!("#endif /* {guard} */\n"));
-    out
+    RenderedHeader {
+        content: out,
+        warnings,
+    }
 }
 
 /// Генерирует C++ заголовок `include/<pkg>.hpp` поверх `include/<pkg>.h`.
@@ -426,6 +664,8 @@ mod tests {
                 derives: Vec::new(),
                 size: Some(5),
                 align: Some(1),
+                is_union: false,
+                bitfield_backing: None,
             }],
             enums: vec![PubEnumMeta {
                 name: "Status".to_string(),
@@ -534,6 +774,245 @@ mod tests {
         assert!(
             h.contains("int32_t* take_opt_ptr(uint8_t* p, void* v, Color c);"),
             "{h}"
+        );
+    }
+
+    #[test]
+    fn renders_bitfield_as_backing_typedef_and_union_as_c_union() {
+        let meta = AocMeta {
+            schema_version: 2,
+            module_name: "hw".to_string(),
+            profile: "no_std".to_string(),
+            effects: ModuleEffects::default(),
+            consts: Vec::new(),
+            fns: Vec::new(),
+            structs: vec![
+                PubStructMeta {
+                    name: "UartStatus".to_string(),
+                    generics: Vec::new(),
+                    fields: vec![
+                        PubFieldMeta {
+                            name: "rx_ready".to_string(),
+                            is_pub: true,
+                            canonical_type: "bool".to_string(),
+                        },
+                        PubFieldMeta {
+                            name: "err_code".to_string(),
+                            is_pub: true,
+                            canonical_type: "u8".to_string(),
+                        },
+                    ],
+                    repr: Some("C".to_string()),
+                    derives: Vec::new(),
+                    size: Some(4),
+                    align: Some(4),
+                    is_union: false,
+                    bitfield_backing: Some("u32".to_string()),
+                },
+                PubStructMeta {
+                    name: "RawWord".to_string(),
+                    generics: Vec::new(),
+                    fields: vec![
+                        PubFieldMeta {
+                            name: "u".to_string(),
+                            is_pub: true,
+                            canonical_type: "u32".to_string(),
+                        },
+                        PubFieldMeta {
+                            name: "i".to_string(),
+                            is_pub: true,
+                            canonical_type: "i32".to_string(),
+                        },
+                    ],
+                    repr: Some("C".to_string()),
+                    derives: Vec::new(),
+                    size: Some(4),
+                    align: Some(4),
+                    is_union: true,
+                    bitfield_backing: None,
+                },
+            ],
+            enums: Vec::new(),
+            type_aliases: Vec::new(),
+            layouts: Vec::new(),
+        };
+
+        let h = render_c_header("hw", &meta, None);
+        assert!(h.contains("typedef uint32_t UartStatus;"), "{h}");
+        assert!(!h.contains("typedef struct UartStatus"), "{h}");
+        assert!(h.contains("typedef union RawWord RawWord;"), "{h}");
+        assert!(h.contains("union RawWord {"), "{h}");
+    }
+
+    #[test]
+    fn demotes_unsupported_and_transitive_structs_to_opaque_with_warnings_and_no_error_directives()
+    {
+        let meta = AocMeta {
+            schema_version: 2,
+            module_name: "mixed_abi".to_string(),
+            profile: "core".to_string(),
+            effects: ModuleEffects::default(),
+            consts: Vec::new(),
+            fns: vec![
+                PubFnMeta {
+                    name: "use_opaque_ptr".to_string(),
+                    generics: Vec::new(),
+                    params: vec![PubParamMeta {
+                        name: "p".to_string(),
+                        canonical_type: "*const HasOpt".to_string(),
+                        ownership: "default".to_string(),
+                        param_mode: "value".to_string(),
+                    }],
+                    ret: "i32".to_string(),
+                    is_method_of: None,
+                },
+                PubFnMeta {
+                    name: "take_opaque_by_val".to_string(),
+                    generics: Vec::new(),
+                    params: vec![PubParamMeta {
+                        name: "v".to_string(),
+                        canonical_type: "HasOpt".to_string(),
+                        ownership: "default".to_string(),
+                        param_mode: "value".to_string(),
+                    }],
+                    ret: "i32".to_string(),
+                    is_method_of: None,
+                },
+                PubFnMeta {
+                    name: "internal_rust_helper".to_string(),
+                    generics: Vec::new(),
+                    params: vec![PubParamMeta {
+                        name: "x".to_string(),
+                        canonical_type: "i32?".to_string(),
+                        ownership: "default".to_string(),
+                        param_mode: "value".to_string(),
+                    }],
+                    ret: "i32?".to_string(),
+                    is_method_of: None,
+                },
+            ],
+            structs: vec![
+                PubStructMeta {
+                    name: "HasOpt".to_string(),
+                    generics: Vec::new(),
+                    fields: vec![PubFieldMeta {
+                        name: "maybe".to_string(),
+                        is_pub: true,
+                        canonical_type: "i32?".to_string(),
+                    }],
+                    repr: Some("C, align(16)".to_string()),
+                    derives: Vec::new(),
+                    size: None,
+                    align: None,
+                    is_union: false,
+                    bitfield_backing: None,
+                },
+                PubStructMeta {
+                    name: "EmbedsOpaque".to_string(),
+                    generics: Vec::new(),
+                    fields: vec![PubFieldMeta {
+                        name: "inner".to_string(),
+                        is_pub: true,
+                        canonical_type: "HasOpt".to_string(),
+                    }],
+                    repr: Some("C".to_string()),
+                    derives: Vec::new(),
+                    size: None,
+                    align: None,
+                    is_union: false,
+                    bitfield_backing: None,
+                },
+                PubStructMeta {
+                    name: "HoldsPtr".to_string(),
+                    generics: Vec::new(),
+                    fields: vec![PubFieldMeta {
+                        name: "ptr".to_string(),
+                        is_pub: true,
+                        canonical_type: "*mut HasOpt".to_string(),
+                    }],
+                    repr: Some("C".to_string()),
+                    derives: Vec::new(),
+                    size: None,
+                    align: None,
+                    is_union: false,
+                    bitfield_backing: None,
+                },
+            ],
+            enums: vec![PubEnumMeta {
+                name: "Tagged".to_string(),
+                generics: Vec::new(),
+                variants: vec![PubVariantMeta {
+                    name: "Val".to_string(),
+                    kind: "tuple".to_string(),
+                    payload_types: vec!["i32".to_string()],
+                    field_names: Vec::new(),
+                }],
+                repr: Some("C".to_string()),
+                derives: Vec::new(),
+            }],
+            type_aliases: Vec::new(),
+            layouts: Vec::new(),
+        };
+
+        let exports = HashSet::from([
+            "use_opaque_ptr".to_string(),
+            "take_opaque_by_val".to_string(),
+        ]);
+        let rendered = render_c_header_with_warnings("mixed_abi", &meta, Some(&exports));
+        let h = &rendered.content;
+        assert!(!h.contains("#error"), "header must stay compilable:\n{h}");
+        assert!(
+            !h.contains("AOCLANG_MIXED_ABI_ALIGN"),
+            "unused ALIGN macro must not be emitted:\n{h}"
+        );
+        assert!(
+            h.contains("typedef struct HasOpt HasOpt; /* opaque:"),
+            "{h}"
+        );
+        assert!(
+            h.contains("typedef struct EmbedsOpaque EmbedsOpaque; /* opaque:"),
+            "{h}"
+        );
+        assert!(!h.contains("struct HasOpt {"), "{h}");
+        assert!(!h.contains("struct EmbedsOpaque {"), "{h}");
+        assert!(h.contains("struct HoldsPtr {\n    HasOpt* ptr;\n};"), "{h}");
+        assert!(
+            h.contains("int32_t use_opaque_ptr(const HasOpt* p);"),
+            "{h}"
+        );
+        assert!(!h.contains("take_opaque_by_val"), "{h}");
+        assert!(!h.contains("internal_rust_helper"), "{h}");
+
+        assert!(
+            rendered.warnings.iter().any(|w| w.contains("HasOpt")),
+            "{:?}",
+            rendered.warnings
+        );
+        assert!(
+            rendered.warnings.iter().any(|w| w.contains("EmbedsOpaque")),
+            "{:?}",
+            rendered.warnings
+        );
+        assert!(
+            rendered.warnings.iter().any(|w| w.contains("Tagged")),
+            "{:?}",
+            rendered.warnings
+        );
+        assert!(
+            rendered
+                .warnings
+                .iter()
+                .any(|w| w.contains("take_opaque_by_val")),
+            "{:?}",
+            rendered.warnings
+        );
+        assert!(
+            !rendered
+                .warnings
+                .iter()
+                .any(|w| w.contains("internal_rust_helper")),
+            "non-exported helper must not warn: {:?}",
+            rendered.warnings
         );
     }
 }

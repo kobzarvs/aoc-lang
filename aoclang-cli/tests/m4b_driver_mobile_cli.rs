@@ -1,5 +1,7 @@
+mod tools;
+
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 use aoclang_cli::manifest::load_manifest;
@@ -14,29 +16,45 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
+fn find_clang() -> Option<&'static str> {
+    ["/usr/bin/clang", "clang"].into_iter().find(|&candidate| {
+        Command::new(candidate)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    })
+}
+
+fn find_readelf() -> Option<PathBuf> {
+    [
+        "/opt/homebrew/opt/llvm/bin/llvm-readelf",
+        "/usr/local/opt/llvm/bin/llvm-readelf",
+        "/usr/bin/llvm-readelf",
+        "/usr/bin/readelf",
+        "llvm-readelf",
+        "readelf",
+    ]
+    .into_iter()
+    .find(|&candidate| {
+        Command::new(candidate)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    })
+    .map(PathBuf::from)
+}
+
 #[test]
 fn nostd_crate_with_heapless_critical_section_mmio_packed_align4096_builds_and_runs_offline() {
     let dir = temp_dir("nostd_heapless");
     let rt_core_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../aoclang-rt-core");
-    let cargo_toml = format!(
-        "[package]\n\
-         name = \"drv_heapless_smoke\"\n\
-         version = \"0.1.0\"\n\
-         edition = \"2024\"\n\n\
-         [lib]\n\
-         crate-type = [\"rlib\"]\n\n\
-         [dependencies]\n\
-         aoclang-rt-core = {{ path = {:?} }}\n\
-         heapless = {{ version = \"0.8\", default-features = false }}\n\
-         critical-section = \"1.2\"\n\n\
-         [profile.release]\n\
-         panic = \"abort\"\n",
-        rt_core_path.canonicalize().unwrap()
-    );
-    fs::write(dir.join("Cargo.toml"), cargo_toml).unwrap();
-    fs::create_dir_all(dir.join("src")).unwrap();
+    let has_heapless = aoclang_rustmeta::find_cached_crate_root("heapless", &[]).is_some()
+        && aoclang_rustmeta::find_cached_crate_root("critical-section", &[]).is_some();
 
-    let lib_rs = r#"#![cfg_attr(not(test), no_std)]
+    let (extra_deps, lib_rs) = if has_heapless {
+        (
+            "heapless = { version = \"0.8\", default-features = false }\ncritical-section = \"1.2\"\n",
+            r#"#![cfg_attr(not(test), no_std)]
 use aoclang_rt_core::mmio::{MmioReg, Ordering, ReadOnly, ReadWrite, fence};
 use core::ptr::{addr_of, read_unaligned};
 use critical_section::RawRestoreState;
@@ -103,7 +121,81 @@ mod tests {
         assert!(aoclang_rt_core::try_resolve_index(4, 4).is_err());
     }
 }
-"#;
+"#,
+        )
+    } else {
+        (
+            "",
+            r#"#![cfg_attr(not(test), no_std)]
+use aoclang_rt_core::mmio::{MmioReg, Ordering, ReadOnly, ReadWrite, fence};
+use core::ptr::{addr_of, read_unaligned};
+
+#[repr(C, packed)]
+pub struct PackedDesc {
+    pub tag: u16,
+    pub payload: u64,
+}
+
+#[repr(C, align(4096))]
+pub struct PageAlignedRing {
+    pub slots: [u32; 4],
+}
+
+pub fn driver_ring_and_mmio_step(backing: &mut u32, desc: &PackedDesc) -> (u32, u64) {
+    let mut ring = PageAlignedRing {
+        slots: [1, 2, 3, 4],
+    };
+    let reg: MmioReg<u32, ReadWrite> = unsafe { MmioReg::from_raw(backing as *mut u32) };
+    let prev = unsafe { reg.read() };
+    unsafe { reg.write(prev.wrapping_add(ring.slots.len() as u32)) };
+    fence(Ordering::SeqCst);
+    let ro: MmioReg<u32, ReadOnly> = unsafe { MmioReg::from_raw(backing as *mut u32) };
+    ring.slots[0] = unsafe { ro.read() };
+    let payload = unsafe { read_unaligned(addr_of!(desc.payload)) };
+    (ring.slots[0], payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn executes_nostd_mmio_packed_and_page_alignment() {
+        assert_eq!(core::mem::align_of::<PageAlignedRing>(), 4096);
+        assert_eq!(core::mem::size_of::<PackedDesc>(), 10);
+        let mut reg_val = 40u32;
+        let desc = PackedDesc {
+            tag: 7,
+            payload: 0xDEAD_BEEF_CAFE_BABE,
+        };
+        let (updated, payload) = driver_ring_and_mmio_step(&mut reg_val, &desc);
+        assert_eq!(updated, 44);
+        assert_eq!(reg_val, 44);
+        assert_eq!(payload, 0xDEAD_BEEF_CAFE_BABE);
+        assert_eq!(aoclang_rt_core::try_resolve_index(4, -1), Ok(3));
+        assert!(aoclang_rt_core::try_resolve_index(4, 4).is_err());
+    }
+}
+"#,
+        )
+    };
+
+    let cargo_toml = format!(
+        "[package]\n\
+         name = \"drv_heapless_smoke\"\n\
+         version = \"0.1.0\"\n\
+         edition = \"2024\"\n\n\
+         [lib]\n\
+         crate-type = [\"rlib\"]\n\n\
+         [dependencies]\n\
+         aoclang-rt-core = {{ path = {:?} }}\n\
+         {extra_deps}\n\
+         [profile.release]\n\
+         panic = \"abort\"\n",
+        rt_core_path.canonicalize().unwrap()
+    );
+    fs::write(dir.join("Cargo.toml"), cargo_toml).unwrap();
+    fs::create_dir_all(dir.join("src")).unwrap();
     fs::write(dir.join("src/lib.rs"), lib_rs).unwrap();
 
     let test_out = Command::new("cargo")
@@ -377,34 +469,69 @@ pub extern \"C\" fn aoc_pair_calc(a: i64, b: i64) -> PairRes:
     assert!(header_txt.contains("PairRes"), "{header_txt}");
 
     let dylib_dir = build_dir.join("target/release");
-    let dylib_path = dylib_dir.join("libm4b_cdylib.dylib");
+    let dylib_name = if cfg!(target_os = "macos") {
+        "libm4b_cdylib.dylib"
+    } else if cfg!(target_os = "windows") {
+        "m4b_cdylib.dll"
+    } else {
+        "libm4b_cdylib.so"
+    };
+    let dylib_path = dylib_dir.join(dylib_name);
     assert!(
         dylib_path.is_file(),
         "expected compiled cdylib at {}",
         dylib_path.display(),
     );
 
-    // 1. Inspect with `nm -g` confirming exported C symbol
-    let nm_out = Command::new("nm")
-        .arg("-g")
-        .arg(&dylib_path)
-        .output()
-        .expect("run nm -g on dylib");
-    assert!(nm_out.status.success());
-    let nm_txt = String::from_utf8_lossy(&nm_out.stdout);
-    assert!(nm_txt.contains("aoc_pair_calc"), "nm -g:\n{nm_txt}");
+    // 1. Inspect exported C symbol via platform nm (`nm -g` on macOS, `nm -D` on Linux)
+    #[cfg(target_os = "macos")]
+    {
+        let nm_out = Command::new("nm")
+            .arg("-g")
+            .arg(&dylib_path)
+            .output()
+            .expect("run nm -g on dylib");
+        assert!(nm_out.status.success());
+        let nm_txt = String::from_utf8_lossy(&nm_out.stdout);
+        assert!(nm_txt.contains("aoc_pair_calc"), "nm -g:\n{nm_txt}");
 
-    // 2. Inspect Mach-O header/load commands with `otool -h` / `otool -l`
-    let otool_out = Command::new("otool")
-        .args(["-h", "-l"])
-        .arg(&dylib_path)
-        .output()
-        .expect("run otool on dylib");
-    assert!(otool_out.status.success());
-    let otool_txt = String::from_utf8_lossy(&otool_out.stdout);
-    assert!(otool_txt.contains("LC_ID_DYLIB"), "otool -l:\n{otool_txt}");
+        // 2. Inspect Mach-O header/load commands with `otool -h -l`
+        let otool_out = Command::new("otool")
+            .args(["-h", "-l"])
+            .arg(&dylib_path)
+            .output()
+            .expect("run otool on dylib");
+        assert!(otool_out.status.success());
+        let otool_txt = String::from_utf8_lossy(&otool_out.stdout);
+        assert!(otool_txt.contains("LC_ID_DYLIB"), "otool -l:\n{otool_txt}");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let nm_out = Command::new("nm")
+            .arg("-D")
+            .arg(&dylib_path)
+            .output()
+            .expect("run nm -D on shared object");
+        assert!(nm_out.status.success());
+        let nm_txt = String::from_utf8_lossy(&nm_out.stdout);
+        assert!(nm_txt.contains("aoc_pair_calc"), "nm -D:\n{nm_txt}");
 
-    // 3. Compile & run real clang C harness against the generated .h and libm4b_cdylib.dylib
+        if let Some(readelf) = find_readelf() {
+            let re_out = Command::new(&readelf)
+                .arg("-h")
+                .arg(&dylib_path)
+                .output()
+                .expect("run readelf -h on shared object");
+            assert!(re_out.status.success());
+            let re_txt = String::from_utf8_lossy(&re_out.stdout);
+            assert!(
+                re_txt.contains("ELF") && re_txt.contains("DYN"),
+                "readelf -h:\n{re_txt}"
+            );
+        }
+    }
+
+    // 3. Compile & run real C harness against the generated .h and compiled cdylib
     let c_src = dir.join("harness.c");
     let c_exe = dir.join("harness");
     fs::write(
@@ -424,7 +551,11 @@ int main(void) {
     )
     .unwrap();
 
-    let clang_out = Command::new("/usr/bin/clang")
+    let Some(cc) = tools::c_compiler() else {
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    };
+    let clang_out = Command::new(cc)
         .arg("-I")
         .arg(build_dir.join("include"))
         .arg(&c_src)
@@ -433,10 +564,10 @@ int main(void) {
         .arg("-o")
         .arg(&c_exe)
         .output()
-        .expect("run clang C harness");
+        .expect("run C compiler for harness");
     assert!(
         clang_out.status.success(),
-        "clang stderr: {}",
+        "{cc} stderr: {}",
         String::from_utf8_lossy(&clang_out.stderr)
     );
 
@@ -449,43 +580,43 @@ int main(void) {
 
 #[test]
 fn android_elf_16kb_alignment_probe_with_clang_and_llvm_readelf() {
-    let readelf = Path::new("/opt/homebrew/opt/llvm/bin/llvm-readelf");
-    if !readelf.is_file() {
-        panic!("ожидался /opt/homebrew/opt/llvm/bin/llvm-readelf в окружении");
-    }
+    let Some(readelf) = find_readelf() else {
+        eprintln!("Пропущен ELF-пробник: не установлен readelf или llvm-readelf");
+        return;
+    };
     let dir = temp_dir("elf_16kb_probe");
 
-    // 1. Real ELF object compiled with clang --target=aarch64-linux-gnu -c
-    let c_path = dir.join("probe.c");
-    let o_path = dir.join("probe.o");
-    fs::write(&c_path, "int aoc_android_probe(int x) { return x + 42; }\n").unwrap();
-    let cc = Command::new("/usr/bin/clang")
-        .args(["--target=aarch64-linux-gnu", "-c"])
-        .arg(&c_path)
-        .arg("-o")
-        .arg(&o_path)
-        .output()
-        .expect("run clang --target=aarch64-linux-gnu -c");
-    assert!(
-        cc.status.success(),
-        "clang elf probe failed: {}",
-        String::from_utf8_lossy(&cc.stderr)
-    );
-    let hdr_out = Command::new(readelf)
-        .args(["-h"])
-        .arg(&o_path)
-        .output()
-        .expect("run llvm-readelf -h on aarch64 ELF");
-    assert!(hdr_out.status.success());
-    let hdr_txt = String::from_utf8_lossy(&hdr_out.stdout);
-    assert!(
-        hdr_txt.contains("ELF64") && hdr_txt.contains("AArch64"),
-        "{hdr_txt}"
-    );
+    // 1. Real ELF object compiled with clang --target=aarch64-linux-gnu -c (when clang is present)
+    if let Some(clang) = find_clang() {
+        let c_path = dir.join("probe.c");
+        let o_path = dir.join("probe.o");
+        fs::write(&c_path, "int aoc_android_probe(int x) { return x + 42; }\n").unwrap();
+        let cc = Command::new(clang)
+            .args(["--target=aarch64-linux-gnu", "-c"])
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&o_path)
+            .output()
+            .expect("run clang --target=aarch64-linux-gnu -c");
+        assert!(
+            cc.status.success(),
+            "clang elf probe failed: {}",
+            String::from_utf8_lossy(&cc.stderr)
+        );
+        let hdr_out = Command::new(&readelf)
+            .args(["-h"])
+            .arg(&o_path)
+            .output()
+            .expect("run readelf -h on aarch64 ELF");
+        assert!(hdr_out.status.success());
+        let hdr_txt = String::from_utf8_lossy(&hdr_out.stdout);
+        assert!(
+            hdr_txt.contains("ELF64") && hdr_txt.contains("AArch64"),
+            "{hdr_txt}"
+        );
+    }
 
-    // 2. Verify minimal valid ELF64 ET_DYN with 16KB PT_LOAD (p_align = 0x4000) via llvm-readelf -l
-    // (ld.lld is not installed on host, so we validate both .cargo/config.toml -Wl,-z,max-page-size=16384
-    //  and llvm-readelf -l recognition of 16KB PT_LOAD Align 0x4000 on an ELF64 ET_DYN fixture).
+    // 2. Verify minimal valid ELF64 ET_DYN with 16KB PT_LOAD (p_align = 0x4000) via readelf -l
     let mut elf = vec![0u8; 64 + 56];
     // e_ident: ELF64 little-endian
     elf[0..4].copy_from_slice(b"\x7fELF");
@@ -515,16 +646,16 @@ fn android_elf_16kb_alignment_probe_with_clang_and_llvm_readelf() {
 
     let so_path = dir.join("libprobe16k.so");
     fs::write(&so_path, &elf).unwrap();
-    let ph_out = Command::new(readelf)
+    let ph_out = Command::new(&readelf)
         .args(["-l"])
         .arg(&so_path)
         .output()
-        .expect("run llvm-readelf -l on 16KB ELF64 DSO");
+        .expect("run readelf -l on 16KB ELF64 DSO");
     assert!(ph_out.status.success());
     let ph_txt = String::from_utf8_lossy(&ph_out.stdout);
     assert!(
-        ph_txt.contains("LOAD") && ph_txt.contains("0x4000"),
-        "expected 16KB (0x4000) PT_LOAD alignment in llvm-readelf -l:\n{ph_txt}"
+        ph_txt.contains("LOAD") && (ph_txt.contains("0x4000") || ph_txt.contains(" 4000")),
+        "expected 16KB (0x4000) PT_LOAD alignment in readelf -l:\n{ph_txt}"
     );
 
     let _ = fs::remove_dir_all(&dir);

@@ -582,22 +582,33 @@ impl AocManifest {
     }
 
     pub fn render_rust_dependencies(&self) -> String {
-        let mut out = String::new();
-        for (name, val) in &self.rust_dependencies {
-            out.push_str(&format!("{name} = {val}\n"));
-        }
-        out
+        self.render_build_rust_dependencies(Path::new(""), None)
     }
 
     pub fn render_rust_dependencies_for_target(&self, target_key: &str) -> String {
-        let mut merged = self.rust_dependencies.clone();
-        if let Some(tcfg) = self.target_config(target_key) {
-            for (k, v) in tcfg.rust_dependencies {
-                merged.insert(k, v);
-            }
+        self.render_build_rust_dependencies(Path::new(""), Some(target_key))
+    }
+
+    /// Cargo resolves path dependencies relative to the generated manifest. Rebase paths
+    /// declared in aoclang.toml to their original project directory.
+    pub(crate) fn render_build_rust_dependencies(
+        &self,
+        project_root: &Path,
+        target_key: Option<&str>,
+    ) -> String {
+        let mut deps = self.rust_dependencies.clone();
+        if let Some(config) = target_key.and_then(|key| self.target_config(key)) {
+            deps.extend(config.rust_dependencies);
         }
         let mut out = String::new();
-        for (name, val) in &merged {
+        for (name, mut val) in deps {
+            if let Some(path) = val.get_mut("path")
+                && let Some(relative) = path.as_str()
+                && Path::new(relative).is_relative()
+            {
+                *path =
+                    toml::Value::String(project_root.join(relative).to_string_lossy().into_owned());
+            }
             out.push_str(&format!("{name} = {val}\n"));
         }
         out

@@ -1,16 +1,19 @@
 //! Извлекает публичный API Rust-крейтов (функции, структуры, перечисления, трейты,
 //! алиасы типов, константы, макросы, реэкспорты) без привязки `syn` к `aoclang-core`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use quote::ToTokens;
 use serde::{Deserialize, Serialize};
+use syn::parse::{Parse, ParseStream};
+use syn::punctuated::Punctuated;
 use syn::{
-    Fields, FnArg, GenericParam, Item, ItemEnum, ItemFn, ItemImpl, ItemStruct, ItemTrait, Pat,
-    ReturnType, TraitItem, TraitItemFn, Type, UseTree, Visibility,
+    Attribute, Expr, ExprLit, Fields, FnArg, GenericParam, Item, ItemEnum, ItemFn, ItemImpl,
+    ItemStruct, ItemTrait, Lit, Pat, ReturnType, Token, TraitItem, TraitItemFn, Type, UseTree,
+    Visibility,
 };
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -87,6 +90,360 @@ pub struct RustCrateMeta {
     pub consts: Vec<(String, String)>,
     pub macros: Vec<String>,
     pub reexports: Vec<(String, String)>,
+    #[serde(default)]
+    pub cfg_out_fns: BTreeSet<String>,
+}
+
+/// Целевой контекст для оценки атрибутов `#[cfg(...)]` / `#![cfg(...)]` при разборе Rust-крейтов.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CfgContext {
+    pub target_os: String,
+    pub target_arch: String,
+    pub target_family: Vec<String>,
+    pub target_env: String,
+    pub target_pointer_width: String,
+    pub target_endian: String,
+    pub target_vendor: String,
+    pub test: bool,
+    pub doc: bool,
+    pub features: Option<BTreeSet<String>>,
+}
+
+impl Default for CfgContext {
+    fn default() -> Self {
+        Self::host()
+    }
+}
+
+impl CfgContext {
+    pub fn host() -> Self {
+        let mut target_family = Vec::new();
+        if cfg!(target_family = "unix") {
+            target_family.push("unix".to_string());
+        }
+        if cfg!(target_family = "windows") {
+            target_family.push("windows".to_string());
+        }
+        if cfg!(target_family = "wasm") {
+            target_family.push("wasm".to_string());
+        }
+        if target_family.is_empty() && !std::env::consts::FAMILY.is_empty() {
+            target_family.push(std::env::consts::FAMILY.to_string());
+        }
+        let target_env = if cfg!(target_env = "gnu") {
+            "gnu"
+        } else if cfg!(target_env = "musl") {
+            "musl"
+        } else if cfg!(target_env = "msvc") {
+            "msvc"
+        } else {
+            ""
+        };
+        let target_pointer_width = if cfg!(target_pointer_width = "16") {
+            "16"
+        } else if cfg!(target_pointer_width = "32") {
+            "32"
+        } else {
+            "64"
+        };
+        let target_endian = if cfg!(target_endian = "big") {
+            "big"
+        } else {
+            "little"
+        };
+        let target_vendor = if cfg!(target_vendor = "apple") {
+            "apple"
+        } else if cfg!(target_vendor = "pc") {
+            "pc"
+        } else {
+            "unknown"
+        };
+        Self {
+            target_os: std::env::consts::OS.to_string(),
+            target_arch: std::env::consts::ARCH.to_string(),
+            target_family,
+            target_env: target_env.to_string(),
+            target_pointer_width: target_pointer_width.to_string(),
+            target_endian: target_endian.to_string(),
+            target_vendor: target_vendor.to_string(),
+            test: false,
+            doc: false,
+            features: None,
+        }
+    }
+
+    pub fn from_target_parts(
+        os: &str,
+        arch: &str,
+        family: &str,
+        env: &str,
+        pointer_width: u8,
+        features: Option<BTreeSet<String>>,
+    ) -> Self {
+        let target_family = if family.is_empty() {
+            Vec::new()
+        } else {
+            vec![family.to_string()]
+        };
+        let target_endian = if matches!(arch, "powerpc64" | "s390x" | "mips" | "sparc64") {
+            "big"
+        } else {
+            "little"
+        };
+        let target_vendor = match os {
+            "macos" | "ios" => "apple",
+            "windows" => "pc",
+            _ => "unknown",
+        };
+        Self {
+            target_os: os.to_string(),
+            target_arch: arch.to_string(),
+            target_family,
+            target_env: env.to_string(),
+            target_pointer_width: pointer_width.to_string(),
+            target_endian: target_endian.to_string(),
+            target_vendor: target_vendor.to_string(),
+            test: false,
+            doc: false,
+            features,
+        }
+    }
+
+    pub fn cache_fingerprint(&self) -> String {
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mix = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x100000001b3);
+            }
+            *h ^= 0xff;
+            *h = h.wrapping_mul(0x100000001b3);
+        };
+        mix(&mut h, b"cfg-v1");
+        mix(&mut h, self.target_os.as_bytes());
+        mix(&mut h, self.target_arch.as_bytes());
+        for fam in &self.target_family {
+            mix(&mut h, fam.as_bytes());
+        }
+        mix(&mut h, b"|");
+        mix(&mut h, self.target_env.as_bytes());
+        mix(&mut h, self.target_pointer_width.as_bytes());
+        mix(&mut h, self.target_endian.as_bytes());
+        mix(&mut h, self.target_vendor.as_bytes());
+        mix(&mut h, if self.test { b"t1" } else { b"t0" });
+        mix(&mut h, if self.doc { b"d1" } else { b"d0" });
+        match &self.features {
+            Some(feats) => {
+                mix(&mut h, b"feats:some");
+                for f in feats {
+                    mix(&mut h, f.as_bytes());
+                }
+            }
+            None => mix(&mut h, b"feats:none"),
+        }
+        format!("{h:016x}")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CfgVal {
+    True,
+    False,
+    Unknown,
+}
+
+impl CfgVal {
+    fn from_bool(b: bool) -> Self {
+        if b { Self::True } else { Self::False }
+    }
+}
+
+enum CfgExpr {
+    Bool(bool),
+    Ident(String),
+    KeyValue(String, String),
+    All(Vec<CfgExpr>),
+    Any(Vec<CfgExpr>),
+    Not(Box<CfgExpr>),
+    Unknown,
+}
+
+fn skip_until_comma(input: ParseStream<'_>) {
+    let _ = input.step(|cursor| {
+        let mut cur = *cursor;
+        while let Some((tt, next)) = cur.token_tree() {
+            if tt.to_string() == "," {
+                break;
+            }
+            cur = next;
+        }
+        Ok(((), cur))
+    });
+}
+
+fn drain_stream(input: ParseStream<'_>) -> String {
+    let mut out = String::new();
+    let _ = input.step(|cursor| {
+        let mut cur = *cursor;
+        while let Some((tt, next)) = cur.token_tree() {
+            out.push_str(&tt.to_string());
+            out.push(' ');
+            cur = next;
+        }
+        Ok(((), cur))
+    });
+    out
+}
+
+impl Parse for CfgExpr {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        if input.peek(syn::LitBool) {
+            let b: syn::LitBool = input.parse()?;
+            return Ok(Self::Bool(b.value));
+        }
+        if !input.peek(syn::Ident) {
+            skip_until_comma(input);
+            return Ok(Self::Unknown);
+        }
+        let ident: syn::Ident = input.parse()?;
+        let name = ident.to_string();
+        if input.peek(Token![=]) {
+            let _: Token![=] = input.parse()?;
+            if input.peek(syn::LitStr) {
+                let s: syn::LitStr = input.parse()?;
+                return Ok(Self::KeyValue(name, s.value()));
+            }
+            skip_until_comma(input);
+            return Ok(Self::Unknown);
+        }
+        if input.peek(syn::token::Paren) {
+            let content;
+            syn::parenthesized!(content in input);
+            match name.as_str() {
+                "all" => {
+                    let args: Punctuated<CfgExpr, Token![,]> =
+                        Punctuated::parse_terminated(&content)?;
+                    return Ok(Self::All(args.into_iter().collect()));
+                }
+                "any" => {
+                    let args: Punctuated<CfgExpr, Token![,]> =
+                        Punctuated::parse_terminated(&content)?;
+                    return Ok(Self::Any(args.into_iter().collect()));
+                }
+                "not" => {
+                    let inner: CfgExpr = content.parse()?;
+                    let _ = content.parse::<Option<Token![,]>>();
+                    return Ok(Self::Not(Box::new(inner)));
+                }
+                _ => {
+                    let _ = drain_stream(&content);
+                    return Ok(Self::Unknown);
+                }
+            }
+        }
+        Ok(Self::Ident(name))
+    }
+}
+
+fn eval_cfg_expr(expr: &CfgExpr, ctx: &CfgContext) -> CfgVal {
+    match expr {
+        CfgExpr::Bool(b) => CfgVal::from_bool(*b),
+        CfgExpr::Ident(name) => match name.as_str() {
+            "unix" => CfgVal::from_bool(ctx.target_family.iter().any(|f| f == "unix")),
+            "windows" => CfgVal::from_bool(ctx.target_family.iter().any(|f| f == "windows")),
+            "test" => CfgVal::from_bool(ctx.test),
+            "doc" => CfgVal::from_bool(ctx.doc),
+            "proc_macro" => CfgVal::False,
+            _ => CfgVal::Unknown,
+        },
+        CfgExpr::KeyValue(key, val) => match key.as_str() {
+            "target_os" => CfgVal::from_bool(ctx.target_os == *val),
+            "target_arch" => CfgVal::from_bool(ctx.target_arch == *val),
+            "target_family" => CfgVal::from_bool(ctx.target_family.iter().any(|f| f == val)),
+            "target_env" => CfgVal::from_bool(ctx.target_env == *val),
+            "target_pointer_width" => CfgVal::from_bool(ctx.target_pointer_width == *val),
+            "target_endian" => CfgVal::from_bool(ctx.target_endian == *val),
+            "target_vendor" => CfgVal::from_bool(ctx.target_vendor == *val),
+            "feature" => match &ctx.features {
+                Some(feats) => CfgVal::from_bool(feats.contains(val)),
+                None => CfgVal::Unknown,
+            },
+            _ => CfgVal::Unknown,
+        },
+        CfgExpr::All(args) => {
+            let mut saw_unknown = false;
+            for arg in args {
+                match eval_cfg_expr(arg, ctx) {
+                    CfgVal::False => return CfgVal::False,
+                    CfgVal::Unknown => saw_unknown = true,
+                    CfgVal::True => {}
+                }
+            }
+            if saw_unknown {
+                CfgVal::Unknown
+            } else {
+                CfgVal::True
+            }
+        }
+        CfgExpr::Any(args) => {
+            let mut saw_unknown = false;
+            for arg in args {
+                match eval_cfg_expr(arg, ctx) {
+                    CfgVal::True => return CfgVal::True,
+                    CfgVal::Unknown => saw_unknown = true,
+                    CfgVal::False => {}
+                }
+            }
+            if saw_unknown {
+                CfgVal::Unknown
+            } else {
+                CfgVal::False
+            }
+        }
+        CfgExpr::Not(inner) => match eval_cfg_expr(inner, ctx) {
+            CfgVal::True => CfgVal::False,
+            CfgVal::False => CfgVal::True,
+            CfgVal::Unknown => CfgVal::Unknown,
+        },
+        CfgExpr::Unknown => CfgVal::Unknown,
+    }
+}
+
+fn eval_cfg_attrs(attrs: &[Attribute], ctx: &CfgContext) -> CfgVal {
+    let mut saw_unknown = false;
+    for attr in attrs {
+        if !attr.path().is_ident("cfg") {
+            continue;
+        }
+        let val = attr
+            .parse_args::<CfgExpr>()
+            .map(|e| eval_cfg_expr(&e, ctx))
+            .unwrap_or(CfgVal::Unknown);
+        match val {
+            CfgVal::False => return CfgVal::False,
+            CfgVal::Unknown => saw_unknown = true,
+            CfgVal::True => {}
+        }
+    }
+    if saw_unknown {
+        CfgVal::Unknown
+    } else {
+        CfgVal::True
+    }
+}
+
+fn extract_path_attr(attrs: &[Attribute]) -> Option<String> {
+    for attr in attrs {
+        if attr.path().is_ident("path")
+            && let syn::Meta::NameValue(nv) = &attr.meta
+            && let Expr::Lit(ExprLit {
+                lit: Lit::Str(s), ..
+            }) = &nv.value
+        {
+            return Some(s.value());
+        }
+    }
+    None
 }
 
 impl RustCrateMeta {
@@ -372,12 +729,37 @@ pub fn extract_with_cache(
     crate_root: &Path,
     cache_dir: Option<&Path>,
 ) -> Result<RustCrateMeta, String> {
+    extract_with_cache_for_cfg(crate_name, crate_root, cache_dir, &CfgContext::host(), None)
+}
+
+/// Как `extract_with_cache`, но с учётом целевого `CfgContext` и опционального пути `[lib] path`.
+pub fn extract_with_cache_for_cfg(
+    crate_name: &str,
+    crate_root: &Path,
+    cache_dir: Option<&Path>,
+    cfg: &CfgContext,
+    lib_entry: Option<&Path>,
+) -> Result<RustCrateMeta, String> {
     let src_dir = if crate_root.join("src").is_dir() {
         crate_root.join("src")
+    } else if let Some(entry_parent) = lib_entry.and_then(Path::parent).filter(|p| p.is_dir()) {
+        entry_parent.to_path_buf()
     } else {
         crate_root.to_path_buf()
     };
-    let hash = hash_crate_dir(&src_dir);
+    let src_hash = hash_crate_dir(&src_dir);
+    let cfg_hash = cfg.cache_fingerprint();
+    let entry_tag = lib_entry
+        .map(|p| {
+            let mut h: u64 = 0xcbf29ce484222325;
+            for &b in p.to_string_lossy().as_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            format!("-{h:08x}")
+        })
+        .unwrap_or_default();
+    let hash = format!("{src_hash}-{cfg_hash}{entry_tag}");
     let norm = crate_name.replace('-', "_");
     if let Some(cdir) = cache_dir {
         let cache_file = cdir.join(format!("{norm}-{hash}.json"));
@@ -386,14 +768,14 @@ pub fn extract_with_cache(
         {
             return Ok(meta);
         }
-        let mut meta = extract_from_src_dir(&norm, &src_dir)?;
+        let mut meta = extract_from_src_dir_for_cfg(&norm, &src_dir, cfg, lib_entry)?;
         meta.source_hash = hash;
         let _ = fs::create_dir_all(cdir);
         let json = meta.to_json_pretty()?;
         let _ = fs::write(cache_file, json);
         Ok(meta)
     } else {
-        let mut meta = extract_from_src_dir(&norm, &src_dir)?;
+        let mut meta = extract_from_src_dir_for_cfg(&norm, &src_dir, cfg, lib_entry)?;
         meta.source_hash = hash;
         Ok(meta)
     }
@@ -415,9 +797,14 @@ fn parse_cached_crate_semver(dir_name: &str, hyphen: &str, under: &str) -> Optio
     if !ver.as_bytes().first().is_some_and(u8::is_ascii_digit) {
         return None;
     }
-    let (core, pre_opt) = match ver.split_once('-') {
+    let ver_no_build = match ver.split_once('+') {
+        Some((v, b)) if !b.is_empty() => v,
+        Some(_) => return None,
+        None => ver,
+    };
+    let (core, pre_opt) = match ver_no_build.split_once('-') {
         Some((c, p)) => (c, Some(p)),
-        None => (ver, None),
+        None => (ver_no_build, None),
     };
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
@@ -508,7 +895,21 @@ pub fn cargo_check_json_manifest_paths(manifest_path: &Path) -> Vec<PathBuf> {
 
 /// Извлекает публичный API крейта напрямую через `syn` из дерева исходников (`src/lib.rs`).
 pub fn extract_from_src_dir(crate_name: &str, src_dir: &Path) -> Result<RustCrateMeta, String> {
-    let lib_rs = if src_dir.join("lib.rs").is_file() {
+    extract_from_src_dir_for_cfg(crate_name, src_dir, &CfgContext::host(), None)
+}
+
+/// Как `extract_from_src_dir`, но с учётом целевого `CfgContext` и опционального пути `[lib] path`.
+pub fn extract_from_src_dir_for_cfg(
+    crate_name: &str,
+    src_dir: &Path,
+    cfg: &CfgContext,
+    lib_entry: Option<&Path>,
+) -> Result<RustCrateMeta, String> {
+    let lib_rs = if let Some(entry) = lib_entry
+        && entry.is_file()
+    {
+        entry.to_path_buf()
+    } else if src_dir.join("lib.rs").is_file() {
         src_dir.join("lib.rs")
     } else if src_dir.join("src").join("lib.rs").is_file() {
         src_dir.join("src").join("lib.rs")
@@ -524,20 +925,26 @@ pub fn extract_from_src_dir(crate_name: &str, src_dir: &Path) -> Result<RustCrat
         ..Default::default()
     };
     let mut visited = HashSet::new();
+    let mut visited_cfg_out = HashSet::new();
     let mut struct_idx: BTreeMap<String, usize> = BTreeMap::new();
     let mut enum_idx: BTreeMap<String, usize> = BTreeMap::new();
     let mut pending_impls: Vec<(String, Vec<RustFnMeta>)> = Vec::new();
+    let mut raw_cfg_out_fns: BTreeSet<String> = BTreeSet::new();
+    let mut active_glob_mods: HashSet<String> = HashSet::new();
 
     let root_mod = meta.crate_name.clone();
-    extract_module_file(
-        &lib_rs,
-        &root_mod,
-        &mut visited,
-        &mut meta,
-        &mut struct_idx,
-        &mut enum_idx,
-        &mut pending_impls,
-    )?;
+    let mut state = ExtractState {
+        cfg,
+        visited: &mut visited,
+        visited_cfg_out: &mut visited_cfg_out,
+        meta: &mut meta,
+        struct_idx: &mut struct_idx,
+        enum_idx: &mut enum_idx,
+        pending_impls: &mut pending_impls,
+        raw_cfg_out_fns: &mut raw_cfg_out_fns,
+        active_glob_mods: &mut active_glob_mods,
+    };
+    extract_module_file(&lib_rs, &root_mod, false, &mut state)?;
 
     for (target_name, methods) in pending_impls {
         if let Some(&idx) = struct_idx.get(&target_name) {
@@ -554,7 +961,57 @@ pub fn extract_from_src_dir(crate_name: &str, src_dir: &Path) -> Result<RustCrat
         }
     }
 
+    let mut active_paths: HashSet<String> = HashSet::new();
+    for f in &meta.fns {
+        active_paths.insert(f.path.clone());
+    }
+    for s in &meta.structs {
+        for m in &s.methods {
+            active_paths.insert(m.path.clone());
+        }
+    }
+    for e in &meta.enums {
+        for m in &e.methods {
+            active_paths.insert(m.path.clone());
+        }
+    }
+    // Propagate cfg_out through active non-glob reexports whose target is cfg-out and not active.
+    let mut propagated_cfg_out = raw_cfg_out_fns.clone();
+    for (alias, target) in &meta.reexports {
+        if alias.ends_with("::*") {
+            continue;
+        }
+        if active_paths.contains(target) || !raw_cfg_out_fns.contains(target) {
+            active_paths.insert(alias.clone());
+        } else {
+            propagated_cfg_out.insert(alias.clone());
+        }
+    }
+    for path in propagated_cfg_out {
+        if active_paths.contains(&path) {
+            continue;
+        }
+        if let Some((parent_mod, _)) = path.rsplit_once("::")
+            && active_glob_mods.contains(parent_mod)
+        {
+            continue;
+        }
+        meta.cfg_out_fns.insert(path);
+    }
+
     Ok(meta)
+}
+
+struct ExtractState<'a> {
+    cfg: &'a CfgContext,
+    visited: &'a mut HashSet<PathBuf>,
+    visited_cfg_out: &'a mut HashSet<PathBuf>,
+    meta: &'a mut RustCrateMeta,
+    struct_idx: &'a mut BTreeMap<String, usize>,
+    enum_idx: &'a mut BTreeMap<String, usize>,
+    pending_impls: &'a mut Vec<(String, Vec<RustFnMeta>)>,
+    raw_cfg_out_fns: &'a mut BTreeSet<String>,
+    active_glob_mods: &'a mut HashSet<String>,
 }
 
 fn is_pub(vis: &Visibility) -> bool {
@@ -583,10 +1040,26 @@ fn extract_generics(generics: &syn::Generics) -> Vec<String> {
         .collect()
 }
 
-fn has_copy_derive(attrs: &[syn::Attribute]) -> bool {
-    attrs
-        .iter()
-        .any(|a| a.path().is_ident("derive") && a.to_token_stream().to_string().contains("Copy"))
+fn has_copy_derive(attrs: &[syn::Attribute], cfg: &CfgContext) -> bool {
+    attrs.iter().any(|a| {
+        if a.path().is_ident("derive") {
+            return a.to_token_stream().to_string().contains("Copy");
+        }
+        if a.path().is_ident("cfg_attr") {
+            let ok = a
+                .parse_args_with(|input: ParseStream<'_>| {
+                    let cond: CfgExpr = input.parse()?;
+                    let _ = input.parse::<Token![,]>()?;
+                    let rest = drain_stream(input);
+                    Ok(eval_cfg_expr(&cond, cfg) != CfgVal::False
+                        && rest.contains("derive")
+                        && rest.contains("Copy"))
+                })
+                .unwrap_or(false);
+            return ok;
+        }
+        false
+    })
 }
 
 fn fn_from_sig(mod_path: &str, sig: &syn::Signature, is_unsafe: bool) -> RustFnMeta {
@@ -733,14 +1206,16 @@ fn collect_use_tree(prefix: &str, tree: &UseTree, out: &mut Vec<(String, String)
 fn extract_module_file(
     file_path: &Path,
     mod_path: &str,
-    visited: &mut HashSet<PathBuf>,
-    meta: &mut RustCrateMeta,
-    struct_idx: &mut BTreeMap<String, usize>,
-    enum_idx: &mut BTreeMap<String, usize>,
-    pending_impls: &mut Vec<(String, Vec<RustFnMeta>)>,
+    cfg_out_only: bool,
+    state: &mut ExtractState<'_>,
 ) -> Result<(), String> {
     let canon = fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
-    if !visited.insert(canon) {
+    let seen = if cfg_out_only {
+        &mut *state.visited_cfg_out
+    } else {
+        &mut *state.visited
+    };
+    if !seen.insert(canon) {
         return Ok(());
     }
     let Ok(src) = fs::read_to_string(file_path) else {
@@ -750,6 +1225,8 @@ fn extract_module_file(
         // Если файл содержит макро-конструкции, не ломаем весь экстрактор.
         return Ok(());
     };
+
+    let file_cfg_out = cfg_out_only || eval_cfg_attrs(&parsed.attrs, state.cfg) == CfgVal::False;
 
     let base_dir = file_path.parent().unwrap_or_else(|| Path::new("."));
     let mod_stem = file_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
@@ -762,34 +1239,39 @@ fn extract_module_file(
     extract_items(
         &parsed.items,
         mod_path,
+        base_dir,
         &sub_dir,
-        visited,
-        meta,
-        struct_idx,
-        enum_idx,
-        pending_impls,
+        file_cfg_out,
+        state,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn extract_items(
     items: &[Item],
     mod_path: &str,
+    base_dir: &Path,
     sub_dir: &Path,
-    visited: &mut HashSet<PathBuf>,
-    meta: &mut RustCrateMeta,
-    struct_idx: &mut BTreeMap<String, usize>,
-    enum_idx: &mut BTreeMap<String, usize>,
-    pending_impls: &mut Vec<(String, Vec<RustFnMeta>)>,
+    cfg_out_only: bool,
+    state: &mut ExtractState<'_>,
 ) -> Result<(), String> {
     for item in items {
         match item {
-            Item::Fn(ItemFn { vis, sig, .. }) if is_pub(vis) => {
-                meta.fns.push(fn_from_sig(
-                    mod_path,
-                    sig,
-                    matches!(sig.safety, syn::Safety::Unsafe(_)),
-                ));
+            Item::Fn(ItemFn {
+                attrs, vis, sig, ..
+            }) if is_pub(vis) => {
+                let item_cfg_out =
+                    cfg_out_only || eval_cfg_attrs(attrs, state.cfg) == CfgVal::False;
+                if item_cfg_out {
+                    state
+                        .raw_cfg_out_fns
+                        .insert(format!("{mod_path}::{}", sig.ident));
+                } else {
+                    state.meta.fns.push(fn_from_sig(
+                        mod_path,
+                        sig,
+                        matches!(sig.safety, syn::Safety::Unsafe(_)),
+                    ));
+                }
             }
             Item::Struct(ItemStruct {
                 vis,
@@ -799,11 +1281,17 @@ fn extract_items(
                 fields,
                 ..
             }) if is_pub(vis) => {
+                if cfg_out_only || eval_cfg_attrs(attrs, state.cfg) == CfgVal::False {
+                    continue;
+                }
                 let name = ident.to_string();
                 let fpath = format!("{mod_path}::{name}");
                 let mut flds = Vec::new();
                 if let Fields::Named(named) = fields {
                     for f in &named.named {
+                        if eval_cfg_attrs(&f.attrs, state.cfg) == CfgVal::False {
+                            continue;
+                        }
                         if let Some(fid) = &f.ident {
                             flds.push(RustFieldMeta {
                                 name: fid.to_string(),
@@ -816,14 +1304,14 @@ fn extract_items(
                 let is_send_sync = !flds
                     .iter()
                     .any(|f| f.ty.contains("*const") || f.ty.contains("*mut"));
-                let idx = meta.structs.len();
-                struct_idx.insert(fpath.clone(), idx);
-                meta.structs.push(RustStructMeta {
+                let idx = state.meta.structs.len();
+                state.struct_idx.insert(fpath.clone(), idx);
+                state.meta.structs.push(RustStructMeta {
                     path: fpath,
                     name,
                     generics: extract_generics(generics),
                     fields: flds,
-                    is_copy: has_copy_derive(attrs),
+                    is_copy: has_copy_derive(attrs, state.cfg),
                     is_send_sync,
                     methods: Vec::new(),
                 });
@@ -836,21 +1324,31 @@ fn extract_items(
                 variants,
                 ..
             }) if is_pub(vis) => {
+                if cfg_out_only || eval_cfg_attrs(attrs, state.cfg) == CfgVal::False {
+                    continue;
+                }
                 let name = ident.to_string();
                 let fpath = format!("{mod_path}::{name}");
                 let mut vars = Vec::new();
                 for v in variants {
+                    if eval_cfg_attrs(&v.attrs, state.cfg) == CfgVal::False {
+                        continue;
+                    }
                     let mut vfields = Vec::new();
                     match &v.fields {
                         Fields::Unit => {}
                         Fields::Unnamed(un) => {
                             for f in &un.unnamed {
-                                vfields.push(type_to_clean_string(&f.ty));
+                                if eval_cfg_attrs(&f.attrs, state.cfg) != CfgVal::False {
+                                    vfields.push(type_to_clean_string(&f.ty));
+                                }
                             }
                         }
                         Fields::Named(nm) => {
                             for f in &nm.named {
-                                vfields.push(type_to_clean_string(&f.ty));
+                                if eval_cfg_attrs(&f.attrs, state.cfg) != CfgVal::False {
+                                    vfields.push(type_to_clean_string(&f.ty));
+                                }
                             }
                         }
                     }
@@ -859,25 +1357,28 @@ fn extract_items(
                         fields: vfields,
                     });
                 }
-                let idx = meta.enums.len();
-                enum_idx.insert(fpath.clone(), idx);
-                meta.enums.push(RustEnumMeta {
+                let idx = state.meta.enums.len();
+                state.enum_idx.insert(fpath.clone(), idx);
+                state.meta.enums.push(RustEnumMeta {
                     path: fpath,
                     name,
                     generics: extract_generics(generics),
                     variants: vars,
-                    is_copy: has_copy_derive(attrs),
+                    is_copy: has_copy_derive(attrs, state.cfg),
                     is_send_sync: true,
                     methods: Vec::new(),
                 });
             }
             Item::Impl(ItemImpl {
+                attrs,
                 self_ty,
                 items: impl_items,
                 trait_,
                 unsafety,
                 ..
             }) => {
+                let impl_cfg_out =
+                    cfg_out_only || eval_cfg_attrs(attrs, state.cfg) == CfgVal::False;
                 let target = type_to_clean_string(self_ty);
                 let target_base = target
                     .split('<')
@@ -895,28 +1396,45 @@ fn extract_items(
                     if let syn::ImplItem::Fn(m) = ii
                         && (trait_.is_some() || is_pub(&m.vis))
                     {
-                        methods.push(fn_from_sig(
-                            &target_full,
-                            &m.sig,
-                            unsafety.is_some() || matches!(m.sig.safety, syn::Safety::Unsafe(_)),
-                        ));
+                        let method_cfg_out =
+                            impl_cfg_out || eval_cfg_attrs(&m.attrs, state.cfg) == CfgVal::False;
+                        if method_cfg_out {
+                            if trait_.is_none() {
+                                state
+                                    .raw_cfg_out_fns
+                                    .insert(format!("{target_full}::{}", m.sig.ident));
+                            }
+                        } else {
+                            methods.push(fn_from_sig(
+                                &target_full,
+                                &m.sig,
+                                unsafety.is_some()
+                                    || matches!(m.sig.safety, syn::Safety::Unsafe(_)),
+                            ));
+                        }
                     }
                 }
                 if !methods.is_empty() {
-                    pending_impls.push((target_base, methods));
+                    state.pending_impls.push((target_base, methods));
                 }
             }
             Item::Trait(ItemTrait {
+                attrs,
                 vis,
                 ident,
                 items: trait_items,
                 ..
             }) if is_pub(vis) => {
+                if cfg_out_only || eval_cfg_attrs(attrs, state.cfg) == CfgVal::False {
+                    continue;
+                }
                 let name = ident.to_string();
                 let tpath = format!("{mod_path}::{name}");
                 let mut methods = Vec::new();
                 for ti in trait_items {
-                    if let TraitItem::Fn(TraitItemFn { sig, .. }) = ti {
+                    if let TraitItem::Fn(TraitItemFn { attrs, sig, .. }) = ti
+                        && eval_cfg_attrs(attrs, state.cfg) != CfgVal::False
+                    {
                         methods.push(fn_from_sig(
                             &tpath,
                             sig,
@@ -924,72 +1442,88 @@ fn extract_items(
                         ));
                     }
                 }
-                meta.traits.push(RustTraitMeta {
+                state.meta.traits.push(RustTraitMeta {
                     path: tpath,
                     name,
                     methods,
                 });
             }
             Item::Type(t) if is_pub(&t.vis) => {
-                meta.type_aliases.push((
+                if cfg_out_only || eval_cfg_attrs(&t.attrs, state.cfg) == CfgVal::False {
+                    continue;
+                }
+                state.meta.type_aliases.push((
                     format!("{mod_path}::{}", t.ident),
                     type_to_clean_string(&t.ty),
                 ));
             }
             Item::Const(c) if is_pub(&c.vis) => {
-                meta.consts.push((
+                if cfg_out_only || eval_cfg_attrs(&c.attrs, state.cfg) == CfgVal::False {
+                    continue;
+                }
+                state.meta.consts.push((
                     format!("{mod_path}::{}", c.ident),
                     type_to_clean_string(&c.ty),
                 ));
             }
             Item::Macro(mac) => {
+                if cfg_out_only || eval_cfg_attrs(&mac.attrs, state.cfg) == CfgVal::False {
+                    continue;
+                }
                 if let Some(id) = &mac.ident
                     && mac.attrs.iter().any(|a| a.path().is_ident("macro_export"))
                 {
-                    meta.macros.push(format!("{id}!"));
+                    state.meta.macros.push(format!("{id}!"));
                 }
             }
             Item::Use(u) if is_pub(&u.vis) => {
+                let use_cfg_out =
+                    cfg_out_only || eval_cfg_attrs(&u.attrs, state.cfg) == CfgVal::False;
                 let mut pairs = Vec::new();
                 collect_use_tree("", &u.tree, &mut pairs);
                 for (alias, target) in pairs {
+                    if use_cfg_out {
+                        if alias != "*" {
+                            state.raw_cfg_out_fns.insert(format!("{mod_path}::{alias}"));
+                        }
+                        continue;
+                    }
+                    if alias == "*" {
+                        state.active_glob_mods.insert(mod_path.to_string());
+                    }
                     let resolved = resolve_use_target(
-                        &meta.crate_name,
+                        &state.meta.crate_name,
                         mod_path,
                         u.leading_colon.is_some(),
                         &target,
                     );
-                    meta.reexports
+                    state
+                        .meta
+                        .reexports
                         .push((format!("{mod_path}::{alias}"), resolved));
                 }
             }
             Item::Mod(m) if is_pub(&m.vis) => {
+                let mod_cfg_out =
+                    cfg_out_only || eval_cfg_attrs(&m.attrs, state.cfg) == CfgVal::False;
                 let next_path = format!("{mod_path}::{}", m.ident);
                 if let Some((_, inline)) = &m.content {
                     let next_sub = sub_dir.join(m.ident.to_string());
-                    extract_items(
-                        inline,
-                        &next_path,
-                        &next_sub,
-                        visited,
-                        meta,
-                        struct_idx,
-                        enum_idx,
-                        pending_impls,
-                    )?;
+                    extract_items(inline, &next_path, base_dir, &next_sub, mod_cfg_out, state)?;
                 } else {
-                    let direct = sub_dir.join(format!("{}.rs", m.ident));
-                    let nested = sub_dir.join(m.ident.to_string()).join("mod.rs");
-                    let target_file = if direct.is_file() { direct } else { nested };
-                    extract_module_file(
-                        &target_file,
-                        &next_path,
-                        visited,
-                        meta,
-                        struct_idx,
-                        enum_idx,
-                        pending_impls,
-                    )?;
+                    let target_file = if let Some(custom_rel) = extract_path_attr(&m.attrs) {
+                        let via_sub = sub_dir.join(&custom_rel);
+                        if via_sub.is_file() {
+                            via_sub
+                        } else {
+                            base_dir.join(&custom_rel)
+                        }
+                    } else {
+                        let direct = sub_dir.join(format!("{}.rs", m.ident));
+                        let nested = sub_dir.join(m.ident.to_string()).join("mod.rs");
+                        if direct.is_file() { direct } else { nested }
+                    };
+                    extract_module_file(&target_file, &next_path, mod_cfg_out, state)?;
                 }
             }
             _ => {}
@@ -1042,6 +1576,22 @@ mod tests {
         let pre = parse_cached_crate_semver("foo-1.0.0-alpha.1", "foo", "foo").unwrap();
         let stable = parse_cached_crate_semver("foo-1.0.0", "foo", "foo").unwrap();
         assert!(stable > pre);
+        let with_build = parse_cached_crate_semver("toml-1.1.8+spec-1.1.0", "toml", "toml")
+            .expect("SemVer build metadata should parse");
+        assert_eq!(
+            (
+                with_build.major,
+                with_build.minor,
+                with_build.patch,
+                with_build.is_stable
+            ),
+            (1, 1, 8, true)
+        );
+        let pre_with_build = parse_cached_crate_semver("foo-1.0.0-rc.1+build.42", "foo", "foo")
+            .expect("SemVer prerelease + build metadata should parse");
+        assert!(!pre_with_build.is_stable);
+        assert!(stable > pre_with_build);
+        assert!(parse_cached_crate_semver("foo-1.0.0+", "foo", "foo").is_none());
         assert!(parse_cached_crate_semver("foo-bar-1.0.0", "foo", "foo").is_none());
     }
 
@@ -1085,6 +1635,171 @@ mod tests {
             "{:?}",
             meta.reexports
         );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cfg_evaluation_filters_target_features_test_and_keeps_unknown_cfgs() {
+        let tmp =
+            std::env::temp_dir().join(format!("aoclang-rustmeta-cfg-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::write(
+            tmp.join("src/lib.rs"),
+            r#"
+#[cfg(target_os = "linux")]
+pub fn linux_only(x: i64) -> i64 { x }
+
+#[cfg(target_os = "macos")]
+pub fn macos_only(x: i64) -> i64 { x }
+
+#[cfg(target_os = "linux")]
+pub fn platform_sig(x: i64) -> i64 { x }
+
+#[cfg(target_os = "macos")]
+pub fn platform_sig(x: &i64) -> i64 { *x }
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn non_linux_unix() -> i64 { 1 }
+
+#[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
+pub fn arm_or_wasm() -> i64 { 2 }
+
+#[cfg(feature = "extra")]
+pub fn with_extra() -> i64 { 3 }
+
+#[cfg(test)]
+pub fn test_helper() -> i64 { 4 }
+
+#[cfg(custom_build_rs_flag)]
+pub fn unknown_build_cfg() -> i64 { 5 }
+
+#[cfg(all(target_os = "windows", custom_build_rs_flag))]
+pub fn windows_and_unknown() -> i64 { 6 }
+
+#[cfg(target_os = "linux")]
+#[path = "sys_linux.rs"]
+pub mod sys;
+
+#[cfg(target_os = "macos")]
+#[path = "sys_macos.rs"]
+pub mod sys;
+
+#[cfg(target_os = "linux")]
+mod priv_linux { pub fn reexp() {} }
+#[cfg(target_os = "macos")]
+mod priv_macos { pub fn reexp() {} }
+#[cfg(target_os = "linux")]
+pub use priv_linux::reexp;
+#[cfg(target_os = "macos")]
+pub use priv_macos::reexp;
+"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("src/sys_linux.rs"),
+            "pub fn sys_call() -> i64 { 10 }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("src/sys_macos.rs"),
+            "pub fn sys_call(a: &i64) -> i64 { *a }\n",
+        )
+        .unwrap();
+
+        let mac_cfg = CfgContext::from_target_parts(
+            "macos",
+            "aarch64",
+            "unix",
+            "",
+            64,
+            Some(BTreeSet::from(["default".to_string()])),
+        );
+        let mac_meta =
+            extract_from_src_dir_for_cfg("demo", &tmp.join("src"), &mac_cfg, None).unwrap();
+
+        let names: Vec<&str> = mac_meta.fns.iter().map(|f| f.name.as_str()).collect();
+        assert!(names.contains(&"macos_only"), "{names:?}");
+        assert!(names.contains(&"non_linux_unix"), "{names:?}");
+        assert!(names.contains(&"arm_or_wasm"), "{names:?}");
+        assert!(names.contains(&"unknown_build_cfg"), "{names:?}");
+        assert!(!names.contains(&"linux_only"), "{names:?}");
+        assert!(!names.contains(&"with_extra"), "{names:?}");
+        assert!(!names.contains(&"test_helper"), "{names:?}");
+        assert!(!names.contains(&"windows_and_unknown"), "{names:?}");
+
+        let sig = mac_meta
+            .fns
+            .iter()
+            .find(|f| f.path == "demo::platform_sig")
+            .expect("macos platform_sig");
+        assert_eq!(sig.params[0].ty, "&i64");
+        assert!(
+            !mac_meta.cfg_out_fns.contains("demo::platform_sig"),
+            "active sibling overrides cfg_out: {:?}",
+            mac_meta.cfg_out_fns
+        );
+        assert!(
+            !mac_meta.cfg_out_fns.contains("demo::reexp"),
+            "active private-mod reexport overrides cfg_out: {:?}",
+            mac_meta.cfg_out_fns
+        );
+        assert!(
+            mac_meta.cfg_out_fns.contains("demo::linux_only"),
+            "{:?}",
+            mac_meta.cfg_out_fns
+        );
+        assert!(
+            mac_meta.cfg_out_fns.contains("demo::with_extra"),
+            "{:?}",
+            mac_meta.cfg_out_fns
+        );
+        let sys_fn = mac_meta
+            .fns
+            .iter()
+            .find(|f| f.path == "demo::sys::sys_call")
+            .expect("macos #[path] sys_call");
+        assert_eq!(sys_fn.params.len(), 1);
+
+        // Cache keys must separate different targets/features.
+        let cache = tmp.join("cache");
+        let linux_cfg = CfgContext::from_target_parts(
+            "linux",
+            "x86_64",
+            "unix",
+            "gnu",
+            64,
+            Some(BTreeSet::from(["extra".to_string()])),
+        );
+        let m1 = extract_with_cache_for_cfg("demo", &tmp, Some(&cache), &mac_cfg, None).unwrap();
+        let m2 = extract_with_cache_for_cfg("demo", &tmp, Some(&cache), &linux_cfg, None).unwrap();
+        assert_ne!(m1.source_hash, m2.source_hash);
+        assert!(m2.fns.iter().any(|f| f.name == "linux_only"));
+        assert!(m2.fns.iter().any(|f| f.name == "with_extra"));
+        assert!(!m2.fns.iter().any(|f| f.name == "macos_only"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn custom_lib_entry_path_extracts_api() {
+        let tmp = std::env::temp_dir().join(format!(
+            "aoclang-rustmeta-custom-lib-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        let custom = tmp.join("src/custom_entry.rs");
+        fs::write(&custom, "pub fn custom_fn(v: i64) -> i64 { v }\n").unwrap();
+        let meta = extract_with_cache_for_cfg(
+            "custom_crate",
+            &tmp,
+            None,
+            &CfgContext::host(),
+            Some(&custom),
+        )
+        .unwrap();
+        assert!(meta.fns.iter().any(|f| f.path == "custom_crate::custom_fn"));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

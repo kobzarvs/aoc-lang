@@ -10,6 +10,7 @@ pub mod fullstack;
 pub mod header_export;
 pub mod manifest;
 pub mod mobile_bundle;
+mod project_lock;
 pub mod rustmeta;
 pub mod targets_driver;
 pub mod targets_sys;
@@ -108,9 +109,9 @@ aoc / aoclangc — компилятор и раннер для .aoc-файлов
   aoclangc init [каталог] [--profile core|aoc|no_std]  Создать проект с aoclang.toml
   aoc run [файл|имя] [опции]      Собрать и запустить .aoc-файл или проект
   aoc build [файл|имя] [опции]    Собрать нативный бинарник или библиотеку
-  aoclangc test [файл|имя] [опции] Собрать и запустить тесты (`test \"...\":`)
-  aoclangc bundle [опции]         Сформировать пакеты рабочего стола (.app/.dmg, .msi/.rc, .desktop/AppImage)
-  aoclangc dev --fullstack        Запустить сервер (axum) и фронтенд (wasm32) в dev-режиме
+  aoclangc test [файл|имя] [фильтр] [опции] Собрать и запустить тесты (`test \"...\":`)
+  aoclangc bundle [каталог|aoclang.toml] [опции] Сформировать пакеты ОС (desktop/mobile)
+  aoclangc dev --fullstack [каталог|aoclang.toml] [опции] Запустить сервер и фронтенд (wasm32)
   aoc check [файл|имя] [опции]    Быстро проверить синтаксис и типы без rustc
   aoc emit [файл|имя]             Вывести сгенерированный Rust-код в stdout
   aoc <файл|имя> [опции]          Сокращение для `aoc run`
@@ -124,11 +125,32 @@ aoc / aoclangc — компилятор и раннер для .aoc-файлов
       --verbose-rustc             Показать сырой вывод rustc без .aocmap
 
 Опции `build`:
+      --target <трипл|имя>        Целевой трипл или имя цели из [targets.*]
   -r, --release                   Сборка с оптимизациями (--release)
   -o, --out <путь>                Скопировать собранный бинарник в указанный путь
       --build-dir <каталог>       Каталог кэша сборки (по умолчанию .aocbuild)
   -v, --verbose                   Показать вывод cargo build
       --verbose-rustc             Показать сырой вывод rustc без .aocmap
+
+Опции `test`:
+      --filter <строка>           Фильтр имён тестов (или второй позиционный аргумент)
+      --build-dir <каталог>       Каталог кэша сборки (по умолчанию .aocbuild)
+  -v, --verbose                   Показать вывод cargo test
+      --verbose-rustc             Показать сырой вывод rustc без .aocmap
+
+Опции `bundle`:
+      --target <цель>             Платформа: macos, windows, linux, all, ios, android, mobile
+  -o, --out <каталог>             Каталог вывода артефактов (по умолчанию dist)
+
+Опции `dev`:
+      --fullstack                 Включить режим full-stack (обязательный флаг)
+      --addr <хост:порт>          Адрес dev-сервера (по умолчанию AOC_DEV_ADDR или 127.0.0.1:3000)
+      --check-only                Проверить сборку фронтенда и сервера без запуска
+      --dry-run                   Сформировать план и исходники без вызова cargo
+  -r, --release                   Сборка с оптимизациями (--release)
+      --build-dir <каталог>       Каталог кэша сборки (по умолчанию .aocbuild)
+  -v, --verbose                   Показать вывод cargo
+      --verbose-rustc             Показать сырой вывод rustc
 
 Опции `check`:
       --json                      Вывести диагностики в формате JSON (для IDE)
@@ -870,18 +892,105 @@ pub(crate) fn escape_toml_string(value: &str) -> String {
 }
 
 pub(crate) fn resolve_runtime_path() -> Result<PathBuf, String> {
-    let candidate = match env::var("AOCLANG_RUNTIME_PATH") {
-        Ok(val) if !val.trim().is_empty() => PathBuf::from(val),
-        _ => PathBuf::from(DEFAULT_RUNTIME_DIR),
-    };
-    let abs = fs::canonicalize(&candidate).unwrap_or(candidate);
-    if !abs.join("Cargo.toml").is_file() {
+    if let Ok(val) = env::var("AOCLANG_RUNTIME_PATH")
+        && !val.trim().is_empty()
+    {
+        let candidate = PathBuf::from(val);
+        let abs = fs::canonicalize(&candidate).unwrap_or(candidate);
+        if abs.join("Cargo.toml").is_file() {
+            return Ok(abs);
+        }
         return Err(format!(
-            "не найден крейт рантайма `aoclang` по пути {}; задайте переменную AOCLANG_RUNTIME_PATH",
+            "не найден крейт рантайма `aoclang` по пути из AOCLANG_RUNTIME_PATH={}",
             abs.display()
         ));
     }
-    Ok(abs)
+
+    let mut candidates = Vec::new();
+    candidates.push(PathBuf::from(DEFAULT_RUNTIME_DIR));
+    if let Ok(exe) = env::current_exe()
+        && let Some(bin_dir) = exe.parent()
+    {
+        candidates.push(bin_dir.join("../share/aoclang/sdk/aoclang"));
+    }
+    if let Ok(home) = env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        let home_dir = PathBuf::from(home);
+        candidates.push(home_dir.join(".local/share/aoclang/sdk/aoclang"));
+        candidates.push(home_dir.join("Library/Application Support/aoclang/sdk/aoclang"));
+    }
+
+    for candidate in &candidates {
+        if candidate.join("Cargo.toml").is_file() {
+            return Ok(fs::canonicalize(candidate).unwrap_or_else(|_| candidate.clone()));
+        }
+    }
+
+    Err(format!(
+        "не найден крейт рантайма `aoclang` (проверены {} и ~/.local/share/aoclang/sdk/aoclang); установите SDK через `make install-sdk` или задайте AOCLANG_RUNTIME_PATH",
+        DEFAULT_RUNTIME_DIR
+    ))
+}
+
+fn parse_env_bool_value(key: &str, val: &str) -> Result<Option<bool>, String> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(Some(true)),
+        "0" | "false" | "no" | "off" => Ok(Some(false)),
+        _ => Err(format!(
+            "некорректное значение переменной окружения {key}=«{val}» (ожидается 1/0, true/false, yes/no или on/off)"
+        )),
+    }
+}
+
+fn parse_env_bool(key: &str) -> Result<Option<bool>, String> {
+    match env::var(key) {
+        Ok(val) => parse_env_bool_value(key, &val),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(env::VarError::NotUnicode(_)) => Err(format!(
+            "переменная окружения {key} содержит некорректную UTF-8 строку"
+        )),
+    }
+}
+
+pub(crate) fn forced_cargo_offline() -> Result<Option<bool>, String> {
+    if let Some(v) = parse_env_bool("AOCLANG_OFFLINE")? {
+        return Ok(Some(v));
+    }
+    parse_env_bool("CARGO_NET_OFFLINE")
+}
+
+fn cargo_metadata_command(manifest_path: &Path, triple: Option<&str>, offline: bool) -> Command {
+    let mut cargo = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    cargo
+        .args(["metadata", "--format-version=1", "--manifest-path"])
+        .arg(manifest_path);
+    if offline {
+        cargo.arg("--offline");
+    }
+    if let Some(triple) = triple {
+        cargo.arg("--filter-platform").arg(triple);
+    }
+    cargo
+}
+
+/// Check the versions and transitive dependencies actually selected by Cargo.
+pub(crate) fn should_pass_cargo_offline(
+    manifest_path: &Path,
+    triple: Option<&str>,
+) -> Result<bool, String> {
+    if let Some(forced) = forced_cargo_offline()? {
+        return Ok(forced);
+    }
+    Ok(cargo_metadata_command(manifest_path, triple, true)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success()))
 }
 
 pub(crate) fn write_if_changed(path: &Path, content: &str) -> Result<(), String> {
@@ -992,6 +1101,7 @@ struct PreparedBuild {
     label: String,
     aocmap: Option<AocMap>,
     resolved_triple: Option<String>,
+    cargo_offline: bool,
 }
 
 fn prepare_build_crate(
@@ -1037,29 +1147,6 @@ fn prepare_build_crate(
         .unwrap_or_else(|| infer_project_root(cwd, &resolved.file_path));
     let build_dir = resolve_build_dir(cwd, build_dir_opt, &project_root);
 
-    let rustmeta_cache = build_dir.join("rustmeta");
-    rustmeta::populate_extern_crates(
-        &source,
-        &mut resolved.compile_opts,
-        Some(&resolved.file_path),
-        resolved.manifest.as_ref(),
-        resolved.manifest_path.as_deref().and_then(|p| p.parent()),
-        &rustmeta_cache,
-    );
-
-    let artifact: CompileArtifact = aoclang_core::compile_with_options_and_entry(
-        &name,
-        &source,
-        &resolved.compile_opts,
-        Some(&resolved.file_path),
-    )
-    .map_err(|errors| {
-        (
-            ExitCode::from(1),
-            render_diagnostics(&label, &source, &errors),
-        )
-    })?;
-
     let runtime_path = resolve_runtime_path().map_err(|e| (ExitCode::from(2), e))?;
     let runtime_toml = escape_toml_string(&runtime_path.to_string_lossy());
     let rt_workspace = runtime_path.parent().unwrap_or(&runtime_path);
@@ -1069,34 +1156,29 @@ fn prepare_build_crate(
         .and_then(|m| m.package_name())
         .map(str::to_string)
         .unwrap_or_else(|| "aocbuild".to_string());
+    let target_key = resolved.manifest.as_ref().and_then(|m| {
+        target_triple.and_then(|target| m.find_target_config(target).map(|(key, _)| key))
+    });
     let extra_deps = resolved
         .manifest
         .as_ref()
-        .map(|m| {
-            if let Some(raw_target) = target_triple
-                && let Some((tkey, _)) = m.find_target_config(raw_target)
-            {
-                m.render_rust_dependencies_for_target(&tkey)
-            } else {
-                m.render_rust_dependencies()
-            }
-        })
+        .map(|m| m.render_build_rust_dependencies(&project_root, target_key.as_deref()))
         .unwrap_or_default();
     let (ffi_deps, ffi_build_deps) = ffi_build::render_ffi_cargo_sections(
         resolved.manifest.as_ref(),
         resolved.compile_opts.profile,
     );
     let is_lib = resolved.compile_opts.entry_mode == EntryMode::Lib;
-    let lib_section = if is_lib {
+    let cargo_target = if is_lib {
         let k = match resolved.compile_opts.crate_kind {
             CrateKind::Rlib => "rlib",
             CrateKind::Staticlib => "staticlib",
             CrateKind::Cdylib => "cdylib",
             CrateKind::Bin => "rlib",
         };
-        format!("[lib]\ncrate-type = [\"{k}\"]\n\n")
+        format!("[lib]\npath = \"src/lib.rs\"\ncrate-type = [\"{k}\"]\n\n")
     } else {
-        String::new()
+        format!("[[bin]]\nname = \"{name}\"\npath = \"src/bin/{name}.rs\"\n\n")
     };
     let rt_deps = if resolved.compile_opts.standalone_rt {
         let mut lines = String::new();
@@ -1125,24 +1207,93 @@ fn prepare_build_crate(
     };
     let release_profile_section =
         targets_sys::render_release_profile_toml(resolved.manifest.as_ref());
-    let manifest = format!(
-        "# AUTO-GENERATED BY aoclangc — DO NOT EDIT\n\
+    let domain_dep = if resolved.compile_opts.standalone_rt
+        && resolved.compile_opts.profile == CompileProfile::Core
+    {
+        format!("aoclang = {{ path = \"{runtime_toml}\", default-features = false }}\n")
+    } else {
+        String::new()
+    };
+    let render_manifest = |needs_aoc_runtime: bool| {
+        let domain = if needs_aoc_runtime {
+            domain_dep.as_str()
+        } else {
+            ""
+        };
+        format!(
+            "# AUTO-GENERATED BY aoclangc — DO NOT EDIT\n\
          [workspace]\n\n\
          [package]\n\
          name = \"{pkg_name}\"\n\
          version = \"0.1.0\"\n\
          edition = \"2024\"\n\
          build = \"build.rs\"\n\n\
-         {lib_section}\
+         {cargo_target}\
          [dependencies]\n\
          {rt_deps}\
+         {domain}\
          {extra_deps}\
          {ffi_deps}\
          {ffi_build_deps}\
          {release_profile_section}"
-    );
-
+        )
+    };
     let manifest_path = build_dir.join("Cargo.toml");
+    let offline_after_metadata = if let Some(mf) = resolved
+        .manifest
+        .as_ref()
+        .filter(|_| !extra_deps.is_empty())
+    {
+        let mut merged_mf = mf.clone();
+        if let Some(key) = target_key.as_deref()
+            && let Some(tcfg) = mf.target_config(key)
+        {
+            for (k, v) in tcfg.rust_dependencies {
+                merged_mf.rust_dependencies.insert(k, v);
+            }
+        }
+        write_if_changed(&manifest_path, &render_manifest(false))
+            .map_err(|e| (ExitCode::from(2), e))?;
+        crate::project_lock::sync_project_lock(&project_root, &build_dir)
+            .map_err(|e| (ExitCode::from(2), e))?;
+        Some(
+            rustmeta::populate_build_extern_crates(
+                &source,
+                &mut resolved.compile_opts,
+                &resolved.file_path,
+                &merged_mf,
+                &build_dir,
+                effective_triple.as_deref(),
+            )
+            .map_err(|e| (ExitCode::from(2), e))?,
+        )
+    } else {
+        let rustmeta_cache = build_dir.join("rustmeta");
+        rustmeta::populate_extern_crates(
+            &source,
+            &mut resolved.compile_opts,
+            Some(&resolved.file_path),
+            resolved.manifest.as_ref(),
+            resolved.manifest_path.as_deref().and_then(|p| p.parent()),
+            &rustmeta_cache,
+        );
+
+        None
+    };
+
+    let artifact: CompileArtifact = aoclang_core::compile_with_options_and_entry(
+        &name,
+        &source,
+        &resolved.compile_opts,
+        Some(&resolved.file_path),
+    )
+    .map_err(|errors| {
+        (
+            ExitCode::from(1),
+            render_diagnostics(&label, &source, &errors),
+        )
+    })?;
+
     let build_rs_path = build_dir.join("build.rs");
     let src_path = if is_lib {
         build_dir.join("src").join("lib.rs")
@@ -1161,14 +1312,11 @@ fn prepare_build_crate(
     );
 
     write_if_changed(&gitignore_path, "*\n").map_err(|e| (ExitCode::from(2), e))?;
-    write_if_changed(&manifest_path, &manifest).map_err(|e| (ExitCode::from(2), e))?;
-    let project_lock = project_root.join("Cargo.lock");
-    let build_lock = build_dir.join("Cargo.lock");
-    if project_lock.is_file()
-        && !build_lock.exists()
-        && let Ok(lock_text) = fs::read_to_string(&project_lock)
-    {
-        let _ = write_if_changed(&build_lock, &lock_text);
+    write_if_changed(&manifest_path, &render_manifest(artifact.needs_aoc_runtime))
+        .map_err(|e| (ExitCode::from(2), e))?;
+    if offline_after_metadata.is_none() {
+        crate::project_lock::sync_project_lock(&project_root, &build_dir)
+            .map_err(|e| (ExitCode::from(2), e))?;
     }
     write_if_changed(&build_rs_path, &build_rs).map_err(|e| (ExitCode::from(2), e))?;
     write_if_changed(&src_path, &artifact.rust_code).map_err(|e| (ExitCode::from(2), e))?;
@@ -1236,8 +1384,15 @@ fn prepare_build_crate(
                 pkg_name.as_str()
             };
             if is_lib || header_export::has_c_exports(&parsed_meta, Some(&no_mangle_fns)) {
-                let c_header =
-                    header_export::render_c_header(export_pkg, &parsed_meta, Some(&no_mangle_fns));
+                let rendered = header_export::render_c_header_with_warnings(
+                    export_pkg,
+                    &parsed_meta,
+                    Some(&no_mangle_fns),
+                );
+                for w in &rendered.warnings {
+                    eprintln!("предупреждение (C-заголовок {export_pkg}.h): {w}");
+                }
+                let c_header = rendered.content;
                 let build_inc = build_dir.join("include").join(format!("{export_pkg}.h"));
                 write_if_changed(&build_inc, &c_header).map_err(|e| (ExitCode::from(2), e))?;
 
@@ -1277,6 +1432,12 @@ fn prepare_build_crate(
         }
     }
 
+    let cargo_offline = match offline_after_metadata {
+        Some(v) => v,
+        None => should_pass_cargo_offline(&manifest_path, effective_triple.as_deref())
+            .map_err(|e| (ExitCode::from(2), e))?,
+    };
+
     Ok(PreparedBuild {
         build_dir,
         manifest_path,
@@ -1286,6 +1447,7 @@ fn prepare_build_crate(
         label,
         aocmap: parsed_aocmap,
         resolved_triple: effective_triple,
+        cargo_offline,
     })
 }
 
@@ -1307,6 +1469,7 @@ fn compile_and_build(
         label,
         aocmap,
         resolved_triple,
+        cargo_offline,
     } = prepare_build_crate(
         cwd,
         target,
@@ -1319,10 +1482,11 @@ fn compile_and_build(
 
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let mut cmd = Command::new(&cargo);
-    cmd.arg("build")
-        .arg("--offline")
-        .arg("--manifest-path")
-        .arg(&manifest_path);
+    cmd.arg("build");
+    if cargo_offline {
+        cmd.arg("--offline");
+    }
+    cmd.arg("--manifest-path").arg(&manifest_path);
     if let Some(ref triple) = resolved_triple {
         cmd.arg("--target").arg(triple);
     }
@@ -1472,6 +1636,7 @@ fn cmd_test(cwd: &Path, opts: &TestOpts) -> ExitCode {
         label,
         aocmap,
         resolved_triple: _,
+        cargo_offline,
     } = match prepare_build_crate(
         cwd,
         &opts.target,
@@ -1490,10 +1655,11 @@ fn cmd_test(cwd: &Path, opts: &TestOpts) -> ExitCode {
 
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let mut cmd = Command::new(&cargo);
-    cmd.arg("test")
-        .arg("--offline")
-        .arg("--manifest-path")
-        .arg(&manifest_path);
+    cmd.arg("test");
+    if cargo_offline {
+        cmd.arg("--offline");
+    }
+    cmd.arg("--manifest-path").arg(&manifest_path);
     if is_lib {
         cmd.arg("--lib");
     } else {
@@ -1513,14 +1679,12 @@ fn cmd_test(cwd: &Path, opts: &TestOpts) -> ExitCode {
                 && let Some(ref map) = aocmap
             {
                 let mut diag_cmd = Command::new(&cargo);
+                diag_cmd.args(["test", "--no-run"]);
+                if cargo_offline {
+                    diag_cmd.arg("--offline");
+                }
                 diag_cmd
-                    .args([
-                        "test",
-                        "--no-run",
-                        "--offline",
-                        "--message-format=json",
-                        "--manifest-path",
-                    ])
+                    .args(["--message-format=json", "--manifest-path"])
                     .arg(&manifest_path);
                 if is_lib {
                     diag_cmd.arg("--lib");
@@ -1584,15 +1748,36 @@ fn cmd_emit(cwd: &Path, opts: &EmitOpts) -> ExitCode {
         .as_ref()
         .and_then(|p| p.parent().map(PathBuf::from))
         .unwrap_or_else(|| infer_project_root(cwd, &resolved.file_path));
-    let rustmeta_cache = resolve_build_dir(cwd, None, &project_root).join("rustmeta");
-    rustmeta::populate_extern_crates(
-        &source,
-        &mut resolved.compile_opts,
-        Some(&resolved.file_path),
-        resolved.manifest.as_ref(),
-        resolved.manifest_path.as_deref().and_then(|p| p.parent()),
-        &rustmeta_cache,
-    );
+    let build_dir = resolve_build_dir(cwd, None, &project_root);
+    if let Some(mf) = resolved.manifest.as_ref() {
+        if let Err(err) = rustmeta::populate_manifest_extern_crates(
+            &source,
+            &mut resolved.compile_opts,
+            Some(&resolved.file_path),
+            mf,
+            &project_root,
+            &build_dir,
+            None,
+            None,
+        ) {
+            eprintln!("ошибка: {err}");
+            return ExitCode::from(2);
+        }
+    } else {
+        if let Err(err) = forced_cargo_offline() {
+            eprintln!("ошибка: {err}");
+            return ExitCode::from(2);
+        }
+        let rustmeta_cache = build_dir.join("rustmeta");
+        rustmeta::populate_extern_crates(
+            &source,
+            &mut resolved.compile_opts,
+            Some(&resolved.file_path),
+            None,
+            None,
+            &rustmeta_cache,
+        );
+    }
 
     match aoclang_core::compile_with_options_and_entry(
         &name,
@@ -1666,23 +1851,42 @@ fn cmd_check(cwd: &Path, opts: &CheckOpts) -> ExitCode {
     } else {
         Some(file_path.as_path())
     };
-    let cache_dir = if opts.stdin {
-        env::temp_dir().join("aoclang-rustmeta-stdin")
+    let project_root = manifest_path
+        .as_ref()
+        .and_then(|p| p.parent().map(PathBuf::from))
+        .unwrap_or_else(|| infer_project_root(cwd, &file_path));
+    let check_build_dir = if opts.stdin {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in project_root.to_string_lossy().as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        env::temp_dir().join(format!("aoclang-rustmeta-stdin-{h:016x}"))
     } else {
-        let project_root = manifest_path
-            .as_ref()
-            .and_then(|p| p.parent().map(PathBuf::from))
-            .unwrap_or_else(|| infer_project_root(cwd, &file_path));
-        resolve_build_dir(cwd, None, &project_root).join("rustmeta")
+        resolve_build_dir(cwd, None, &project_root)
     };
-    rustmeta::populate_extern_crates(
-        &source,
-        &mut compile_opts,
-        entry,
-        manifest.as_ref(),
-        manifest_path.as_deref().and_then(|p| p.parent()),
-        &cache_dir,
-    );
+    if let Some(mf) = manifest.as_ref() {
+        if let Err(err) = rustmeta::populate_manifest_extern_crates(
+            &source,
+            &mut compile_opts,
+            entry,
+            mf,
+            &project_root,
+            &check_build_dir,
+            None,
+            None,
+        ) {
+            eprintln!("ошибка: {err}");
+            return ExitCode::from(2);
+        }
+    } else {
+        if let Err(err) = forced_cargo_offline() {
+            eprintln!("ошибка: {err}");
+            return ExitCode::from(2);
+        }
+        let cache_dir = check_build_dir.join("rustmeta");
+        rustmeta::populate_extern_crates(&source, &mut compile_opts, entry, None, None, &cache_dir);
+    }
 
     match aoclang_core::compile_with_options_and_entry(&name, &source, &compile_opts, entry) {
         Ok(_) => {
@@ -2089,5 +2293,60 @@ mod tests {
         assert_eq!(span.line, 2);
         assert_eq!(span.col, 5);
         assert_eq!(span.end_col, 16);
+    }
+
+    #[test]
+    fn parse_env_bool_value_accepts_known_values_and_rejects_typos() {
+        assert_eq!(parse_env_bool_value("AOCLANG_OFFLINE", "").unwrap(), None);
+        assert_eq!(
+            parse_env_bool_value("AOCLANG_OFFLINE", "   ").unwrap(),
+            None
+        );
+        for truthy in ["1", "true", "TRUE", "yes", "On"] {
+            assert_eq!(
+                parse_env_bool_value("AOCLANG_OFFLINE", truthy).unwrap(),
+                Some(true),
+                "{truthy}"
+            );
+        }
+        for falsy in ["0", "false", "FALSE", "no", "Off"] {
+            assert_eq!(
+                parse_env_bool_value("AOCLANG_OFFLINE", falsy).unwrap(),
+                Some(false),
+                "{falsy}"
+            );
+        }
+        for invalid in ["always", "2", "t", "enabled"] {
+            let err = parse_env_bool_value("AOCLANG_OFFLINE", invalid).unwrap_err();
+            assert!(err.contains("AOCLANG_OFFLINE"), "{err}");
+            assert!(err.contains(invalid), "{err}");
+        }
+    }
+
+    #[test]
+    fn usage_documents_all_subcommand_options() {
+        let help = usage();
+        for needle in [
+            "Опции `run`:",
+            "Опции `build`:",
+            "--target <трипл|имя>",
+            "Опции `test`:",
+            "--filter",
+            "Опции `bundle`:",
+            "ios, android, mobile",
+            "Опции `dev`:",
+            "--fullstack",
+            "--addr",
+            "--check-only",
+            "--dry-run",
+            "Опции `check`:",
+            "--json",
+            "--stdin",
+        ] {
+            assert!(
+                help.contains(needle),
+                "missing `{needle}` in usage:\n{help}"
+            );
+        }
     }
 }

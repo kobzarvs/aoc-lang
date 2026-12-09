@@ -27,6 +27,40 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 #[test]
+fn cold_build_resolves_relative_rust_dependency_before_generating_calls() {
+    let dir = temp_dir("rust_dependency");
+    let app = dir.join("app");
+    let dependency = dir.join("measure");
+    fs::create_dir_all(dependency.join("src")).unwrap();
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        dependency.join("Cargo.toml"),
+        "[package]\nname = \"measure\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dependency.join("src/lib.rs"),
+        "pub fn doubled(value: &i64) -> i64 { *value * 2 }\n",
+    )
+    .unwrap();
+    fs::write(app.join("aoclang.toml"), "[package]\nname = \"app\"\nprofile = \"core\"\nentry = \"src/main.aoc\"\n[rust-dependencies]\nmeasure = { path = \"../measure\" }\n").unwrap();
+    fs::write(app.join("src/main.aoc"), "import rust::measure\nimport std::aoc::Grid\nfn main():\n    g = Grid(\"abc\")\n    print(measure::doubled(g.w))\n").unwrap();
+    let run = Command::new(aoclangc_bin())
+        .current_dir(&app)
+        .env("CARGO_NET_OFFLINE", "true")
+        .arg("run")
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "6");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn check_valid_and_invalid_with_json_and_stdin() {
     let dir = temp_dir("check");
     let valid_path = dir.join("day01.aoc");
@@ -142,6 +176,24 @@ fn aoclangc_init_core_build_run_test_and_aocbuild_layout() {
     let build_rs = fs::read_to_string(proj.join(".aocbuild/build.rs")).unwrap();
     assert!(build_rs.contains("cargo:rerun-if-changed="), "{build_rs}");
     assert!(build_rs.contains("helper.aoc"), "{build_rs}");
+
+    for helper in [
+        "import std::aoc::Grid\npub fn double(x: int) -> int:\n    g = Grid(\"ab\")\n    return x * g.w\n",
+        "pub fn double(x: int) -> int:\n    g = std::aoc::Grid(\"ab\")\n    return x * g.w\n",
+    ] {
+        fs::write(proj.join("src/helper.aoc"), helper).unwrap();
+        let run = Command::new(aoclangc_bin())
+            .current_dir(&proj)
+            .arg("run")
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "42");
+    }
 
     // Автономный .aoc без aoclang.toml по умолчанию использует CompileProfile::Aoc
     let standalone = temp_dir("standalone_default");
@@ -423,6 +475,309 @@ fn main():
     assert!(gen_toml.contains("aoclang-rt-core"), "{gen_toml}");
     assert!(gen_toml.contains("aoclang-rt-alloc"), "{gen_toml}");
     assert!(gen_toml.contains("aoclang-rt-std"), "{gen_toml}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn check_emit_and_fullstack_dry_run_resolve_exact_pinned_rust_dependency_version() {
+    let dir = temp_dir("k03_pinned_version");
+    let vendor = dir.join("vendor");
+    let cargo_home = dir.join("cargo-home");
+    let reg_crate = cargo_home.join("registry/src/index.crates.io-0000000000000000/probe-1.0.1");
+    let vendored_crate = vendor.join("probe-1.0.0");
+    fs::create_dir_all(vendored_crate.join("src")).unwrap();
+    fs::create_dir_all(reg_crate.join("src")).unwrap();
+    fs::create_dir_all(&cargo_home).unwrap();
+
+    fs::write(
+        vendored_crate.join("Cargo.toml"),
+        "[package]\nname = \"probe\"\nversion = \"1.0.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        vendored_crate.join("src/lib.rs"),
+        "pub fn measure(value: &i64) -> i64 { *value * 10 }\n",
+    )
+    .unwrap();
+    fs::write(
+        vendored_crate.join(".cargo-checksum.json"),
+        "{\"files\":{}}\n",
+    )
+    .unwrap();
+
+    // Newer version in registry cache has 2 by-value parameters instead of 1 borrowed parameter.
+    fs::write(
+        reg_crate.join("Cargo.toml"),
+        "[package]\nname = \"probe\"\nversion = \"1.0.1\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        reg_crate.join("src/lib.rs"),
+        "pub fn measure(value: i64, extra: i64) -> i64 { value + extra }\n",
+    )
+    .unwrap();
+
+    let vendor_toml = vendor.to_string_lossy().replace('\\', "\\\\");
+    fs::write(
+        cargo_home.join("config.toml"),
+        format!(
+            "[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n\
+             [source.vendored-sources]\ndirectory = \"{vendor_toml}\"\n"
+        ),
+    )
+    .unwrap();
+
+    let proj = dir.join("app");
+    fs::create_dir_all(proj.join("src")).unwrap();
+    fs::write(
+        proj.join("aoclang.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nlang_edition = \"1\"\nprofile = \"core\"\nentry = \"src/main.aoc\"\n\n[rust-dependencies]\nprobe = \"=1.0.0\"\n",
+    )
+    .unwrap();
+
+    // 1. `check` must catch arity mismatch against pinned probe 1.0.0 (not cached 1.0.1).
+    fs::write(
+        proj.join("src/main.aoc"),
+        "import rust::probe\n\nfn main():\n    print(probe::measure(3, 4))\n",
+    )
+    .unwrap();
+    let bad_check = Command::new(aoclangc_bin())
+        .current_dir(&proj)
+        .env("CARGO_HOME", &cargo_home)
+        .args(["check"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        bad_check.status.code(),
+        Some(1),
+        "check must reject 2 args for probe 1.0.0:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&bad_check.stdout),
+        String::from_utf8_lossy(&bad_check.stderr)
+    );
+    let bad_stderr = String::from_utf8_lossy(&bad_check.stderr);
+    assert!(
+        bad_stderr.contains("probe::measure") && bad_stderr.contains("1 аргумент"),
+        "expected arity diagnostic:\n{bad_stderr}"
+    );
+
+    // 2. `check --stdin` in project dir must also resolve pinned probe 1.0.0.
+    let mut stdin_child = Command::new(aoclangc_bin())
+        .current_dir(&proj)
+        .env("CARGO_HOME", &cargo_home)
+        .args(["check", "--stdin", "src/main.aoc"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    stdin_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"import rust::probe\n\nfn main():\n    print(probe::measure(3, 4))\n")
+        .unwrap();
+    let stdin_out = stdin_child.wait_with_output().unwrap();
+    assert_eq!(
+        stdin_out.status.code(),
+        Some(1),
+        "stdin check must also resolve probe 1.0.0:\n{}",
+        String::from_utf8_lossy(&stdin_out.stderr)
+    );
+
+    // 3. `emit` must generate `&v_x` matching probe 1.0.0's `&i64` parameter.
+    fs::write(
+        proj.join("src/main.aoc"),
+        "import rust::probe\n\nfn main():\n    x = 3\n    print(probe::measure(x))\n",
+    )
+    .unwrap();
+    let emit = Command::new(aoclangc_bin())
+        .current_dir(&proj)
+        .env("CARGO_HOME", &cargo_home)
+        .args(["emit"])
+        .output()
+        .unwrap();
+    assert!(
+        emit.status.success(),
+        "emit failed:\n{}",
+        String::from_utf8_lossy(&emit.stderr)
+    );
+    let emitted = String::from_utf8_lossy(&emit.stdout);
+    assert!(
+        emitted.contains("probe::measure(&v_x)"),
+        "emit must use probe 1.0.0 borrowed signature:\n{emitted}"
+    );
+
+    // 4. `dev --fullstack --dry-run` must also resolve pinned probe 1.0.0.
+    let fs_proj = dir.join("fs_app");
+    fs::create_dir_all(fs_proj.join("src")).unwrap();
+    fs::write(
+        fs_proj.join("aoclang.toml"),
+        "[package]\nname = \"fs_app\"\nversion = \"0.1.0\"\nlang_edition = \"1\"\nprofile = \"core\"\n\n\
+         [targets.server]\nentry = \"src/server.aoc\"\nfeatures = [\"server\"]\n\n\
+         [targets.server.rust-dependencies]\nprobe = \"=1.0.0\"\n\n\
+         [targets.frontend]\nentry = \"src/frontend.aoc\"\ntriple = \"wasm32-unknown-unknown\"\ncrate-type = \"cdylib\"\nfeatures = [\"frontend\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        fs_proj.join("src/server.aoc"),
+        "import rust::probe\n\nfn main():\n    x = 3\n    print(probe::measure(x))\n",
+    )
+    .unwrap();
+    fs::write(
+        fs_proj.join("src/frontend.aoc"),
+        "pub fn ping() -> i64:\n    return 1\n",
+    )
+    .unwrap();
+    let dry = Command::new(aoclangc_bin())
+        .current_dir(&fs_proj)
+        .env("CARGO_HOME", &cargo_home)
+        .args(["dev", "--fullstack", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(
+        dry.status.success(),
+        "dry-run failed:\n{}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let server_rs = fs::read_to_string(fs_proj.join(".aocbuild/server/src/main.rs")).unwrap();
+    assert!(
+        server_rs.contains("probe::measure(&v_x)"),
+        "fullstack dry-run must use probe 1.0.0 borrowed signature:\n{server_rs}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn check_rejects_cfg_gated_rust_functions_and_respects_features_and_custom_lib_path() {
+    let dir = temp_dir("s05_cfg_and_custom_lib");
+    let dep = dir.join("plat_dep");
+    let app = dir.join("app");
+    fs::create_dir_all(dep.join("src")).unwrap();
+    fs::create_dir_all(app.join("src")).unwrap();
+
+    fs::write(
+        dep.join("Cargo.toml"),
+        "[package]\nname = \"plat_dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+         [lib]\npath = \"src/custom_lib.rs\"\n\n\
+         [features]\nbonus = []\n",
+    )
+    .unwrap();
+    fs::write(
+        dep.join("src/custom_lib.rs"),
+        r#"
+#[cfg(target_os = "linux")]
+pub fn only_linux() -> i64 { 1 }
+
+#[cfg(target_os = "windows")]
+pub fn only_windows() -> i64 { 2 }
+
+#[cfg(feature = "bonus")]
+pub fn bonus_fn(v: &i64) -> i64 { *v + 1 }
+"#,
+    )
+    .unwrap();
+
+    let foreign_fn = if cfg!(target_os = "linux") {
+        "only_windows"
+    } else {
+        "only_linux"
+    };
+
+    fs::write(
+        app.join("aoclang.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nlang_edition = \"1\"\nprofile = \"core\"\nentry = \"src/main.aoc\"\n\n\
+         [rust-dependencies]\nplat_dep = { path = \"../plat_dep\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/main.aoc"),
+        format!("import rust::plat_dep\n\nfn main():\n    print(plat_dep::{foreign_fn}())\n"),
+    )
+    .unwrap();
+
+    let foreign_check = Command::new(aoclangc_bin())
+        .current_dir(&app)
+        .args(["check"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        foreign_check.status.code(),
+        Some(1),
+        "check must reject foreign-OS #[cfg] function:\n{}",
+        String::from_utf8_lossy(&foreign_check.stderr)
+    );
+    let foreign_stderr = String::from_utf8_lossy(&foreign_check.stderr);
+    assert!(
+        foreign_stderr.contains("#[cfg(") && foreign_stderr.contains(foreign_fn),
+        "{foreign_stderr}"
+    );
+
+    // Feature-gated function without feature enabled fails check.
+    fs::write(
+        app.join("src/main.aoc"),
+        "import rust::plat_dep\n\nfn main():\n    x = 5\n    print(plat_dep::bonus_fn(x))\n",
+    )
+    .unwrap();
+    let no_feat_check = Command::new(aoclangc_bin())
+        .current_dir(&app)
+        .args(["check"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        no_feat_check.status.code(),
+        Some(1),
+        "check must reject feature-gated fn when feature disabled:\n{}",
+        String::from_utf8_lossy(&no_feat_check.stderr)
+    );
+
+    // Enabling the feature makes check pass and emit auto-borrow `&v_x` from custom_lib.rs.
+    fs::write(
+        app.join("aoclang.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nlang_edition = \"1\"\nprofile = \"core\"\nentry = \"src/main.aoc\"\n\n\
+         [rust-dependencies]\nplat_dep = { path = \"../plat_dep\", features = [\"bonus\"] }\n",
+    )
+    .unwrap();
+    let with_feat_emit = Command::new(aoclangc_bin())
+        .current_dir(&app)
+        .args(["emit"])
+        .output()
+        .unwrap();
+    assert!(
+        with_feat_emit.status.success(),
+        "emit with bonus feature failed:\n{}",
+        String::from_utf8_lossy(&with_feat_emit.stderr)
+    );
+    let emitted = String::from_utf8_lossy(&with_feat_emit.stdout);
+    assert!(
+        emitted.contains("plat_dep::bonus_fn(&v_x)"),
+        "expected &v_x from custom_lib.rs:\n{emitted}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn invalid_aoclang_offline_env_fails_with_exit_code_2() {
+    let dir = temp_dir("invalid_offline_env");
+    let src = dir.join("solo.aoc");
+    fs::write(&src, "part1:\n    print(1)\n").unwrap();
+
+    let out = Command::new(aoclangc_bin())
+        .current_dir(&dir)
+        .env("AOCLANG_OFFLINE", "always")
+        .args(["check", "solo.aoc"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "invalid AOCLANG_OFFLINE must exit 2:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("AOCLANG_OFFLINE"), "{stderr}");
 
     let _ = fs::remove_dir_all(&dir);
 }

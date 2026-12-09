@@ -7,7 +7,15 @@ use aoclang_wasm::{
 };
 
 fn examples_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples/aoc")
+}
+
+#[test]
+fn bitfield_literals_and_writes_keep_only_declared_bits() {
+    let code = "bitfield Reg(u16):\n    payload: u8 : 3\n    delta: i8 : 4\n\nfn main():\n    r = Reg { payload: 26, delta: -4 }\n    print(r.payload, r.delta)\n    r.payload += 7\n    r.delta = 15\n    print(r.payload, r.delta)\n";
+    let run = run_project_result("reg", code, "{}", "", 500_000, Some("core"));
+    assert!(run.ok, "{:?} {:?}", run.diagnostics, run.runtime_error);
+    assert_eq!(run.part1.unwrap().output, "2 -4\n1 -1\n");
 }
 
 #[test]

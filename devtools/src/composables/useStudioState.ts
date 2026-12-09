@@ -1,4 +1,14 @@
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import {
+  computed,
+  getCurrentInstance,
+  onBeforeUnmount,
+  onMounted,
+  provide,
+  ref,
+  watch,
+  type InjectionKey,
+  type Ref,
+} from 'vue';
 import type {
   AlgoRecommendation,
   AnswerSubmitVerdict,
@@ -32,6 +42,24 @@ import {
 } from '../di/keys';
 
 export type BriefViewMode = 'ru' | 'en';
+export type StudioBottomTab = 'vis' | 'output';
+export const PERSONAL_INPUT_TARGET_ID = 'personal-input';
+
+export interface StudioVisBridge {
+  inspectedTargetId: Ref<string | null>;
+  activeBottomTab: Ref<StudioBottomTab>;
+  visMaximized: Ref<boolean>;
+  personalResult: Ref<CaseExecutionResult | null>;
+  openVisualization: (targetId: string) => void;
+  setActiveBottomTab: (tab: StudioBottomTab) => void;
+  setVisMaximized: (maximized: boolean) => void;
+}
+
+export const STUDIO_VIS_BRIDGE_KEY: InjectionKey<StudioVisBridge> = Symbol('STUDIO_VIS_BRIDGE');
+
+function hasVisScenes(res: CaseExecutionResult | null | undefined): boolean {
+  return Boolean(res?.vis && res.vis.scenes.length > 0);
+}
 
 export interface PuzzleContext {
   readonly seq: number;
@@ -420,7 +448,15 @@ export function useStudioState() {
   const runResults = ref<Record<string, CaseExecutionResult>>({});
   const personalResult = ref<CaseExecutionResult | null>(null);
   const activeRunningCaseId = ref<string | null>(null);
-  const inspectedCaseId = ref<string | null>(null);
+  const inspectedTargetId = ref<string | null>(null);
+  const inspectedCaseId = computed<string | null>({
+    get: () => inspectedTargetId.value,
+    set: (val) => {
+      inspectedTargetId.value = val;
+    },
+  });
+  const activeBottomTab = ref<StudioBottomTab>('output');
+  const visMaximized = ref(false);
   const exampleOutputCollapsed = ref(false);
   const leftSidebarSplitPct = ref(DEFAULT_LEFT_SIDEBAR_SPLIT_PCT);
   const exampleOutputSplitPct = ref(DEFAULT_EXAMPLE_OUTPUT_SPLIT_PCT);
@@ -473,14 +509,33 @@ export function useStudioState() {
   ]);
 
   const inspectedTestCase = computed<TestCase | null>(() => {
-    const id = inspectedCaseId.value;
+    const id = inspectedTargetId.value;
     if (!id) return null;
+    if (id === PERSONAL_INPUT_TARGET_ID) {
+      const part: 1 | 2 = snapshot.value?.activeSubmitLevel === 2 ? 2 : 1;
+      return {
+        id: PERSONAL_INPUT_TARGET_ID,
+        part,
+        label: '⚡ Мой input.txt',
+        input: personalInput.value ?? '',
+        expectedAnswer:
+          (part === 2
+            ? snapshot.value?.solvedAnswers.part2
+            : snapshot.value?.solvedAnswers.part1) ?? '',
+        confidence: 'custom',
+        source: 'custom',
+        contextSnippet: 'Личный ввод Advent of Code',
+      };
+    }
     return allTestCases.value.find((tc) => tc.id === id) ?? null;
   });
 
   const inspectedCaseResult = computed<CaseExecutionResult | null>(() => {
-    const id = inspectedCaseId.value;
+    const id = inspectedTargetId.value;
     if (!id) return null;
+    if (id === PERSONAL_INPUT_TARGET_ID) {
+      return personalResult.value;
+    }
     return runResults.value[id] ?? null;
   });
 
@@ -850,7 +905,9 @@ export function useStudioState() {
     diagnostics.value = [];
     warnings.value = [];
     runResults.value = {};
-    inspectedCaseId.value = null;
+    inspectedTargetId.value = null;
+    activeBottomTab.value = 'output';
+    visMaximized.value = false;
     exampleOutputCollapsed.value = false;
     personalResult.value = null;
     personalInput.value = null;
@@ -1359,8 +1416,10 @@ export function useStudioState() {
 
   async function removeCustomTest(id: string): Promise<void> {
     customTests.value = customTests.value.filter((t) => t.id !== id);
-    if (inspectedCaseId.value === id) {
-      inspectedCaseId.value = null;
+    if (inspectedTargetId.value === id) {
+      inspectedTargetId.value = null;
+      visMaximized.value = false;
+      activeBottomTab.value = 'output';
     }
     const nextResults = { ...runResults.value };
     delete nextResults[id];
@@ -1380,7 +1439,7 @@ export function useStudioState() {
     }
 
     if (onlyCaseId) {
-      inspectedCaseId.value = onlyCaseId;
+      inspectedTargetId.value = onlyCaseId;
       exampleOutputCollapsed.value = false;
       if (onlyCaseId in runResults.value) {
         const nextResults = { ...runResults.value };
@@ -1431,6 +1490,16 @@ export function useStudioState() {
           onCaseDone: (result) => {
             if (!isStillCurrent()) return;
             runResults.value = { ...runResults.value, [result.caseId]: result };
+            if (hasVisScenes(result)) {
+              if (onlyCaseId || !inspectedTargetId.value || !hasVisScenes(inspectedCaseResult.value)) {
+                inspectedTargetId.value = result.caseId;
+              }
+              activeBottomTab.value = 'vis';
+              exampleOutputCollapsed.value = false;
+            } else if (onlyCaseId && inspectedTargetId.value === result.caseId) {
+              activeBottomTab.value = 'output';
+              visMaximized.value = false;
+            }
           },
         },
       );
@@ -1569,6 +1638,17 @@ export function useStudioState() {
           onCaseDone: (result) => {
             if (!isStillCurrent()) return;
             personalResult.value = result;
+            if (hasVisScenes(result)) {
+              inspectedTargetId.value = PERSONAL_INPUT_TARGET_ID;
+              activeBottomTab.value = 'vis';
+              exampleOutputCollapsed.value = false;
+            } else if (
+              inspectedTargetId.value === PERSONAL_INPUT_TARGET_ID &&
+              activeBottomTab.value === 'vis'
+            ) {
+              activeBottomTab.value = 'output';
+              visMaximized.value = false;
+            }
           },
         },
       );
@@ -1580,6 +1660,11 @@ export function useStudioState() {
         showToast(`Ошибки компиляции: ${check.diagnostics.length}`);
       } else if (results[0]) {
         personalResult.value = results[0];
+        if (hasVisScenes(results[0])) {
+          inspectedTargetId.value = PERSONAL_INPUT_TARGET_ID;
+          activeBottomTab.value = 'vis';
+          exampleOutputCollapsed.value = false;
+        }
       }
     } catch (err) {
       if (isStillCurrent()) {
@@ -1750,13 +1835,50 @@ export function useStudioState() {
     }
   }
 
+  function openVisualization(targetId: string): void {
+    inspectedTargetId.value = targetId;
+    activeBottomTab.value = 'vis';
+    exampleOutputCollapsed.value = false;
+    if (typeof document !== 'undefined') {
+      const narrowCodeTab = document.querySelector<HTMLButtonElement>(
+        '[data-testid="narrow-tab-code"]',
+      );
+      if (narrowCodeTab && narrowCodeTab.getAttribute('aria-selected') !== 'true') {
+        narrowCodeTab.click();
+      }
+    }
+  }
+
+  function setActiveBottomTab(tab: StudioBottomTab): void {
+    activeBottomTab.value = tab;
+    if (tab !== 'vis') {
+      visMaximized.value = false;
+    }
+    if (exampleOutputCollapsed.value) {
+      exampleOutputCollapsed.value = false;
+    }
+  }
+
+  function setVisMaximized(maximized: boolean): void {
+    visMaximized.value = maximized;
+    if (maximized) {
+      activeBottomTab.value = 'vis';
+      exampleOutputCollapsed.value = false;
+    }
+  }
+
   function toggleExampleOutputCollapse(): void {
     exampleOutputCollapsed.value = !exampleOutputCollapsed.value;
+    if (exampleOutputCollapsed.value) {
+      visMaximized.value = false;
+    }
   }
 
   function closeExampleOutput(): void {
-    inspectedCaseId.value = null;
+    inspectedTargetId.value = null;
     exampleOutputCollapsed.value = false;
+    visMaximized.value = false;
+    activeBottomTab.value = 'output';
   }
 
   async function setLeftSidebarSplitPct(pct: number, persist = false): Promise<void> {
@@ -1784,8 +1906,24 @@ export function useStudioState() {
   }
 
   async function rerunInspectedCase(): Promise<void> {
-    if (!inspectedCaseId.value) return;
-    await runExampleSuite(inspectedCaseId.value);
+    if (!inspectedTargetId.value) return;
+    if (inspectedTargetId.value === PERSONAL_INPUT_TARGET_ID) {
+      await runOnPersonalInput();
+      return;
+    }
+    await runExampleSuite(inspectedTargetId.value);
+  }
+
+  if (getCurrentInstance()) {
+    provide(STUDIO_VIS_BRIDGE_KEY, {
+      inspectedTargetId,
+      activeBottomTab,
+      visMaximized,
+      personalResult,
+      openVisualization,
+      setActiveBottomTab,
+      setVisMaximized,
+    });
   }
 
   async function copyRustDayFile(): Promise<string> {
@@ -1977,9 +2115,12 @@ export function useStudioState() {
     runResults,
     personalResult,
     activeRunningCaseId,
+    inspectedTargetId,
     inspectedCaseId,
     inspectedTestCase,
     inspectedCaseResult,
+    activeBottomTab,
+    visMaximized,
     exampleOutputCollapsed,
     leftSidebarSplitPct,
     exampleOutputSplitPct,
@@ -2003,6 +2144,9 @@ export function useStudioState() {
     setLeftSidebarSplitPct,
     toggleExampleOutputCollapse,
     closeExampleOutput,
+    openVisualization,
+    setActiveBottomTab,
+    setVisMaximized,
     setExampleOutputSplitPct,
     rerunInspectedCase,
     refreshGeneratedRust,

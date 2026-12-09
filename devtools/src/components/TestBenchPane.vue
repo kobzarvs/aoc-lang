@@ -1,5 +1,9 @@
 <script setup lang="ts">
-import { ref } from 'vue';
+import { computed, inject, ref } from 'vue';
+import {
+  PERSONAL_INPUT_TARGET_ID,
+  STUDIO_VIS_BRIDGE_KEY,
+} from '@/composables/useStudioState';
 import type {
   AnswerSubmitVerdict,
   CaseExecutionResult,
@@ -42,7 +46,22 @@ const emit = defineEmits<{
   fillAnswer: [part: 1 | 2, value: string];
   submitAnswer: [part: 1 | 2, value: string];
   jumpToLine: [line: number];
+  openVis: [targetId: string];
 }>();
+
+const visBridge = inject(STUDIO_VIS_BRIDGE_KEY, null);
+const activeInspectedId = computed(
+  () => props.inspectedCaseId ?? visBridge?.inspectedTargetId.value ?? null,
+);
+
+function hasVisTrace(res: CaseExecutionResult | null | undefined): boolean {
+  return Boolean(res?.vis && res.vis.scenes.length > 0);
+}
+
+function requestOpenVis(targetId: string): void {
+  visBridge?.openVisualization(targetId);
+  emit('openVis', targetId);
+}
 
 const editingId = ref<string | null>(null);
 
@@ -147,18 +166,34 @@ async function copyText(val: string): Promise<void> {
 
     <div class="bench-scroll">
       <!-- Personal Input Execution Card -->
-      <article class="result-card personal-card" data-testid="personal-result-card">
+      <article
+        class="result-card personal-card"
+        :class="{ 'is-inspected': activeInspectedId === PERSONAL_INPUT_TARGET_ID }"
+        data-testid="personal-result-card"
+      >
         <div class="card-head">
           <span class="card-label">⚡ Мой input.txt</span>
-          <button
-            type="button"
-            class="btn-mini"
-            data-testid="personal-card-run-btn"
-            :disabled="personalInputLoading"
-            @click="emit('runPersonal')"
-          >
-            {{ personalInputLoading ? 'Загрузка…' : 'Запустить' }}
-          </button>
+          <div class="card-controls">
+            <button
+              v-if="hasVisTrace(personalResult)"
+              type="button"
+              class="btn-vis-pill"
+              data-testid="open-personal-vis-btn"
+              title="Открыть интерактивную визуализацию личного ввода"
+              @click="requestOpenVis(PERSONAL_INPUT_TARGET_ID)"
+            >
+              📊 Визуализация
+            </button>
+            <button
+              type="button"
+              class="btn-mini"
+              data-testid="personal-card-run-btn"
+              :disabled="personalInputLoading"
+              @click="emit('runPersonal')"
+            >
+              {{ personalInputLoading ? 'Загрузка…' : 'Запустить' }}
+            </button>
+          </div>
         </div>
 
         <p v-if="personalInputError" class="err-text">{{ personalInputError }}</p>
@@ -323,7 +358,7 @@ async function copyText(val: string): Promise<void> {
         v-for="tc in testCases"
         :key="tc.id"
         class="result-card"
-        :class="{ 'is-inspected': inspectedCaseId === tc.id }"
+        :class="{ 'is-inspected': activeInspectedId === tc.id }"
         :data-testid="`test-card-${tc.id}`"
       >
         <div class="card-head">
@@ -339,6 +374,16 @@ async function copyText(val: string): Promise<void> {
             </span>
           </div>
           <div class="card-controls">
+            <button
+              v-if="hasVisTrace(runResults[tc.id])"
+              type="button"
+              class="btn-vis-pill"
+              :data-testid="`open-case-vis-${tc.id}`"
+              title="Открыть интерактивную визуализацию этого примера"
+              @click="requestOpenVis(tc.id)"
+            >
+              📊 Визуализация
+            </button>
             <span
               class="status-pill"
               :class="`st-${activeRunningCaseId === tc.id ? 'running' : runResults[tc.id]?.status ?? 'idle'}`"
@@ -649,6 +694,26 @@ async function copyText(val: string): Promise<void> {
 .btn-tiny:hover {
   border-color: var(--border-strong);
   color: var(--text-primary);
+}
+
+.btn-vis-pill {
+  padding: 0.16rem 0.52rem;
+  border-radius: 999px;
+  border: 1px solid #2563eb;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: max(0.75rem, var(--fs-meta));
+  font-weight: 700;
+  line-height: 1.25;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.btn-vis-pill:hover {
+  background: #1d4ed8;
+  border-color: #1d4ed8;
+  color: #ffffff;
 }
 
 .btn-submit {

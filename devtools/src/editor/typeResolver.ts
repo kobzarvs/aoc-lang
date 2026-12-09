@@ -1,8 +1,20 @@
 import {
   MEMBERS_BY_NAME,
   MEMBERS_BY_RECEIVER,
+  VIS_FUNCTION_BY_NAME,
+  VIS_MODULE_FUNCTIONS,
 } from '../core/advisor/builtinsCatalog';
-import type { MemberDoc, ReceiverKind, WasmSymbolInfo } from '../core/domain/schemas';
+import type { CompileProfile, MemberDoc, ReceiverKind, WasmSymbolInfo } from '../core/domain/schemas';
+
+export interface VisImportBinding {
+  /** Imported module namespace aliases in scope (`'vis'` for `use vis` / `import std::vis`, `'v'` for `use vis as v`). */
+  moduleAliases: Set<string>;
+  /** Directly imported `vis` functions (`localName -> canonicalVisName`) via `::*` / `::{...}` / `.{...}`. */
+  directFns: Map<string, string>;
+  sceneTypes: Set<string>;
+  /** True when any `vis` / `std::vis` import or `use` declaration is present in the document. */
+  hasVisImport: boolean;
+}
 
 export type AocType =
   | { kind: 'Int' }
@@ -36,6 +48,7 @@ export type AocType =
   | { kind: 'Line3' }
   | { kind: 'Circle' }
   | { kind: 'Sphere' }
+  | { kind: 'VisScene' }
   | { kind: 'Unit' }
   | { kind: 'Null' }
   | { kind: 'Never' }
@@ -55,6 +68,7 @@ export type AocType =
 export type SectionName = 'const' | 'common' | 'part1' | 'part2';
 
 export interface CursorScope {
+  atSectionTopLevel?: boolean;
   section: SectionName | null;
   fnName: string | null;
 }
@@ -115,6 +129,7 @@ const T_LINE: AocType = { kind: 'Line' };
 const T_LINE3: AocType = { kind: 'Line3' };
 const T_CIRCLE: AocType = { kind: 'Circle' };
 const T_SPHERE: AocType = { kind: 'Sphere' };
+const T_VIS_SCENE: AocType = { kind: 'VisScene' };
 const T_UNIT: AocType = { kind: 'Unit' };
 const T_NULL: AocType = { kind: 'Null' };
 const T_NEVER: AocType = { kind: 'Never' };
@@ -266,7 +281,7 @@ function tOpt(inner: AocType): AocType {
   return inner.kind === 'Opt' ? inner : { kind: 'Opt', inner };
 }
 
-function splitTopLevel(input: string, sep: string): string[] {
+function splitTopLevel(input: string, sep: string, trackAngles = false): string[] {
   const parts: string[] = [];
   let depthParen = 0;
   let depthBracket = 0;
@@ -295,11 +310,28 @@ function splitTopLevel(input: string, sep: string): string[] {
     else if (ch === ']') depthBracket = Math.max(0, depthBracket - 1);
     else if (ch === '{') depthBrace += 1;
     else if (ch === '}') depthBrace = Math.max(0, depthBrace - 1);
-    else if (ch === '<') depthAngle += 1;
-    else if (ch === '>') {
-      // Ignore `->`, `=>`, `|>`, `|?>`, `|>>`, `|?>>` when tracking generic angle brackets
-      const prev = i > 0 ? input[i - 1] : '';
-      if (prev !== '-' && prev !== '=' && prev !== '|' && prev !== '?' && prev !== '>') {
+    else if (trackAngles && ch === '<') {
+      const prev = i > 0 ? input[i - 1]! : '';
+      const next = i + 1 < input.length ? input[i + 1]! : '';
+      // Ignore `<<`, `<=`, and binary comparison `a < b` (generic `<` follows an identifier char or nests inside `<>`)
+      if (prev !== '<' && next !== '<' && next !== '=' && (depthAngle > 0 || /[A-Za-z0-9_]/.test(prev))) {
+        depthAngle += 1;
+      }
+    } else if (trackAngles && ch === '>') {
+      // Ignore exact operators `->`, `=>`, `|>`, `|?>`, `|>>`, `|?>>`, `>=` — NOT nested generic `>>` or `int?>`
+      const prev = i > 0 ? input[i - 1]! : '';
+      const prev2 = i > 1 ? input[i - 2]! : '';
+      const prev3 = i > 2 ? input[i - 3]! : '';
+      const next = i + 1 < input.length ? input[i + 1]! : '';
+      const isOperator =
+        prev === '-' ||
+        prev === '=' ||
+        prev === '|' ||
+        (prev === '?' && prev2 === '|') ||
+        (prev === '>' && prev2 === '|') ||
+        (prev === '>' && prev2 === '?' && prev3 === '|') ||
+        next === '=';
+      if (!isOperator) {
         depthAngle = Math.max(0, depthAngle - 1);
       }
     }
@@ -318,6 +350,47 @@ function splitTopLevel(input: string, sep: string): string[] {
   }
   parts.push(input.slice(start));
   return parts;
+}
+
+function skipBalancedAngles(text: string, startIdx: number): number {
+  let i = startIdx;
+  while (i < text.length && /\s/.test(text[i]!)) i += 1;
+  if (i >= text.length || text[i] !== '<') return startIdx;
+  let depth = 0;
+  let inString: false | '"' | "'" = false;
+  for (; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inString) {
+      if (ch === '\\') i += 1;
+      else if (ch === inString) inString = false;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inString = ch;
+      continue;
+    }
+    if (ch === '<') depth += 1;
+    else if (ch === '>') {
+      const prev = i > 0 ? text[i - 1]! : '';
+      if (prev !== '-' && prev !== '=') {
+        depth -= 1;
+        if (depth === 0) return i + 1;
+      }
+    }
+  }
+  return -1;
+}
+
+function parseFnHeader(code: string): { name: string; openParen: number; closeParen: number } | null {
+  const head = code.match(/^\s*(?:pub\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)/);
+  if (!head) return null;
+  const afterGenerics = skipBalancedAngles(code, head[0].length);
+  if (afterGenerics < 0) return null;
+  let p = afterGenerics;
+  while (p < code.length && /\s/.test(code[p]!)) p += 1;
+  if (code[p] !== '(') return null;
+  const closeParen = findMatchingClose(code, p);
+  return { name: head[1]!, openParen: p, closeParen };
 }
 
 function findMatchingOpen(text: string, closeIdx: number): number {
@@ -387,7 +460,7 @@ export function parseAocType(raw: string): AocType {
   if (!s || s === '?' || s === 'Error') return T_UNKNOWN;
 
   // Function type: `fn(A, B) -> R` or `(A, B) -> R`
-  const arrowParts = splitTopLevel(s, '->');
+  const arrowParts = splitTopLevel(s, '->', true);
   if (arrowParts.length >= 2) {
     const left = arrowParts[0]!.trim();
     const right = arrowParts.slice(1).join('->').trim();
@@ -397,7 +470,7 @@ export function parseAocType(raw: string): AocType {
         ? left.slice(1, -1).trim()
         : null;
     if (paramsRaw !== null) {
-      const params = paramsRaw.length === 0 ? [] : splitTopLevel(paramsRaw, ',').map(parseAocType);
+      const params = paramsRaw.length === 0 ? [] : splitTopLevel(paramsRaw, ',', true).map(parseAocType);
       return { kind: 'Func', params, ret: parseAocType(right) };
     }
   }
@@ -488,6 +561,10 @@ export function parseAocType(raw: string): AocType {
     case 'Sphere':
     case 'Ball<3>':
       return T_SPHERE;
+    case 'VisScene':
+    case 'vis::VisScene':
+    case 'std::vis::VisScene':
+      return T_VIS_SCENE;
     case 'Unit':
     case '()':
       return T_UNIT;
@@ -506,14 +583,14 @@ export function parseAocType(raw: string): AocType {
     return tSet(parseAocType(s.slice(4, -1)));
   }
   if (s.startsWith('Dict<') && s.endsWith('>')) {
-    const inner = splitTopLevel(s.slice(5, -1), ',');
+    const inner = splitTopLevel(s.slice(5, -1), ',', true);
     if (inner.length === 2) {
       return tDict(parseAocType(inner[0]!), parseAocType(inner[1]!));
     }
     return tDict(T_UNKNOWN, T_UNKNOWN);
   }
   if (s.startsWith('Result<') && s.endsWith('>')) {
-    const inner = splitTopLevel(s.slice(7, -1), ',');
+    const inner = splitTopLevel(s.slice(7, -1), ',', true);
     if (inner.length === 2) {
       return tResult(parseAocType(inner[0]!), parseAocType(inner[1]!));
     }
@@ -528,7 +605,7 @@ export function parseAocType(raw: string): AocType {
   }
   if (s.startsWith('[') && s.endsWith(']')) {
     const inner = s.slice(1, -1).trim();
-    const semiParts = splitTopLevel(inner, ';');
+    const semiParts = splitTopLevel(inner, ';', true);
     if (semiParts.length === 2 && /^\d+$/.test(semiParts[1]!.trim())) {
       return tArray(parseAocType(semiParts[0]!), Number.parseInt(semiParts[1]!.trim(), 10));
     }
@@ -537,7 +614,7 @@ export function parseAocType(raw: string): AocType {
   if (s.startsWith('(') && s.endsWith(')')) {
     const closeIdx = findMatchingClose(s, 0);
     if (closeIdx === s.length - 1) {
-      const parts = splitTopLevel(s.slice(1, -1), ',');
+      const parts = splitTopLevel(s.slice(1, -1), ',', true);
       if (parts.length >= 2) {
         return tTuple(parts.map(parseAocType));
       }
@@ -548,17 +625,17 @@ export function parseAocType(raw: string): AocType {
   }
   const enumPrefixed = s.match(/^enum\s+([A-Za-z_][A-Za-z0-9_#]*)(?:<([\s\S]+)>)?$/);
   if (enumPrefixed) {
-    const args = enumPrefixed[2] ? splitTopLevel(enumPrefixed[2], ',').map(parseAocType) : [];
+    const args = enumPrefixed[2] ? splitTopLevel(enumPrefixed[2], ',', true).map(parseAocType) : [];
     return tEnum(enumPrefixed[1]!, args);
   }
   const structPrefixed = s.match(/^struct\s+([A-Za-z_][A-Za-z0-9_#]*)(?:<([\s\S]+)>)?$/);
   if (structPrefixed) {
-    const args = structPrefixed[2] ? splitTopLevel(structPrefixed[2], ',').map(parseAocType) : [];
+    const args = structPrefixed[2] ? splitTopLevel(structPrefixed[2], ',', true).map(parseAocType) : [];
     return tStruct(structPrefixed[1]!, args);
   }
   const nominalMatch = s.match(/^(Type#\d+|[A-Z][A-Za-z0-9_]*)(?:<([\s\S]+)>)?$/);
   if (nominalMatch && nominalMatch[1] !== 'Unknown' && nominalMatch[1] !== 'Self') {
-    const args = nominalMatch[2] ? splitTopLevel(nominalMatch[2], ',').map(parseAocType) : [];
+    const args = nominalMatch[2] ? splitTopLevel(nominalMatch[2], ',', true).map(parseAocType) : [];
     return tStruct(nominalMatch[1]!, args);
   }
   return T_UNKNOWN;
@@ -597,6 +674,7 @@ export function formatAocType(ty: AocType): string {
     case 'Line3':
     case 'Circle':
     case 'Sphere':
+    case 'VisScene':
     case 'Unit':
     case 'Null':
     case 'Never':
@@ -764,6 +842,102 @@ function stripLineComment(line: string): string {
   return line;
 }
 
+export function parseVisImports(docText: string, profile: CompileProfile = 'aoc'): VisImportBinding {
+  const moduleAliases = new Set<string>();
+  const directFns = new Map<string, string>();
+  const sceneTypes = new Set<string>();
+  const aocNames = new Set<string>(profile === 'aoc' ? ['graph', 'path'] : []);
+  let hasGlobImport = false;
+  function bindItem(name: string, localName = name) {
+    if (name === 'VisScene') sceneTypes.add(localName);
+    else if (VIS_FUNCTION_BY_NAME.has(name)) directFns.set(localName, name);
+  }
+
+  let hasVisImport = false;
+
+  const rawLines = docText.split('\n');
+  for (let idx = 0; idx < rawLines.length; idx += 1) {
+    let stmt = stripLineComment(rawLines[idx]!).trim();
+    if (!stmt) continue;
+
+    // Strip leading Rust macro wrapper prefix on one-liners like `aoc! { day01 { use vis`
+    stmt = stmt.replace(/^(?:(?:aoc|program|module|tests)!\s*\{\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*\{\s*)?)/, '').trim();
+
+    const headMatch = stmt.match(/^(?:pub\s+)?(?:import|use)\s+([\s\S]+)$/);
+    if (!headMatch) continue;
+
+    let specRaw = headMatch[1]!.trim();
+    // Join multiline selective import `{ ... }` blocks
+    let openBraces = (specRaw.match(/\{/g) ?? []).length - (specRaw.match(/\}/g) ?? []).length;
+    while (openBraces > 0 && idx + 1 < rawLines.length) {
+      idx += 1;
+      const nextPart = stripLineComment(rawLines[idx]!).trim();
+      specRaw = `${specRaw} ${nextPart}`;
+      openBraces = (specRaw.match(/\{/g) ?? []).length - (specRaw.match(/\}/g) ?? []).length;
+    }
+    specRaw = specRaw.replace(/;\s*$/, '').trim();
+
+    const aocImport = specRaw.match(/^std::aoc(?:::|\.)(\*|\{(.*)\}|[\w\s]+)$/);
+    if (aocImport) {
+      for (const item of (aocImport[2] ?? aocImport[1]!).split(',')) {
+        const [name, alias] = item.trim().split(/\s+as\s+/);
+        if (name === '*') { aocNames.add('graph'); aocNames.add('path'); }
+        else if (name) aocNames.add(alias ?? name);
+      }
+      continue;
+    }
+
+    // 1. `import vis`, `import std::vis`, `use vis`, `use std::vis` (+ optional `as alias`)
+    const modMatch = specRaw.match(/^(?:std::)?vis(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?$/);
+    if (modMatch) {
+      hasVisImport = true;
+      moduleAliases.add(modMatch[1] ?? 'vis');
+      continue;
+    }
+
+    // 2. Glob import: `import/use (std::)?vis::*`
+    if (/^(?:std::)?vis::\*$/.test(specRaw)) {
+      hasVisImport = true;
+      hasGlobImport = true;
+      moduleAliases.add('vis');
+      continue;
+    }
+
+    // 3. Selective list: `import/use (std::)?vis::{scene, step, point as pt}` or `.{...}`
+    const listMatch = specRaw.match(/^(?:std::)?vis(?:::|\.)\{([\s\S]*)\}$/);
+    if (listMatch) {
+      hasVisImport = true;
+      const items = listMatch[1]!.split(',');
+      for (const rawItem of items) {
+        const item = rawItem.trim();
+        if (!item) continue;
+        const itemMatch = item.match(/^([A-Za-z_][A-Za-z0-9_]*)(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?$/);
+        if (itemMatch) {
+          bindItem(itemMatch[1]!, itemMatch[2]);
+        }
+      }
+      continue;
+    }
+
+    // 4. Single-item path import: `import/use (std::)?vis::scene [as make_scene]`
+    const singleItemMatch = specRaw.match(
+      /^(?:std::)?vis::([A-Za-z_][A-Za-z0-9_]*)(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?$/,
+    );
+    if (singleItemMatch) {
+      hasVisImport = true;
+      bindItem(singleItemMatch[1]!, singleItemMatch[2]);
+    }
+  }
+
+  if (hasGlobImport) {
+    sceneTypes.add('VisScene');
+    for (const fn of VIS_MODULE_FUNCTIONS) {
+      if (!aocNames.has(fn.name) && !directFns.has(fn.name)) directFns.set(fn.name, fn.name);
+    }
+  }
+  return { moduleAliases, directFns, sceneTypes, hasVisImport };
+}
+
 function indentOf(line: string): number {
   let count = 0;
   while (count < line.length) {
@@ -775,10 +949,18 @@ function indentOf(line: string): number {
   return count;
 }
 
+function hasInlineFunctionBody(code: string, closeParen: number): boolean {
+  if (closeParen < 0) return false;
+  const suffix = code.slice(closeParen + 1);
+  const colon = suffix.search(/(?<!:):(?!:)/);
+  return colon >= 0 && suffix.slice(colon + 1).trim().length > 0;
+}
+
 export function detectCursorScope(docText: string, pos: number): CursorScope {
   const prefix = docText.slice(0, pos);
   const lines = prefix.split('\n');
   let section: SectionName | null = null;
+  let bodyIndent: number | undefined;
   const fnStack: Array<{ name: string; indent: number }> = [];
 
   for (let idx = 0; idx < lines.length; idx += 1) {
@@ -802,28 +984,28 @@ export function detectCursorScope(docText: string, pos: number): CursorScope {
     if (secMatch) {
       section = secMatch[1] as SectionName;
       fnStack.length = 0;
+      bodyIndent = undefined;
       continue;
     }
 
+    if (section !== null && curIndent > 0) bodyIndent ??= curIndent;
     while (fnStack.length > 0 && curIndent <= fnStack[fnStack.length - 1]!.indent) {
       fnStack.pop();
     }
 
-    const fnMatch = code.match(
-      /^\s*(?:pub\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\(/,
-    );
-    if (fnMatch) {
+    const fnHdr = parseFnHeader(code);
+    if (fnHdr) {
       // Single-line function (`fn f(x): x + 1`) only owns its own line
-      const colonIdx = code.indexOf(':');
-      const isSingleLine = colonIdx >= 0 && code.slice(colonIdx + 1).trim().length > 0;
+      const isSingleLine = hasInlineFunctionBody(code, fnHdr.closeParen);
       if (isCursorLine || !isSingleLine) {
-        fnStack.push({ name: fnMatch[1]!, indent: curIndent });
+        fnStack.push({ name: fnHdr.name, indent: curIndent });
       }
     }
   }
 
   return {
     section,
+    atSectionTopLevel: section !== null && indentOf(lines[lines.length - 1]!) === bodyIndent,
     fnName: fnStack.length > 0 ? fnStack[fnStack.length - 1]!.name : null,
   };
 }
@@ -1099,6 +1281,10 @@ function inferMethodReturnType(
           return inferParseTemplateType(argExprs[0], true);
         case 'parse':
           return inferParseTemplateType(argExprs[0], false);
+        case 'as_bytes':
+          return tSlice(T_U8);
+        case 'as_str':
+          return T_STR_SLICE;
         default:
           return T_UNKNOWN;
       }
@@ -1397,12 +1583,15 @@ function inferMethodReturnType(
           return T_UNKNOWN;
       }
 
+    case 'VisScene': {
+      const visFn = VIS_FUNCTION_BY_NAME.get(methodName);
+      return visFn && !visFn.moduleOnly ? T_UNIT : T_UNKNOWN;
+    }
+
     case 'Char':
       return methodName === 'code' ? T_INT : T_UNKNOWN;
 
     case 'Int':
-      return methodName === 'chr' ? T_CHAR : T_UNKNOWN;
-
     case 'i8':
     case 'i16':
     case 'i32':
@@ -1414,7 +1603,16 @@ function inferMethodReturnType(
     case 'u64':
     case 'u128':
     case 'usize':
-      if (methodName === 'checked_add' || methodName === 'checked_sub' || methodName === 'checked_mul') {
+      if (type.kind === 'Int' && methodName === 'chr') {
+        return T_CHAR;
+      }
+      if (
+        methodName === 'checked_add' ||
+        methodName === 'checked_sub' ||
+        methodName === 'checked_mul' ||
+        methodName === 'checked_div' ||
+        methodName === 'checked_rem'
+      ) {
         return tOpt(type);
       }
       if (
@@ -1424,7 +1622,8 @@ function inferMethodReturnType(
         methodName === 'saturating_add' ||
         methodName === 'saturating_sub' ||
         methodName === 'saturating_mul' ||
-        ((type.kind === 'i8' ||
+        ((type.kind === 'Int' ||
+          type.kind === 'i8' ||
           type.kind === 'i16' ||
           type.kind === 'i32' ||
           type.kind === 'i128' ||
@@ -1447,10 +1646,6 @@ function inferMethodReturnType(
           return tOpt(type.ok);
         case 'err':
           return tOpt(type.err);
-        case 'map':
-          return tResult(T_UNKNOWN, type.err);
-        case 'map_err':
-          return tResult(type.ok, T_UNKNOWN);
         default:
           return T_UNKNOWN;
       }
@@ -1468,6 +1663,8 @@ function inferMethodReturnType(
         case 'as_slice':
         case 'as_bytes':
           return tSlice(T_U8);
+        case 'split_at_checked':
+          return tOpt(tTuple([tSlice(T_U8), tSlice(T_U8)]));
         default:
           return T_UNKNOWN;
       }
@@ -2141,6 +2338,13 @@ function inferBoundMethodStepType(
   if (boundMatch && !boundMatch[1]!.endsWith('.')) {
     const targetRaw = boundMatch[1]!.trim();
     const methodName = boundMatch[2]!;
+    const existingTarget = env.get(targetRaw);
+    if (!existingTarget || existingTarget.kind === 'Unknown') {
+      const modFn = fnEnv.get(`${targetRaw}::${methodName}`);
+      if (modFn && modFn.kind === 'Func') {
+        return modFn.ret;
+      }
+    }
     const targetTy = inferExprTypeInternal(targetRaw, env, fnEnv, depth + 1);
     if (targetTy.kind !== 'Unknown' && inferAttrType(targetTy, methodName).kind === 'Unknown') {
       return inferMethodReturnType(targetTy, methodName, stepIn, []);
@@ -2211,14 +2415,14 @@ function inferPipeStepOutput(
     const openIdx = findMatchingOpen(core, core.length - 1);
     if (openIdx > 0) {
       const callee = core.slice(0, openIdx).trim();
-      if (/^[A-Za-z_][A-Za-z0-9_]*!?$/.test(callee)) {
+      if (/^(?:(?:std::)?[A-Za-z_][A-Za-z0-9_]*::)?[A-Za-z_][A-Za-z0-9_]*!?$/.test(callee)) {
         head = callee;
         hasParens = true;
         const argsRaw = core.slice(openIdx + 1, -1).trim();
         argExprs = argsRaw.length === 0 ? [] : splitTopLevel(argsRaw, ',').map((a) => a.trim());
       }
     }
-  } else if (/^[A-Za-z_][A-Za-z0-9_]*!?$/.test(core)) {
+  } else if (/^(?:(?:std::)?[A-Za-z_][A-Za-z0-9_]*::)?[A-Za-z_][A-Za-z0-9_]*!?$/.test(core)) {
     head = core;
   }
 
@@ -2652,6 +2856,13 @@ function inferExprTypeInternal(
         if (recvRaw === 'Ray' && methodName === 'through' && !env.has('Ray')) {
           return inferBuiltinCallReturnType('ray_through', argExprs, env, fnEnv, depth);
         }
+        const existingRecv = env.get(recvRaw);
+        if (!existingRecv || existingRecv.kind === 'Unknown') {
+          const modFn = fnEnv.get(`${recvRaw}::${methodName}`);
+          if (modFn && modFn.kind === 'Func') {
+            return modFn.ret;
+          }
+        }
         const baseTy = inferExprTypeInternal(recvRaw, env, fnEnv, depth + 1);
         const firstArgTy =
           (methodName === 'intersect' || methodName === 'fold' || methodName === 'scan') &&
@@ -2703,10 +2914,18 @@ function inferExprTypeInternal(
         return inferred;
       }
 
-      // Check `Bytes::new()` / `Bytes::from(...)` / `Enum::Variant(...)`
-      const pathCallMatch = callee.match(/^([A-Za-z_][A-Za-z0-9_]*)::([A-Za-z_][A-Za-z0-9_]*)$/);
+      // Check `vis::scene(...)` / `std::vis::scene(...)` / `Bytes::new()` / `Enum::Variant(...)`
+      const pathCallMatch = callee.match(/^((?:std::)?[A-Za-z_][A-Za-z0-9_]*)::([A-Za-z_][A-Za-z0-9_]*)$/);
       if (pathCallMatch) {
         const typeHead = pathCallMatch[1]!;
+        const memberTail = pathCallMatch[2]!;
+        const existingHead = env.get(typeHead);
+        if (!existingHead || existingHead.kind === 'Unknown') {
+          const modFn = fnEnv.get(`${typeHead}::${memberTail}`);
+          if (modFn && modFn.kind === 'Func') {
+            return modFn.ret;
+          }
+        }
         if (typeHead === 'Bytes') return T_BYTES;
         if (/^[A-Z][A-Za-z0-9_]*$/.test(typeHead)) return tEnum(typeHead);
       }
@@ -3205,6 +3424,7 @@ export function extractPipeContext(
   pos: number,
   wasmSymbols: readonly WasmSymbolInfo[],
   scope: CursorScope,
+  profile: CompileProfile = 'aoc',
 ): PipeContext | null {
   if (isInsideCommentOrString(docText, pos)) return null;
   const prefix = docText.slice(0, pos);
@@ -3219,7 +3439,7 @@ export function extractPipeContext(
   const beforeOp = stripLeadingStmtPrefix(logical.slice(0, logical.length - match[0].length));
   if (!beforeOp) return null;
 
-  const { env, fnEnv } = buildTypeEnvironment(docText, pos, wasmSymbols, scope);
+  const { env, fnEnv } = buildTypeEnvironment(docText, pos, wasmSymbols, scope, profile);
   const lhsTy = inferExprTypeInternal(beforeOp, env, fnEnv, 0);
   const stepInputType =
     op === '|>'
@@ -3501,9 +3721,47 @@ export function buildTypeEnvironment(
   pos: number,
   wasmSymbols: readonly WasmSymbolInfo[],
   scope: CursorScope,
-): { env: Map<string, AocType>; fnEnv: Map<string, AocType> } {
+  profile: CompileProfile = 'aoc',
+): { env: Map<string, AocType>; fnEnv: Map<string, AocType>; visImports: VisImportBinding } {
   const env = new Map<string, AocType>();
   const fnEnv = new Map<string, AocType>();
+  const visImports = parseVisImports(docText, profile);
+  const parseAnnotation = (raw: string) => {
+    const normalized = raw
+      .trim()
+      .replace(
+        /\b(?:std::vis|([A-Za-z_][A-Za-z0-9_]*))::VisScene\b/g,
+        (full, alias?: string) => (!alias || visImports.moduleAliases.has(alias) ? 'VisScene' : full),
+      )
+      .replace(/\b[A-Za-z_]\w*\b/g, (name) => (visImports.sceneTypes.has(name) ? 'VisScene' : name));
+    return parseAocType(normalized);
+  };
+
+  // 0. Seed imported `std::vis` module functions (`vis.scene`, `vis::scene`, aliased `v.scene`, selective/glob `scene`)
+  const registerVisModulePrefix = (prefix: string) => {
+    for (const fn of VIS_MODULE_FUNCTIONS) {
+      fnEnv.set(`${prefix}::${fn.name}`, {
+        kind: 'Func',
+        params: [],
+        ret: fn.returnType === 'VisScene' ? T_VIS_SCENE : T_UNIT,
+      });
+    }
+  };
+  for (const alias of visImports.moduleAliases) {
+    registerVisModulePrefix(alias);
+  }
+  if (visImports.hasVisImport) {
+    registerVisModulePrefix('std::vis');
+  }
+  for (const [localName, canonicalName] of visImports.directFns.entries()) {
+    const fn = VIS_FUNCTION_BY_NAME.get(canonicalName);
+    if (!fn) continue;
+    fnEnv.set(localName, {
+      kind: 'Func',
+      params: [],
+      ret: fn.returnType === 'VisScene' ? T_VIS_SCENE : T_UNIT,
+    });
+  }
 
   // 1. Seed from compiler-inferred WASM symbols (sorted lowest -> highest priority so local shadows outer)
   const visible = wasmSymbols
@@ -3511,7 +3769,8 @@ export function buildTypeEnvironment(
     .sort((a, b) => symbolScopePriority(a, scope) - symbolScopePriority(b, scope));
 
   for (const sym of visible) {
-    const ty = parseAocType(sym.detail);
+    if (sym.kind === 'module') continue;
+    const ty = parseAnnotation(sym.detail);
     if (sym.kind === 'fn') {
       fnEnv.set(sym.name, ty);
     } else {
@@ -3577,25 +3836,22 @@ export function buildTypeEnvironment(
       }
     }
 
-    const fnMatch = code.match(
-      /^\s*(?:pub\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\(/,
-    );
-    if (fnMatch) {
-      const fnName = fnMatch[1]!;
-      const openParen = code.indexOf('(', fnMatch[0].length - 1);
-      const closeParen = openParen >= 0 ? findMatchingClose(code, openParen) : -1;
+    const fnHdr = parseFnHeader(code);
+    if (fnHdr) {
+      const { name: fnName, openParen, closeParen } = fnHdr;
       const paramTypes: AocType[] = [];
       const namedParamTypes: Array<[string, AocType]> = [];
       if (openParen >= 0 && closeParen > openParen) {
         const paramsStr = code.slice(openParen + 1, closeParen).trim();
         if (paramsStr.length > 0) {
-          for (const rawParam of splitTopLevel(paramsStr, ',')) {
+          for (const rawParam of splitTopLevel(paramsStr, ',', true)) {
             const cleaned = rawParam.trim().replace(/^(?:mut|own|ref)\s+/, '');
             if (cleaned === 'self') continue;
             const colonPos = cleaned.indexOf(':');
             if (colonPos > 0) {
               const pName = cleaned.slice(0, colonPos).trim();
-              const pTy = parseAocType(cleaned.slice(colonPos + 1).trim());
+              const rawType = splitTopLevel(cleaned.slice(colonPos + 1), '=', true)[0]!.trim();
+              const pTy = parseAnnotation(rawType);
               paramTypes.push(pTy);
               if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(pName) && pTy.kind !== 'Unknown') {
                 namedParamTypes.push([pName, pTy]);
@@ -3608,11 +3864,10 @@ export function buildTypeEnvironment(
       }
       const afterClose = closeParen >= 0 ? code.slice(closeParen + 1) : '';
       const retMatch = afterClose.match(/^\s*->\s*([\s\S]+?)\s*:/);
-      const retTy = retMatch ? parseAocType(retMatch[1]!) : T_UNIT;
+      const retTy = retMatch ? parseAnnotation(retMatch[1]!) : T_UNIT;
       fnEnv.set(fnName, { kind: 'Func', params: paramTypes, ret: retTy });
 
-      const colonIdx = closeParen >= 0 ? code.indexOf(':', closeParen) : code.indexOf(':');
-      const isSingleLine = colonIdx >= 0 && code.slice(colonIdx + 1).trim().length > 0;
+      const isSingleLine = hasInlineFunctionBody(code, closeParen);
       if (!isSingleLine) {
         fnStack.push({ name: fnName, indent: lineIndent });
         if (fnName === scope.fnName) {
@@ -3720,7 +3975,7 @@ export function buildTypeEnvironment(
         }
       }
       if (!RESERVED_CONST_KEYWORDS.has(lhs) && !NON_RECEIVER_KEYWORDS.has(lhs.split(/\s+/)[0] ?? '')) {
-        const annotatedTy = annotatedRaw ? parseAocType(annotatedRaw) : T_UNKNOWN;
+        const annotatedTy = annotatedRaw ? parseAnnotation(annotatedRaw) : T_UNKNOWN;
         const inferredTy = inferExprTypeInternal(rhs, env, fnEnv, 0);
         const rhsTy =
           annotatedTy.kind !== 'Unknown'
@@ -3761,7 +4016,7 @@ export function buildTypeEnvironment(
   bindPipeTopicIt(logicalCursorLine, env, fnEnv);
   bindInlineLambdaParams(logicalCursorLine, env, fnEnv);
 
-  return { env, fnEnv };
+  return { env, fnEnv, visImports };
 }
 
 export function resolveReceiverType(
@@ -3770,8 +4025,9 @@ export function resolveReceiverType(
   receiverExpr: string,
   wasmSymbols: readonly WasmSymbolInfo[],
   scope: CursorScope,
+  profile: CompileProfile = 'aoc',
 ): AocType {
-  const { env, fnEnv } = buildTypeEnvironment(docText, pos, wasmSymbols, scope);
+  const { env, fnEnv } = buildTypeEnvironment(docText, pos, wasmSymbols, scope, profile);
   return inferExprTypeInternal(receiverExpr, env, fnEnv, 0);
 }
 
@@ -3840,6 +4096,7 @@ export function isReceiverKindWithMembers(ty: AocType): ty is Extract<
     ty.kind === 'Line3' ||
     ty.kind === 'Circle' ||
     ty.kind === 'Sphere' ||
+    ty.kind === 'VisScene' ||
     ty.kind === 'Char' ||
     ty.kind === 'Int' ||
     isSizedIntKind(ty.kind)
@@ -3849,7 +4106,9 @@ export function isReceiverKindWithMembers(ty: AocType): ty is Extract<
 function buildDeduplicatedUnknownMembers(): ResolvedMember[] {
   const byNameOrder: string[] = [];
   const seen = new Set<string>();
-  for (const [, docs] of MEMBERS_BY_RECEIVER.entries()) {
+  for (const [recv, docs] of MEMBERS_BY_RECEIVER.entries()) {
+    // Opt-in `std::vis` handle methods should not pollute unannotated parameters in non-vis files
+    if (recv === 'VisScene') continue;
     for (const doc of docs) {
       if (!seen.has(doc.name)) {
         seen.add(doc.name);
@@ -3860,7 +4119,7 @@ function buildDeduplicatedUnknownMembers(): ResolvedMember[] {
 
   const merged: ResolvedMember[] = [];
   for (const name of byNameOrder) {
-    const docs = MEMBERS_BY_NAME.get(name) ?? [];
+    const docs = (MEMBERS_BY_NAME.get(name) ?? []).filter((d) => d.receiver !== 'VisScene');
     if (docs.length === 0) continue;
 
     // Sub-group receivers by `(params, returnType)` so identical signatures collapse cleanly
@@ -3976,7 +4235,10 @@ const UNKNOWN_RECEIVER_MEMBER_BY_NAME: ReadonlyMap<string, ResolvedMember> = new
   UNKNOWN_RECEIVER_MEMBERS.map((m) => [m.doc.name, m]),
 );
 
-export function getMembersForType(receiverType: AocType): {
+export function getMembersForType(
+  receiverType: AocType,
+  profile?: CompileProfile,
+): {
   resolvedReceiver: AocType;
   wasOpt: boolean;
   members: ResolvedMember[];
@@ -3986,6 +4248,9 @@ export function getMembersForType(receiverType: AocType): {
   if (isReceiverKindWithMembers(type)) {
     const rawMembers = MEMBERS_BY_RECEIVER.get(type.kind) ?? [];
     const filtered = rawMembers.filter((member) => {
+      if (profile === 'aoc' && type.kind === 'Int' && member.profile === 'core') {
+        return false;
+      }
       if (!member.itemConstraint) return true;
       if ((type.kind === 'List' || type.kind === 'Set') && member.itemConstraint === 'Str') {
         return type.item.kind === 'Str' || type.item.kind === 'Unknown';
@@ -4018,7 +4283,10 @@ export function findMemberDocForType(
 ): ResolvedMember | null {
   const { type } = unwrapOpt(receiverType);
   if (type.kind === 'Unknown') {
-    return UNKNOWN_RECEIVER_MEMBER_BY_NAME.get(memberName) ?? null;
+    const unknownMatch = UNKNOWN_RECEIVER_MEMBER_BY_NAME.get(memberName);
+    if (unknownMatch) return unknownMatch;
+    const visDoc = (MEMBERS_BY_RECEIVER.get('VisScene') ?? []).find((d) => d.name === memberName);
+    return visDoc ? formatResolvedMember(visDoc, T_VIS_SCENE) : null;
   }
   const { members } = getMembersForType(receiverType);
   return members.find((m) => m.doc.name === memberName) ?? null;
@@ -4075,36 +4343,50 @@ export function collectNominalMembers(
     }
 
     if (mode === null) {
-      const inlineStructMatch = trimmed.match(
-        /^(?:pub\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)(?:<[^>]*>)?\s*\{([^}]*)\}/,
-      );
-      if (inlineStructMatch) {
-        if (inlineStructMatch[1] === typeName) {
-          for (const part of splitTopLevel(inlineStructMatch[2]!, ',')) {
-            pushField(part);
+      const structHead = trimmed.match(/^(?:pub\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)/);
+      if (structHead) {
+        const afterGenerics = skipBalancedAngles(trimmed, structHead[0].length);
+        if (afterGenerics >= 0) {
+          const rest = trimmed.slice(afterGenerics).trim();
+          if (rest.startsWith('{') && rest.length > 1) {
+            const closeBrace = findMatchingClose(rest, 0);
+            if (closeBrace > 0 && structHead[1] === typeName) {
+              for (const part of splitTopLevel(rest.slice(1, closeBrace), ',', true)) {
+                pushField(part);
+              }
+            }
+            continue;
+          }
+          if ((rest === ':' || rest === '{') && structHead[1] === typeName) {
+            mode = 'struct';
+            blockIndent = indent;
+            usesBraces = rest === '{';
+            continue;
           }
         }
-        continue;
       }
 
-      const structMatch = trimmed.match(
-        /^(?:pub\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)(?:<[^>]*>)?\s*(:|\{)\s*$/,
-      );
-      if (structMatch && structMatch[1] === typeName) {
-        mode = 'struct';
-        blockIndent = indent;
-        usesBraces = structMatch[2] === '{';
-        continue;
-      }
-
-      const implMatch = trimmed.match(
-        /^impl(?:<[^>]*>)?\s+([A-Za-z_][A-Za-z0-9_]*)(?:<[^>]*>)?\s*(:|\{)\s*$/,
-      );
-      if (implMatch && implMatch[1] === typeName) {
-        mode = 'impl';
-        blockIndent = indent;
-        usesBraces = implMatch[2] === '{';
-        continue;
+      const implHead = trimmed.match(/^impl\b/);
+      if (implHead) {
+        const afterImplGenerics = skipBalancedAngles(trimmed, implHead[0].length);
+        if (afterImplGenerics >= 0) {
+          const targetMatch = trimmed.slice(afterImplGenerics).match(/^\s+([A-Za-z_][A-Za-z0-9_]*)/);
+          if (targetMatch) {
+            const afterTargetGenerics = skipBalancedAngles(
+              trimmed,
+              afterImplGenerics + targetMatch[0].length,
+            );
+            if (afterTargetGenerics >= 0) {
+              const rest = trimmed.slice(afterTargetGenerics).trim();
+              if ((rest === ':' || rest === '{') && targetMatch[1] === typeName) {
+                mode = 'impl';
+                blockIndent = indent;
+                usesBraces = rest === '{';
+                continue;
+              }
+            }
+          }
+        }
       }
       continue;
     }
@@ -4119,37 +4401,39 @@ export function collectNominalMembers(
         pushField(trimmed);
       }
     } else if (mode === 'impl') {
-      const fnMatch = trimmed.match(
-        /^(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([\s\S]*)\)\s*(?:->\s*([\s\S]+?))?\s*(?::|\{)/,
-      );
-      if (fnMatch) {
-        const mName = fnMatch[1]!;
-        const rawParams = fnMatch[2]!.trim();
-        const rawRet = fnMatch[3]?.trim() || 'Unit';
-        const paramParts = rawParams
-          ? splitTopLevel(rawParams, ',')
-              .map((p) => p.trim())
-              .filter((p) => p !== 'self' && p !== 'mut self' && p !== 'own self' && p !== '&self' && p !== '&mut self')
-          : [];
-        const paramsFmt = `(${paramParts.join(', ')})`;
-        if (!seen.has(mName)) {
-          seen.add(mName);
-          members.push({
-            doc: {
-              name: mName,
-              receiver: 'Int',
-              kind: 'method',
-              params: paramsFmt,
+      const fnHdr = parseFnHeader(trimmed);
+      if (fnHdr && fnHdr.closeParen > fnHdr.openParen) {
+        const afterClose = trimmed.slice(fnHdr.closeParen + 1);
+        const tailMatch = afterClose.match(/^\s*(?:->\s*([\s\S]+?))?\s*(?::|\{)/);
+        if (tailMatch) {
+          const mName = fnHdr.name;
+          const rawParams = trimmed.slice(fnHdr.openParen + 1, fnHdr.closeParen).trim();
+          const rawRet = tailMatch[1]?.trim() || 'Unit';
+          const paramParts = rawParams
+            ? splitTopLevel(rawParams, ',', true)
+                .map((p) => p.trim())
+                .filter((p) => p !== 'self' && p !== 'mut self' && p !== 'own self' && p !== '&self' && p !== '&mut self')
+            : [];
+          const paramsFmt = `(${paramParts.join(', ')})`;
+          if (!seen.has(mName)) {
+            seen.add(mName);
+            members.push({
+              doc: {
+                name: mName,
+                receiver: 'Int',
+                kind: 'method',
+                params: paramsFmt,
+                returnType: rawRet,
+                takesArgs: paramParts.length === 0 ? 'none' : 'required',
+                summaryRu: `Метод ${mName} типа ${typeName}.`,
+                boost: 19,
+                profile: 'core',
+              },
+              signature: `${typeName}.${mName}${paramsFmt} -> ${rawRet}`,
+              detail: `${paramsFmt} -> ${rawRet}`,
               returnType: rawRet,
-              takesArgs: paramParts.length === 0 ? 'none' : 'required',
-              summaryRu: `Метод ${mName} типа ${typeName}.`,
-              boost: 19,
-              profile: 'core',
-            },
-            signature: `${typeName}.${mName}${paramsFmt} -> ${rawRet}`,
-            detail: `${paramsFmt} -> ${rawRet}`,
-            returnType: rawRet,
-          });
+            });
+          }
         }
       }
     }
@@ -4198,6 +4482,8 @@ export function receiverSectionLabel(receiverType: AocType): string {
       return 'Окружность · Circle';
     case 'Sphere':
       return 'Сфера · Sphere';
+    case 'VisScene':
+      return 'Сцена визуализации (VisScene)';
     case 'Char':
       return 'Символ · Char';
     case 'Int':

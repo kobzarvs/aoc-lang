@@ -6,7 +6,12 @@ import {
   type CompletionResult,
 } from '@codemirror/autocomplete';
 import type { EditorView } from '@codemirror/view';
-import { AOCLANG_BUILTINS } from '../core/advisor/builtinsCatalog';
+import {
+  AOCLANG_BUILTINS,
+  VIS_FUNCTION_BY_NAME,
+  VIS_MODULE_FUNCTIONS,
+  formatVisDocWithKwargs,
+} from '../core/advisor/builtinsCatalog';
 import type {
   BuiltinDoc,
   CompileProfile,
@@ -65,32 +70,57 @@ const STATIC_COMPLETION_ENTRIES: StaticCompletionEntry[] = AOCLANG_BUILTINS.filt
 
 const AOC_PROLOGUE_ONLY_DECLS = new Set([
   'import',
-  'pub',
-  'struct',
-  'enum',
-  'impl',
+  'use',
+  'use vis',
+  'import vis',
   'extern',
   'program!',
   'module!',
   'tests!',
 ]);
 
+const SECTION_TYPE_KEYWORDS = new Set(['pub', 'struct', 'enum', 'impl', 'type']);
+
 function isBuiltinVisibleInProfile(
   doc: BuiltinDoc,
   profile: CompileProfile,
   hasStdAocImport: boolean,
   inAocSection: boolean,
+  sectionTopLevel: boolean,
 ): boolean {
   const docProfile = doc.profile ?? 'std';
   if (profile === 'core') {
     if (docProfile === 'aoc' && !hasStdAocImport) return false;
     return true;
   }
+  if (inAocSection && SECTION_TYPE_KEYWORDS.has(doc.name)) return sectionTopLevel;
   // Default 'aoc' profile
   if (inAocSection && docProfile === 'core' && AOC_PROLOGUE_ONLY_DECLS.has(doc.name)) {
     return false;
   }
   return true;
+}
+
+function createCallableApply(
+  name: string,
+  takesArgs: 'none' | 'optional' | 'required' | undefined,
+): (view: EditorView, completion: Completion, from: number, to: number) => void {
+  return (view, _completion, from, to) => {
+    const nextChar = view.state.doc.sliceString(to, to + 1);
+    if (nextChar === '(') {
+      view.dispatch({
+        changes: { from, to, insert: name },
+        selection: { anchor: from + name.length },
+      });
+      return;
+    }
+    const insert = `${name}()`;
+    const cursorPos = takesArgs === 'none' ? from + insert.length : from + name.length + 1;
+    view.dispatch({
+      changes: { from, to, insert },
+      selection: { anchor: cursorPos },
+    });
+  };
 }
 
 function createMemberApply(
@@ -99,23 +129,19 @@ function createMemberApply(
   if (doc.kind === 'property') {
     return doc.name;
   }
-  return (view, _completion, from, to) => {
-    const nextChar = view.state.doc.sliceString(to, to + 1);
-    if (nextChar === '(') {
-      view.dispatch({
-        changes: { from, to, insert: doc.name },
-        selection: { anchor: from + doc.name.length },
-      });
-      return;
-    }
-    const insert = `${doc.name}()`;
-    const cursorPos =
-      doc.takesArgs === 'none' ? from + insert.length : from + doc.name.length + 1;
-    view.dispatch({
-      changes: { from, to, insert },
-      selection: { anchor: cursorPos },
-    });
-  };
+  return createCallableApply(doc.name, doc.takesArgs);
+}
+
+function buildVisModuleCompletions(moduleLabel: string): Completion[] {
+  return VIS_MODULE_FUNCTIONS.map((fn) => ({
+    label: fn.name,
+    type: 'function',
+    detail: `${fn.params} -> ${fn.returnType}`,
+    info: formatVisDocWithKwargs(fn),
+    section: `Визуализация · ${moduleLabel}`,
+    boost: fn.boost,
+    apply: createCallableApply(fn.name, fn.takesArgs),
+  }));
 }
 
 function createPipeMemberApply(
@@ -139,11 +165,88 @@ export function aoclangCompletionSource(
 
   const scope = detectCursorScope(docText, pos);
   const wasmSymbols = getSymbols();
-  const hasStdAocImport = /\bimport\s+std::aoc\b/.test(docText);
+  const hasStdAocImport = /\b(?:import|use)\s+std::aoc\b/.test(docText);
   const inAocSection = scope.section !== null;
+  const { env, visImports } = buildTypeEnvironment(docText, pos, wasmSymbols, scope, profile);
   const visibleStaticCompletions = STATIC_COMPLETION_ENTRIES.filter((entry) =>
-    isBuiltinVisibleInProfile(entry.doc, profile, hasStdAocImport, inAocSection),
+    isBuiltinVisibleInProfile(entry.doc, profile, hasStdAocImport, inAocSection, Boolean(scope.atSectionTopLevel)),
   ).map((entry) => entry.option);
+
+  // 0. Prologue import/use target completion (`use |`, `import v|`, `use std::|`, `use vis::{|}`)
+  const lineStart = docText.lastIndexOf('\n', pos - 1) + 1;
+  const linePrefix = docText.slice(lineStart, pos);
+  if (!inAocSection || profile === 'core') {
+    const visListImportMatch = linePrefix.match(
+      /^\s*(?:pub\s+)?(?:use|import)\s+(?:std::)?vis(?:::|\.)\{[^}]*?([A-Za-z0-9_]*)$/,
+    );
+    if (visListImportMatch) {
+      const partial = visListImportMatch[1] ?? '';
+      return {
+        from: pos - partial.length,
+        options: [{ label: 'VisScene', type: 'type' }, ...VIS_MODULE_FUNCTIONS.map((fn) => ({
+          label: fn.name,
+          type: 'function',
+          detail: `${fn.params} -> ${fn.returnType}`,
+          info: formatVisDocWithKwargs(fn),
+          section: 'Визуализация · std::vis',
+          boost: fn.boost,
+        }))],
+        validFor: /^[A-Za-z0-9_]*$/,
+      };
+    }
+
+    const stdModImportMatch = linePrefix.match(/^\s*(?:pub\s+)?(?:use|import)\s+std::([A-Za-z0-9_]*)$/);
+    if (stdModImportMatch) {
+      const partial = stdModImportMatch[1] ?? '';
+      return {
+        from: pos - partial.length,
+        options: [
+          {
+            label: 'vis',
+            type: 'namespace',
+            detail: 'std::vis',
+            info: 'Встроенный модуль интерактивной визуализации (сцены, шаги, 2D-геометрия, сетки, графы, диаграммы).',
+            boost: 25,
+          },
+          {
+            label: 'aoc::*',
+            type: 'namespace',
+            detail: 'std::aoc::*',
+            info: 'Прелюдия алгоритмов и коллекций AoC для профиля Core.',
+            boost: 20,
+          },
+        ],
+        validFor: /^[A-Za-z0-9_]*$/,
+      };
+    }
+
+    const bareModImportMatch = linePrefix.match(/^\s*(?:pub\s+)?(?:use|import)\s+([A-Za-z0-9_]*)$/);
+    if (bareModImportMatch) {
+      const partial = bareModImportMatch[1] ?? '';
+      if (partial.length > 0 || context.explicit) {
+        return {
+          from: pos - partial.length,
+          options: [
+            {
+              label: 'vis',
+              type: 'namespace',
+              detail: 'std::vis',
+              info: 'Встроенный модуль интерактивной визуализации (сцены, шаги, 2D-геометрия, сетки, графы, диаграммы).',
+              boost: 25,
+            },
+            {
+              label: 'std::vis',
+              type: 'namespace',
+              detail: 'std::vis',
+              info: 'Полный путь к модулю интерактивной визуализации std::vis.',
+              boost: 22,
+            },
+          ],
+          validFor: /^[A-Za-z0-9_]*$/,
+        };
+      }
+    }
+  }
 
   // 1. Context-aware member completion after `.`
   const dot = extractDotContext(docText, pos);
@@ -153,7 +256,27 @@ export function aoclangCompletionSource(
       return null;
     }
 
-    const receiverType = resolveReceiverType(docText, pos, dot.receiverExpr, wasmSymbols, scope);
+    // Imported `vis.` (or aliased `v.`) module completions
+    const shadowedByLocal = env.get(dot.receiverExpr);
+    const isShadowed = shadowedByLocal !== undefined && shadowedByLocal.kind !== 'Unknown';
+    if (!isShadowed && visImports.moduleAliases.has(dot.receiverExpr)) {
+      return {
+        from: dot.from,
+        options: buildVisModuleCompletions(dot.receiverExpr),
+        validFor: /^[A-Za-z0-9_!]*$/,
+      };
+    }
+    // Gate unimported `vis.` when `vis` is neither imported nor bound as a local variable/symbol
+    if (
+      dot.receiverExpr === 'vis' &&
+      !visImports.moduleAliases.has('vis') &&
+      !isShadowed &&
+      !wasmSymbols.some((s) => s.name === 'vis' && isSymbolVisibleInScope(s, scope))
+    ) {
+      return null;
+    }
+
+    const receiverType = resolveReceiverType(docText, pos, dot.receiverExpr, wasmSymbols, scope, profile);
     if (dot.receiverExpr === 'Ray' && receiverType.kind === 'Unknown') {
       const staticRayThrough: MemberDoc = {
         name: 'through',
@@ -181,7 +304,7 @@ export function aoclangCompletionSource(
       };
     }
     const { type: unwrappedReceiverType } = unwrapOpt(receiverType);
-    const { resolvedReceiver, wasOpt, members } = getMembersForType(receiverType);
+    const { resolvedReceiver, wasOpt, members } = getMembersForType(receiverType, profile);
     const nominalMembers: ResolvedMember[] =
       unwrappedReceiverType.kind === 'Struct' || unwrappedReceiverType.kind === 'Enum'
         ? collectNominalMembers(docText, unwrappedReceiverType.name)
@@ -215,10 +338,10 @@ export function aoclangCompletionSource(
   }
 
   // 2. Context-aware UFCS completion right after a pipeline operator (`|>`, `|?>`, `|>>`, `|?>>`)
-  const pipeCtx = extractPipeContext(docText, pos, wasmSymbols, scope);
+  const pipeCtx = extractPipeContext(docText, pos, wasmSymbols, scope, profile);
   if (pipeCtx) {
     if (pipeCtx.partial.length === 0 && !context.explicit) return null;
-    const { resolvedReceiver, wasOpt, members } = getMembersForType(pipeCtx.stepInputType);
+    const { resolvedReceiver, wasOpt, members } = getMembersForType(pipeCtx.stepInputType, profile);
     const baseHeader = receiverSectionLabel(resolvedReceiver);
     const sectionHeader =
       pipeCtx.op === '|>' && wasOpt ? `${baseHeader} (используйте |?> для Opt)` : baseHeader;
@@ -280,12 +403,30 @@ export function aoclangCompletionSource(
     };
   }
 
-  // 2.5 Static path completion (`Bytes::new`, `Bytes::from`, `Enum::Variant`)
-  const pathMatch = context.matchBefore(/([A-Za-z_][A-Za-z0-9_]*)::([A-Za-z0-9_]*)$/);
+  // 2.5 Static path completion (`vis::scene`, `std::vis::scene`, `Bytes::new`, `Bytes::from`)
+  const pathMatch = context.matchBefore(/((?:std::)?[A-Za-z_][A-Za-z0-9_]*)::([A-Za-z0-9_]*)$/);
   if (pathMatch) {
-    const [, typePath, memberPrefix] = pathMatch.text.match(/^([A-Za-z_][A-Za-z0-9_]*)::([A-Za-z0-9_]*)$/) ?? [];
+    const [, typePath, memberPrefix] =
+      pathMatch.text.match(/^((?:std::)?[A-Za-z_][A-Za-z0-9_]*)::([A-Za-z0-9_]*)$/) ?? [];
+    const fromPos = pathMatch.to - (memberPrefix?.length ?? 0);
+    if (typePath) {
+      const existingPathVar = env.get(typePath);
+      const isShadowed = existingPathVar !== undefined && existingPathVar.kind !== 'Unknown';
+      if (
+        (!isShadowed && visImports.moduleAliases.has(typePath)) ||
+        (typePath === 'std::vis' && visImports.hasVisImport)
+      ) {
+        return {
+          from: fromPos,
+          options: buildVisModuleCompletions(typePath),
+          validFor: /^[A-Za-z0-9_]*$/,
+        };
+      }
+      if (typePath === 'vis' || typePath === 'std::vis') {
+        return null;
+      }
+    }
     if (typePath === 'Bytes') {
-      const fromPos = pathMatch.to - (memberPrefix?.length ?? 0);
       return {
         from: fromPos,
         options: [
@@ -380,7 +521,6 @@ export function aoclangCompletionSource(
   }
 
   // Also surface freshly typed local bindings before WASM debounce settles
-  const { env } = buildTypeEnvironment(docText, pos, wasmSymbols, scope);
   for (const [name, ty] of env.entries()) {
     if (bestDynamic.has(name)) continue;
     const formatted = formatAocType(ty);
@@ -392,6 +532,42 @@ export function aoclangCompletionSource(
         detail: scope.section ? `${formatted} (${scope.section})` : formatted,
         info: `локальная переменная типа ${formatted}`,
         boost: 12,
+      },
+    });
+  }
+
+  // Surface imported `vis` module aliases (`vis` or `as alias`) and selective/glob `vis` functions
+  for (const alias of visImports.moduleAliases) {
+    if (bestDynamic.has(alias)) continue;
+    bestDynamic.set(alias, {
+      priority: 2,
+      option: {
+        label: alias,
+        type: 'namespace',
+        detail: alias === 'vis' ? 'module std::vis' : 'module std::vis (alias)',
+        info: 'Встроенный модуль интерактивной визуализации std::vis.',
+        boost: 15,
+      },
+    });
+  }
+  for (const alias of visImports.sceneTypes) {
+    if (!bestDynamic.has(alias)) {
+      bestDynamic.set(alias, { priority: 2, option: { label: alias, type: 'type', detail: 'VisScene' } });
+    }
+  }
+  for (const [localName, canonicalName] of visImports.directFns.entries()) {
+    if (bestDynamic.has(localName)) continue;
+    const visFn = VIS_FUNCTION_BY_NAME.get(canonicalName);
+    if (!visFn) continue;
+    bestDynamic.set(localName, {
+      priority: 2,
+      option: {
+        label: localName,
+        type: 'function',
+        detail: `${visFn.params} -> ${visFn.returnType}`,
+        info: formatVisDocWithKwargs(visFn),
+        boost: 14,
+        apply: createCallableApply(localName, visFn.takesArgs),
       },
     });
   }

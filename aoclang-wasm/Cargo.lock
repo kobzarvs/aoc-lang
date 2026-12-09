@@ -3,6 +3,26 @@
 version = 4
 
 [[package]]
+name = "aoclang"
+version = "0.1.0"
+dependencies = [
+ "aoclang-aoc",
+ "aoclang-macros",
+ "aoclang-rt-alloc",
+ "aoclang-rt-core",
+ "aoclang-rt-std",
+]
+
+[[package]]
+name = "aoclang-aoc"
+version = "0.1.0"
+dependencies = [
+ "aoclang-rt-alloc",
+ "aoclang-rt-core",
+ "aoclang-rt-std",
+]
+
+[[package]]
 name = "aoclang-core"
 version = "0.1.0"
 dependencies = [
@@ -10,9 +30,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "aoclang-macros"
+version = "0.1.0"
+dependencies = [
+ "aoclang-core",
+ "proc-macro2",
+]
+
+[[package]]
+name = "aoclang-rt-alloc"
+version = "0.1.0"
+dependencies = [
+ "aoclang-rt-core",
+]
+
+[[package]]
+name = "aoclang-rt-core"
+version = "0.1.0"
+
+[[package]]
+name = "aoclang-rt-std"
+version = "0.1.0"
+dependencies = [
+ "aoclang-rt-alloc",
+ "aoclang-rt-core",
+]
+
+[[package]]
 name = "aoclang-wasm"
 version = "0.1.0"
 dependencies = [
+ "aoclang",
  "aoclang-core",
  "proc-macro2",
  "serde",

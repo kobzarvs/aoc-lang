@@ -400,7 +400,16 @@ export class MockAocPageClient implements IAocPageClient {
     for (const fn of this.listeners) fn(snap);
   }
 
+  private personalInputOverride: string | null = null;
+
+  setPersonalInputOverride(text: string | null): void {
+    this.personalInputOverride = text;
+  }
+
   async fetchPersonalInput(_userHash: string, year: number, day: number): Promise<string> {
+    if (this.personalInputOverride !== null) {
+      return this.personalInputOverride;
+    }
     const matched = MOCK_SCENARIOS.find((s) => s.id === `${year}-day${day}`);
     return matched?.personalInput ?? this.currentScenario.personalInput;
   }

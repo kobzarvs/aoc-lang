@@ -1,6 +1,304 @@
 import type { BuiltinDoc, BuiltinProfile, MemberDoc, ReceiverKind } from '../domain/schemas';
 
+export interface VisFuncDoc {
+  name: string;
+  /** True only for `title`, `scene`, `view` (module-only; not callable on `VisScene`). */
+  moduleOnly: boolean;
+  params: string;
+  returnType: string;
+  takesArgs: 'none' | 'optional' | 'required';
+  kwargs: readonly string[];
+  boost: number;
+  summaryRu: string;
+}
+
+export function formatVisDocWithKwargs(doc: VisFuncDoc): string {
+  if (doc.kwargs.length === 0) return doc.summaryRu;
+  return `${doc.summaryRu} Именованные параметры (kwargs): ${doc.kwargs.join(', ')}.`;
+}
+
+/**
+ * Frozen `std::vis` module catalog (`vis_contract.md` section 2).
+ * Functions with `moduleOnly: false` are available both on `vis.<op>` / `vis::<op>` and `sc.<op>` (`VisScene`).
+ */
+export const VIS_MODULE_FUNCTIONS: readonly VisFuncDoc[] = [
+  {
+    name: 'title',
+    moduleOnly: true,
+    params: '(text: Str)',
+    returnType: 'Unit',
+    takesArgs: 'required',
+    kwargs: [],
+    boost: 21,
+    summaryRu: 'Задаёт общий заголовок визуализации VisTrace (отображается в шапке плеера).',
+  },
+  {
+    name: 'scene',
+    moduleOnly: true,
+    params: '(name: Str, [kind="plane"], [scale=...], [y_axis="auto"], [accumulate=true], [grid=true], [caption=""])',
+    returnType: 'VisScene',
+    takesArgs: 'required',
+    kwargs: [
+      'kind="plane" | "grid" | "graph" | "chart"',
+      'scale="1:1" | "auto" (по умолчанию "auto" для chart, "1:1" для plane, grid и graph)',
+      'y_axis="auto" | "up" | "down"',
+      'accumulate=true',
+      'grid=true',
+      'caption=""',
+    ],
+    boost: 24,
+    summaryRu: 'Создаёт и делает активной сцену визуализации VisScene.',
+  },
+  {
+    name: 'view',
+    moduleOnly: true,
+    params: '(name: Str, [kind="plane"], [scale=...], [y_axis="auto"], [accumulate=true], [grid=true], [caption=""])',
+    returnType: 'VisScene',
+    takesArgs: 'required',
+    kwargs: [
+      'kind="plane" | "grid" | "graph" | "chart"',
+      'scale="1:1" | "auto" (по умолчанию "auto" для chart, "1:1" для plane, grid и graph)',
+      'y_axis="auto" | "up" | "down"',
+      'accumulate=true',
+      'grid=true',
+      'caption=""',
+    ],
+    boost: 18,
+    summaryRu: 'Псевдоним vis.scene(...): создаёт и делает активной сцену визуализации VisScene.',
+  },
+  {
+    name: 'step',
+    moduleOnly: false,
+    params: '([caption], [focus=...], [ms=800])',
+    returnType: 'Unit',
+    takesArgs: 'optional',
+    kwargs: ['focus: Pt | List<Pt> | Rectangle', 'ms=800 (10..60000)'],
+    boost: 23,
+    summaryRu: 'Фиксирует кадр анимации сцены с подписью шага, фокусом камеры и длительностью.',
+  },
+  {
+    name: 'caption',
+    moduleOnly: false,
+    params: '(text: Str)',
+    returnType: 'Unit',
+    takesArgs: 'required',
+    kwargs: [],
+    boost: 17,
+    summaryRu: 'Задаёт подпись сцены для кадров без собственной подписи.',
+  },
+  {
+    name: 'clear',
+    moduleOnly: false,
+    params: '()',
+    returnType: 'Unit',
+    takesArgs: 'none',
+    kwargs: [],
+    boost: 17,
+    summaryRu: 'Очищает передний план для следующего кадра. Фоновые элементы и записанные кадры сохраняются.',
+  },
+  {
+    name: 'point',
+    moduleOnly: false,
+    params: '(p: Pt, [label=""], [group=""], [color=""], [coords=...], [target=false], [axes=false], [size=...], [id=""], [bg=false], [once=false])',
+    returnType: 'Unit',
+    takesArgs: 'required',
+    kwargs: [
+      'label=""',
+      'group=""',
+      'color=""',
+      'coords: Bool',
+      'target=false',
+      'axes=false',
+      'size: Num',
+      'id=""',
+      'bg=false',
+      'once=false',
+    ],
+    boost: 22,
+    summaryRu: 'Рисует 2D-точку p = (x, y) с необязательной подписью, группой, маркером цели и проекциями на оси.',
+  },
+  {
+    name: 'points',
+    moduleOnly: false,
+    params: '(pts: List<Pt> | Set<Pt>, [group=""], [color=""], [size=...], [bg=false], [once=false])',
+    returnType: 'Unit',
+    takesArgs: 'required',
+    kwargs: ['group=""', 'color=""', 'size: Num', 'bg=false', 'once=false'],
+    boost: 20,
+    summaryRu: 'Рисует набор 2D-точек из списка List<Pt> или множества Set<Pt> одним батчем.',
+  },
+  {
+    name: 'segment',
+    moduleOnly: false,
+    params: '(seg | a, b, [label=""], [color=""], [dashed=false], [width=...], [group=""], [bg=false], [once=false])',
+    returnType: 'Unit',
+    takesArgs: 'required',
+    kwargs: ['label=""', 'color=""', 'dashed=false', 'width: Num', 'group=""', 'bg=false', 'once=false'],
+    boost: 20,
+    summaryRu: 'Принимает один двумерный Segment или две точки a и b и рисует отрезок.',
+  },
+  {
+    name: 'midpoint',
+    moduleOnly: false,
+    params: '(a: Pt, b: Pt, [mid: Pt], [label="середина"], [color=""], [group=""], [once=false])',
+    returnType: 'Unit',
+    takesArgs: 'required',
+    kwargs: ['label="середина"', 'color=""', 'group=""', 'once=false'],
+    boost: 18,
+    summaryRu: 'Отмечает середину отрезка между точками a и b (или явно переданную точку mid) с подписью.',
+  },
+  {
+    name: 'arrow',
+    moduleOnly: false,
+    params: '(from: Pt, to: Pt, [label=""], [delta=false], [color=""], [curve=0.0], [dashed=false], [group=""], [once=false])',
+    returnType: 'Unit',
+    takesArgs: 'required',
+    kwargs: ['label=""', 'delta=false', 'color=""', 'curve=0.0', 'dashed=false', 'group=""', 'once=false'],
+    boost: 21,
+    summaryRu: 'Рисует направленную стрелку от from к to (delta=true показывает смещение Δx, Δy; curve задаёт изгиб дуги).',
+  },
+  {
+    name: 'measure',
+    moduleOnly: false,
+    params: '(a: Pt, b: Pt, [label=""], [color=""], [once=false])',
+    returnType: 'Unit',
+    takesArgs: 'required',
+    kwargs: ['label=""', 'color=""', 'once=false'],
+    boost: 18,
+    summaryRu: 'Рисует размерную линию измерения расстояния между точками a и b.',
+  },
+  {
+    name: 'poly',
+    moduleOnly: false,
+    params: '(pts: List<Pt>, [label=""], [color=""], [closed=true], [fill=true], [dashed=false], [group=""], [bg=false], [once=false])',
+    returnType: 'Unit',
+    takesArgs: 'required',
+    kwargs: ['label=""', 'color=""', 'closed=true', 'fill=true', 'dashed=false', 'group=""', 'bg=false', 'once=false'],
+    boost: 19,
+    summaryRu: 'Рисует замкнутый многоугольник (closed=true) или ломаную (closed=false) по вершинам pts.',
+  },
+  {
+    name: 'rect',
+    moduleOnly: false,
+    params: '(box | a, b, [label=""], [color=""], [fill=true], [dashed=false], [group=""], [bg=false], [once=false])',
+    returnType: 'Unit',
+    takesArgs: 'required',
+    kwargs: ['label=""', 'color=""', 'fill=true', 'dashed=false', 'group=""', 'bg=false', 'once=false'],
+    boost: 19,
+    summaryRu: 'Рисует осевой прямоугольник по объекту Rectangle или паре углов (a, b).',
+  },
+  {
+    name: 'grid',
+    moduleOnly: false,
+    params: '(g: Grid, [palette="terrain"], [chars=true], [bg=true])',
+    returnType: 'Unit',
+    takesArgs: 'required',
+    kwargs: ['palette="terrain" | "elevation" | "heat" | Dict<Char | Str, Str>', 'chars=true', 'bg=true'],
+    boost: 22,
+    summaryRu: 'Отрисовывает 2D-сетку символов Grid (по умолчанию как фон bg=true и с осью Y вниз при автоматической ориентации).',
+  },
+  {
+    name: 'cell',
+    moduleOnly: false,
+    params: '(p: Pt, [label=""], [color=""], [group=""], [target=false], [once=false])',
+    returnType: 'Unit',
+    takesArgs: 'required',
+    kwargs: ['label=""', 'color=""', 'group=""', 'target=false', 'once=false'],
+    boost: 21,
+    summaryRu: 'Подсвечивает одну клетку сетки p = (x, y) цветом, группой, подписью или маркером цели.',
+  },
+  {
+    name: 'cells',
+    moduleOnly: false,
+    params: '(pts: List<Pt> | Set<Pt> | Rectangle, [color=""], [group=""], [bg=false], [once=false])',
+    returnType: 'Unit',
+    takesArgs: 'required',
+    kwargs: ['color=""', 'group=""', 'bg=false', 'once=false'],
+    boost: 20,
+    summaryRu: 'Подсвечивает набор клеток сетки из List<Pt>, Set<Pt> или прямоугольника Rectangle.',
+  },
+  {
+    name: 'path',
+    moduleOnly: false,
+    params: '(pts: List<Pt>, [label=""], [color=""], [group=""], [arrows=false], [dashed=false], [once=false])',
+    returnType: 'Unit',
+    takesArgs: 'required',
+    kwargs: ['label=""', 'color=""', 'group=""', 'arrows=false', 'dashed=false', 'once=false'],
+    boost: 21,
+    summaryRu: 'Рисует маршрут по списку точек или клеток pts (arrows=true добавляет стрелки направления).',
+  },
+  {
+    name: 'graph',
+    moduleOnly: false,
+    params: '(g, [directed=false], [layout="auto"])',
+    returnType: 'Unit',
+    takesArgs: 'required',
+    kwargs: ['directed=false', 'layout="auto" | "layered" | "force" | "circle"'],
+    boost: 20,
+    summaryRu: 'Отрисовывает граф из словаря смежности или списка рёбер.',
+  },
+  {
+    name: 'node',
+    moduleOnly: false,
+    params: '(key: Key, [label=""], [color=""], [group=""], [pos=...], [target=false], [once=false])',
+    returnType: 'Unit',
+    takesArgs: 'required',
+    kwargs: ['label=""', 'color=""', 'group=""', 'pos: Pt', 'target=false', 'once=false'],
+    boost: 19,
+    summaryRu: 'Добавляет или подсвечивает вершину графа key с подписью, группой или явной позицией pos=.',
+  },
+  {
+    name: 'edge',
+    moduleOnly: false,
+    params: '(u: Key, v: Key, [label=""], [color=""], [directed=...], [dashed=false], [curve=0.0], [group=""], [once=false])',
+    returnType: 'Unit',
+    takesArgs: 'required',
+    kwargs: ['label=""', 'color=""', 'directed: Bool (по умолчанию наследуется от графа)', 'dashed=false', 'curve=0.0', 'group=""', 'once=false'],
+    boost: 19,
+    summaryRu: 'Добавляет или подсвечивает ребро графа между вершинами u и v.',
+  },
+  {
+    name: 'chart',
+    moduleOnly: false,
+    params: '(data: List<Num> | List<(Key, Num)>, [kind="bar"], [label=""], [color=""], [group=""], [once=false])',
+    returnType: 'Unit',
+    takesArgs: 'required',
+    kwargs: ['kind="bar" | "line" | "area"', 'label=""', 'color=""', 'group=""', 'once=false'],
+    boost: 18,
+    summaryRu: 'Рисует серию диаграммы по списку чисел или пар (ключ, значение).',
+  },
+  {
+    name: 'intervals',
+    moduleOnly: false,
+    params: '(ivs: List<(Num, Num)>, [label=""], [color=""], [group=""], [track=0], [once=false])',
+    returnType: 'Unit',
+    takesArgs: 'required',
+    kwargs: ['label=""', 'color=""', 'group=""', 'track=0', 'once=false'],
+    boost: 18,
+    summaryRu: 'Рисует 1D-интервалы [(lo, hi), ...] на указанной дорожке track=.',
+  },
+];
+
+export const VIS_FUNCTION_BY_NAME: ReadonlyMap<string, VisFuncDoc> = new Map(
+  VIS_MODULE_FUNCTIONS.map((fn) => [fn.name, fn]),
+);
+
+function buildVisSceneMembers(): MemberDoc[] {
+  return VIS_MODULE_FUNCTIONS.filter((fn) => !fn.moduleOnly).map((fn) => ({
+    name: fn.name,
+    receiver: 'VisScene',
+    kind: 'method',
+    params: fn.params,
+    returnType: fn.returnType,
+    takesArgs: fn.takesArgs,
+    boost: fn.boost,
+    profile: 'std',
+    summaryRu: formatVisDocWithKwargs(fn),
+  }));
+}
+
 const SIZED_INT_RECEIVERS: readonly { kind: ReceiverKind; signed: boolean }[] = [
+  { kind: 'Int', signed: true },
   { kind: 'i8', signed: true },
   { kind: 'i16', signed: true },
   { kind: 'i32', signed: true },
@@ -21,6 +319,8 @@ function buildSizedIntMembers(): MemberDoc[] {
       { name: 'checked_add', receiver: kind, kind: 'method', params: '(other)', returnType: `${kind}?`, takesArgs: 'required', boost: 18, profile: 'core', summaryRu: `Проверяемое сложение ${kind} (возвращает null при переполнении).` },
       { name: 'checked_sub', receiver: kind, kind: 'method', params: '(other)', returnType: `${kind}?`, takesArgs: 'required', boost: 17, profile: 'core', summaryRu: `Проверяемое вычитание ${kind} (возвращает null при переполнении).` },
       { name: 'checked_mul', receiver: kind, kind: 'method', params: '(other)', returnType: `${kind}?`, takesArgs: 'required', boost: 16, profile: 'core', summaryRu: `Проверяемое умножение ${kind} (возвращает null при переполнении).` },
+      { name: 'checked_div', receiver: kind, kind: 'method', params: '(other)', returnType: `${kind}?`, takesArgs: 'required', boost: 16, profile: 'core', summaryRu: `Проверяемое деление ${kind} (возвращает null при делении на ноль или переполнении).` },
+      { name: 'checked_rem', receiver: kind, kind: 'method', params: '(other)', returnType: `${kind}?`, takesArgs: 'required', boost: 15, profile: 'core', summaryRu: `Проверяемый остаток от деления ${kind} (возвращает null при делении на ноль или переполнении).` },
       { name: 'wrapping_add', receiver: kind, kind: 'method', params: '(other)', returnType: kind, takesArgs: 'required', boost: 15, profile: 'core', summaryRu: `Циклическое сложение ${kind} по модулю 2^N.` },
       { name: 'wrapping_sub', receiver: kind, kind: 'method', params: '(other)', returnType: kind, takesArgs: 'required', boost: 14, profile: 'core', summaryRu: `Циклическое вычитание ${kind} по модулю 2^N.` },
       { name: 'wrapping_mul', receiver: kind, kind: 'method', params: '(other)', returnType: kind, takesArgs: 'required', boost: 13, profile: 'core', summaryRu: `Циклическое умножение ${kind} по модулю 2^N.` },
@@ -123,6 +423,8 @@ export const AOCLANG_MEMBERS: readonly MemberDoc[] = [
   { name: 'repeat_to', receiver: 'Str', kind: 'method', params: '(n)', returnType: 'Str', takesArgs: 'required', boost: 8, summaryRu: 'Циклически повторяет строку до длины n символов (например, "vr".repeat_to(3) -> "vrv").' },
   { name: 'period_len', receiver: 'Str', kind: 'method', params: '([wild=ch])', returnType: 'Int', takesArgs: 'optional', boost: 8, summaryRu: 'Длина минимального периода строки в символах (с необязательным джокером wild=).' },
   { name: 'period', receiver: 'Str', kind: 'method', params: '([wild=ch], [fill=ch])', returnType: 'Str', takesArgs: 'optional', boost: 8, summaryRu: 'Минимальный шаблон периода строки (при fill= заменяет оставшиеся джокеры).' },
+  { name: 'as_bytes', receiver: 'Str', kind: 'method', params: '()', returnType: '[u8]', takesArgs: 'none', boost: 7, profile: 'core', summaryRu: 'Возвращает UTF-8 байты строки как срез [u8].' },
+  { name: 'as_str', receiver: 'Str', kind: 'method', params: '()', returnType: 'str', takesArgs: 'none', boost: 7, profile: 'core', summaryRu: 'Возвращает заимствованный строковый срез str.' },
 
   // ---- Dict<K, V>
   { name: 'get', receiver: 'Dict', kind: 'method', params: '(key, default)', returnType: 'V', takesArgs: 'required', boost: 20, summaryRu: 'Возвращает значение по ключу key или default, если ключа нет.' },
@@ -322,8 +624,6 @@ export const AOCLANG_MEMBERS: readonly MemberDoc[] = [
   { name: 'unwrap_or', receiver: 'Result', kind: 'method', params: '(default)', returnType: 'T', takesArgs: 'required', boost: 19, profile: 'core', summaryRu: 'Возвращает значение из Ok(v) либо default при Err(e).' },
   { name: 'is_ok', receiver: 'Result', kind: 'method', params: '()', returnType: 'Bool', takesArgs: 'none', boost: 18, profile: 'core', summaryRu: 'Истинно, если результат является вариантом Ok(v).' },
   { name: 'is_err', receiver: 'Result', kind: 'method', params: '()', returnType: 'Bool', takesArgs: 'none', boost: 17, profile: 'core', summaryRu: 'Истинно, если результат является вариантом Err(e).' },
-  { name: 'map', receiver: 'Result', kind: 'method', params: '(f)', returnType: 'Result<U, E>', takesArgs: 'required', boost: 16, profile: 'core', summaryRu: 'Преобразует значение Ok(v) функцией f, оставляя Err(e) без изменений.' },
-  { name: 'map_err', receiver: 'Result', kind: 'method', params: '(f)', returnType: 'Result<T, F>', takesArgs: 'required', boost: 15, profile: 'core', summaryRu: 'Преобразует ошибку Err(e) функцией f, оставляя Ok(v) без изменений.' },
   { name: 'ok', receiver: 'Result', kind: 'method', params: '()', returnType: 'T?', takesArgs: 'none', boost: 14, profile: 'core', summaryRu: 'Преобразует Result<T, E> в опциональное значение T? (null при Err).' },
   { name: 'err', receiver: 'Result', kind: 'method', params: '()', returnType: 'E?', takesArgs: 'none', boost: 13, profile: 'core', summaryRu: 'Извлекает ошибку E? (null при Ok).' },
 
@@ -334,10 +634,14 @@ export const AOCLANG_MEMBERS: readonly MemberDoc[] = [
   { name: 'push', receiver: 'Bytes', kind: 'method', params: '(byte)', returnType: 'Unit', takesArgs: 'required', mutates: true, boost: 17, profile: 'core', summaryRu: 'Добавляет байт u8 в конец буфера Bytes на месте.' },
   { name: 'as_slice', receiver: 'Bytes', kind: 'method', params: '()', returnType: '[u8]', takesArgs: 'none', boost: 15, profile: 'core', summaryRu: 'Возвращает неизменяемый срез байтов [u8].' },
   { name: 'as_bytes', receiver: 'Bytes', kind: 'method', params: '()', returnType: '[u8]', takesArgs: 'none', boost: 14, profile: 'core', summaryRu: 'Возвращает срез байтов [u8] без копирования.' },
+  { name: 'split_at_checked', receiver: 'Bytes', kind: 'method', params: '(mid)', returnType: '([u8], [u8])?', takesArgs: 'required', boost: 13, profile: 'core', summaryRu: 'Безопасно делит буфер на два среза ([u8], [u8]) по границе mid или возвращает null.' },
 
   // ---- str (borrowed string slice)
   { name: 'as_bytes', receiver: 'str', kind: 'method', params: '()', returnType: '[u8]', takesArgs: 'none', boost: 18, profile: 'core', summaryRu: 'Возвращает UTF-8 байты среза строки как [u8].' },
   { name: 'as_str', receiver: 'str', kind: 'method', params: '()', returnType: 'str', takesArgs: 'none', boost: 15, profile: 'core', summaryRu: 'Возвращает строковый срез str.' },
+
+  // ---- VisScene (20 scene visualization methods)
+  ...buildVisSceneMembers(),
 
   // ---- Sized integers (i8..u128, isize, usize)
   ...buildSizedIntMembers(),
@@ -575,7 +879,8 @@ export const AOCLANG_BUILTINS: BuiltinDoc[] = [
   { name: 'f64', kind: 'fn', profile: 'core', signature: 'f64(x) -> Float', summaryRu: 'Приводит число к 64-битному дробному Float (f64).' },
 
   // Core Module & Type Keywords
-  { name: 'import', kind: 'keyword', profile: 'core', signature: 'import ./helper | import std::aoc::*', summaryRu: 'Импортирует локальный модуль (./helper.aoc) или модуль стандартной библиотеки.' },
+  { name: 'import', kind: 'keyword', profile: 'core', signature: 'import vis | import std::vis [as v] | import ./helper | import std::aoc::*', summaryRu: 'Импортирует встроенный модуль визуализации (import vis), стандартную библиотеку или локальный модуль (./helper.aoc).' },
+  { name: 'use', kind: 'keyword', profile: 'core', signature: 'use vis | use std::vis [as v] | use ./helper', summaryRu: 'Контекстный синоним import в прологе файла: подключает модуль визуализации (use vis) или локальный модуль.' },
   { name: 'pub', kind: 'keyword', profile: 'core', signature: 'pub fn | pub struct | pub enum | pub const', summaryRu: 'Делает функцию, тип, константу или поле структуры доступным вне модуля.' },
   { name: 'struct', kind: 'keyword', profile: 'core', signature: 'struct Name:', summaryRu: 'Объявляет номинальную структуру с именованными полями.' },
   { name: 'enum', kind: 'keyword', profile: 'core', signature: 'enum Name:', summaryRu: 'Объявляет номинальное перечисление (алгебраический тип данных).' },
@@ -616,6 +921,22 @@ export const AOCLANG_BUILTINS: BuiltinDoc[] = [
     summaryRu: 'Шаблон функции с мемоизацией через переданный словарь memo.',
     snippet: `fn dp(state, memo):\n    if state in memo:\n        return memo[state]\n    ans = 0\n    memo[state] = ans\n    return ans`,
   },
+  {
+    name: 'use vis',
+    kind: 'snippet',
+    profile: 'core',
+    signature: 'Подключить модуль визуализации vis',
+    summaryRu: 'Добавляет директиву use vis в пролог файла для интерактивной визуализации.',
+    snippet: 'use vis',
+  },
+  {
+    name: 'import vis',
+    kind: 'snippet',
+    profile: 'core',
+    signature: 'Импортировать модуль визуализации vis',
+    summaryRu: 'Добавляет директиву import vis в пролог файла для интерактивной визуализации.',
+    snippet: 'import vis',
+  },
 ];
 
 const CORE_BUILTIN_NAMES = new Set([
@@ -625,7 +946,7 @@ const CORE_BUILTIN_NAMES = new Set([
   'u128', 'usize', 'f32', 'f64',
   'const', 'if', 'elif', 'else', 'match', 'case', 'while', 'for', 'in', 'fn', 'return',
   'break', 'continue', 'pass', 'assert', 'and', 'or', 'not', 'true', 'false', 'null',
-  'import', 'pub', 'struct', 'enum', 'impl', 'unsafe', 'extern', 'when', 'type', 'as', 'let',
+  'import', 'use', 'pub', 'struct', 'enum', 'impl', 'unsafe', 'extern', 'when', 'type', 'as', 'let',
   'mut', 'async', 'await', 'test',
 ]);
 

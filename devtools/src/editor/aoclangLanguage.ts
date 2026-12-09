@@ -85,6 +85,7 @@ const PRIMITIVE_TYPES = new Set([
   'Dict',
   'Set',
   'Opt',
+  'VisScene',
 ]);
 
 interface AocLangState {
@@ -182,10 +183,16 @@ export const aoclangLanguage = StreamLanguage.define<AocLangState>({
       if (word === 'aoc!' || word === 'program!' || word === 'module!' || word === 'tests!') {
         return 'meta';
       }
+      const beforeWord = stream.string.slice(0, stream.start);
+      const afterWord = stream.string.slice(stream.pos);
       if (
         word === 'use' &&
-        /^\s*$/.test(stream.string.slice(0, stream.start)) &&
-        /^\s+aoclang::/.test(stream.string.slice(stream.pos))
+        /^(?:\s*|\s*(?:aoc|program|module|tests)!\s*\{\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*\{\s*)?(?:pub\s+)?|\s*pub\s+)$/.test(
+          beforeWord,
+        ) &&
+        /^\s+(?:\.\.?\/|(?!if\b|elif\b|else\b|and\b|or\b|not\b|in\b)[A-Za-z_][A-Za-z0-9_]*)/.test(
+          afterWord,
+        )
       ) {
         return 'keyword';
       }

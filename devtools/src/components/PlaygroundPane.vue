@@ -1,20 +1,33 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, useTemplateRef, watch } from 'vue';
+import {
+  computed,
+  inject,
+  nextTick,
+  onBeforeUnmount,
+  ref,
+  useTemplateRef,
+  watch,
+} from 'vue';
 import {
   DEFAULT_EXAMPLE_OUTPUT_SPLIT_PCT,
   MAX_EXAMPLE_OUTPUT_SPLIT_PCT,
   MIN_EXAMPLE_OUTPUT_SPLIT_PCT,
+  PERSONAL_INPUT_TARGET_ID,
+  STUDIO_VIS_BRIDGE_KEY,
+  type StudioBottomTab,
 } from '@/composables/useStudioState';
 import type {
   CaseExecutionResult,
   CompileProfile,
   ProjectFilesMap,
   TestCase,
+  VisTrace,
   WasmDiagnostic,
   WasmSymbolInfo,
 } from '@/core/domain/schemas';
 import CodeEditor from '@/editor/CodeEditor.vue';
 import ExampleOutputPane from './ExampleOutputPane.vue';
+import VisStagePane from './vis/VisStagePane.vue';
 
 const props = withDefaults(
   defineProps<{
@@ -32,9 +45,13 @@ const props = withDefaults(
     isRunning: boolean;
     wasmReady: boolean;
     expanded?: boolean;
+    inspectedTargetId?: string | null;
     inspectedTestCase?: TestCase | null;
     inspectedResult?: CaseExecutionResult | null;
+    personalResult?: CaseExecutionResult | null;
     activeRunningCaseId?: string | null;
+    activeBottomTab?: StudioBottomTab;
+    visMaximized?: boolean;
     outputCollapsed?: boolean;
     outputSplitPct?: number;
   }>(),
@@ -44,9 +61,13 @@ const props = withDefaults(
     activeFile: null,
     warnings: () => [],
     expanded: false,
+    inspectedTargetId: undefined,
     inspectedTestCase: null,
     inspectedResult: null,
+    personalResult: null,
     activeRunningCaseId: null,
+    activeBottomTab: undefined,
+    visMaximized: undefined,
     outputCollapsed: false,
     outputSplitPct: DEFAULT_EXAMPLE_OUTPUT_SPLIT_PCT,
   },
@@ -56,6 +77,8 @@ const emit = defineEmits<{
   'update:code': [value: string];
   'update:profile': [profile: CompileProfile];
   'update:activeFile': [file: string | null];
+  'update:activeBottomTab': [tab: StudioBottomTab];
+  'update:visMaximized': [maximized: boolean];
   addProjectFile: [filename: string];
   updateProjectFile: [filename: string, content: string];
   removeProjectFile: [filename: string];
@@ -151,7 +174,98 @@ let didDragMove = false;
 let activePointerId: number | null = null;
 let activeSashEl: HTMLElement | null = null;
 
-const hasOutputPanel = computed(() => props.inspectedTestCase !== null);
+const visBridge = inject(STUDIO_VIS_BRIDGE_KEY, null);
+const localBottomTab = ref<StudioBottomTab>('output');
+const localVisMaximized = ref(false);
+
+const resolvedTargetId = computed<string | null>(() => {
+  if (props.inspectedTargetId !== undefined) return props.inspectedTargetId;
+  if (visBridge) return visBridge.inspectedTargetId.value;
+  return props.inspectedTestCase?.id ?? null;
+});
+
+const resolvedInspectedResult = computed<CaseExecutionResult | null>(() => {
+  if (props.inspectedResult) return props.inspectedResult;
+  if (resolvedTargetId.value === PERSONAL_INPUT_TARGET_ID) {
+    return props.personalResult ?? visBridge?.personalResult.value ?? null;
+  }
+  return null;
+});
+
+const resolvedTestCase = computed<TestCase | null>(() => {
+  if (props.inspectedTestCase) return props.inspectedTestCase;
+  if (resolvedTargetId.value === PERSONAL_INPUT_TARGET_ID) {
+    return {
+      id: PERSONAL_INPUT_TARGET_ID,
+      part: 1,
+      label: '⚡ Мой input.txt',
+      input: '',
+      expectedAnswer: '',
+      confidence: 'custom',
+      source: 'custom',
+      contextSnippet: 'Личный ввод Advent of Code',
+    };
+  }
+  return null;
+});
+
+const activeVisTrace = computed<VisTrace | null>(() => {
+  const v = resolvedInspectedResult.value?.vis;
+  return v && v.scenes.length > 0 ? v : null;
+});
+
+const effectiveBottomTab = computed<StudioBottomTab>(() => {
+  const raw =
+    props.activeBottomTab ??
+    visBridge?.activeBottomTab.value ??
+    localBottomTab.value;
+  if (raw === 'vis' && !activeVisTrace.value) {
+    return 'output';
+  }
+  return raw;
+});
+
+const isVisMaximized = computed<boolean>(() => {
+  const raw =
+    props.visMaximized ??
+    visBridge?.visMaximized.value ??
+    localVisMaximized.value;
+  return (
+    Boolean(raw) &&
+    effectiveBottomTab.value === 'vis' &&
+    activeVisTrace.value !== null &&
+    !props.outputCollapsed
+  );
+});
+
+function selectBottomTab(tab: StudioBottomTab): void {
+  localBottomTab.value = tab;
+  visBridge?.setActiveBottomTab(tab);
+  emit('update:activeBottomTab', tab);
+  if (props.outputCollapsed) {
+    emit('toggleOutputCollapse');
+  }
+}
+
+function updateVisMaximized(next: boolean): void {
+  localVisMaximized.value = next;
+  visBridge?.setVisMaximized(next);
+  emit('update:visMaximized', next);
+}
+
+watch(
+  () => resolvedInspectedResult.value?.vis,
+  (nextVis, prevVis) => {
+    if (nextVis && nextVis.scenes.length > 0 && nextVis !== prevVis) {
+      localBottomTab.value = 'vis';
+    }
+  },
+  { immediate: true },
+);
+
+const hasOutputPanel = computed(
+  () => resolvedTestCase.value !== null || activeVisTrace.value !== null,
+);
 
 watch(activeTab, (tab) => {
   if (tab === 'rust') {
@@ -530,6 +644,7 @@ defineExpose({ jumpToDiagnostic });
       data-testid="playground-split-host"
     >
       <div
+        v-show="!isVisMaximized"
         class="editor-slot"
         :class="hasOutputPanel && !outputCollapsed ? 'slot-split' : 'slot-fill'"
         :style="
@@ -594,7 +709,7 @@ defineExpose({ jumpToDiagnostic });
       </div>
 
       <div
-        v-if="hasOutputPanel && !outputCollapsed"
+        v-if="hasOutputPanel && !outputCollapsed && !isVisMaximized"
         class="output-sash"
         :class="{ 'is-dragging': draggingOutput }"
         role="separator"
@@ -610,15 +725,119 @@ defineExpose({ jumpToDiagnostic });
         @keydown="onOutputResizerKeyDown"
       />
 
+      <!-- Tabbed Bottom Dock when VisTrace is available: [ 📊 Визуализация | 📄 Вывод ] -->
+      <div
+        v-if="hasOutputPanel && activeVisTrace"
+        class="bottom-dock-host output-slot"
+        :class="[
+          outputCollapsed
+            ? 'slot-collapsed'
+            : isVisMaximized
+              ? 'slot-maximized'
+              : 'slot-split',
+        ]"
+        :style="
+          !outputCollapsed && !isVisMaximized
+            ? { flexBasis: `${outputSplitPct}%` }
+            : undefined
+        "
+        data-testid="bottom-vis-dock"
+      >
+        <div class="bottom-dock-tabbar" data-testid="bottom-dock-tabs">
+          <div class="dock-tabs-left" role="tablist" aria-label="Режим нижней панели">
+            <button
+              type="button"
+              role="tab"
+              class="dock-tab-btn"
+              :class="{ active: effectiveBottomTab === 'vis' }"
+              :aria-selected="effectiveBottomTab === 'vis'"
+              data-testid="bottom-tab-vis"
+              @click="selectBottomTab('vis')"
+            >
+              📊 Визуализация
+            </button>
+            <button
+              v-if="resolvedTestCase"
+              type="button"
+              role="tab"
+              class="dock-tab-btn"
+              :class="{ active: effectiveBottomTab === 'output' }"
+              :aria-selected="effectiveBottomTab === 'output'"
+              data-testid="bottom-tab-output"
+              @click="selectBottomTab('output')"
+            >
+              📄 Вывод
+            </button>
+            <span v-if="resolvedTestCase" class="dock-target-label">
+              {{ resolvedTestCase.label }}
+            </span>
+          </div>
+
+          <div class="dock-tabs-right">
+            <button
+              v-if="!isVisMaximized"
+              type="button"
+              class="dock-icon-btn"
+              :aria-expanded="!outputCollapsed"
+              :title="outputCollapsed ? 'Развернуть нижнюю панель' : 'Свернуть нижнюю панель'"
+              data-testid="toggle-bottom-dock"
+              @click="emit('toggleOutputCollapse')"
+            >
+              {{ outputCollapsed ? '▴' : '▾' }}
+            </button>
+            <button
+              type="button"
+              class="dock-icon-btn dock-close-btn"
+              aria-label="Закрыть нижнюю панель"
+              title="Закрыть нижнюю панель"
+              data-testid="close-bottom-dock"
+              @click="
+                updateVisMaximized(false);
+                emit('closeOutput');
+              "
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+
+        <template v-if="!outputCollapsed">
+          <VisStagePane
+            v-if="effectiveBottomTab === 'vis'"
+            :trace="activeVisTrace"
+            :theme="theme"
+            :maximized="isVisMaximized"
+            :target-label="resolvedTestCase?.label ?? ''"
+            @update:maximized="updateVisMaximized($event)"
+          />
+          <ExampleOutputPane
+            v-else-if="resolvedTestCase"
+            class="dock-inner-output"
+            :style="{ flexBasis: `${outputSplitPct}%` }"
+            :test-case="resolvedTestCase"
+            :result="resolvedInspectedResult"
+            :is-running="isRunning"
+            :is-case-running="activeRunningCaseId === resolvedTestCase.id"
+            :wasm-ready="wasmReady"
+            :diagnostics="diagnostics"
+            :collapsed="false"
+            @toggle-collapse="emit('toggleOutputCollapse')"
+            @close="emit('closeOutput')"
+            @rerun="emit('rerunInspected')"
+            @jump-to-line="jumpToDiagnostic($event)"
+          />
+        </template>
+      </div>
+
       <ExampleOutputPane
-        v-if="hasOutputPanel && inspectedTestCase"
+        v-else-if="hasOutputPanel && resolvedTestCase"
         class="output-slot"
         :class="outputCollapsed ? 'slot-collapsed' : 'slot-split'"
         :style="!outputCollapsed ? { flexBasis: `${outputSplitPct}%` } : undefined"
-        :test-case="inspectedTestCase"
-        :result="inspectedResult"
+        :test-case="resolvedTestCase"
+        :result="resolvedInspectedResult"
         :is-running="isRunning"
-        :is-case-running="activeRunningCaseId === inspectedTestCase.id"
+        :is-case-running="activeRunningCaseId === resolvedTestCase.id"
         :wasm-ready="wasmReady"
         :diagnostics="diagnostics"
         :collapsed="outputCollapsed"
@@ -878,6 +1097,114 @@ defineExpose({ jumpToDiagnostic });
 
 .output-slot.slot-collapsed {
   flex: 0 0 auto;
+}
+
+.output-slot.slot-maximized {
+  flex: 1 1 100%;
+  min-height: 0;
+}
+
+.bottom-dock-host {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--bg-surface);
+  overflow: hidden;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.bottom-dock-tabbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.28rem 0.6rem;
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.dock-tabs-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.32rem;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.dock-tab-btn {
+  padding: 0.2rem 0.62rem;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: max(0.75rem, var(--fs-meta));
+  font-weight: 600;
+  line-height: 1.25;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.dock-tab-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.dock-tab-btn.active {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
+  font-weight: 700;
+}
+
+.dock-tab-btn.active:hover {
+  background: #1d4ed8;
+  border-color: #1d4ed8;
+  color: #ffffff;
+}
+
+.dock-target-label {
+  font-size: max(0.75rem, var(--fs-meta));
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-left: 0.2rem;
+}
+
+.dock-tabs-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+  flex-shrink: 0;
+}
+
+.dock-icon-btn {
+  padding: 0.14rem 0.45rem;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: max(0.75rem, var(--fs-meta));
+  font-weight: 700;
+  line-height: 1.1;
+  cursor: pointer;
+}
+
+.dock-icon-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.dock-close-btn:hover {
+  border-color: var(--accent-danger);
+  color: var(--accent-danger);
+}
+
+.dock-inner-output {
+  flex: 1 1 auto;
+  min-height: 0;
 }
 
 .output-sash {

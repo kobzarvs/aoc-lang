@@ -6,6 +6,7 @@ mod rect;
 mod stdlib;
 mod template;
 mod value;
+pub mod vis;
 
 use aoclang_core::{
     CompileOptions, CompileProfile, CrateKind, EntryMode, OverflowPolicy, RuntimePolicy, codegen,
@@ -16,6 +17,24 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use wasm_bindgen::prelude::*;
+
+const fn build_wasm_src_stamp() -> [u8; 88] {
+    let raw = concat!("AOCLANG_WASM_SRC_SHA256=", env!("AOCLANG_WASM_SRC_SHA256")).as_bytes();
+    assert!(raw.len() == 88);
+    let mut out = [0u8; 88];
+    let mut i = 0;
+    while i < 88 {
+        out[i] = raw[i];
+        i += 1;
+    }
+    out
+}
+
+/// Embedded source SHA-256 marker verified by `devtools/scripts/sync-wasm.mjs` so the compiled
+/// `.wasm` binary proves provenance from the exact Rust sources in `aoclang-core` + `aoclang-wasm`.
+#[used]
+#[unsafe(no_mangle)]
+pub static AOCLANG_WASM_SRC_STAMP: [u8; 88] = build_wasm_src_stamp();
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Diagnostic {
@@ -81,6 +100,8 @@ pub struct RunResult {
     pub runtime_error: Option<String>,
     #[serde(default)]
     pub runtime_error_line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vis: Option<vis::VisTrace>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -469,6 +490,7 @@ fn short_type_with(
         Type::StrSlice => "str".to_string(),
         Type::Bytes => "Bytes".to_string(),
         Type::Grid => "Grid".to_string(),
+        Type::VisScene => "VisScene".to_string(),
         Type::RectIndex => "RectIndex".to_string(),
         Type::AABox(2) => "Rectangle".to_string(),
         Type::AABox(d) => format!("Box{d}"),
@@ -2879,6 +2901,7 @@ pub fn run_project_part_result(
             part2: None,
             runtime_error: None,
             runtime_error_line: None,
+            vis: None,
         },
     }
 }
@@ -2959,6 +2982,7 @@ fn outcome_to_run_result(
         }),
         runtime_error: outcome.runtime_error,
         runtime_error_line: outcome.runtime_error_line,
+        vis: outcome.vis,
     }
 }
 
@@ -2995,6 +3019,7 @@ pub fn run_program_part_result(
             part2: None,
             runtime_error: None,
             runtime_error_line: None,
+            vis: None,
         },
     }
 }
@@ -3190,6 +3215,7 @@ pub fn run_project_part_json(
             part2: None,
             runtime_error: Some("внутренняя ошибка выполнения".to_string()),
             runtime_error_line: None,
+            vis: None,
         },
     );
 
@@ -3226,6 +3252,7 @@ pub fn run_program_part(
             part2: None,
             runtime_error: Some("внутренняя ошибка выполнения".to_string()),
             runtime_error_line: None,
+            vis: None,
         },
     );
 
@@ -3303,6 +3330,7 @@ impl CompiledProgram {
                 part2: None,
                 runtime_error: None,
                 runtime_error_line: None,
+                vis: None,
             };
             return serde_json::to_string(&failed).unwrap_or_else(|_| {
                 r#"{"ok":false,"diagnostics":[],"generated_rust":"","setup_ms":0,"setup_output":null,"part1":null,"part2":null,"runtime_error":"ошибка компиляции","runtime_error_line":null}"#.to_string()

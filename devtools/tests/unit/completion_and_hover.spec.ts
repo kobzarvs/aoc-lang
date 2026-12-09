@@ -12,19 +12,20 @@ import {
 } from '@/core/domain/schemas';
 import { aoclangCompletionSource } from '@/editor/aoclangCompletion';
 import { resolveHoverInfo } from '@/editor/aoclangHover';
-import { NON_RECEIVER_KEYWORDS } from '@/editor/typeResolver';
+import { NON_RECEIVER_KEYWORDS, formatAocType, parseAocType } from '@/editor/typeResolver';
 
 function completeAt(
   codeWithCaret: string,
   symbols: WasmSymbolInfo[] = [],
   explicit = false,
+  profile: CompileProfile = 'aoc',
 ) {
   const pos = codeWithCaret.indexOf('|');
   if (pos < 0) throw new Error('Test fixture must contain a | caret marker');
   const doc = codeWithCaret.slice(0, pos) + codeWithCaret.slice(pos + 1);
   const state = EditorState.create({ doc });
   const ctx = new CompletionContext(state, pos, explicit);
-  return aoclangCompletionSource(ctx, () => symbols);
+  return aoclangCompletionSource(ctx, () => symbols, profile);
 }
 
 function optionLabels(res: ReturnType<typeof completeAt>): string[] {
@@ -832,8 +833,10 @@ describe('Context-aware aoc-lang completion, hover & WASM symbol recovery', () =
     // 2. Result<T, E> dot completion & hover + postfix `?` unwrapping
     const resultDot = completeProfile('fn main() -> Result<i64, str>:\n    let r = Ok(42)\n    r.¦');
     expect(optionLabels(resultDot)).toEqual(
-      expect.arrayContaining(['unwrap', 'unwrap_or', 'is_ok', 'is_err', 'map', 'map_err', 'ok', 'err']),
+      expect.arrayContaining(['unwrap', 'unwrap_or', 'is_ok', 'is_err', 'ok', 'err']),
     );
+    expect(optionLabels(resultDot)).not.toContain('map');
+    expect(optionLabels(resultDot)).not.toContain('map_err');
     const resultHoverDoc = 'fn main():\n    let r = Ok(42)\n    let v = r.unwrap()\n    let p = Err("bad")';
     expect(resolveHoverInfo(resultHoverDoc, resultHoverDoc.indexOf('unwrap') + 2, [], 'core')?.signature).toContain(
       'Result<Int, ?>.unwrap() -> Int',
@@ -847,7 +850,7 @@ describe('Context-aware aoc-lang completion, hover & WASM symbol recovery', () =
 
     const tryUnwrapDot = completeProfile('fn parse_buf(r: Result<Bytes, str>):\n    let b = r?\n    b.¦');
     expect(optionLabels(tryUnwrapDot)).toEqual(
-      expect.arrayContaining(['len', 'is_empty', 'get', 'push', 'as_slice', 'as_bytes']),
+      expect.arrayContaining(['len', 'is_empty', 'get', 'push', 'as_slice', 'as_bytes', 'split_at_checked']),
     );
 
     // 3. Bytes:: static completion/hover and Bytes dot completion
@@ -864,11 +867,34 @@ describe('Context-aware aoc-lang completion, hover & WASM symbol recovery', () =
       'Bytes.as_slice() -> [u8]',
     );
 
-    // 4. Sized integer methods (`u32`, `usize`, etc.) without breaking `Int` (`['chr']` only)
+    // 4. Sized integer methods (`u32`, `usize`, Core `i64`, etc.) without cluttering AoC `Int` (`['chr']`)
     const u32Dot = completeProfile('fn calc(x: u32):\n    x.¦');
     expect(optionLabels(u32Dot)).toEqual(
-      expect.arrayContaining(['checked_add', 'wrapping_add', 'saturating_add', 'div_trunc', 'rem_trunc']),
+      expect.arrayContaining(['checked_add', 'checked_div', 'checked_rem', 'wrapping_add', 'saturating_add']),
     );
+    expect(optionLabels(u32Dot)).not.toContain('div_trunc');
+    expect(optionLabels(u32Dot)).not.toContain('rem_trunc');
+    const i32Dot = completeProfile('fn calc(x: i32):\n    x.¦');
+    expect(optionLabels(i32Dot)).toEqual(
+      expect.arrayContaining(['checked_div', 'checked_rem', 'div_trunc', 'rem_trunc']),
+    );
+    const coreI64Dot = completeProfile('fn calc(x: i64):\n    x.¦');
+    expect(optionLabels(coreI64Dot)).toEqual(
+      expect.arrayContaining([
+        'chr',
+        'checked_add',
+        'checked_sub',
+        'checked_mul',
+        'checked_div',
+        'checked_rem',
+        'wrapping_add',
+        'saturating_add',
+        'div_trunc',
+        'rem_trunc',
+      ]),
+    );
+    const coreStrDot = completeProfile('fn calc(s: Str):\n    s.¦');
+    expect(optionLabels(coreStrDot)).toEqual(expect.arrayContaining(['as_bytes', 'as_str']));
     const u32HoverDoc = 'fn calc(x: u32):\n    x.checked_add(1)';
     expect(resolveHoverInfo(u32HoverDoc, u32HoverDoc.indexOf('checked_add') + 2, [], 'core')?.signature).toContain(
       'u32.checked_add',
@@ -909,5 +935,83 @@ describe('Context-aware aoc-lang completion, hover & WASM symbol recovery', () =
 
     const aocStandalone = completeProfile('fn main():\n    bf¦', 'aoc');
     expect(optionLabels(aocStandalone)).toContain('bfs');
+  });
+
+  it('К-11: nested generics (`>>`), optional generics (`int?>`), default params, expr `<`, and spaced `impl <T>` parse cleanly', () => {
+    // 1. Nested `>>` (`List<List<int>>`) followed by `VisScene` parameter
+    const nestedDoc = [
+      'use vis',
+      'common:',
+      '    fn draw(grid: List<List<int>>, sc: VisScene):',
+      '        sc.|',
+    ].join('\n');
+    const nestedComp = completeAt(nestedDoc, []);
+    const nestedLabels = optionLabels(nestedComp);
+    expect(nestedLabels).toContain('point');
+    expect(nestedLabels).toContain('step');
+    expect(nestedLabels).not.toContain('append');
+    expect(nestedLabels).toHaveLength(20);
+    const nestedHoverDoc = nestedDoc.replace('sc.|', 'sc.step()');
+    expect(resolveHoverInfo(nestedHoverDoc, nestedHoverDoc.indexOf('sc.step') + 1, [], 'aoc')?.signature).toBe(
+      'sc: VisScene',
+    );
+
+    // 2. Sibling: optional element inside generic (`List<int?>` and `Dict<List<int?>, List<List<int>>>`)
+    const optGenericDoc = [
+      'use vis',
+      'common:',
+      '    fn draw(xs: List<int?>, m: Dict<List<int?>, List<List<int>>>, sc: VisScene):',
+      '        sc.|',
+    ].join('\n');
+    expect(optionLabels(completeAt(optGenericDoc, []))).toHaveLength(20);
+    expect(optionLabels(completeAt(optGenericDoc, []))).toContain('point');
+
+    // 3. Default-valued annotated parameter + qualified `vis::VisScene` & `std::vis::VisScene` + aliased `v::VisScene`
+    const defaultParamDoc = [
+      'use vis as v',
+      'common:',
+      '    fn draw(grid: List<List<int>> = [], flag: bool = a < b, sc: v::VisScene, s2: std::vis::VisScene):',
+      '        sc.|',
+    ].join('\n');
+    expect(optionLabels(completeAt(defaultParamDoc, []))).toHaveLength(20);
+    expect(optionLabels(completeAt(defaultParamDoc.replace('sc.|', 's2.|'), []))).toHaveLength(20);
+
+    // 4. Function types with nested generics (`parseAocType`)
+    expect(formatAocType(parseAocType('fn(List<List<int>>, List<int?>) -> VisScene'))).toBe(
+      '(List<List<Int>>, List<Int?>) -> VisScene',
+    );
+    expect(formatAocType(parseAocType('Dict<List<int?>, List<List<int>>>'))).toBe(
+      'Dict<List<Int?>, List<List<Int>>>',
+    );
+    expect(formatAocType(parseAocType('Result<List<List<int>>, Str>'))).toBe(
+      'Result<List<List<Int>>, Str>',
+    );
+
+    // 5. Expression splitting with `<`, `<=`, `<<` must not treat `<` as an unclosed generic bracket
+    const exprCmpDoc = [
+      'part1:',
+      '    t = (1 < 2, "abc")',
+      '    a, s = t',
+      '    s.|',
+    ].join('\n');
+    expect(optionLabels(completeAt(exprCmpDoc, []))).toContain('lines');
+
+    // 6. Spaced `impl <T> Pair<List<T>>:` + generic method with tuple return `-> (int, int)`
+    const genericImplDoc = [
+      'struct Pair<T>:',
+      '    first: T',
+      'impl <T> Pair<List<T>>:',
+      '    fn coords<U>(self, other: List<List<U>>) -> (int, int):',
+      '        return (0, 0)',
+      'fn main():',
+      '    let p = Pair { first: [1] }',
+      '    p.|',
+    ].join('\n');
+    const genericImplLabels = optionLabels(completeAt(genericImplDoc, [], false, 'core'));
+    expect(genericImplLabels).toEqual(expect.arrayContaining(['first', 'coords']));
+    const implHoverDoc = genericImplDoc.replace('p.|', 'p.coords([])');
+    expect(
+      resolveHoverInfo(implHoverDoc, implHoverDoc.indexOf('coords([])') + 2, [], 'core')?.signature,
+    ).toBe('Pair.coords(other: List<List<U>>) -> (int, int)');
   });
 });

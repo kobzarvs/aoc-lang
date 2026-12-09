@@ -250,40 +250,44 @@ export type CompileProfile = 'aoc' | 'core';
 export type BuiltinProfile = 'core' | 'std' | 'aoc';
 export type ProjectFilesMap = Record<string, string>;
 
-export type ReceiverKind =
-  | 'List'
-  | 'Str'
-  | 'str'
-  | 'Bytes'
-  | 'Result'
-  | 'Dict'
-  | 'Set'
-  | 'Grid'
-  | 'RectIndex'
-  | 'Rectangle'
-  | 'Box3'
-  | 'Segment'
-  | 'Segment3'
-  | 'Ray'
-  | 'Ray3'
-  | 'Line'
-  | 'Line3'
-  | 'Circle'
-  | 'Sphere'
-  | 'Char'
-  | 'Int'
-  | 'i8'
-  | 'i16'
-  | 'i32'
-  | 'i128'
-  | 'isize'
-  | 'u8'
-  | 'u16'
-  | 'u32'
-  | 'u64'
-  | 'u128'
-  | 'usize'
-  | 'f32';
+export const ReceiverKindSchema = z.enum([
+  'List',
+  'Str',
+  'str',
+  'Bytes',
+  'Result',
+  'Dict',
+  'Set',
+  'Grid',
+  'RectIndex',
+  'Rectangle',
+  'Box3',
+  'Segment',
+  'Segment3',
+  'Ray',
+  'Ray3',
+  'Line',
+  'Line3',
+  'Circle',
+  'Sphere',
+  'VisScene',
+  'Char',
+  'Int',
+  'i8',
+  'i16',
+  'i32',
+  'i128',
+  'isize',
+  'u8',
+  'u16',
+  'u32',
+  'u64',
+  'u128',
+  'usize',
+  'f32',
+]);
+
+export type ReceiverKind = z.infer<typeof ReceiverKindSchema>;
 
 export interface MemberDoc {
   name: string;
@@ -345,6 +349,202 @@ export const CheckResultSchema = z.object({
 });
 export type WasmCheckResult = z.infer<typeof CheckResultSchema>;
 
+const optVisStr = z
+  .string()
+  .nullish()
+  .transform((v) => v ?? undefined);
+const optVisBool = z
+  .boolean()
+  .nullish()
+  .transform((v) => v ?? undefined);
+const optVisNum = z
+  .number()
+  .nullish()
+  .transform((v) => v ?? undefined);
+const VisPtTupleSchema = z.tuple([z.number(), z.number()]);
+const VisBBoxTupleSchema = z.tuple([z.number(), z.number(), z.number(), z.number()]);
+
+export const VisGroupIRSchema = z.object({
+  name: z.string(),
+  color: z.string(),
+});
+export type VisGroupIR = z.infer<typeof VisGroupIRSchema>;
+
+export const VisStepIRSchema = z.object({
+  index: z.number().int().min(1),
+  caption: z.string().default(''),
+  ms: optVisNum,
+  focus: VisBBoxTupleSchema.nullish().transform((v) => v ?? undefined),
+});
+export type VisStepIR = z.infer<typeof VisStepIRSchema>;
+
+export const VisItemBaseSchema = z.object({
+  bornStep: z.number().int().nonnegative(),
+  untilStep: z
+    .number()
+    .int()
+    .nonnegative()
+    .nullish()
+    .transform((v) => v ?? undefined),
+  bg: optVisBool,
+  id: optVisStr,
+  group: optVisStr,
+  color: optVisStr,
+});
+export type VisItemBase = z.infer<typeof VisItemBaseSchema>;
+
+export const VisItemIRSchema = z.discriminatedUnion('op', [
+  VisItemBaseSchema.extend({
+    op: z.literal('point'),
+    x: z.number(),
+    y: z.number(),
+    label: optVisStr,
+    coords: optVisBool,
+    target: optVisBool,
+    axes: optVisBool,
+    size: optVisNum,
+  }),
+  VisItemBaseSchema.extend({
+    op: z.literal('points'),
+    coords: z.array(z.number()),
+    size: optVisNum,
+  }),
+  VisItemBaseSchema.extend({
+    op: z.literal('segment'),
+    a: VisPtTupleSchema,
+    b: VisPtTupleSchema,
+    label: optVisStr,
+    dashed: optVisBool,
+    width: optVisNum,
+  }),
+  VisItemBaseSchema.extend({
+    op: z.literal('midpoint'),
+    a: VisPtTupleSchema,
+    b: VisPtTupleSchema,
+    mid: VisPtTupleSchema,
+    label: z.string(),
+  }),
+  VisItemBaseSchema.extend({
+    op: z.literal('arrow'),
+    from: VisPtTupleSchema,
+    to: VisPtTupleSchema,
+    label: optVisStr,
+    delta: optVisBool,
+    curve: optVisNum,
+    dashed: optVisBool,
+  }),
+  VisItemBaseSchema.extend({
+    op: z.literal('measure'),
+    a: VisPtTupleSchema,
+    b: VisPtTupleSchema,
+    label: optVisStr,
+  }),
+  VisItemBaseSchema.extend({
+    op: z.literal('poly'),
+    coords: z.array(z.number()),
+    closed: z.boolean(),
+    fill: optVisBool,
+    dashed: optVisBool,
+    label: optVisStr,
+  }),
+  VisItemBaseSchema.extend({
+    op: z.literal('rect'),
+    min: VisPtTupleSchema,
+    max: VisPtTupleSchema,
+    fill: optVisBool,
+    dashed: optVisBool,
+    label: optVisStr,
+  }),
+  VisItemBaseSchema.extend({
+    op: z.literal('grid'),
+    w: z.number().int().nonnegative(),
+    h: z.number().int().nonnegative(),
+    rows: z.array(z.string()),
+    palette: z
+      .union([z.string(), z.record(z.string(), z.string())])
+      .nullish()
+      .transform((v) => v ?? undefined),
+    chars: optVisBool,
+  }),
+  VisItemBaseSchema.extend({
+    op: z.literal('cells'),
+    coords: z.array(z.number()),
+    label: optVisStr,
+    target: optVisBool,
+  }),
+  VisItemBaseSchema.extend({
+    op: z.literal('path'),
+    coords: z.array(z.number()),
+    arrows: optVisBool,
+    dashed: optVisBool,
+    label: optVisStr,
+  }),
+  VisItemBaseSchema.extend({
+    op: z.literal('graph'),
+    directed: z.boolean(),
+    layout: z.enum(['auto', 'layered', 'force', 'circle']),
+    nodes: z.array(z.string()),
+    edges: z.array(z.tuple([z.string(), z.string(), z.string().nullable()])),
+  }),
+  VisItemBaseSchema.extend({
+    op: z.literal('node'),
+    key: z.string(),
+    label: optVisStr,
+    pos: VisPtTupleSchema.nullish().transform((v) => v ?? undefined),
+    target: optVisBool,
+  }),
+  VisItemBaseSchema.extend({
+    op: z.literal('edge'),
+    u: z.string(),
+    v: z.string(),
+    label: optVisStr,
+    directed: optVisBool,
+    dashed: optVisBool,
+    curve: optVisNum,
+  }),
+  VisItemBaseSchema.extend({
+    op: z.literal('chart'),
+    chartKind: z.enum(['bar', 'line', 'area']),
+    values: z.array(z.number()),
+    labels: z
+      .array(z.string())
+      .nullish()
+      .transform((v) => v ?? undefined),
+    label: optVisStr,
+  }),
+  VisItemBaseSchema.extend({
+    op: z.literal('intervals'),
+    spans: z.array(VisPtTupleSchema),
+    track: z.number().int(),
+    label: optVisStr,
+  }),
+]);
+export type VisItemIR = z.infer<typeof VisItemIRSchema>;
+
+export const VisSceneIRSchema = z.object({
+  id: z.number().int().nonnegative(),
+  name: z.string(),
+  section: z.enum(['common', 'part1', 'part2', 'main']),
+  kind: z.enum(['plane', 'grid', 'graph', 'chart']),
+  scale: z.enum(['1:1', 'auto']),
+  yAxis: z.enum(['up', 'down']),
+  showGrid: z.boolean(),
+  accumulate: z.boolean(),
+  caption: optVisStr,
+  groups: z.array(VisGroupIRSchema),
+  steps: z.array(VisStepIRSchema),
+  items: z.array(VisItemIRSchema),
+});
+export type VisSceneIR = z.infer<typeof VisSceneIRSchema>;
+
+export const VisTraceSchema = z.object({
+  version: z.literal(1),
+  title: optVisStr,
+  truncated: optVisBool,
+  scenes: z.array(VisSceneIRSchema),
+});
+export type VisTrace = z.infer<typeof VisTraceSchema>;
+
 export const PartResultSchema = z.object({
   output: z.string(),
   ms: z.number(),
@@ -366,6 +566,7 @@ export const RunResultSchema = z.object({
   part2: PartResultSchema.nullable(),
   runtime_error: z.string().nullable(),
   runtime_error_line: z.number().int().nullable().optional(),
+  vis: VisTraceSchema.nullable().optional(),
 });
 export type WasmRunResult = z.infer<typeof RunResultSchema>;
 
@@ -380,7 +581,40 @@ export interface SuiteTestCaseInput {
   maxSteps: number;
 }
 
-export type CaseStatus = 'idle' | 'running' | 'pass' | 'fail' | 'done' | 'error' | 'cancelled';
+export const CaseStatusSchema = z.enum([
+  'idle',
+  'running',
+  'pass',
+  'fail',
+  'done',
+  'error',
+  'cancelled',
+]);
+export type CaseStatus = z.infer<typeof CaseStatusSchema>;
+
+export const CasePartExecutionResultSchema = z.object({
+  output: z.string(),
+  answer: z.string().nullable(),
+  expected: z.string().optional(),
+  matched: z.boolean().optional(),
+  ms: z.number(),
+  interrupted: z.boolean(),
+});
+
+export const CaseExecutionResultSchema = z.object({
+  caseId: z.string(),
+  label: z.string(),
+  kind: z.enum(['example', 'personal']),
+  partFilter: z.union([z.literal(0), z.literal(1), z.literal(2)]),
+  status: CaseStatusSchema,
+  setupMs: z.number(),
+  setupOutput: z.string().nullable(),
+  part1: CasePartExecutionResultSchema.nullable(),
+  part2: CasePartExecutionResultSchema.nullable(),
+  runtimeError: z.string().nullable(),
+  runtimeErrorLine: z.number().int().nullable(),
+  vis: VisTraceSchema.nullable().optional(),
+});
 
 export interface CaseExecutionResult {
   caseId: string;
@@ -408,6 +642,7 @@ export interface CaseExecutionResult {
   } | null;
   runtimeError: string | null;
   runtimeErrorLine: number | null;
+  vis?: VisTrace | null;
 }
 
 export interface VaultSchema {

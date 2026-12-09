@@ -992,4 +992,190 @@ test.describe('AoC Studio E2E, Live WASM Worker & Typography Audit', () => {
       rmSync(userDataDir, { recursive: true, force: true });
     }
   });
+
+  test('executes use vis program in live WASM Worker, renders multi-tab 2D animation stage, steps timeline, and passes >= 12px typography & WCAG AA contrast', async ({
+    page,
+  }) => {
+    const consoleErrors: string[] = [];
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('pageerror', (err) => consoleErrors.push(err.message));
+
+    await page.setViewportSize({ width: 1360, height: 820 });
+    await page.goto('/harness.html?scenario=2026-day3');
+    await expect(page.getByTestId('wasm-status')).toContainText('WASM готов');
+
+    await page.evaluate((text) => {
+      (
+        window as unknown as {
+          __AOC_STUDIO_HARNESS__: { setPersonalInput: (v: string) => void };
+        }
+      ).__AOC_STUDIO_HARNESS__.setPersonalInput(text);
+    }, [
+      'SHOVEL is at 13156,13841',
+      'KJB is at 18842,13729',
+      'WNMBTQ is at 19162,13687',
+      'JDK is between KJB and WNMBTQ',
+      'SJCVG is -165,+26 from JDK',
+      'QJM is -131,+8 from SJCVG',
+      'QRVB is +54,+10 from QJM',
+      'X is -39,+224 from QRVB',
+    ].join('\n'));
+
+    const wide = page.locator('[data-testid="layout-wide"]');
+    const editorContent = wide.locator('[data-testid="code-editor"] .cm-content');
+    await editorContent.click();
+    await page.keyboard.press(process.platform === 'darwin' ? 'Meta+A' : 'Control+A');
+    await page.keyboard.insertText(
+      [
+        'use vis',
+        '',
+        'common:',
+        '    pivots = {}',
+        '    for line in input().lines():',
+        '        match line:',
+        '            parse("{word} is at {float},{float}", (id, x, y)) => add_eq({id: 1.0, "~x": x, "~y": y})',
+        '            parse("{word} is {float},{float} from {word}", (id, dx, dy, src)) => add_eq({id: 1.0, src: -1.0, "~x": dx, "~y": dy})',
+        '            parse("{word} is between {word} and {word}", (id, a, b)) => add_eq({id: 2.0, a: -1.0, b: -1.0})',
+        '    fn add_eq(row):',
+        '        for k in row:',
+        '            if k in pivots: elim(row, k, pivots[k])',
+        '        return if len(row) == 0',
+        '        c = row.keys()[0]',
+        '        return if c[0] == "~"',
+        '        f = row.pop(c)',
+        '        row = {k: v / f for k, v in row if abs(v) > 1e-9}',
+        '        for p in pivots:',
+        '            if c in pivots[p]: elim(pivots[p], c, row)',
+        '        pivots[c] = row',
+        '    fn elim(row, k, other):',
+        '        f = row.pop(k)',
+        '        for m, v in other:',
+        '            row[m, default=0.0] -= f * v',
+        '            row.pop(m) if abs(row[m]) < 1e-9',
+        '    fn pt(id):',
+        '        return (pivots[id]["~x", default=0.0], pivots[id]["~y", default=0.0])',
+        '    fn loc(id):',
+        '        p = pt(id)',
+        '        return [round(p[0]), round(p[1])].join(",")',
+        '',
+        'part1:',
+        '    print(loc("SHOVEL"))',
+        '',
+        'part2:',
+        '    print(loc("X"))',
+        '    vis.title("X Location")',
+        '    vis.scene("Цепочка к X", scale="1:1")',
+        '    vis.point(pt("KJB"), label="KJB", group="Опорные", color="orange")',
+        '    vis.point(pt("WNMBTQ"), label="WNMBTQ", group="Опорные", color="orange")',
+        '    vis.midpoint(pt("KJB"), pt("WNMBTQ"), pt("JDK"), label="1: середина", color="amber")',
+        '    vis.point(pt("JDK"), label="JDK", group="Шаги 1–5", color="amber")',
+        '    vis.step("Шаг 1: JDK is between KJB and WNMBTQ", ms=80)',
+        '    vis.arrow(pt("JDK"), pt("SJCVG"), label="2: -165, +26", color="amber", curve=0.35)',
+        '    vis.point(pt("SJCVG"), label="SJCVG", group="Шаги 1–5", color="amber")',
+        '    vis.step("Шаг 2: SJCVG = JDK + (-165, +26)", ms=80)',
+        '    vis.arrow(pt("QRVB"), pt("X"), label="5: -39, +224", color="red")',
+        '    vis.point(pt("X"), label="X", group="Точка X", color="red", target=true, axes=true)',
+        '    vis.step("Шаг 3: X = (18726, 13976)", ms=80)',
+        '    vis.scene("SHOVEL ↔ X", scale="1:1")',
+        '    vis.point(pt("SHOVEL"), label="SHOVEL", group="SHOVEL", color="emerald", coords=true)',
+        '    vis.point(pt("X"), label="X", group="X", color="red", target=true, axes=true)',
+        '    vis.measure(pt("SHOVEL"), pt("X"))',
+        '',
+      ].join('\n'),
+    );
+
+    await wide.getByTestId('run-personal-btn').click();
+    await expect(wide.getByTestId('personal-part1')).toContainText('13156,13841');
+
+    // Visualization stage auto-opens in the bottom dock
+    const stage = wide.getByTestId('vis-stage-pane');
+    await expect(stage).toBeVisible();
+    await expect(stage.getByTestId('vis-title-text')).toHaveText('X Location');
+    await expect(stage.getByTestId('vis-scene-tab-0')).toHaveText('Цепочка к X');
+    await expect(stage.getByTestId('vis-scene-tab-1')).toHaveText('SHOVEL ↔ X');
+    await expect(stage.getByTestId('vis-step-indicator')).toHaveText('Шаг 3/3');
+
+    await auditWhiteTextContrast(
+      page,
+      '[data-testid="layout-wide"] [data-testid="vis-scene-tab-0"]',
+      'vis-scene-tab-0',
+    );
+    await auditTypography(page, 'vis-stage-docked');
+
+    // Step backward and test maximize toggle + Escape restore
+    await stage.getByTestId('vis-step-prev').click();
+    await expect(stage.getByTestId('vis-step-indicator')).toHaveText('Шаг 2/3');
+
+    await stage.getByTestId('vis-maximize-btn').click();
+    await expect(wide.getByTestId('playground-editor-slot')).toBeHidden();
+    await auditTypography(page, 'vis-stage-maximized');
+
+    // Switch to static overview tab -> stepper hides automatically
+    await stage.getByTestId('vis-scene-tab-1').click();
+    await expect(stage.getByTestId('vis-stepper-controls')).toHaveCount(0);
+    await auditTypography(page, 'vis-stage-overview-tab');
+
+    await page.keyboard.press('Escape');
+    await expect(wide.getByTestId('playground-editor-slot')).toBeVisible();
+
+    expect(consoleErrors).toEqual([]);
+  });
+  test('renders bounded dense charts, interval tracks and graph steps in live WASM', async ({ page }, testInfo) => {
+    await page.setViewportSize({ width: 1360, height: 820 });
+    await page.goto('/harness.html?scenario=2026-day3');
+    await expect(page.getByTestId('wasm-status')).toContainText('WASM готов');
+    await page.evaluate(() => {
+      (window as unknown as { __AOC_STUDIO_HARNESS__: { setPersonalInput(v: string): void } })
+        .__AOC_STUDIO_HARNESS__.setPersonalInput('1');
+    });
+    const wide = page.getByTestId('layout-wide');
+    await wide.locator('[data-testid="code-editor"] .cm-content').click();
+    await page.keyboard.press(process.platform === 'darwin' ? 'Meta+A' : 'Control+A');
+    await page.keyboard.insertText([
+      'use vis',
+      'part1:',
+      '    vis.title("Измерения маршрута")',
+      '    vis.scene("Высоты", kind="chart")',
+      '    vis.chart([abs(50000 - i) for i in range(100000)], kind="line", label="Высота")',
+      '    vis.scene("Отрезки", kind="chart")',
+      '    vis.intervals([(9, 2), (15, 25)], track=0, label="Подъём")',
+      '    vis.intervals([(4, 10), (18, 30)], track=1, label="Спуск", color="green")',
+      '    vis.scene("Маршрут", kind="graph")',
+      '    vis.graph([("A", "B"), ("B", "C")], directed=true, layout="force")',
+      '    vis.step("Исходный путь")',
+      '    vis.edge("C", "A", directed=true, color="red")',
+      '    vis.step("Обратное ребро")',
+      '    print(1)',
+    ].join('\n'));
+    await wide.getByTestId('run-personal-btn').click();
+    const stage = wide.getByTestId('vis-stage-pane');
+    await expect(stage.getByTestId('vis-title-text')).toHaveText('Измерения маршрута');
+    await stage.getByTestId('vis-maximize-btn').click();
+    const chart = stage.getByTestId('vis-chart-1d');
+    const points = chart.locator('circle');
+    const count = await points.count();
+    expect(count).toBeGreaterThan(1);
+    expect(count).toBeLessThanOrEqual(1200);
+    await points.last().hover();
+    await expect(chart.getByTestId('vis-chart-tooltip')).toContainText('Высота');
+    await stage.screenshot({ path: testInfo.outputPath('dense-chart.png') });
+    await stage.getByTestId('vis-scene-tab-1').click();
+    await expect(chart.getByTestId('vis-interval-span')).toHaveCount(4);
+    await chart.getByTestId('vis-interval-span').first().hover();
+    await expect(chart.getByTestId('vis-chart-tooltip')).toContainText('[2 .. 9]');
+    await stage.screenshot({ path: testInfo.outputPath('intervals.png') });
+    await stage.getByTestId('vis-scene-tab-2').click();
+    await expect(stage.getByTestId('vis-step-indicator')).toHaveText('Шаг 2/2');
+    await stage.getByTestId('vis-step-prev').click();
+    await expect(stage.getByTestId('vis-step-indicator')).toHaveText('Шаг 1/2');
+    await stage.screenshot({ path: testInfo.outputPath('graph-step-1.png') });
+    await stage.getByTestId('vis-step-next').click();
+    await expect(stage.getByTestId('vis-step-indicator')).toHaveText('Шаг 2/2');
+    await stage.screenshot({ path: testInfo.outputPath('graph-step-2.png') });
+    await page.keyboard.press('Escape');
+    await expect(wide.getByTestId('playground-editor-slot')).toBeVisible();
+  });
+
 });

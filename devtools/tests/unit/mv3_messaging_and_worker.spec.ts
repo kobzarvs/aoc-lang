@@ -810,4 +810,142 @@ describe('WasmWorkerRunner: Fresh Worker Respawn on Trap, Continuation & Timeout
     expect(suiteRes.results[0]!.part1?.answer).toBe('fallback-ok');
     runner.dispose();
   });
+
+  it('К-12: invalid vis schema drops vis with warning and delivers CASE_DONE without poisoning worker (both project & standard paths)', () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const freeSpy = vi.fn();
+      const checkSpy = vi.fn(() => JSON.stringify({ ok: true, diagnostics: [], generated_rust: 'fn main() {}' }));
+      const invalidVisVersion = { version: 2, scenes: [] };
+      const invalidVisUnknownOp = {
+        version: 1,
+        scenes: [
+          {
+            id: 1,
+            name: 'S',
+            section: 'part1',
+            kind: 'plane',
+            scale: '1:1',
+            yAxis: 'up',
+            showGrid: true,
+            accumulate: true,
+            groups: [],
+            steps: [],
+            items: [{ op: 'future_op_v99', bornStep: 1 }],
+          },
+        ],
+      };
+
+      const posted: WorkerResponse[] = [];
+      const handler = createWasmWorkerHandler((m) => posted.push(m), {
+        initSync: vi.fn() as unknown as WasmWorkerBindings['initSync'],
+        lint_program: vi.fn(() => JSON.stringify({ ok: true, block_name: 'x', diagnostics: [], symbols: [] })),
+        check_program: checkSpy,
+        compile_program: vi.fn(() => ({
+          check_json: () => JSON.stringify({ ok: true, diagnostics: [], generated_rust: 'fn main() {}' }),
+          run_case: (input: string) => {
+            if (input === 'bad-json') return '{not-json';
+            return JSON.stringify({
+              ok: true,
+              diagnostics: [],
+              generated_rust: 'fn main() {}',
+              setup_ms: 0.2,
+              part1: { output: '42\n', ms: 0.5, interrupted: false },
+              part2: null,
+              runtime_error: null,
+              vis: input === 'v2' ? invalidVisVersion : invalidVisUnknownOp,
+            });
+          },
+          free: freeSpy,
+        })) as unknown as WasmWorkerBindings['compile_program'],
+        check_project_json: vi.fn(() => JSON.stringify({ ok: true, diagnostics: [], generated_rust: 'fn main() {}' })),
+        run_project_json: vi.fn((_b, _s, _f, input: string) => {
+          if (input === 'bad-json') return '{not-json';
+          return JSON.stringify({
+            ok: true,
+            diagnostics: [],
+            generated_rust: 'fn main() {}',
+            setup_ms: 0.1,
+            part1: null,
+            part2: null,
+            main_output: 'core-ok\n',
+            runtime_error: null,
+            vis: invalidVisVersion,
+          });
+        }),
+      });
+
+      handler({ data: { type: 'INIT', reqId: 1, module: {} as WebAssembly.Module } } as MessageEvent<WorkerRequest>);
+
+      // 1. Standard `compiled.run_case` path with invalid `vis` (`version: 2` and unknown `op`)
+      handler({
+        data: {
+          type: 'RUN_SUITE',
+          reqId: 2,
+          blockName: 'day01',
+          source: 'part1:\n    print(42)',
+          cases: [
+            { id: 'c-v2', label: 'v2', kind: 'example', partFilter: 1, input: 'v2', expectedPart1: '42', maxSteps: 1000 },
+            { id: 'c-op', label: 'op', kind: 'example', partFilter: 1, input: 'op', expectedPart1: '42', maxSteps: 1000 },
+          ],
+        } satisfies WorkerRequest,
+      } as unknown as MessageEvent<WorkerRequest>);
+
+      expect(posted.some((m) => m.type === 'WORKER_TRAP')).toBe(false);
+      const stdDone = posted.filter((m) => m.type === 'CASE_DONE' && m.reqId === 2);
+      expect(stdDone).toHaveLength(2);
+      for (const msg of stdDone) {
+        expect(msg.type === 'CASE_DONE' && msg.result.status).toBe('pass');
+        expect(msg.type === 'CASE_DONE' && msg.result.part1?.answer).toBe('42');
+        expect(msg.type === 'CASE_DONE' && msg.result.vis).toBeNull();
+      }
+      expect(posted.some((m) => m.type === 'SUITE_DONE' && m.reqId === 2)).toBe(true);
+      expect(freeSpy).toHaveBeenCalledTimes(1);
+
+      // 2. Project `run_project_json` path with invalid `vis`
+      handler({
+        data: {
+          type: 'RUN_SUITE',
+          reqId: 3,
+          blockName: 'main',
+          source: 'fn main():\n    print("core-ok")',
+          profile: 'core',
+          cases: [
+            { id: 'c-proj', label: 'proj', kind: 'example', partFilter: 1, input: 'v2', expectedPart1: 'core-ok', maxSteps: 1000 },
+          ],
+        } satisfies WorkerRequest,
+      } as unknown as MessageEvent<WorkerRequest>);
+
+      expect(posted.some((m) => m.type === 'WORKER_TRAP')).toBe(false);
+      const projDone = posted.find((m) => m.type === 'CASE_DONE' && m.reqId === 3);
+      expect(projDone?.type === 'CASE_DONE' && projDone.result.status).toBe('pass');
+      expect(projDone?.type === 'CASE_DONE' && projDone.result.part1?.answer).toBe('core-ok');
+      expect(projDone?.type === 'CASE_DONE' && projDone.result.vis).toBeNull();
+      expect(posted.some((m) => m.type === 'SUITE_DONE' && m.reqId === 3)).toBe(true);
+      expect(warnSpy).toHaveBeenCalledTimes(3);
+
+      // 3. Non-vis malformed JSON emits ERROR (NOT WORKER_TRAP), frees compiled, and does NOT poison worker
+      handler({
+        data: {
+          type: 'RUN_SUITE',
+          reqId: 4,
+          blockName: 'day01',
+          source: 'part1:\n    print(42)',
+          cases: [{ id: 'c-bad', label: 'bad', kind: 'example', partFilter: 1, input: 'bad-json', maxSteps: 1000 }],
+        } satisfies WorkerRequest,
+      } as unknown as MessageEvent<WorkerRequest>);
+      expect(posted.some((m) => m.type === 'WORKER_TRAP')).toBe(false);
+      expect(posted.some((m) => m.type === 'ERROR' && m.reqId === 4)).toBe(true);
+      expect(freeSpy).toHaveBeenCalledTimes(2);
+
+      // Subsequent CHECK succeeds because worker is NOT poisoned
+      handler({
+        data: { type: 'CHECK', reqId: 5, blockName: 'day01', source: 'part1:\n    pass' },
+      } as MessageEvent<WorkerRequest>);
+      expect(checkSpy).toHaveBeenCalledTimes(1);
+      expect(posted.some((m) => m.type === 'CHECK_OK' && m.reqId === 5)).toBe(true);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
 });

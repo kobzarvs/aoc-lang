@@ -112,7 +112,7 @@ enum PlaceRoot {
 #[derive(Clone, Debug)]
 enum PlaceStep {
     Index(Value, u32),
-    Attr(String, u32),
+    Attr(String, u32, Option<u8>),
     Unwrap(u32),
 }
 
@@ -170,6 +170,7 @@ pub struct RunOutcome {
     pub part2: Option<PartRun>,
     pub runtime_error: Option<String>,
     pub runtime_error_line: Option<u32>,
+    pub vis: Option<crate::vis::VisTrace>,
 }
 
 pub struct Evaluator<'a> {
@@ -188,6 +189,7 @@ pub struct Evaluator<'a> {
     functions: HashMap<(SectionKind, String), Rc<FnDefEntry>>,
     scoped_fns: HashMap<(Scope, String), Rc<FnDefEntry>>,
     impl_methods: HashMap<(usize, String, String), Rc<FnDefEntry>>,
+    custom_show_methods: HashMap<(usize, String), Rc<FnDefEntry>>,
     enum_names: HashMap<TypeId, (usize, String)>,
     struct_names: HashMap<TypeId, (usize, String)>,
     lambda_cache: HashMap<usize, (Rc<[String]>, Rc<Expr>)>,
@@ -198,6 +200,8 @@ pub struct Evaluator<'a> {
     loop_mod_cache: HashMap<usize, Rc<HashSet<String>>>,
     pending_return: Option<(Option<Value>, u32)>,
     stdout: String,
+    vis: Option<crate::vis::VisCollector>,
+    current_vis_section: &'static str,
 }
 
 impl<'a> Evaluator<'a> {
@@ -287,6 +291,7 @@ impl<'a> Evaluator<'a> {
             functions: HashMap::new(),
             scoped_fns: HashMap::new(),
             impl_methods: HashMap::new(),
+            custom_show_methods: HashMap::new(),
             enum_names: HashMap::new(),
             struct_names: HashMap::new(),
             lambda_cache: HashMap::new(),
@@ -297,6 +302,12 @@ impl<'a> Evaluator<'a> {
             loop_mod_cache: HashMap::new(),
             pending_return: None,
             stdout: String::new(),
+            vis: None,
+            current_vis_section: if profile == CompileProfile::Aoc {
+                "common"
+            } else {
+                "main"
+            },
         };
 
         for (id, info) in &analysis.struct_defs {
@@ -376,6 +387,32 @@ impl<'a> Evaluator<'a> {
         }
         register_module_program(&mut ev, ROOT_MODULE_ID, program, true);
 
+        for &tid in analysis.struct_defs.keys().chain(analysis.enum_defs.keys()) {
+            if let Some((_, fn_key, _)) = aoclang_core::infer::find_custom_show_method(
+                tid,
+                true,
+                &analysis.functions,
+                &analysis.impl_methods,
+                &analysis.fn_sigs,
+                |t| t.clone(),
+            ) && let Some(def) = ev.scoped_fns.get(&fn_key).cloned()
+            {
+                let target_key = analysis
+                    .struct_defs
+                    .get(&tid)
+                    .map(|sd| (sd.module_id, sd.name.clone()))
+                    .or_else(|| {
+                        analysis
+                            .enum_defs
+                            .get(&tid)
+                            .map(|ed| (ed.module_id, ed.name.clone()))
+                    });
+                if let Some(tk) = target_key {
+                    ev.custom_show_methods.insert(tk, def);
+                }
+            }
+        }
+
         // Register all user function definitions by section (wrapped in Rc to avoid AST clones).
         for section in &program.sections {
             for stmt in &section.body {
@@ -440,6 +477,7 @@ impl<'a> Evaluator<'a> {
                                 part2: None,
                                 runtime_error: Some(err.format_with_name(prog_name, line_offset)),
                                 runtime_error_line: err.adjusted_line(line_offset),
+                                vis: ev.vis.take().map(crate::vis::VisCollector::finalize),
                             };
                         }
                     }
@@ -450,6 +488,7 @@ impl<'a> Evaluator<'a> {
 
         if profile != CompileProfile::Aoc {
             let setup_ms = (now_ms() - setup_t0).max(0.0);
+            ev.current_vis_section = "main";
             ev.steps = 0;
             ev.alloc_bytes = 0;
             ev.call_depth = 0;
@@ -501,6 +540,7 @@ impl<'a> Evaluator<'a> {
                     part2: None,
                     runtime_error: None,
                     runtime_error_line: None,
+                    vis: ev.vis.take().map(crate::vis::VisCollector::finalize),
                 },
                 Err(err) => {
                     let partial = (!ev.stdout.is_empty()).then(|| PartRun {
@@ -515,6 +555,7 @@ impl<'a> Evaluator<'a> {
                         part2: None,
                         runtime_error: Some(err.format_with_name(prog_name, line_offset)),
                         runtime_error_line: err.adjusted_line(line_offset),
+                        vis: ev.vis.take().map(crate::vis::VisCollector::finalize),
                     }
                 }
             };
@@ -540,6 +581,7 @@ impl<'a> Evaluator<'a> {
                     part2: None,
                     runtime_error: Some(err.format_with_name(prog_name, line_offset)),
                     runtime_error_line: err.adjusted_line(line_offset),
+                    vis: ev.vis.take().map(crate::vis::VisCollector::finalize),
                 };
             }
             if let Some(frame) = ev.frames.pop() {
@@ -567,6 +609,7 @@ impl<'a> Evaluator<'a> {
                     part2: None,
                     runtime_error: Some(err.format_with_name(prog_name, line_offset)),
                     runtime_error_line: err.adjusted_line(line_offset),
+                    vis: ev.vis.take().map(crate::vis::VisCollector::finalize),
                 };
             }
             ev.frames.pop();
@@ -605,6 +648,11 @@ impl<'a> Evaluator<'a> {
                     .iter()
                     .map(|(k, v)| (k.clone(), v.clone().fork_closures()))
                     .collect()
+            };
+            ev.current_vis_section = match kind {
+                SectionKind::Part1 => "part1",
+                SectionKind::Part2 => "part2",
+                SectionKind::Const | SectionKind::Common => "common",
             };
             ev.steps = 0;
             ev.alloc_bytes = 0;
@@ -667,6 +715,7 @@ impl<'a> Evaluator<'a> {
                         part2,
                         runtime_error: Some(err.format_with_name(prog_name, line_offset)),
                         runtime_error_line: err.adjusted_line(line_offset),
+                        vis: ev.vis.take().map(crate::vis::VisCollector::finalize),
                     };
                 }
             }
@@ -679,6 +728,7 @@ impl<'a> Evaluator<'a> {
             part2,
             runtime_error: None,
             runtime_error_line: None,
+            vis: ev.vis.take().map(crate::vis::VisCollector::finalize),
         }
     }
 
@@ -751,6 +801,9 @@ impl<'a> Evaluator<'a> {
                     total = total.saturating_add(rc.estimated_bytes());
                 }
             }
+        }
+        if let Some(vis) = &self.vis {
+            total = total.saturating_add(vis.used_bytes());
         }
         total
     }
@@ -1465,6 +1518,43 @@ impl<'a> Evaluator<'a> {
         self.frames[frame_idx].scopes[0].insert(name.to_string(), value);
     }
 
+    /// Write target for compound assignments (`+=`, `-=`, etc.): updates the existing binding
+    /// in the same lexical/common order as `lookup_var` (so `fn` can mutate `common:` variables).
+    fn assign_aug_var(&mut self, name: &str, value: Value) {
+        if name == "_" {
+            return;
+        }
+        let value = value.fork_if_shared();
+        let frame_idx = self.frames.len() - 1;
+        for si in (0..self.frames[frame_idx].scopes.len()).rev() {
+            if self.frames[frame_idx].scopes[si].contains_key(name) {
+                self.notify_rebind(frame_idx, Some(si), name);
+                self.frames[frame_idx].scopes[si].insert(name.to_string(), value);
+                return;
+            }
+        }
+        if let Some(locals_rc) = self.frames[frame_idx].captured_locals.clone()
+            && locals_rc.borrow().contains_key(name)
+        {
+            locals_rc.borrow_mut().insert(name.to_string(), value);
+            return;
+        }
+        if Self::frame_is_root(&self.frames[frame_idx]) {
+            if let Some(common_rc) = self.frames[frame_idx].captured_common.clone()
+                && common_rc.borrow().contains_key(name)
+            {
+                common_rc.borrow_mut().insert(name.to_string(), value);
+                return;
+            }
+            if self.common_vars.contains_key(name) {
+                self.notify_rebind(frame_idx, None, name);
+                self.common_vars.insert(name.to_string(), value);
+                return;
+            }
+        }
+        self.assign_var(name, value);
+    }
+
     fn resolve_place_root(&self, name: &str, line: u32) -> EvalResult<PlaceRoot> {
         let frame_idx = self.frames.len() - 1;
         let frame = &self.frames[frame_idx];
@@ -1526,7 +1616,17 @@ impl<'a> Evaluator<'a> {
                 let Some(mut base) = self.resolve_place(recv)? else {
                     return Ok(None);
                 };
-                base.steps.push(PlaceStep::Attr(name.clone(), expr.line));
+                let bits = match self.expr_type(recv) {
+                    Type::Struct { id, .. } => self
+                        .analysis
+                        .struct_defs
+                        .get(&id)
+                        .and_then(|s| s.bitfield_fields.iter().find(|(n, _, _)| n == name))
+                        .map(|(_, bits, _)| *bits),
+                    _ => None,
+                };
+                base.steps
+                    .push(PlaceStep::Attr(name.clone(), expr.line, bits));
                 Ok(Some(base))
             }
             ExprKind::Unwrap(inner) => {
@@ -1578,7 +1678,7 @@ impl<'a> Evaluator<'a> {
                 PlaceStep::Index(idx_val, line) => {
                     cur = self.eval_index(cur, idx_val.clone(), *line)?;
                 }
-                PlaceStep::Attr(field, line) => match cur {
+                PlaceStep::Attr(field, line, _) => match cur {
                     Value::Struct(s) => {
                         cur = s
                             .fields
@@ -1732,16 +1832,23 @@ impl<'a> Evaluator<'a> {
             }
             return Ok(());
         }
-        if let Some((PlaceStep::Attr(field, line), parent_steps)) = place.steps.split_last() {
+        if let Some((PlaceStep::Attr(field, line, bits), parent_steps)) = place.steps.split_last() {
             let parent = ResolvedPlace {
                 root: place.root.clone(),
                 steps: parent_steps.to_vec(),
             };
             let field = field.clone();
             let line = *line;
+            let mut value = value;
+            if let Some(bits) = bits {
+                narrow_bitfield(&mut value, *bits);
+            }
             return self.with_place_mut(&parent, |container| match container {
                 Value::Struct(rc) => {
                     let sv = Rc::make_mut(rc);
+                    if value.has_stateful_closure() {
+                        sv.may_have_stateful_closure = true;
+                    }
                     if let Some((_, slot)) = sv.fields.iter_mut().find(|(k, _)| k == &field) {
                         *slot = value;
                         Ok(())
@@ -2119,13 +2226,11 @@ impl<'a> Evaluator<'a> {
                 let inside = self.eval_contains(&item, &container, line)?;
                 let ok = if negated { !inside } else { inside };
                 if !ok {
+                    let item_s = self.eval_to_str(&item, line)?;
+                    let cont_s = self.eval_to_str(&container, line)?;
                     return Err(EvalError::runtime(
                         line,
-                        format!(
-                            "assert не выполнено: {} {op_str} {}",
-                            item.try_to_str(line)?,
-                            container.try_to_str(line)?
-                        ),
+                        format!("assert не выполнено: {item_s} {op_str} {cont_s}"),
                     ));
                 }
                 return Ok(());
@@ -2143,13 +2248,11 @@ impl<'a> Evaluator<'a> {
                     CmpOp::Ge => ">=",
                     _ => unreachable!(),
                 };
+                let left_s = self.eval_to_str(&left, line)?;
+                let right_s = self.eval_to_str(&right, line)?;
                 return Err(EvalError::runtime(
                     line,
-                    format!(
-                        "assert не выполнено: {} {op_str} {}",
-                        left.try_to_str(line)?,
-                        right.try_to_str(line)?
-                    ),
+                    format!("assert не выполнено: {left_s} {op_str} {right_s}"),
                 ));
             }
             return Ok(());
@@ -2227,7 +2330,7 @@ impl<'a> Evaluator<'a> {
             let cur_val = self.lookup_var(name, target.line)?;
             let rhs_val = self.eval_expr(value)?;
             let new_val = self.apply_binop(op, cur_val, rhs_val, &res_ty, line)?;
-            self.assign_var(name, new_val);
+            self.assign_aug_var(name, new_val);
             return Ok(());
         }
 
@@ -3108,16 +3211,16 @@ impl<'a> Evaluator<'a> {
                 } else {
                     (None, None)
                 };
-                Ok(Value::closure(Closure {
-                    expr_id: expr.id,
-                    params: rc_params,
-                    body: rc_body,
+                Ok(Value::closure(Closure::new(
+                    expr.id,
+                    rc_params,
+                    rc_body,
                     is_stored,
                     captured_locals,
                     captured_common,
                     owner_section,
-                    module_id: self.frames.last().and_then(|f| f.module_id),
-                }))
+                    self.frames.last().and_then(|f| f.module_id),
+                )))
             }
             ExprKind::Match { subject, arms } => {
                 let subj_val = self.eval_expr(subject)?;
@@ -3190,15 +3293,57 @@ impl<'a> Evaluator<'a> {
                         self.enum_names.get(&type_id).cloned().unwrap_or_else(|| {
                             (ROOT_MODULE_ID, path.first().cloned().unwrap_or_default())
                         });
+                    let (variant_idx, decl_order): (usize, Option<Vec<String>>) = self
+                        .analysis
+                        .enum_defs
+                        .get(&type_id)
+                        .and_then(|ed| {
+                            ed.variants.iter().enumerate().find_map(|(i, (vn, vk))| {
+                                if vn == &variant {
+                                    let names = match vk {
+                                        aoclang_core::infer::EnumVariantInfo::Struct(fs) => {
+                                            Some(fs.iter().map(|(n, _, _)| n.clone()).collect())
+                                        }
+                                        _ => None,
+                                    };
+                                    Some((i, names))
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                        .unwrap_or((0, None));
+                    let ordered = reorder_evaluated_fields(evaluated, decl_order.as_deref());
                     return Ok(Value::enum_struct_val(
-                        mod_id, type_name, variant, evaluated,
+                        mod_id,
+                        type_name,
+                        variant,
+                        variant_idx,
+                        ordered,
                     ));
                 }
-                let (mod_id, name) = match resolved {
+                let (mod_id, name, decl_order) = match resolved {
                     Some(ResolvedRef::StructCtor { type_id }) => {
-                        self.struct_names.get(&type_id).cloned().unwrap_or_else(|| {
-                            (ROOT_MODULE_ID, path.last().cloned().unwrap_or_default())
-                        })
+                        let (m, n) =
+                            self.struct_names.get(&type_id).cloned().unwrap_or_else(|| {
+                                (ROOT_MODULE_ID, path.last().cloned().unwrap_or_default())
+                            });
+                        let order = self.analysis.struct_defs.get(&type_id).map(|sd| {
+                            if sd.is_bitfield {
+                                for (name, value) in &mut evaluated {
+                                    if let Some((_, bits, _)) =
+                                        sd.bitfield_fields.iter().find(|(n, _, _)| n == name)
+                                    {
+                                        narrow_bitfield(value, *bits);
+                                    }
+                                }
+                            }
+                            sd.fields
+                                .iter()
+                                .map(|(fnm, _, _)| fnm.clone())
+                                .collect::<Vec<_>>()
+                        });
+                        (m, n, order)
                     }
                     _ => (
                         self.frames
@@ -3206,9 +3351,11 @@ impl<'a> Evaluator<'a> {
                             .and_then(|f| f.module_id)
                             .unwrap_or(ROOT_MODULE_ID),
                         path.last().cloned().unwrap_or_default(),
+                        None,
                     ),
                 };
-                Ok(Value::struct_val(mod_id, name, evaluated))
+                let ordered = reorder_evaluated_fields(evaluated, decl_order.as_deref());
+                Ok(Value::struct_val(mod_id, name, ordered))
             }
             ExprKind::Try(inner) => {
                 let v = self.eval_expr(inner)?;
@@ -5000,7 +5147,13 @@ impl<'a> Evaluator<'a> {
                         _ => Err(EvalError::runtime(line, "некорректный вызов Result")),
                     };
                 }
-                return Ok(Value::enum_val(mod_id, tname, vname, vals));
+                let variant_idx = self
+                    .analysis
+                    .enum_defs
+                    .get(type_id)
+                    .and_then(|ed| ed.variants.iter().position(|(vn, _)| vn == &vname))
+                    .unwrap_or(0);
+                return Ok(Value::enum_val(mod_id, tname, vname, variant_idx, vals));
             }
             Some(ResolvedRef::TypeMethod {
                 type_id,
@@ -5065,7 +5218,19 @@ impl<'a> Evaluator<'a> {
                     .get(type_id)
                     .cloned()
                     .unwrap_or_else(|| (ROOT_MODULE_ID, "Enum".to_string()));
-                Ok(Value::enum_val(mod_id, tname, variant.clone(), Vec::new()))
+                let variant_idx = self
+                    .analysis
+                    .enum_defs
+                    .get(type_id)
+                    .and_then(|ed| ed.variants.iter().position(|(vn, _)| vn == variant))
+                    .unwrap_or(0);
+                Ok(Value::enum_val(
+                    mod_id,
+                    tname,
+                    variant.clone(),
+                    variant_idx,
+                    Vec::new(),
+                ))
             }
             _ => Err(EvalError::runtime(
                 line,
@@ -5091,6 +5256,9 @@ impl<'a> Evaluator<'a> {
         args: &[Arg],
     ) -> EvalResult<Value> {
         let line = expr.line;
+        if let Some(vis_op) = aoclang_core::infer::vis::strip_vis_builtin(builtin_name) {
+            return self.eval_vis_op(expr, vis_op, None, args);
+        }
         // Mutating built-in functions (`rotate!`, `roll!`, `rotate_to!`, `roll_to!`, `sorted!`) and `tap`
         match builtin_name {
             "rotate!" | "roll!" => return self.eval_mut_rotate(args, line, false),
@@ -5271,23 +5439,37 @@ impl<'a> Evaluator<'a> {
         let line = expr.line;
         match name {
             "print" => {
-                for (i, arg) in pos.iter().enumerate() {
-                    if i > 0 {
-                        push_char_bounded(&mut self.stdout, ' ', line)?;
+                if self.custom_show_methods.is_empty() {
+                    for (i, arg) in pos.iter().enumerate() {
+                        if i > 0 {
+                            push_char_bounded(&mut self.stdout, ' ', line)?;
+                        }
+                        arg.try_show_top(&mut self.stdout, line)?;
                     }
-                    arg.try_show_top(&mut self.stdout, line)?;
+                    push_char_bounded(&mut self.stdout, '\n', line)?;
+                } else {
+                    let mut line_buf = String::new();
+                    for (i, arg) in pos.iter().enumerate() {
+                        if i > 0 {
+                            push_char_bounded(&mut line_buf, ' ', line)?;
+                        }
+                        self.eval_show_top(arg, &mut line_buf, line)?;
+                    }
+                    push_char_bounded(&mut line_buf, '\n', line)?;
+                    push_str_bounded(&mut self.stdout, &line_buf, line)?;
                 }
-                push_char_bounded(&mut self.stdout, '\n', line)?;
                 Ok(Value::Unit)
             }
             "dbg" => {
                 if pos.len() == 1 {
-                    pos[0].try_show_top(&mut self.stdout, line)?;
+                    let mut buf = String::new();
+                    self.eval_show_top(&pos[0], &mut buf, line)?;
+                    push_str_bounded(&mut self.stdout, &buf, line)?;
                     Ok(pos.into_iter().next().unwrap())
                 } else {
                     let mut out = String::new();
                     for arg in &pos {
-                        arg.try_show_top(&mut out, line)?;
+                        self.eval_show_top(arg, &mut out, line)?;
                         check_single_alloc(out.len(), "dbg", line)?;
                     }
                     self.reserve_bytes(out.len(), "dbg", line)?;
@@ -5306,22 +5488,22 @@ impl<'a> Evaluator<'a> {
             "input" => Ok(Value::str(self.input_text)),
             "fail" => {
                 let msg = match pos.first() {
-                    Some(v) => v.try_to_str(line)?,
+                    Some(v) => self.eval_to_str(v, line)?,
                     None => String::new(),
                 };
                 Err(EvalError::runtime(line, msg))
             }
-            "str" => Ok(Value::str(pos[0].try_to_str(line)?)),
+            "str" => Ok(Value::str(self.eval_to_str(&pos[0], line)?)),
             "int" => match &pos[0] {
                 Value::Int(n) => Ok(Value::Int(*n)),
                 Value::SizedInt(s) => Ok(Value::Int(s.to_i128_lossy() as i64)),
                 Value::Float(x) => Ok(Value::Int(*x as i64)),
                 Value::F32(x) => Ok(Value::Int(*x as i64)),
                 Value::Str(s) => Ok(Value::Int(stdlib::parse_int(s, line)?)),
-                other => Ok(Value::Int(stdlib::parse_int(
-                    &other.try_to_str(line)?,
-                    line,
-                )?)),
+                other => {
+                    let s = self.eval_to_str(other, line)?;
+                    Ok(Value::Int(stdlib::parse_int(&s, line)?))
+                }
             },
             "float" => match &pos[0] {
                 Value::Float(x) => Ok(Value::Float(*x)),
@@ -5329,10 +5511,10 @@ impl<'a> Evaluator<'a> {
                 Value::Int(n) => Ok(Value::Float(*n as f64)),
                 Value::SizedInt(s) => Ok(Value::Float(s.to_f64())),
                 Value::Str(s) => Ok(Value::Float(stdlib::parse_float(s, line)?)),
-                other => Ok(Value::Float(stdlib::parse_float(
-                    &other.try_to_str(line)?,
-                    line,
-                )?)),
+                other => {
+                    let s = self.eval_to_str(other, line)?;
+                    Ok(Value::Float(stdlib::parse_float(&s, line)?))
+                }
             },
             "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64"
             | "u128" | "usize" | "f32" | "f64" => match &pos[0] {
@@ -7807,6 +7989,14 @@ impl<'a> Evaluator<'a> {
         args: &[Arg],
     ) -> EvalResult<Value> {
         let line = expr.line;
+        if self.has_lowered
+            && let Some(low) = self.analysis.lowered.get(&expr.id)
+        {
+            return self.eval_expr(low);
+        }
+        if self.effective_type(recv) == Type::VisScene {
+            return self.eval_vis_op(expr, name, Some(recv), args);
+        }
         if let ExprKind::Name(rname) = &recv.kind
             && rname == "Ray"
             && name == "through"
@@ -8113,11 +8303,10 @@ impl<'a> Evaluator<'a> {
             (Value::Result(res), "expect") => match res.as_ref() {
                 Ok(v) => Ok(v.clone()),
                 Err(e) => {
-                    let msg = pos
-                        .first()
-                        .map(|v| v.try_to_str(line))
-                        .transpose()?
-                        .unwrap_or_default();
+                    let msg = match pos.first() {
+                        Some(v) => self.eval_to_str(v, line)?,
+                        None => String::new(),
+                    };
                     Err(EvalError::runtime(
                         line,
                         format!("{msg}: {}", e.to_debug_key()),
@@ -8758,7 +8947,7 @@ impl<'a> Evaluator<'a> {
             let part = match v {
                 Value::Str(st) => (**st).clone(),
                 Value::Char(c) => c.to_string(),
-                other => other.try_to_str(line)?,
+                other => self.eval_to_str(other, line)?,
             };
             total_bytes = total_bytes.saturating_add(part.len());
             check_single_alloc(total_bytes, "join", line)?;
@@ -8766,6 +8955,322 @@ impl<'a> Evaluator<'a> {
         }
         self.reserve_bytes(total_bytes, "join", line)?;
         Ok(Value::str(parts.join(sep)))
+    }
+
+    fn eval_show_value(
+        &mut self,
+        val: &Value,
+        out: &mut String,
+        limit: usize,
+        line: u32,
+    ) -> EvalResult<()> {
+        if self.custom_show_methods.is_empty() {
+            return val.try_show(out, limit, line);
+        }
+
+        enum EvalShowTask {
+            Val(Value),
+            Lit(&'static str),
+            Seq {
+                items: Rc<Vec<Value>>,
+                idx: usize,
+                close: &'static str,
+                single_tuple: bool,
+            },
+            EnumArgs {
+                en: Rc<crate::value::EnumValue>,
+                idx: usize,
+            },
+            StructFields {
+                st: Rc<crate::value::StructValue>,
+                idx: usize,
+            },
+            EnumFields {
+                en: Rc<crate::value::EnumValue>,
+                idx: usize,
+            },
+            Dict {
+                entries: Vec<(Value, Value)>,
+                idx: usize,
+            },
+            Set {
+                items: Vec<Value>,
+                idx: usize,
+            },
+        }
+
+        let ensure = |buf: &String, extra: usize| -> EvalResult<()> {
+            if buf.len().saturating_add(extra) > limit {
+                Err(EvalError::runtime(
+                    line,
+                    "превышен лимит объёма вывода (8 МиБ)",
+                ))
+            } else {
+                Ok(())
+            }
+        };
+
+        let mut stack: Vec<EvalShowTask> = vec![EvalShowTask::Val(val.clone())];
+        while let Some(task) = stack.pop() {
+            match task {
+                EvalShowTask::Lit(s) => {
+                    ensure(out, s.len())?;
+                    out.push_str(s);
+                }
+                EvalShowTask::Seq {
+                    items,
+                    idx,
+                    close,
+                    single_tuple,
+                } => {
+                    if idx < items.len() {
+                        if idx > 0 {
+                            ensure(out, 2)?;
+                            out.push_str(", ");
+                        }
+                        let next = items[idx].clone();
+                        stack.push(EvalShowTask::Seq {
+                            items,
+                            idx: idx + 1,
+                            close,
+                            single_tuple,
+                        });
+                        stack.push(EvalShowTask::Val(next));
+                    } else {
+                        if single_tuple {
+                            ensure(out, 1)?;
+                            out.push(',');
+                        }
+                        ensure(out, close.len())?;
+                        out.push_str(close);
+                    }
+                }
+                EvalShowTask::EnumArgs { en, idx } => {
+                    if idx < en.args.len() {
+                        if idx > 0 {
+                            ensure(out, 2)?;
+                            out.push_str(", ");
+                        }
+                        let next = en.args[idx].clone();
+                        stack.push(EvalShowTask::EnumArgs { en, idx: idx + 1 });
+                        stack.push(EvalShowTask::Val(next));
+                    } else {
+                        ensure(out, 1)?;
+                        out.push(')');
+                    }
+                }
+                EvalShowTask::StructFields { st, idx } => {
+                    if idx < st.fields.len() {
+                        let (k, v) = &st.fields[idx];
+                        ensure(out, k.len() + 4)?;
+                        if idx > 0 {
+                            out.push(',');
+                        }
+                        out.push(' ');
+                        out.push_str(k);
+                        out.push_str(": ");
+                        let next = v.clone();
+                        stack.push(EvalShowTask::StructFields { st, idx: idx + 1 });
+                        stack.push(EvalShowTask::Val(next));
+                    } else {
+                        ensure(out, 2)?;
+                        if !st.fields.is_empty() {
+                            out.push(' ');
+                        }
+                        out.push('}');
+                    }
+                }
+                EvalShowTask::EnumFields { en, idx } => {
+                    if idx < en.fields.len() {
+                        let (k, v) = &en.fields[idx];
+                        ensure(out, k.len() + 4)?;
+                        if idx > 0 {
+                            out.push(',');
+                        }
+                        out.push(' ');
+                        out.push_str(k);
+                        out.push_str(": ");
+                        let next = v.clone();
+                        stack.push(EvalShowTask::EnumFields { en, idx: idx + 1 });
+                        stack.push(EvalShowTask::Val(next));
+                    } else {
+                        ensure(out, 2)?;
+                        out.push_str(" }");
+                    }
+                }
+                EvalShowTask::Dict { entries, idx } => {
+                    if idx < entries.len() {
+                        if idx > 0 {
+                            ensure(out, 2)?;
+                            out.push_str(", ");
+                        }
+                        let k = entries[idx].0.clone();
+                        let v = entries[idx].1.clone();
+                        stack.push(EvalShowTask::Dict {
+                            entries,
+                            idx: idx + 1,
+                        });
+                        stack.push(EvalShowTask::Val(v));
+                        stack.push(EvalShowTask::Lit(": "));
+                        stack.push(EvalShowTask::Val(k));
+                    } else {
+                        ensure(out, 1)?;
+                        out.push('}');
+                    }
+                }
+                EvalShowTask::Set { items, idx } => {
+                    if idx < items.len() {
+                        if idx > 0 {
+                            ensure(out, 2)?;
+                            out.push_str(", ");
+                        }
+                        let next = items[idx].clone();
+                        stack.push(EvalShowTask::Set {
+                            items,
+                            idx: idx + 1,
+                        });
+                        stack.push(EvalShowTask::Val(next));
+                    } else {
+                        ensure(out, 1)?;
+                        out.push('}');
+                    }
+                }
+                EvalShowTask::Val(cur) => match cur {
+                    Value::Struct(s) => {
+                        if let Some(def) = self
+                            .custom_show_methods
+                            .get(&(s.module_id, s.name.clone()))
+                            .cloned()
+                        {
+                            let res = self.call_user_method_vals(
+                                def,
+                                Value::Struct(s),
+                                Vec::new(),
+                                line,
+                            )?;
+                            match res {
+                                Value::Str(st) => {
+                                    ensure(out, st.len())?;
+                                    out.push_str(&st);
+                                }
+                                Value::Char(ch) => {
+                                    ensure(out, ch.len_utf8())?;
+                                    out.push(ch);
+                                }
+                                other => stack.push(EvalShowTask::Val(other)),
+                            }
+                            continue;
+                        }
+                        ensure(out, s.name.len() + 2)?;
+                        out.push_str(&s.name);
+                        out.push_str(" {");
+                        stack.push(EvalShowTask::StructFields { st: s, idx: 0 });
+                    }
+                    Value::Enum(e) => {
+                        if let Some(def) = self
+                            .custom_show_methods
+                            .get(&(e.module_id, e.type_name.clone()))
+                            .cloned()
+                        {
+                            let res =
+                                self.call_user_method_vals(def, Value::Enum(e), Vec::new(), line)?;
+                            match res {
+                                Value::Str(st) => {
+                                    ensure(out, st.len())?;
+                                    out.push_str(&st);
+                                }
+                                Value::Char(ch) => {
+                                    ensure(out, ch.len_utf8())?;
+                                    out.push(ch);
+                                }
+                                other => stack.push(EvalShowTask::Val(other)),
+                            }
+                            continue;
+                        }
+                        ensure(out, e.variant.len())?;
+                        out.push_str(&e.variant);
+                        if !e.args.is_empty() {
+                            ensure(out, 1)?;
+                            out.push('(');
+                            stack.push(EvalShowTask::EnumArgs { en: e, idx: 0 });
+                        } else if !e.fields.is_empty() {
+                            ensure(out, 2)?;
+                            out.push_str(" {");
+                            stack.push(EvalShowTask::EnumFields { en: e, idx: 0 });
+                        }
+                    }
+                    Value::List(xs) => {
+                        ensure(out, 1)?;
+                        out.push('[');
+                        stack.push(EvalShowTask::Seq {
+                            items: xs,
+                            idx: 0,
+                            close: "]",
+                            single_tuple: false,
+                        });
+                    }
+                    Value::Tuple(xs) => {
+                        ensure(out, 1)?;
+                        out.push('(');
+                        let single_tuple = xs.len() == 1;
+                        stack.push(EvalShowTask::Seq {
+                            items: xs,
+                            idx: 0,
+                            close: ")",
+                            single_tuple,
+                        });
+                    }
+                    Value::Dict(map) => {
+                        ensure(out, 1)?;
+                        out.push('{');
+                        let entries = map.iter().map(|(k, v)| (k.0.clone(), v.clone())).collect();
+                        stack.push(EvalShowTask::Dict { entries, idx: 0 });
+                    }
+                    Value::Set(set) => {
+                        ensure(out, 1)?;
+                        out.push('{');
+                        let items = set.iter().map(|o| o.0.clone()).collect();
+                        stack.push(EvalShowTask::Set { items, idx: 0 });
+                    }
+                    Value::Result(res) => match res.as_ref() {
+                        Ok(v) => {
+                            ensure(out, 3)?;
+                            out.push_str("Ok(");
+                            stack.push(EvalShowTask::Lit(")"));
+                            stack.push(EvalShowTask::Val(v.clone()));
+                        }
+                        Err(e) => {
+                            ensure(out, 4)?;
+                            out.push_str("Err(");
+                            stack.push(EvalShowTask::Lit(")"));
+                            stack.push(EvalShowTask::Val(e.clone()));
+                        }
+                    },
+                    other => other.try_show(out, limit, line)?,
+                },
+            }
+        }
+        Ok(())
+    }
+
+    fn eval_show_top(&mut self, val: &Value, out: &mut String, line: u32) -> EvalResult<()> {
+        if self.custom_show_methods.is_empty() {
+            return val.try_show_top(out, line);
+        }
+        match val {
+            Value::Char(c) => push_char_bounded(out, *c, line),
+            Value::Str(s) => push_str_bounded(out, s, line),
+            other => self.eval_show_value(other, out, crate::value::MAX_OUTPUT_BYTES, line),
+        }
+    }
+
+    fn eval_to_str(&mut self, val: &Value, line: u32) -> EvalResult<String> {
+        if self.custom_show_methods.is_empty() {
+            return val.try_to_str(line);
+        }
+        let mut out = String::new();
+        self.eval_show_top(val, &mut out, line)?;
+        Ok(out)
     }
 
     fn eval_repeat_to(&mut self, seq: &Value, n: i64, line: u32) -> EvalResult<Value> {
@@ -9443,6 +9948,1054 @@ impl<'a> Evaluator<'a> {
                 .collect(),
         ))
     }
+
+    // ---- Visualization (`vis` module & `VisScene` methods)
+
+    #[inline(never)]
+    fn eval_vis_op(
+        &mut self,
+        expr: &Expr,
+        op: &str,
+        recv_opt: Option<&Expr>,
+        args: &[Arg],
+    ) -> EvalResult<Value> {
+        use crate::vis::{
+            BaseOpts, MAX_VIS_BYTES, VisCollector, VisItemKind, VisPalette, focus_box, focus_pt,
+            focus_pts, non_empty, normalize_chart_kind, normalize_graph_layout, opt_true,
+            sanitize_f64,
+        };
+
+        let line = expr.line;
+        self.tick()?;
+
+        let target = if let Some(recv) = recv_opt {
+            let rv = self.eval_expr(recv)?;
+            match rv {
+                Value::VisScene(id) => Some(id),
+                _ => Some(0),
+            }
+        } else {
+            None
+        };
+
+        let mut pos: Vec<(Value, &Expr)> = Vec::with_capacity(args.len());
+        let mut named: HashMap<&str, (Value, &Expr)> = HashMap::new();
+        for a in args {
+            let v = self.eval_arg_expr(&a.value)?;
+            match a.name.as_deref() {
+                None => pos.push((v, &a.value)),
+                Some(k) => {
+                    named.insert(k, (v, &a.value));
+                }
+            }
+        }
+
+        let str_kw = |key: &str, default: &str| -> EvalResult<String> {
+            match named.get(key) {
+                Some((v, _)) => Ok(v.as_str(line)?.to_string()),
+                None => Ok(default.to_string()),
+            }
+        };
+        let opt_str_kw = |key: &str| -> EvalResult<Option<String>> {
+            match named.get(key) {
+                Some((v, _)) => Ok(Some(v.as_str(line)?.to_string())),
+                None => Ok(None),
+            }
+        };
+        let bool_kw = |key: &str, default: bool| -> EvalResult<bool> {
+            match named.get(key) {
+                Some((v, _)) => v.as_bool(line),
+                None => Ok(default),
+            }
+        };
+        let opt_bool_kw = |key: &str| -> EvalResult<Option<bool>> {
+            match named.get(key) {
+                Some((v, _)) => Ok(Some(v.as_bool(line)?)),
+                None => Ok(None),
+            }
+        };
+        let opt_f64_kw = |key: &str| -> EvalResult<Option<f64>> {
+            match named.get(key) {
+                Some((v, _)) => Ok(Some(sanitize_f64(v.as_float(line)?))),
+                None => Ok(None),
+            }
+        };
+        let opt_int_kw = |key: &str| -> EvalResult<Option<i64>> {
+            match named.get(key) {
+                Some((v, _)) => Ok(Some(v.as_int(line)?)),
+                None => Ok(None),
+            }
+        };
+
+        let section = self.current_vis_section;
+
+        if matches!(op, "scene" | "view") {
+            let name_s = pos[0].0.as_str(line)?.to_string();
+            let kind_s = str_kw("kind", "plane")?;
+            let scale_opt = opt_str_kw("scale")?;
+            let y_axis_s = str_kw("y_axis", "auto")?;
+            let accumulate = bool_kw("accumulate", true)?;
+            let show_grid = bool_kw("grid", true)?;
+            let caption_s = str_kw("caption", "")?;
+            let (id, added) = self
+                .vis
+                .get_or_insert_with(VisCollector::default)
+                .create_scene(
+                    section,
+                    &name_s,
+                    &kind_s,
+                    scale_opt.as_deref(),
+                    &y_axis_s,
+                    accumulate,
+                    show_grid,
+                    &caption_s,
+                );
+            if added > 0 {
+                self.reserve_bytes(added, op, line)?;
+            }
+            return Ok(Value::VisScene(id));
+        }
+
+        let added = match op {
+            "title" => {
+                let text_s = pos[0].0.as_str(line)?;
+                self.vis
+                    .get_or_insert_with(VisCollector::default)
+                    .set_title(text_s)
+            }
+            "step" => {
+                let cap_s = if pos.is_empty() {
+                    String::new()
+                } else {
+                    pos[0].0.as_str(line)?.to_string()
+                };
+                let focus = match named.get("focus") {
+                    None => None,
+                    Some((fv, _)) => match fv {
+                        Value::Geom(g) => match g.as_ref() {
+                            GeomValue::Box2(b) => focus_box(b.empty, b.lo, b.hi),
+                            _ => None,
+                        },
+                        Value::List(xs) => {
+                            let mut pts = Vec::with_capacity(xs.len());
+                            for item in xs.iter() {
+                                pts.push(val_to_vis_pt(item, line)?);
+                            }
+                            focus_pts(&pts)
+                        }
+                        other => Some(focus_pt(val_to_vis_pt(other, line)?)),
+                    },
+                };
+                let ms = opt_int_kw("ms")?;
+                self.vis
+                    .get_or_insert_with(VisCollector::default)
+                    .add_step(target, section, &cap_s, focus, ms)
+            }
+            "caption" => {
+                let text_s = pos[0].0.as_str(line)?;
+                self.vis
+                    .get_or_insert_with(VisCollector::default)
+                    .set_caption(target, section, text_s)
+            }
+            "clear" => self
+                .vis
+                .get_or_insert_with(VisCollector::default)
+                .clear_scene(target, section),
+            "point" => {
+                let [x, y] = val_to_vis_pt(&pos[0].0, line)?;
+                let label_s = str_kw("label", "")?;
+                let group_s = str_kw("group", "")?;
+                let color_s = str_kw("color", "")?;
+                let coords = opt_bool_kw("coords")?;
+                let target_flag = bool_kw("target", false)?;
+                let axes_flag = bool_kw("axes", false)?;
+                let size = opt_f64_kw("size")?;
+                let id_s = str_kw("id", "")?;
+                let bg = bool_kw("bg", false)?;
+                let once = bool_kw("once", false)?;
+                let payload_bytes = label_s.len() + 32;
+                self.vis
+                    .get_or_insert_with(VisCollector::default)
+                    .push_item(
+                        target,
+                        section,
+                        BaseOpts {
+                            bg,
+                            once,
+                            id: &id_s,
+                            group: &group_s,
+                            color: &color_s,
+                        },
+                        payload_bytes,
+                        false,
+                        VisItemKind::Point {
+                            x,
+                            y,
+                            label: non_empty(&label_s),
+                            coords,
+                            target: opt_true(target_flag),
+                            axes: opt_true(axes_flag),
+                            size,
+                        },
+                    )
+            }
+            "points" => {
+                let group_s = str_kw("group", "")?;
+                let color_s = str_kw("color", "")?;
+                let size = opt_f64_kw("size")?;
+                let bg = bool_kw("bg", false)?;
+                let once = bool_kw("once", false)?;
+                let Some(coords) = self.extract_vis_coords_seq(&pos[0].0, line)? else {
+                    self.vis
+                        .get_or_insert_with(VisCollector::default)
+                        .mark_truncated();
+                    return Ok(Value::Unit);
+                };
+                let payload_bytes = coords.len().saturating_mul(8);
+                self.vis
+                    .get_or_insert_with(VisCollector::default)
+                    .push_item(
+                        target,
+                        section,
+                        BaseOpts {
+                            bg,
+                            once,
+                            id: "",
+                            group: &group_s,
+                            color: &color_s,
+                        },
+                        payload_bytes,
+                        false,
+                        VisItemKind::Points { coords, size },
+                    )
+            }
+            "segment" => {
+                let (pa, pb) = if pos.len() == 1 {
+                    match &pos[0].0 {
+                        Value::Geom(g) => match g.as_ref() {
+                            GeomValue::Seg2(s) => (
+                                [sanitize_f64(s.a[0]), sanitize_f64(s.a[1])],
+                                [sanitize_f64(s.b[0]), sanitize_f64(s.b[1])],
+                            ),
+                            _ => {
+                                return Err(EvalError::runtime(
+                                    line,
+                                    "vis.segment ожидает 2D-отрезок Segment",
+                                ));
+                            }
+                        },
+                        _ => {
+                            return Err(EvalError::runtime(
+                                line,
+                                "vis.segment ожидает 2D-отрезок Segment",
+                            ));
+                        }
+                    }
+                } else {
+                    (
+                        val_to_vis_pt(&pos[0].0, line)?,
+                        val_to_vis_pt(&pos[1].0, line)?,
+                    )
+                };
+                let label_s = str_kw("label", "")?;
+                let color_s = str_kw("color", "")?;
+                let dashed = bool_kw("dashed", false)?;
+                let width = opt_f64_kw("width")?;
+                let group_s = str_kw("group", "")?;
+                let bg = bool_kw("bg", false)?;
+                let once = bool_kw("once", false)?;
+                let payload_bytes = label_s.len() + 32;
+                self.vis
+                    .get_or_insert_with(VisCollector::default)
+                    .push_item(
+                        target,
+                        section,
+                        BaseOpts {
+                            bg,
+                            once,
+                            id: "",
+                            group: &group_s,
+                            color: &color_s,
+                        },
+                        payload_bytes,
+                        false,
+                        VisItemKind::Segment {
+                            a: pa,
+                            b: pb,
+                            label: non_empty(&label_s),
+                            dashed: opt_true(dashed),
+                            width,
+                        },
+                    )
+            }
+            "midpoint" => {
+                let pa = val_to_vis_pt(&pos[0].0, line)?;
+                let pb = val_to_vis_pt(&pos[1].0, line)?;
+                let pm = if pos.len() >= 3 {
+                    val_to_vis_pt(&pos[2].0, line)?
+                } else {
+                    [
+                        sanitize_f64((pa[0] + pb[0]) * 0.5),
+                        sanitize_f64((pa[1] + pb[1]) * 0.5),
+                    ]
+                };
+                let label_s = str_kw("label", "середина")?;
+                let color_s = str_kw("color", "")?;
+                let group_s = str_kw("group", "")?;
+                let once = bool_kw("once", false)?;
+                let payload_bytes = label_s.len() + 48;
+                self.vis
+                    .get_or_insert_with(VisCollector::default)
+                    .push_item(
+                        target,
+                        section,
+                        BaseOpts {
+                            bg: false,
+                            once,
+                            id: "",
+                            group: &group_s,
+                            color: &color_s,
+                        },
+                        payload_bytes,
+                        false,
+                        VisItemKind::Midpoint {
+                            a: pa,
+                            b: pb,
+                            mid: pm,
+                            label: label_s,
+                        },
+                    )
+            }
+            "arrow" => {
+                let pfrom = val_to_vis_pt(&pos[0].0, line)?;
+                let pto = val_to_vis_pt(&pos[1].0, line)?;
+                let label_s = str_kw("label", "")?;
+                let delta = bool_kw("delta", false)?;
+                let color_s = str_kw("color", "")?;
+                let curve = opt_f64_kw("curve")?.filter(|&c| c != 0.0);
+                let dashed = bool_kw("dashed", false)?;
+                let group_s = str_kw("group", "")?;
+                let once = bool_kw("once", false)?;
+                let payload_bytes = label_s.len() + 40;
+                self.vis
+                    .get_or_insert_with(VisCollector::default)
+                    .push_item(
+                        target,
+                        section,
+                        BaseOpts {
+                            bg: false,
+                            once,
+                            id: "",
+                            group: &group_s,
+                            color: &color_s,
+                        },
+                        payload_bytes,
+                        false,
+                        VisItemKind::Arrow {
+                            from: pfrom,
+                            to: pto,
+                            label: non_empty(&label_s),
+                            delta: opt_true(delta),
+                            curve,
+                            dashed: opt_true(dashed),
+                        },
+                    )
+            }
+            "measure" => {
+                let pa = val_to_vis_pt(&pos[0].0, line)?;
+                let pb = val_to_vis_pt(&pos[1].0, line)?;
+                let label_s = str_kw("label", "")?;
+                let color_s = str_kw("color", "")?;
+                let once = bool_kw("once", false)?;
+                let payload_bytes = label_s.len() + 32;
+                self.vis
+                    .get_or_insert_with(VisCollector::default)
+                    .push_item(
+                        target,
+                        section,
+                        BaseOpts {
+                            bg: false,
+                            once,
+                            id: "",
+                            group: "",
+                            color: &color_s,
+                        },
+                        payload_bytes,
+                        false,
+                        VisItemKind::Measure {
+                            a: pa,
+                            b: pb,
+                            label: non_empty(&label_s),
+                        },
+                    )
+            }
+            "poly" => {
+                let label_s = str_kw("label", "")?;
+                let color_s = str_kw("color", "")?;
+                let closed = bool_kw("closed", true)?;
+                let fill = bool_kw("fill", true)?;
+                let dashed = bool_kw("dashed", false)?;
+                let group_s = str_kw("group", "")?;
+                let bg = bool_kw("bg", false)?;
+                let once = bool_kw("once", false)?;
+                let Some(coords) = self.extract_vis_coords_seq(&pos[0].0, line)? else {
+                    self.vis
+                        .get_or_insert_with(VisCollector::default)
+                        .mark_truncated();
+                    return Ok(Value::Unit);
+                };
+                let payload_bytes = coords.len().saturating_mul(8).saturating_add(label_s.len());
+                self.vis
+                    .get_or_insert_with(VisCollector::default)
+                    .push_item(
+                        target,
+                        section,
+                        BaseOpts {
+                            bg,
+                            once,
+                            id: "",
+                            group: &group_s,
+                            color: &color_s,
+                        },
+                        payload_bytes,
+                        false,
+                        VisItemKind::Poly {
+                            coords,
+                            closed,
+                            fill: Some(fill),
+                            dashed: opt_true(dashed),
+                            label: non_empty(&label_s),
+                        },
+                    )
+            }
+            "rect" => {
+                let label_s = str_kw("label", "")?;
+                let color_s = str_kw("color", "")?;
+                let fill = bool_kw("fill", true)?;
+                let dashed = bool_kw("dashed", false)?;
+                let group_s = str_kw("group", "")?;
+                let bg = bool_kw("bg", false)?;
+                let once = bool_kw("once", false)?;
+                let (pa, pb) = if pos.len() == 1 {
+                    match &pos[0].0 {
+                        Value::Geom(g) => match g.as_ref() {
+                            GeomValue::Box2(b) => {
+                                if b.empty {
+                                    return Ok(Value::Unit);
+                                }
+                                (
+                                    [b.lo[0] as f64, b.lo[1] as f64],
+                                    [b.hi[0] as f64, b.hi[1] as f64],
+                                )
+                            }
+                            _ => {
+                                return Err(EvalError::runtime(
+                                    line,
+                                    "vis.rect ожидает Rectangle или две точки",
+                                ));
+                            }
+                        },
+                        _ => {
+                            return Err(EvalError::runtime(
+                                line,
+                                "vis.rect ожидает Rectangle или две точки",
+                            ));
+                        }
+                    }
+                } else {
+                    (
+                        val_to_vis_pt(&pos[0].0, line)?,
+                        val_to_vis_pt(&pos[1].0, line)?,
+                    )
+                };
+                let min = [pa[0].min(pb[0]), pa[1].min(pb[1])];
+                let max = [pa[0].max(pb[0]), pa[1].max(pb[1])];
+                let payload_bytes = label_s.len() + 32;
+                self.vis
+                    .get_or_insert_with(VisCollector::default)
+                    .push_item(
+                        target,
+                        section,
+                        BaseOpts {
+                            bg,
+                            once,
+                            id: "",
+                            group: &group_s,
+                            color: &color_s,
+                        },
+                        payload_bytes,
+                        false,
+                        VisItemKind::Rect {
+                            min,
+                            max,
+                            fill: Some(fill),
+                            dashed: opt_true(dashed),
+                            label: non_empty(&label_s),
+                        },
+                    )
+            }
+            "grid" => {
+                let Value::Grid(g) = &pos[0].0 else {
+                    return Err(EvalError::runtime(line, "vis.grid ожидает Grid"));
+                };
+                let palette = match named.get("palette") {
+                    None => Some(VisPalette::Named("terrain".to_string())),
+                    Some((Value::Str(s), _)) => {
+                        if s.is_empty() {
+                            None
+                        } else {
+                            Some(VisPalette::Named((**s).clone()))
+                        }
+                    }
+                    Some((Value::Dict(map), _)) => {
+                        let mut out = BTreeMap::new();
+                        for (k, v) in map.iter() {
+                            let ks = self.eval_to_str(&k.0, line)?;
+                            let vs = v.as_str(line)?.to_string();
+                            out.insert(ks, vs);
+                        }
+                        Some(VisPalette::Map(out))
+                    }
+                    _ => None,
+                };
+                let chars = bool_kw("chars", true)?;
+                let bg = bool_kw("bg", true)?;
+                let row_overhead =
+                    g.h.saturating_mul(24)
+                        .saturating_add(palette.as_ref().map_or(0, VisPalette::estimated_bytes));
+                let grid_bytes = g.cells.iter().fold(row_overhead, |bytes, ch| {
+                    bytes.saturating_add(ch.len_utf8())
+                });
+                if grid_bytes > MAX_VIS_BYTES {
+                    self.vis
+                        .get_or_insert_with(VisCollector::default)
+                        .mark_truncated();
+                    return Ok(Value::Unit);
+                }
+                let rows = g.rows();
+
+                self.vis
+                    .get_or_insert_with(VisCollector::default)
+                    .push_item(
+                        target,
+                        section,
+                        BaseOpts {
+                            bg,
+                            once: false,
+                            id: "",
+                            group: "",
+                            color: "",
+                        },
+                        grid_bytes,
+                        true,
+                        VisItemKind::Grid {
+                            w: g.w,
+                            h: g.h,
+                            rows,
+                            palette,
+                            chars: Some(chars),
+                        },
+                    )
+            }
+            "cell" => {
+                let [x, y] = val_to_vis_pt(&pos[0].0, line)?;
+                let label_s = str_kw("label", "")?;
+                let color_s = str_kw("color", "")?;
+                let group_s = str_kw("group", "")?;
+                let target_flag = bool_kw("target", false)?;
+                let once = bool_kw("once", false)?;
+                let payload_bytes = label_s.len() + 24;
+                self.vis
+                    .get_or_insert_with(VisCollector::default)
+                    .push_item(
+                        target,
+                        section,
+                        BaseOpts {
+                            bg: false,
+                            once,
+                            id: "",
+                            group: &group_s,
+                            color: &color_s,
+                        },
+                        payload_bytes,
+                        false,
+                        VisItemKind::Cells {
+                            coords: vec![x, y],
+                            label: non_empty(&label_s),
+                            target: opt_true(target_flag),
+                        },
+                    )
+            }
+            "cells" => {
+                let color_s = str_kw("color", "")?;
+                let group_s = str_kw("group", "")?;
+                let bg = bool_kw("bg", false)?;
+                let once = bool_kw("once", false)?;
+                let coords = match &pos[0].0 {
+                    Value::Geom(g) => match g.as_ref() {
+                        GeomValue::Box2(b) => {
+                            if b.empty || b.lo[0] > b.hi[0] || b.lo[1] > b.hi[1] {
+                                Vec::new()
+                            } else {
+                                let w = (i128::from(b.hi[0]) - i128::from(b.lo[0]) + 1) as u128;
+                                let h = (i128::from(b.hi[1]) - i128::from(b.lo[1]) + 1) as u128;
+                                let total = w.saturating_mul(h);
+                                if total.saturating_mul(16) > MAX_VIS_BYTES as u128 {
+                                    self.vis
+                                        .get_or_insert_with(VisCollector::default)
+                                        .mark_truncated();
+                                    return Ok(Value::Unit);
+                                }
+                                let count = total as usize;
+                                self.tick_n((count / 256) as u32)?;
+                                let mut out = Vec::with_capacity(count * 2);
+                                for y in b.lo[1]..=b.hi[1] {
+                                    for x in b.lo[0]..=b.hi[0] {
+                                        out.push(x as f64);
+                                        out.push(y as f64);
+                                    }
+                                }
+                                out
+                            }
+                        }
+                        _ => {
+                            return Err(EvalError::runtime(
+                                line,
+                                "vis.cells ожидает список/множество клеток или Rectangle",
+                            ));
+                        }
+                    },
+                    seq => {
+                        let Some(c) = self.extract_vis_coords_seq(seq, line)? else {
+                            self.vis
+                                .get_or_insert_with(VisCollector::default)
+                                .mark_truncated();
+                            return Ok(Value::Unit);
+                        };
+                        c
+                    }
+                };
+                let payload_bytes = coords.len().saturating_mul(8);
+                self.vis
+                    .get_or_insert_with(VisCollector::default)
+                    .push_item(
+                        target,
+                        section,
+                        BaseOpts {
+                            bg,
+                            once,
+                            id: "",
+                            group: &group_s,
+                            color: &color_s,
+                        },
+                        payload_bytes,
+                        false,
+                        VisItemKind::Cells {
+                            coords,
+                            label: None,
+                            target: None,
+                        },
+                    )
+            }
+            "path" => {
+                let label_s = str_kw("label", "")?;
+                let color_s = str_kw("color", "")?;
+                let group_s = str_kw("group", "")?;
+                let arrows = bool_kw("arrows", false)?;
+                let dashed = bool_kw("dashed", false)?;
+                let once = bool_kw("once", false)?;
+                let Some(coords) = self.extract_vis_coords_seq(&pos[0].0, line)? else {
+                    self.vis
+                        .get_or_insert_with(VisCollector::default)
+                        .mark_truncated();
+                    return Ok(Value::Unit);
+                };
+                let payload_bytes = coords.len().saturating_mul(8).saturating_add(label_s.len());
+                self.vis
+                    .get_or_insert_with(VisCollector::default)
+                    .push_item(
+                        target,
+                        section,
+                        BaseOpts {
+                            bg: false,
+                            once,
+                            id: "",
+                            group: &group_s,
+                            color: &color_s,
+                        },
+                        payload_bytes,
+                        false,
+                        VisItemKind::Path {
+                            coords,
+                            arrows: opt_true(arrows),
+                            dashed: opt_true(dashed),
+                            label: non_empty(&label_s),
+                        },
+                    )
+            }
+            "graph" => {
+                let directed = bool_kw("directed", false)?;
+                let layout_s = str_kw("layout", "auto")?;
+                let arg_ty = self.effective_type(pos[0].1);
+                let mut seen = HashSet::new();
+                let mut nodes = Vec::new();
+                let mut edges = Vec::new();
+                let mut bytes = 0usize;
+                match (&pos[0].0, &arg_ty) {
+                    (Value::Dict(map), Type::Dict(k_ty, v_ty)) => {
+                        let is_weighted = matches!(
+                            v_ty.as_ref(),
+                            Type::List(elem) if elem.as_ref() != k_ty.as_ref()
+                        );
+                        for k in map.keys() {
+                            let ks = self.eval_to_str(&k.0, line)?;
+                            if seen.insert(ks.clone()) {
+                                bytes = bytes.saturating_add(ks.len() + 24);
+                                if bytes > MAX_VIS_BYTES {
+                                    self.vis
+                                        .get_or_insert_with(VisCollector::default)
+                                        .mark_truncated();
+                                    return Ok(Value::Unit);
+                                }
+                                nodes.push(ks);
+                            }
+                        }
+                        'outer_adj: for (u, nbrs_val) in map.iter() {
+                            let us = self.eval_to_str(&u.0, line)?;
+                            let Value::List(nbrs) = nbrs_val else {
+                                continue;
+                            };
+                            for entry in nbrs.iter() {
+                                self.tick()?;
+                                let (vs, ws) = if is_weighted {
+                                    let Value::Tuple(pair) = entry else {
+                                        continue;
+                                    };
+                                    (
+                                        self.eval_to_str(&pair[0], line)?,
+                                        Some(self.eval_to_str(&pair[1], line)?),
+                                    )
+                                } else {
+                                    (self.eval_to_str(entry, line)?, None)
+                                };
+                                if seen.insert(vs.clone()) {
+                                    bytes = bytes.saturating_add(vs.len() + 24);
+                                    nodes.push(vs.clone());
+                                }
+                                bytes = bytes.saturating_add(
+                                    us.len()
+                                        + vs.len()
+                                        + ws.as_ref().map_or(0, |w| 8 + w.len())
+                                        + 48,
+                                );
+                                if bytes > MAX_VIS_BYTES {
+                                    break 'outer_adj;
+                                }
+                                edges.push((us.clone(), vs, ws));
+                            }
+                        }
+                    }
+                    (Value::List(xs), _) => {
+                        let is_weighted = matches!(
+                            &arg_ty,
+                            Type::List(elem) if matches!(elem.as_ref(), Type::Tuple(ts) if ts.len() == 3)
+                        );
+                        for entry in xs.iter() {
+                            self.tick()?;
+                            let Value::Tuple(tup) = entry else {
+                                continue;
+                            };
+                            let us = self.eval_to_str(&tup[0], line)?;
+                            let vs = self.eval_to_str(&tup[1], line)?;
+                            let ws = if is_weighted && tup.len() >= 3 {
+                                Some(self.eval_to_str(&tup[2], line)?)
+                            } else {
+                                None
+                            };
+                            if seen.insert(us.clone()) {
+                                bytes = bytes.saturating_add(us.len() + 24);
+                                nodes.push(us.clone());
+                            }
+                            if seen.insert(vs.clone()) {
+                                bytes = bytes.saturating_add(vs.len() + 24);
+                                nodes.push(vs.clone());
+                            }
+                            bytes = bytes.saturating_add(
+                                us.len() + vs.len() + ws.as_ref().map_or(0, |w| 8 + w.len()) + 48,
+                            );
+                            if bytes > MAX_VIS_BYTES {
+                                break;
+                            }
+                            edges.push((us, vs, ws));
+                        }
+                    }
+                    _ => {}
+                }
+                if bytes > MAX_VIS_BYTES {
+                    self.vis
+                        .get_or_insert_with(VisCollector::default)
+                        .mark_truncated();
+                    return Ok(Value::Unit);
+                }
+                let layout_norm = normalize_graph_layout(&layout_s).to_string();
+                self.vis
+                    .get_or_insert_with(VisCollector::default)
+                    .push_item(
+                        target,
+                        section,
+                        BaseOpts::default(),
+                        bytes,
+                        false,
+                        VisItemKind::Graph {
+                            directed,
+                            layout: layout_norm,
+                            nodes,
+                            edges,
+                        },
+                    )
+            }
+            "node" => {
+                let key_s = self.eval_to_str(&pos[0].0, line)?;
+                let label_s = str_kw("label", "")?;
+                let color_s = str_kw("color", "")?;
+                let group_s = str_kw("group", "")?;
+                let node_pos = match named.get("pos") {
+                    Some((pv, _)) => Some(val_to_vis_pt(pv, line)?),
+                    None => None,
+                };
+                let target_flag = bool_kw("target", false)?;
+                let once = bool_kw("once", false)?;
+                let payload_bytes = key_s.len() + label_s.len() + 32;
+                self.vis
+                    .get_or_insert_with(VisCollector::default)
+                    .push_item(
+                        target,
+                        section,
+                        BaseOpts {
+                            bg: false,
+                            once,
+                            id: "",
+                            group: &group_s,
+                            color: &color_s,
+                        },
+                        payload_bytes,
+                        false,
+                        VisItemKind::Node {
+                            key: key_s,
+                            label: non_empty(&label_s),
+                            pos: node_pos,
+                            target: opt_true(target_flag),
+                        },
+                    )
+            }
+            "edge" => {
+                let us = self.eval_to_str(&pos[0].0, line)?;
+                let vs = self.eval_to_str(&pos[1].0, line)?;
+                let label_s = str_kw("label", "")?;
+                let color_s = str_kw("color", "")?;
+                let directed = opt_bool_kw("directed")?;
+                let dashed = bool_kw("dashed", false)?;
+                let curve = opt_f64_kw("curve")?.filter(|&c| c != 0.0);
+                let group_s = str_kw("group", "")?;
+                let once = bool_kw("once", false)?;
+                let payload_bytes = us.len() + vs.len() + label_s.len() + 32;
+                self.vis
+                    .get_or_insert_with(VisCollector::default)
+                    .push_item(
+                        target,
+                        section,
+                        BaseOpts {
+                            bg: false,
+                            once,
+                            id: "",
+                            group: &group_s,
+                            color: &color_s,
+                        },
+                        payload_bytes,
+                        false,
+                        VisItemKind::Edge {
+                            u: us,
+                            v: vs,
+                            label: non_empty(&label_s),
+                            directed,
+                            dashed: opt_true(dashed),
+                            curve,
+                        },
+                    )
+            }
+            "chart" => {
+                let kind_s = str_kw("kind", "bar")?;
+                let label_s = str_kw("label", "")?;
+                let color_s = str_kw("color", "")?;
+                let group_s = str_kw("group", "")?;
+                let once = bool_kw("once", false)?;
+                let arg_ty = self.effective_type(pos[0].1);
+                let is_labeled = matches!(
+                    &arg_ty,
+                    Type::List(elem) if matches!(elem.as_ref(), Type::Tuple(ts) if ts.len() == 2)
+                );
+                let Value::List(xs) = &pos[0].0 else {
+                    return Err(EvalError::runtime(line, "vis.chart ожидает список"));
+                };
+                let min_bytes = xs.len().saturating_mul(if is_labeled { 32 } else { 8 });
+                if min_bytes.saturating_add(label_s.len()) > MAX_VIS_BYTES {
+                    self.vis
+                        .get_or_insert_with(VisCollector::default)
+                        .mark_truncated();
+                    return Ok(Value::Unit);
+                }
+                let mut values = Vec::with_capacity(xs.len());
+                let mut labels = is_labeled.then(|| Vec::with_capacity(xs.len()));
+                let mut payload_bytes = label_s.len();
+                for item in xs.iter() {
+                    self.tick()?;
+                    if let Some(ref mut lbl_vec) = labels {
+                        let Value::Tuple(pair) = item else {
+                            continue;
+                        };
+                        let ls = self.eval_to_str(&pair[0], line)?;
+                        payload_bytes = payload_bytes.saturating_add(ls.len() + 32);
+                        if payload_bytes > MAX_VIS_BYTES {
+                            self.vis
+                                .get_or_insert_with(VisCollector::default)
+                                .mark_truncated();
+                            return Ok(Value::Unit);
+                        }
+                        lbl_vec.push(ls);
+                        values.push(sanitize_f64(pair[1].as_float(line)?));
+                    } else {
+                        payload_bytes = payload_bytes.saturating_add(8);
+                        values.push(sanitize_f64(item.as_float(line)?));
+                    }
+                }
+                let chart_kind = normalize_chart_kind(&kind_s).to_string();
+                self.vis
+                    .get_or_insert_with(VisCollector::default)
+                    .push_item(
+                        target,
+                        section,
+                        BaseOpts {
+                            bg: false,
+                            once,
+                            id: "",
+                            group: &group_s,
+                            color: &color_s,
+                        },
+                        payload_bytes,
+                        false,
+                        VisItemKind::Chart {
+                            chart_kind,
+                            values,
+                            labels,
+                            label: non_empty(&label_s),
+                        },
+                    )
+            }
+            "intervals" => {
+                let label_s = str_kw("label", "")?;
+                let color_s = str_kw("color", "")?;
+                let group_s = str_kw("group", "")?;
+                let track = opt_int_kw("track")?.unwrap_or(0);
+                let once = bool_kw("once", false)?;
+                let Value::List(xs) = &pos[0].0 else {
+                    return Err(EvalError::runtime(
+                        line,
+                        "vis.intervals ожидает список пар (lo, hi)",
+                    ));
+                };
+                let payload_bytes = xs.len().saturating_mul(16).saturating_add(label_s.len());
+                if payload_bytes > MAX_VIS_BYTES {
+                    self.vis
+                        .get_or_insert_with(VisCollector::default)
+                        .mark_truncated();
+                    return Ok(Value::Unit);
+                }
+                self.tick_n((xs.len() / 256) as u32)?;
+                let mut spans = Vec::with_capacity(xs.len());
+                for item in xs.iter() {
+                    let [a, b] = val_to_vis_pt(item, line)?;
+                    spans.push([a.min(b), a.max(b)]);
+                }
+                self.vis
+                    .get_or_insert_with(VisCollector::default)
+                    .push_item(
+                        target,
+                        section,
+                        BaseOpts {
+                            bg: false,
+                            once,
+                            id: "",
+                            group: &group_s,
+                            color: &color_s,
+                        },
+                        payload_bytes,
+                        false,
+                        VisItemKind::Intervals {
+                            spans,
+                            track,
+                            label: non_empty(&label_s),
+                        },
+                    )
+            }
+            other => {
+                return Err(EvalError::runtime(
+                    line,
+                    format!("неизвестная операция визуализации «{other}»"),
+                ));
+            }
+        };
+
+        if added > 0 {
+            self.reserve_bytes(added, op, line)?;
+        }
+        Ok(Value::Unit)
+    }
+
+    fn extract_vis_coords_seq(&mut self, seq: &Value, line: u32) -> EvalResult<Option<Vec<f64>>> {
+        match seq {
+            Value::List(xs) => {
+                if xs.len().saturating_mul(16) > crate::vis::MAX_VIS_BYTES {
+                    return Ok(None);
+                }
+                self.tick_n((xs.len() / 256) as u32)?;
+                let mut coords = Vec::with_capacity(xs.len() * 2);
+                for item in xs.iter() {
+                    let [x, y] = val_to_vis_pt(item, line)?;
+                    coords.push(x);
+                    coords.push(y);
+                }
+                Ok(Some(coords))
+            }
+            Value::Set(set) => {
+                if set.len().saturating_mul(16) > crate::vis::MAX_VIS_BYTES {
+                    return Ok(None);
+                }
+                self.tick_n((set.len() / 256) as u32)?;
+                let mut coords = Vec::with_capacity(set.len() * 2);
+                for item in set.iter() {
+                    let [x, y] = val_to_vis_pt(&item.0, line)?;
+                    coords.push(x);
+                    coords.push(y);
+                }
+                Ok(Some(coords))
+            }
+            _ => Err(EvalError::runtime(
+                line,
+                "ожидался список или множество 2D-точек",
+            )),
+        }
+    }
+}
+
+#[inline]
+fn val_to_vis_pt(val: &Value, line: u32) -> EvalResult<[f64; 2]> {
+    match val {
+        Value::Tuple(items) if items.len() == 2 => Ok([
+            crate::vis::sanitize_f64(items[0].as_float(line)?),
+            crate::vis::sanitize_f64(items[1].as_float(line)?),
+        ]),
+        _ => Err(EvalError::runtime(line, "ожидалась 2D-точка (x, y)")),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -9484,9 +11037,13 @@ fn traverse_steps_mut<'v>(
                     ));
                 }
             },
-            PlaceStep::Attr(field, line) => match cur {
+            PlaceStep::Attr(field, line, _) => match cur {
                 Value::Struct(rc) => {
-                    cur = Rc::make_mut(rc)
+                    let sv = Rc::make_mut(rc);
+                    if crate::value::has_any_live_stateful_closure() {
+                        sv.may_have_stateful_closure = true;
+                    }
+                    cur = sv
                         .fields
                         .iter_mut()
                         .find(|(k, _)| k == field)
@@ -10117,6 +11674,36 @@ fn list_rle(xs: &[Value]) -> Vec<Value> {
     out.into_iter()
         .map(|(v, c)| Value::tuple(vec![v, Value::Int(c)]))
         .collect()
+}
+
+/// Keep the declared low bits on each write, sign-extending signed fields on readback.
+fn narrow_bitfield(value: &mut Value, bits: u8) {
+    let shift = 128 - u32::from(bits);
+    match value {
+        Value::Int(n) => *n = ((i128::from(*n) << shift) >> shift) as i64,
+        Value::SizedInt(v) => match Rc::make_mut(v) {
+            SizedIntVal::Signed(_, n) => *n = (*n << shift) >> shift,
+            SizedIntVal::Unsigned(_, n) => *n = (*n << shift) >> shift,
+        },
+        _ => {}
+    }
+}
+
+fn reorder_evaluated_fields(
+    mut evaluated: Vec<(String, Value)>,
+    decl_order: Option<&[String]>,
+) -> Vec<(String, Value)> {
+    let Some(order) = decl_order else {
+        return evaluated;
+    };
+    let mut ordered = Vec::with_capacity(evaluated.len());
+    for expected in order {
+        if let Some(pos) = evaluated.iter().position(|(k, _)| k == expected) {
+            ordered.push(evaluated.remove(pos));
+        }
+    }
+    ordered.extend(evaluated);
+    ordered
 }
 
 #[cfg(test)]

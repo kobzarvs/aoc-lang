@@ -12,6 +12,7 @@ const { mockClient } = provideHarnessPorts(app, { initialScenario });
 // Expose clean testing hooks for Playwright E2E assertions
 (window as unknown as Record<string, unknown>).__AOC_STUDIO_HARNESS__ = {
   selectScenario: (id: string) => mockClient.selectScenario(id),
+  setPersonalInput: (text: string | null) => mockClient.setPersonalInputOverride(text),
   getLastHighlightedBlockId: () => mockClient.lastHighlightedBlockId,
   getLastFilledAnswer: () => mockClient.lastFilledAnswer,
   getLastSubmittedAnswer: () => mockClient.lastSubmittedAnswer,

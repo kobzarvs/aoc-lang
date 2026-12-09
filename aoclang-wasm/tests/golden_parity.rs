@@ -1,6 +1,6 @@
 //! Automated golden parity suite verifying that `aoclang-wasm` matches the native `aoclang`
 //! compiler/runtime across all `Program` cases, all `Broken` compile-error cases, and all
-//! `examples/src/bin/y*.rs` Advent of Code solutions.
+//! `examples/aoc/src/bin/y*.rs` Advent of Code solutions.
 
 use std::path::PathBuf;
 
@@ -285,7 +285,7 @@ fn examples_match_wasm() {
         ("y2015d02", "717\n722\n"),
     ];
 
-    let examples_dir = workspace_root().join("examples");
+    let examples_dir = workspace_root().join("examples/aoc");
     for &(name, expected_stdout) in EXPECTED {
         let src_path = examples_dir.join("src/bin").join(format!("{name}.rs"));
         let input_path = examples_dir.join(format!("{name}.txt"));
@@ -1150,7 +1150,7 @@ import ./helper
 struct Boxed:
     v: int
 impl Boxed:
-    fn apply(self, x: int, cb: fn() -> int) -> int:
+    fn apply(self, x: int, cb) -> int:
         return x + self.v + cb()
 const:
     SECRET = 10
@@ -1349,5 +1349,187 @@ fn main():
             )
             .as_str()
         )
+    );
+}
+
+#[test]
+fn aoc_enum_struct_sections_show_and_declaration_order_parity() {
+    let src = r#"
+common:
+    enum Dir:
+        Up
+        Down
+        Step(int)
+        Move { x: int, y: int }
+
+struct State:
+    pos: (int, int)
+    dir: Dir
+    note: str?
+
+part1:
+    impl State:
+        fn label(self) -> str:
+            return str(self.dir)
+
+    d1 = Dir::Up
+    d2 = Dir::Down
+    d3 = Dir::Step(5)
+    d4 = Dir::Move { y: 9, x: 3 }
+    st_a = State { pos: (1, 2), dir: d1, note: null }
+    st_b = State { note: null, dir: Dir::Up, pos: (1, 2) }
+    print(d1, d3, d4)
+    print(st_a)
+    print(st_a == st_b, st_a.label())
+    print(sorted([d2, d1]), {d2, d1}, {d2: 2, d1: 1})
+    dist = bfs(Dir::Up, cur => [Dir::Down] if cur == Dir::Up else [])
+    print(dist)
+
+part2:
+    type Pair = (int, int)
+    enum = 10
+    struct = 20
+    type = 30
+    impl = 4
+    if impl < 5:
+        p: Pair = (enum + struct, type + impl)
+        print(p)
+"#;
+    let res = aoclang_wasm::run_program_result("aoc_enum_parity", src, "", 100_000);
+    assert!(
+        res.ok && res.diagnostics.is_empty() && res.runtime_error.is_none(),
+        "WASM failed: diags={:?} err={:?}",
+        res.diagnostics,
+        res.runtime_error
+    );
+    assert_eq!(
+        res.part1.as_ref().map(|p| p.output.as_str()),
+        Some(concat!(
+            "Up Step(5) Move { x: 3, y: 9 }\n",
+            "State { pos: (1, 2), dir: Up, note: null }\n",
+            "true Up\n",
+            "[Up, Down] {Up, Down} {Up: 1, Down: 2}\n",
+            "{Up: 0, Down: 1}\n",
+        ))
+    );
+    assert_eq!(
+        res.part2.as_ref().map(|p| p.output.as_str()),
+        Some("(30, 34)\n")
+    );
+}
+
+#[test]
+fn aoc_common_fn_aug_assign_and_custom_to_str_show_parity() {
+    let src = r##"
+common:
+    enum Cmd:
+        Loc(int, int)
+        Offset(int, int, int)
+        Between(int, int)
+
+    struct Point:
+        name: str
+        x: int
+        y: int
+
+    impl Point:
+        fn to_str(self) -> str:
+            return "(" + str(self.x) + ", " + str(self.y) + ")"
+
+    enum Tag:
+        Named(str)
+        Empty
+
+    impl Tag:
+        fn show(self):
+            return match self:
+                Tag::Named(s) => "#" + s
+                Tag::Empty => "<empty>"
+
+    locs = {
+        1: Cmd::Loc(0, 0),
+        2: Cmd::Offset(10, 4, 1),
+        3: Cmd::Between(1, 2),
+    }
+    c = 0
+    fn get_loc(id):
+        c += 1
+        return match locs[id]:
+            Cmd::Loc(x, y) => (x, y)
+            Cmd::Offset(dx, dy, from_id) => get_loc(from_id) + (dx, dy)
+            Cmd::Between(from_id, to_id) => (get_loc(from_id) + get_loc(to_id)) / 2
+
+    warm = get_loc(2)
+
+part1:
+    res = get_loc(3)
+    p = Point { name: "center", x: res[0], y: res[1] }
+    t1 = Tag::Named("ok")
+    t2 = Tag::Empty
+    print(warm, res, c)
+    print(p, str(p), [p], (p, t1, t2))
+
+part2:
+    print(c, get_loc(1), c)
+"##;
+    let res = aoclang_wasm::run_program_result("aoc_common_aug_show", src, "", 100_000);
+    assert!(
+        res.ok && res.diagnostics.is_empty() && res.runtime_error.is_none(),
+        "WASM failed: diags={:?} err={:?}",
+        res.diagnostics,
+        res.runtime_error
+    );
+    assert_eq!(
+        res.part1.as_ref().map(|p| p.output.as_str()),
+        Some(concat!(
+            "(10, 4) (5, 2) 6\n",
+            "(5, 2) (5, 2) [(5, 2)] ((5, 2), #ok, <empty>)\n",
+        ))
+    );
+    assert_eq!(
+        res.part2.as_ref().map(|p| p.output.as_str()),
+        Some("2 (0, 0) 3\n")
+    );
+
+    // Cross-module custom `to_str` isolation in Core VFS
+    let vfs = serde_json::json!({
+        "mod_a.aoc": concat!(
+            "pub struct Vec2:\n",
+            "    pub x: int\n",
+            "    pub y: int\n",
+            "impl Vec2:\n",
+            "    pub fn to_str(self) -> str:\n",
+            "        return \"A(\" + str(self.x) + \",\" + str(self.y) + \")\"\n",
+        ),
+        "mod_b.aoc": concat!(
+            "pub struct Vec2:\n",
+            "    pub x: int\n",
+            "    pub y: int\n",
+            "impl Vec2:\n",
+            "    pub fn show(self) -> str:\n",
+            "        return \"B[\" + str(self.x) + \":\" + str(self.y) + \"]\"\n",
+        ),
+    })
+    .to_string();
+    let main_src = r#"
+import ./mod_a as a
+import ./mod_b as b
+
+fn main():
+    va = a::Vec2 { x: 2, y: 3 }
+    vb = b::Vec2 { x: 2, y: 3 }
+    print(va, vb, [va], [vb])
+"#;
+    let vfs_run =
+        aoclang_wasm::run_project_result("main.aoc", main_src, &vfs, "", 100_000, Some("core"));
+    assert!(
+        vfs_run.ok && vfs_run.diagnostics.is_empty() && vfs_run.runtime_error.is_none(),
+        "VFS custom to_str failed: diags={:?} err={:?}",
+        vfs_run.diagnostics,
+        vfs_run.runtime_error
+    );
+    assert_eq!(
+        vfs_run.part1.as_ref().map(|p| p.output.as_str()),
+        Some("A(2,3) B[2:3] [A(2,3)] [B[2:3]]\n")
     );
 }

@@ -3,6 +3,7 @@ import {
   CheckResultSchema,
   LintResultSchema,
   RunResultSchema,
+  VisTraceSchema,
   type CaseExecutionResult,
   type CompileProfile,
   type ProjectFilesMap,
@@ -191,7 +192,38 @@ function buildCaseExecutionResult(
       : null,
     runtimeError: runParsed.runtime_error,
     runtimeErrorLine: runParsed.runtime_error_line ?? null,
+    vis: runParsed.vis ?? null,
   };
+}
+
+function parseRunResultSafe(raw: string): ReturnType<typeof RunResultSchema.parse> {
+  const json: unknown = JSON.parse(raw);
+  const direct = RunResultSchema.safeParse(json);
+  if (direct.success) {
+    return direct.data;
+  }
+  if (
+    json &&
+    typeof json === 'object' &&
+    'vis' in json &&
+    (json as { vis?: unknown }).vis != null
+  ) {
+    const visCheck = VisTraceSchema.safeParse((json as { vis?: unknown }).vis);
+    if (!visCheck.success) {
+      const withoutVis = RunResultSchema.safeParse({
+        ...(json as Record<string, unknown>),
+        vis: null,
+      });
+      if (withoutVis.success) {
+        console.warn(
+          '[aoclang] Dropped invalid vis trace from WASM run result:',
+          visCheck.error.message,
+        );
+        return withoutVis.data;
+      }
+    }
+  }
+  throw direct.error;
 }
 
 export function classifyTrap(err: unknown): {
@@ -303,9 +335,9 @@ export function createWasmWorkerHandler(
 
           for (const tc of req.cases) {
             postFn({ type: 'CASE_START', reqId: req.reqId, caseId: tc.id });
-            let runParsed: ReturnType<typeof RunResultSchema.parse>;
+            let raw: string;
             try {
-              const raw =
+              raw =
                 typeof bindings.run_project_part_json === 'function'
                   ? bindings.run_project_part_json(
                       req.blockName,
@@ -324,20 +356,23 @@ export function createWasmWorkerHandler(
                       tc.maxSteps,
                       profileArg,
                     );
-              runParsed = RunResultSchema.parse(JSON.parse(raw));
             } catch (trapErr) {
-              poisoned = true;
               const info = classifyTrap(trapErr);
-              postFn({
-                type: 'WORKER_TRAP',
-                reqId: req.reqId,
-                caseId: tc.id,
-                message: info.message,
-                isStackOverflow: info.isStackOverflow,
-              });
-              return;
+              if (info.isTrap) {
+                poisoned = true;
+                postFn({
+                  type: 'WORKER_TRAP',
+                  reqId: req.reqId,
+                  caseId: tc.id,
+                  message: info.message,
+                  isStackOverflow: info.isStackOverflow,
+                });
+                return;
+              }
+              throw trapErr;
             }
 
+            const runParsed = parseRunResultSafe(raw);
             postFn({
               type: 'CASE_DONE',
               reqId: req.reqId,
@@ -365,27 +400,30 @@ export function createWasmWorkerHandler(
 
           for (const tc of req.cases) {
             postFn({ type: 'CASE_START', reqId: req.reqId, caseId: tc.id });
-            let runParsed: ReturnType<typeof RunResultSchema.parse>;
+            let raw: string;
 
             try {
-              const raw = compiled.run_case(tc.input, tc.partFilter, tc.maxSteps);
-              runParsed = RunResultSchema.parse(JSON.parse(raw));
+              raw = compiled.run_case(tc.input, tc.partFilter, tc.maxSteps);
             } catch (trapErr) {
-              // NEVER call `compiled.free()` or `initSync` on a trapped wasm32 instance (`panic = "abort"`
-              // leaves `__stack_pointer` and allocator state poisoned). Notify host to terminate & respawn.
-              trapped = true;
-              poisoned = true;
               const info = classifyTrap(trapErr);
-              postFn({
-                type: 'WORKER_TRAP',
-                reqId: req.reqId,
-                caseId: tc.id,
-                message: info.message,
-                isStackOverflow: info.isStackOverflow,
-              });
-              return;
+              if (info.isTrap) {
+                // NEVER call `compiled.free()` or `initSync` on a trapped wasm32 instance (`panic = "abort"`
+                // leaves `__stack_pointer` and allocator state poisoned). Notify host to terminate & respawn.
+                trapped = true;
+                poisoned = true;
+                postFn({
+                  type: 'WORKER_TRAP',
+                  reqId: req.reqId,
+                  caseId: tc.id,
+                  message: info.message,
+                  isStackOverflow: info.isStackOverflow,
+                });
+                return;
+              }
+              throw trapErr;
             }
 
+            const runParsed = parseRunResultSafe(raw);
             postFn({
               type: 'CASE_DONE',
               reqId: req.reqId,

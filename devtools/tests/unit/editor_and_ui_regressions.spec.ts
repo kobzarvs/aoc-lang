@@ -43,11 +43,11 @@ function labelsOf(res: ReturnType<typeof completeAt>): string[] {
 }
 
 describe('TypeResolver & CodeMirror Language Regressions (Dedup, Match, Parity, Strings, Floats)', () => {
-  it('deduplicates unknown-receiver dot completion to exactly 146 unique names and merges findMemberDocForType', () => {
+  it('deduplicates unknown-receiver dot completion to exactly 148 unique names and merges findMemberDocForType', () => {
     const unknown = getMembersForType({ kind: 'Unknown' });
     const names = unknown.members.map((m) => m.doc.name);
-    expect(names).toHaveLength(146);
-    expect(new Set(names).size).toBe(146);
+    expect(names).toHaveLength(148);
+    expect(new Set(names).size).toBe(148);
 
     // Multi-receiver methods preserve overload details and are found via findMemberDocForType
     const findDoc = findMemberDocForType({ kind: 'Unknown' }, 'find');
@@ -56,10 +56,10 @@ describe('TypeResolver & CodeMirror Language Regressions (Dedup, Match, Parity, 
     expect(findDoc!.doc.summaryRu).toContain('Str');
     expect(findDoc!.doc.summaryRu).toContain('Grid');
 
-    // Uncalled fn param `fn foo(x): x.` produces 146 unique completion items
+    // Uncalled fn param `fn foo(x): x.` produces 148 unique completion items
     const res = completeAt('common:\n    fn foo(x):\n        x.¦');
-    expect(res?.options).toHaveLength(146);
-    expect(new Set(labelsOf(res)).size).toBe(146);
+    expect(res?.options).toHaveLength(148);
+    expect(new Set(labelsOf(res)).size).toBe(148);
   });
 
   it('infers pattern bindings in indented match, assigned match, piped match, parse(), list rest, and brace match', () => {

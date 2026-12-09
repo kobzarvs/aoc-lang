@@ -23,6 +23,7 @@ import {
 import { aoclangCompletionSource } from '@/editor/aoclangCompletion';
 import { resolveHoverInfo } from '@/editor/aoclangHover';
 import { aoclangLanguage } from '@/editor/aoclangLanguage';
+import { computeDiagnosticRange } from '@/editor/diagnosticRange';
 import {
   findMemberDocForType,
   getMembersForType,
@@ -499,5 +500,30 @@ describe('UI Regressions: Theme 3-State Cycle, Extracted Overrides, Single Edito
     } finally {
       globalThis.ResizeObserver = prevResizeObserver;
     }
+  });
+
+  it('computes tight diagnostic underline ranges without highlighting trailing comments', () => {
+    const line = '    g |> find_all(".") |> g.neighbors(it) //|>> filter(x => x != ".")';
+    const base = 100;
+
+    // Column 39 points at `it`: must highlight only `it`, never `)` or the trailing comment.
+    const itRange = computeDiagnosticRange(base, line, 39);
+    expect(line.slice(itRange.from - base, itRange.to - base)).toBe('it');
+
+    // Multi-char pipe operator highlight.
+    const pipeCol = line.indexOf('|>') + 1;
+    const pipeRange = computeDiagnosticRange(base, line, pipeCol);
+    expect(line.slice(pipeRange.from - base, pipeRange.to - base)).toBe('|>');
+
+    // Line-level diagnostic (no column): skips indentation and strips trailing `//` comment.
+    const lineRange = computeDiagnosticRange(base, line, 0);
+    expect(line.slice(lineRange.from - base, lineRange.to - base)).toBe(
+      'g |> find_all(".") |> g.neighbors(it)',
+    );
+
+    // Preserves `//` inside string literals while still stripping a real trailing comment.
+    const urlLine = '    u = "https://example.com" // comment';
+    const urlRange = computeDiagnosticRange(0, urlLine);
+    expect(urlLine.slice(urlRange.from, urlRange.to)).toBe('u = "https://example.com"');
   });
 });

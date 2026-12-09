@@ -18,6 +18,7 @@ import { createAoclangCompletion } from './aoclangCompletion';
 import { createAoclangHover } from './aoclangHover';
 import { aoclangLanguage } from './aoclangLanguage';
 import { createAoclangTheme } from './aoclangTheme';
+import { computeDiagnosticRange } from './diagnosticRange';
 
 const props = withDefaults(
   defineProps<{
@@ -62,9 +63,7 @@ function applyDiagnostics(
   const toCm = (d: WasmDiagnostic, severity: 'error' | 'warning'): CmDiagnostic => {
     const lineNo = Math.min(Math.max(1, d.line || 1), doc.lines);
     const line = doc.line(lineNo);
-    const colOffset = d.col && d.col > 0 ? Math.min(d.col - 1, line.length) : 0;
-    const from = line.from + colOffset;
-    const to = Math.min(line.to, Math.max(from + 1, line.to));
+    const { from, to } = computeDiagnosticRange(line.from, line.text, d.col);
     return {
       from,
       to,

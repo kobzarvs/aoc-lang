@@ -884,7 +884,7 @@ pub const BROKEN: &[Broken] = &[
     Broken {
         name: "fix_s5_lcm_float",
         source: "part1:\n    print(lcm([1.5]))\n",
-        messages: &["строка 2: целое число и дробное число"],
+        messages: &["строка 2: несовместимые типы: Int и Float"],
     },
     Broken {
         name: "fix_s5_set_add_float",

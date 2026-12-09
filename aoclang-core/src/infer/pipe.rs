@@ -2105,6 +2105,60 @@ impl<'a> Infer<'a> {
                     self.lowered.insert(expr.id, lhs.clone());
                     return Type::Never;
                 }
+                if !rhs_paren
+                    && !contains_pipe_it(rhs)
+                    && let Type::List(ref elem) | Type::Set(ref elem) = lhs_resolved
+                {
+                    let elem_resolved = self.resolved(elem, None);
+                    let coll_kind = if matches!(lhs_resolved, Type::List(_)) {
+                        "список"
+                    } else {
+                        "множество"
+                    };
+                    let (root, _steps) = peel_postfix(rhs);
+                    let elem_member = match &root.kind {
+                        ExprKind::Name(head)
+                            if self.find_var(scope, head).is_none()
+                                && self.function_key(scope, head).is_none()
+                                && self.resolve_builtin_name(scope, head).is_none()
+                                && !has_attr_for_type(&lhs_resolved, head)
+                                && !has_method_for_type(&lhs_resolved, head, 0) =>
+                        {
+                            if has_attr_for_type(&elem_resolved, head) {
+                                Some((head.as_str(), "поле", root.line, root.col))
+                            } else if has_method_for_type(&elem_resolved, head, 0) {
+                                Some((head.as_str(), "метод", root.line, root.col))
+                            } else {
+                                None
+                            }
+                        }
+                        ExprKind::Call { func, args } => {
+                            if let ExprKind::Name(head) = &func.kind
+                                && self.find_var(scope, head).is_none()
+                                && self.function_key(scope, head).is_none()
+                                && self.resolve_builtin_name(scope, head).is_none()
+                                && !has_method_for_type(&lhs_resolved, head, args.len())
+                                && has_method_for_type(&elem_resolved, head, args.len())
+                            {
+                                Some((head.as_str(), "метод", root.line, root.col))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some((head, kind_word, mline, mcol)) = elem_member {
+                        return self.error_at(
+                            mline,
+                            (mcol > 0).then_some(mcol),
+                            format!(
+                                "«{head}» — {kind_word} элемента {}, а слева от «|>» {coll_kind} {}: используйте поэлементный конвейер «|>>»",
+                                self.display_type(&elem_resolved),
+                                self.display_type(&lhs_resolved),
+                            ),
+                        );
+                    }
+                }
                 let lowered = self.build_pipe_step(
                     scope,
                     expr.id,
@@ -2116,7 +2170,11 @@ impl<'a> Infer<'a> {
                     state,
                 );
                 self.pre_inferred.insert(lhs.id, lhs_ty);
+                let inserted_lhs = self.value_pipe_lhs_ids.insert(lhs.id);
                 let result_ty = self.expr(scope, &lowered, state);
+                if inserted_lhs {
+                    self.value_pipe_lhs_ids.remove(&lhs.id);
+                }
                 self.pre_inferred.remove(&lhs.id);
                 self.lowered.insert(expr.id, lowered);
                 result_ty
@@ -2321,18 +2379,30 @@ impl<'a> Infer<'a> {
                 let result_ty = self.expr(scope, &method_expr, state);
                 self.pre_inferred.remove(&lhs.id);
 
+                let rhs_col = (rhs.col > 0).then_some(rhs.col);
+                let is_unit_result = matches!(
+                    self.resolved(&result_ty, None),
+                    Type::List(ref it) if **it == Type::Unit
+                );
                 if op == PipeOp::Map {
+                    let mut rewritten_unit = false;
                     for err in &mut self.errors[err_mark..] {
                         if err.message.contains("в коллекции не может храниться null")
                         {
                             err.message = "шаг «|>>» возвращает значение, которое может быть null, а список не хранит null: добавьте «!» или используйте «|?>>»".to_string();
+                        } else if is_unit_result
+                            && err.line == rhs.line
+                            && err.col == rhs_col
+                            && err.message.contains("функция в map не возвращает значения")
+                        {
+                            err.message = "шаг «|>>» не возвращает значения (для побочных эффектов используйте цикл for)".to_string();
+                            rewritten_unit = true;
                         }
                     }
-                    if matches!(self.resolved(&result_ty, None), Type::List(ref it) if **it == Type::Unit)
-                    {
+                    if is_unit_result && !rewritten_unit {
                         self.error_expr(
                             rhs,
-                            "шаг «|>>» не возвращает значения (для побочных эффектов используйте цикл for или tap)",
+                            "шаг «|>>» не возвращает значения (для побочных эффектов используйте цикл for)",
                         );
                     }
                 } else {
@@ -2342,6 +2412,14 @@ impl<'a> Infer<'a> {
                             .contains("функция в filter_map должна возвращать")
                         {
                             err.message = "шаг «|?>>» должен возвращать значение, которое может быть null (для обычного поэлементного шага используйте «|>>»)".to_string();
+                        } else if is_unit_result
+                            && err.line == rhs.line
+                            && err.col == rhs_col
+                            && err
+                                .message
+                                .contains("функция в filter_map не возвращает значения")
+                        {
+                            err.message = "шаг «|?>>» не возвращает значения (для побочных эффектов используйте цикл for)".to_string();
                         }
                     }
                 }
@@ -2413,7 +2491,14 @@ impl<'a> Infer<'a> {
         }
         inner_state.local_nonnull.remove(var);
 
+        let pushed_pipe_bind = var == PIPE_VAR_SOURCE;
+        if pushed_pipe_bind {
+            self.value_pipe_active_bind.push(!optional);
+        }
         let body_ty = self.expr(scope, body, &inner_state);
+        if pushed_pipe_bind {
+            self.value_pipe_active_bind.pop();
+        }
         self.pop_binding(scope, var);
 
         if !optional {
@@ -2777,19 +2862,33 @@ impl<'a> Infer<'a> {
                 Some(ret.clone())
             }
             Type::Var(_) => {
-                self.unify_expr(&args[0].value, &arg_ty, &Type::Tuple(params.to_vec()));
+                self.unify_expr(&args[0].value, &Type::Tuple(params.to_vec()), &arg_ty);
                 self.tuple_lambdas.insert(func.id);
                 Some(ret.clone())
             }
-            _ => {
-                self.error(
-                    expr.line,
-                    format!(
-                        "функция принимает {}, а передано {}",
-                        plural(params.len(), "аргумент", "аргумента", "аргументов"),
-                        args.len()
-                    ),
+            other => {
+                let mut msg = format!(
+                    "функция принимает {}, а передано {}",
+                    plural(params.len(), "аргумент", "аргумента", "аргументов"),
+                    args.len()
                 );
+                if self.is_value_pipe_expr(&args[0].value) {
+                    let coll_hint = match other {
+                        Type::List(inner) if matches!(self.table.resolve_default(&inner), Type::Tuple(xs) if xs.len() == params.len()) => {
+                            Some("список")
+                        }
+                        Type::Set(inner) if matches!(self.table.resolve_default(&inner), Type::Tuple(xs) if xs.len() == params.len()) => {
+                            Some("множество")
+                        }
+                        _ => None,
+                    };
+                    if let Some(coll_kind) = coll_hint {
+                        msg.push_str(&format!(
+                            " (слева от «|>» {coll_kind}: для обработки каждого элемента используйте «|>>»)"
+                        ));
+                    }
+                }
+                self.error(expr.line, msg);
                 Some(Type::Error)
             }
         }

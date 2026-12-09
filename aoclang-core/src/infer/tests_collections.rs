@@ -72,7 +72,7 @@ fn list_literals_and_arithmetic() {
 fn list_elements_must_agree() {
     assert_eq!(
         messages("part1:\n    xs = [1, \"a\"]\n"),
-        vec![(2, "число и строка".to_string())]
+        vec![(2, "ожидался тип Int, а получен Str".to_string())]
     );
     // пустой список получает тип от первого добавленного элемента
     let text = "part1:\n    xs = []\n    xs.append(1)\n    print(xs[0] + 1)\n";
@@ -101,7 +101,7 @@ fn indexing_rules() {
     );
     assert_eq!(
         messages("part1:\n    m = {\"k\": 5}\n    a = m[1]\n"),
-        vec![(3, "число и строка".to_string())]
+        vec![(3, "ожидался тип Str, а получен Int".to_string())]
     );
     assert_eq!(
         messages("part1:\n    t = (1, 2)\n    a = t[2]\n"),
@@ -302,7 +302,7 @@ fn membership_operator() {
     assert!(analyze_src(text).is_ok(), "{:?}", messages(text));
     assert_eq!(
         messages("part1:\n    xs = [1]\n    print(\"a\" in xs)\n"),
-        vec![(3, "число и строка".to_string())]
+        vec![(3, "несовместимые типы: Int и Str".to_string())]
     );
     assert_eq!(
         messages("part1:\n    print(1 in 5)\n"),
@@ -423,7 +423,7 @@ fn list_methods() {
     );
     assert_eq!(
         messages("part1:\n    xs = [1]\n    xs.append(\"s\")\n"),
-        vec![(3, "число и строка".to_string())]
+        vec![(3, "ожидался тип Int, а получен Str".to_string())]
     );
     assert_eq!(
         messages("part1:\n    xs = [1]\n    xs.append(1, 2)\n"),
@@ -661,7 +661,7 @@ fn grid_types() {
     );
     assert_eq!(
         messages("part1:\n    g = Grid(\"ab\")\n    print(g.find(\"ab\"))\n"),
-        vec![(3, "символ и строка".to_string())]
+        vec![(3, "ожидался тип Char, а получен Str".to_string())]
     );
     assert_eq!(
         messages(
@@ -988,7 +988,7 @@ fn set_arithmetic_and_builtin_element_checks() {
     );
     assert_eq!(
         messages("part1:\n    print(lcm([1.5]))\n"),
-        vec![(2, "целое число и дробное число".to_string())]
+        vec![(2, "несовместимые типы: Int и Float".to_string())]
     );
     let add_float = messages("part1:\n    s = set()\n    s.add(1.5)\n");
     assert!(
@@ -1110,7 +1110,7 @@ fn ranges_and_membership() {
 
     assert_eq!(
         messages("part1:\n    r = 0..1.5\n"),
-        vec![(2, "целое число и дробное число".to_string())]
+        vec![(2, "ожидался тип Int, а получен Float".to_string())]
     );
     assert_eq!(
         messages("part1:\n    print(\"a\" in 0..5)\n"),
@@ -1282,7 +1282,7 @@ fn bitwise_ops_and_tuple_coordinate_arithmetic() {
 
     assert_eq!(
         messages("part1:\n    x = 1.5 << 2\n"),
-        vec![(2, "целое число и дробное число".to_string())]
+        vec![(2, "ожидался тип Int, а получен Float".to_string())]
     );
     assert_eq!(
         messages("part1:\n    x = 1.5 & 2\n"),
@@ -1315,7 +1315,7 @@ fn bitwise_ops_and_tuple_coordinate_arithmetic() {
     assert!(
         messages("part1:\n    p = (1, 2)\n    xs = [10, 20]\n    _ = xs[p[0]]\n    x = p * 1.5\n")
             .iter()
-            .any(|(_, m)| m.contains("целое число") && m.contains("дробное число"))
+            .any(|(_, m)| m.contains("Int") && m.contains("Float"))
     );
 }
 
@@ -1774,7 +1774,7 @@ fn sequences_counters_grid_and_string_template_methods() {
     );
     assert_eq!(
         messages("part1:\n    m = {\"a\": \"xx\"}\n    print(m.most_common())\n"),
-        vec![(3, "строка и целое число".to_string())]
+        vec![(3, "несовместимые типы: Str и Int".to_string())]
     );
 }
 
@@ -1914,7 +1914,7 @@ fn input_accepts_zero_year_file_or_year_and_file() {
     );
     assert_eq!(
         messages("part1:\n    print(input(\"2026\", \"day01.test.txt\"))\n"),
-        vec![(2, "целое число и строка".to_string())]
+        vec![(2, "ожидался тип Int, а получен Str".to_string())]
     );
     assert_eq!(
         messages("part1:\n    print(input(2026, \"a.txt\", 3))\n"),
@@ -2198,4 +2198,147 @@ fn geometry_2d_3d_vectors_primitives_and_intersections() {
     assert_eq!(var(&a, scope.clone(), "b3"), Type::AABox(3));
     assert_eq!(var(&a, scope.clone(), "sph"), Type::Ball(3));
     assert_eq!(var(&a, scope, "ov3"), Type::Bool);
+}
+
+#[test]
+fn collection_transforms_reject_unit_callbacks() {
+    let map_unit =
+        "функция в map не возвращает значения (для побочных эффектов используйте цикл for)";
+    let pipe_map_unit =
+        "шаг «|>>» не возвращает значения (для побочных эффектов используйте цикл for)";
+    let filter_map_unit =
+        "функция в filter_map не возвращает значения (для побочных эффектов используйте цикл for)";
+    let pipe_filter_map_unit =
+        "шаг «|?>>» не возвращает значения (для побочных эффектов используйте цикл for)";
+
+    assert_eq!(
+        messages("part1:\n    [1, 2].map(print)\n"),
+        vec![(2, map_unit.to_string())]
+    );
+    assert_eq!(
+        messages("part1:\n    g = Grid(\"ab\\ncd\")\n    g.rows |> map(print)\n"),
+        vec![(3, map_unit.to_string())]
+    );
+    assert_eq!(
+        messages("part1:\n    set([1, 2]).map(x => print(x))\n"),
+        vec![(2, map_unit.to_string())]
+    );
+    assert_eq!(
+        messages("part1:\n    [1, 2].map(log)\n    fn log(x):\n        print(x)\n"),
+        vec![(2, map_unit.to_string())]
+    );
+    assert_eq!(
+        messages("part1:\n    g = Grid(\"ab\\ncd\")\n    g.rows |>> print\n"),
+        vec![(3, pipe_map_unit.to_string())]
+    );
+    assert_eq!(
+        messages("part1:\n    [[1, 2]] |>> map(print)\n"),
+        vec![(2, map_unit.to_string())]
+    );
+    assert_eq!(
+        messages("part1:\n    [1, 2].filter_map(print)\n"),
+        vec![(2, filter_map_unit.to_string())]
+    );
+    assert_eq!(
+        messages("part1:\n    [1, 2].filter_map(x => print(x) if x > 0 else null)\n"),
+        vec![(2, filter_map_unit.to_string())]
+    );
+    assert_eq!(
+        messages("part1:\n    [1, 2] |?>> print\n"),
+        vec![(2, pipe_filter_map_unit.to_string())]
+    );
+    assert_eq!(
+        messages("part1:\n    [1, 2] |?>> (print(it) if it > 0 else null)\n"),
+        vec![(2, pipe_filter_map_unit.to_string())]
+    );
+    assert_eq!(
+        messages("part1:\n    [1, 2].scan(print(0), (a, x) => print(x))\n"),
+        vec![(
+            2,
+            "вызов не возвращает значения: его нельзя поместить в коллекцию".to_string()
+        )]
+    );
+    assert_eq!(
+        messages(
+            "part1:\n    fn f(init, xs):\n        return xs.scan(init, (a, x) => print(x))\n    f(print(0), [1, 2])\n"
+        ),
+        vec![(
+            3,
+            "вызов не возвращает значения: его нельзя поместить в коллекцию".to_string()
+        )]
+    );
+}
+
+#[test]
+fn readable_type_mismatch_and_pipe_map_hints() {
+    let hint = " (слева от «|>» список: для обработки каждого элемента используйте «|>>»)";
+
+    assert_eq!(
+        messages(
+            "part1:\n    g = Grid(\"..#\\n#..\")\n    g |> find_all(\".\") |> g.neighbors(it)\n"
+        ),
+        vec![(
+            3,
+            format!("ожидался тип (Int, Int), а получен List<(Int, Int)>{hint}")
+        )]
+    );
+    assert_eq!(
+        messages("part1:\n    g = Grid(\"..#\\n#..\")\n    g |> find_all(\".\") |> g.neighbors\n"),
+        vec![(
+            3,
+            format!("ожидался тип (Int, Int), а получен List<(Int, Int)>{hint}")
+        )]
+    );
+    assert_eq!(
+        messages(
+            "part1:\n    g = Grid(\"..#\\n#..\")\n    pts = g.find_all(\".\")\n    pts |> g.neighbors(it)\n"
+        ),
+        vec![(
+            4,
+            format!(
+                "«pts» здесь используется как (Int, Int), но в строке 3 это List<(Int, Int)>{hint}"
+            )
+        )]
+    );
+    assert_eq!(
+        messages(
+            "part1:\n    g = Grid(\"..#\\n#..\")\n    print(g.neighbors(g.find_all(\".\")))\n"
+        ),
+        vec![(
+            3,
+            "ожидался тип (Int, Int), а получен List<(Int, Int)>".to_string()
+        )]
+    );
+    assert_eq!(
+        messages(
+            "part1:\n    fn first(p: (int, int)) -> int:\n        return p[0]\n    g = Grid(\"..#\\n#..\")\n    g |> find_all(\".\") |> first(it)\n"
+        ),
+        vec![(
+            5,
+            format!("ожидался тип (Int, Int), а получен List<(Int, Int)>{hint}")
+        )]
+    );
+    assert_eq!(
+        messages(
+            "part1:\n    g = Grid(\"..#\\n#..\")\n    g |> find_all(\".\") |> (x, y) => x + y\n"
+        ),
+        vec![(
+            3,
+            format!("функция принимает 2 аргумента, а передано 1{hint}")
+        )]
+    );
+    assert_eq!(
+        messages("part1:\n    g = Grid(\"a,b\\nc,d\")\n    g.rows |> split(\",\")\n"),
+        vec![(
+            3,
+            "«split» — метод элемента Str, а слева от «|>» список List<Str>: используйте поэлементный конвейер «|>>»".to_string()
+        )]
+    );
+    assert_eq!(
+        messages("part1:\n    g = Grid(\"12\\n34\")\n    g.rows |> parse(\"{int}\")\n"),
+        vec![(
+            3,
+            "«parse» — метод элемента Str, а слева от «|>» список List<Str>: используйте поэлементный конвейер «|>>»".to_string()
+        )]
+    );
 }

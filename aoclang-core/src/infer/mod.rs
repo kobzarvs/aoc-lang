@@ -1512,6 +1512,8 @@ fn run(
         block_depth: 0,
         synth_base,
         pre_inferred: HashMap::new(),
+        value_pipe_lhs_ids: HashSet::new(),
+        value_pipe_active_bind: Vec::new(),
         lowered: HashMap::new(),
         tuple_lambdas: HashSet::new(),
         do_local_names: HashMap::new(),
@@ -1857,6 +1859,10 @@ struct Infer<'a> {
     synth_base: usize,
     /// Уже выведенные типы левых операндов `Pipe`, чтобы избежать повторного обхода при понижении.
     pre_inferred: HashMap<usize, Type>,
+    /// `Expr::id` левых операндов активных шагов `|>` (для подсказки заменить `|>` на `|>>`).
+    pub(super) value_pipe_lhs_ids: HashSet<usize>,
+    /// Стек флагов «активная привязка `it` происходит из обычного `|>` (не `|?>`)».
+    pub(super) value_pipe_active_bind: Vec<bool>,
     /// Пониженные выражения конвейеров и UFCS-коллбэков.
     pub(super) lowered: HashMap<usize, Expr>,
     /// Номера лямбд с автораспаковкой кортежа в одноаргументном слоте.
@@ -6758,9 +6764,33 @@ impl<'a> Infer<'a> {
         self.unify_at(line, None, a, b);
     }
 
+    fn is_raw_type_pair_error(raw: &str) -> bool {
+        raw.contains(" и ")
+            && !raw.contains(" или null")
+            && !raw.contains("литерал")
+            && !raw.contains("бесконечный")
+            && !raw.contains("диапазон")
+    }
+
+    pub(super) fn is_value_pipe_expr(&self, expr: &Expr) -> bool {
+        self.value_pipe_lhs_ids.contains(&expr.id)
+            || (matches!(&expr.kind, ExprKind::Name(n) if n == pipe::PIPE_VAR_SOURCE)
+                && self.value_pipe_active_bind.last().copied().unwrap_or(false))
+    }
+
     pub(super) fn unify_at(&mut self, line: u32, col: Option<u32>, a: &Type, b: &Type) {
         if let Err(e) = self.table.unify(a, b) {
-            let message = self.mismatch_message(line, a, b, e.0);
+            let raw = e.0;
+            let mut message = self.mismatch_message(line, a, b, raw.clone());
+            if message == raw && Self::is_raw_type_pair_error(&raw) {
+                let da = self.display_type(a);
+                let db = self.display_type(b);
+                if da != "_" && db != "_" && da != db {
+                    message = format!("несовместимые типы: {da} и {db}");
+                } else {
+                    message = format!("несовместимые типы: {raw}");
+                }
+            }
             self.error_at(line, col, friendly(&message));
         }
     }
@@ -6881,13 +6911,33 @@ impl<'a> Infer<'a> {
         }
     }
 
-    pub(super) fn unify_expr(&mut self, expr: &Expr, a: &Type, b: &Type) {
-        self.unify_at(expr.line, (expr.col > 0).then_some(expr.col), a, b);
+    pub(super) fn unify_expr(&mut self, expr: &Expr, expected: &Type, actual: &Type) {
+        self.unify_at_expr(expr.line, expr, expected, actual);
     }
 
-    pub(super) fn unify_at_expr(&mut self, line: u32, expr: &Expr, a: &Type, b: &Type) {
+    pub(super) fn unify_at_expr(&mut self, line: u32, expr: &Expr, expected: &Type, actual: &Type) {
         let col = (line == expr.line && expr.col > 0).then_some(expr.col);
-        self.unify_at(line, col, a, b);
+        if let Err(e) = self.table.unify(expected, actual) {
+            let raw = e.0;
+            let mut message = self.mismatch_message(line, expected, actual, raw.clone());
+            if message == raw && Self::is_raw_type_pair_error(&raw) {
+                let exp = self.display_type(expected);
+                let act = self.display_type(actual);
+                if exp != "_" && act != "_" && exp != act {
+                    message = format!("ожидался тип {exp}, а получен {act}");
+                } else {
+                    message = format!("несовместимые типы: {raw}");
+                }
+            }
+            if self.is_value_pipe_expr(expr)
+                && let Some(coll_kind) = self.collection_of_expected(expected, actual)
+            {
+                message.push_str(&format!(
+                    " (слева от «|>» {coll_kind}: для обработки каждого элемента используйте «|>>»)"
+                ));
+            }
+            self.error_at(line, col, friendly(&message));
+        }
     }
 
     /// Первый проход: операнд — ещё неизвестный параметр функции, а второй — подвижный литерал.
@@ -6905,6 +6955,14 @@ impl<'a> Infer<'a> {
     /// Сообщение о несовпадении типов называет переменную и место, где она получила тип:
     /// `«xs» здесь используется как строка, но в строке 5 это список чисел`.
     fn mismatch_message(&self, line: u32, a: &Type, b: &Type, fallback: String) -> String {
+        let use_display = self.prefers_display_type(a) || self.prefers_display_type(b);
+        let fmt_ty = |t: &Type| {
+            if use_display {
+                self.display_type(t)
+            } else {
+                self.type_name(t)
+            }
+        };
         // переменная с именем, чей тип участвует в несовпадении
         let variable = |t: &Type| -> Option<Variable> {
             let Type::Var(index) = t else {
@@ -6913,7 +6971,11 @@ impl<'a> Infer<'a> {
             let mut found: Vec<_> = self
                 .vars
                 .iter()
-                .filter(|((_, _), ty)| matches!(ty, Type::Var(other) if self.table.same_variable(*other, *index)))
+                .filter(|((_, name), ty)| {
+                    !name.starts_with("__pipe")
+                        && !name.starts_with("__ufcs")
+                        && matches!(ty, Type::Var(other) if self.table.same_variable(*other, *index))
+                })
                 .collect();
             // место, где переменная получила тип: не строка самой ошибки, сначала — общая секция
             let line_of = |entry: &(&(Scope, String), &Type)| {
@@ -6934,7 +6996,7 @@ impl<'a> Infer<'a> {
             let ((scope, name), _) = found.first()?;
             let defined = line_of(&found[0]);
             let shown = shown_name(name).to_string();
-            let ty = self.type_name(t);
+            let ty = fmt_ty(t);
             // параметр функции пользователя или стрелочной функции
             let parameter = match scope {
                 Scope::Fn { name: owner, .. } if owner.starts_with('λ') => Some(owner.clone()),
@@ -6956,8 +7018,8 @@ impl<'a> Infer<'a> {
         };
         let left = variable(a);
         let right = variable(b);
-        let kind = |t: &Type| self.type_name(t);
-        let known = |text: &String| !text.contains("не удалось");
+        let kind = |t: &Type| fmt_ty(t);
+        let known = |text: &String| !text.contains("не удалось") && text != "_";
         match (&left, &right) {
             // параметр нужен с разными типами: функции пользователя имеют один набор типов
             (Some(var), None) | (None, Some(var)) if var.parameter.is_some() => {
@@ -10089,7 +10151,7 @@ impl<'a> Infer<'a> {
                 && !matches!(right_kind, Type::Var(_))
                 && right_kind.is_int()
             {
-                self.unify_expr(lhs, left, &right_kind);
+                self.unify_expr(lhs, &right_kind, left);
             } else if matches!(left_kind, Type::Var(_)) && matches!(right_kind, Type::Var(_)) {
                 self.unify_expr(lhs, &Type::Int, left);
                 self.unify_expr(rhs, &Type::Int, right);

@@ -544,6 +544,35 @@ pub const BROKEN: &[Broken] = &[
         messages: &["строка 2: шаг «|>>» не возвращает значения"],
     },
     Broken {
+        name: "map_method_via_pipe_returning_unit_rejected",
+        source: "part1:\n    g = Grid(\"ab\\ncd\")\n    g.rows |> map(print)\n",
+        messages: &["строка 3: функция в map не возвращает значения"],
+    },
+    Broken {
+        name: "filter_map_pipe_returning_unit_rejected",
+        source: "part1:\n    [1, 2] |?>> print\n",
+        messages: &["строка 2: шаг «|?>>» не возвращает значения"],
+    },
+    Broken {
+        name: "filter_map_pipe_opt_unit_rejected",
+        source: "part1:\n    [1, 2] |?>> (print(it) if it > 0 else null)\n",
+        messages: &["строка 2: шаг «|?>>» не возвращает значения"],
+    },
+    Broken {
+        name: "value_pipe_list_into_point_hints_map_pipe",
+        source: "part1:\n    g = Grid(\"..#\\n#..\")\n    g |> find_all(\".\") |> g.neighbors(it)\n",
+        messages: &[
+            "строка 3: ожидался тип (Int, Int), а получен List<(Int, Int)> (слева от «|>» список: для обработки каждого элемента используйте «|>>»)",
+        ],
+    },
+    Broken {
+        name: "value_pipe_list_element_method_hints_map_pipe",
+        source: "part1:\n    g = Grid(\"a,b\\nc,d\")\n    g.rows |> split(\",\")\n",
+        messages: &[
+            "строка 3: «split» — метод элемента Str, а слева от «|>» список List<Str>: используйте поэлементный конвейер «|>>»",
+        ],
+    },
+    Broken {
         name: "filter_map_pipe_non_opt_rejected",
         source: "part1:\n    print([1, 2] |?>> it + 1)\n",
         messages: &["строка 2: шаг «|?>>» должен возвращать значение, которое может быть null"],

@@ -332,6 +332,219 @@ impl<'a> Infer<'a> {
         name(&self.table.resolve_default(ty))
     }
 
+    /// Компактная читаемая запись типа для диагностик (`Int`, `(Int, Int)`, `List<(Int, Int)>`, имена struct/enum).
+    pub(super) fn display_type(&self, ty: &Type) -> String {
+        let resolved = self.table.resolve_default(ty);
+        self.display_type_resolved(&resolved)
+    }
+
+    pub(super) fn display_type_resolved(&self, ty: &Type) -> String {
+        match ty {
+            Type::Int => "Int".to_string(),
+            Type::I8 => "i8".to_string(),
+            Type::I16 => "i16".to_string(),
+            Type::I32 => "i32".to_string(),
+            Type::I128 => "i128".to_string(),
+            Type::Isize => "isize".to_string(),
+            Type::U8 => "u8".to_string(),
+            Type::U16 => "u16".to_string(),
+            Type::U32 => "u32".to_string(),
+            Type::U64 => "u64".to_string(),
+            Type::U128 => "u128".to_string(),
+            Type::Usize => "usize".to_string(),
+            Type::Float => "Float".to_string(),
+            Type::F32 => "f32".to_string(),
+            Type::Bool => "Bool".to_string(),
+            Type::Char => "Char".to_string(),
+            Type::Str => "Str".to_string(),
+            Type::StrSlice => "&str".to_string(),
+            Type::Bytes => "Bytes".to_string(),
+            Type::Slice { elem, mutable } => {
+                if *mutable {
+                    format!("&mut [{}]", self.display_type_resolved(elem))
+                } else {
+                    format!("&[{}]", self.display_type_resolved(elem))
+                }
+            }
+            Type::Array { elem, len } => {
+                format!("[{}; {len}]", self.display_type_resolved(elem))
+            }
+            Type::Grid => "Grid".to_string(),
+            Type::RectIndex => "RectIndex".to_string(),
+            Type::VisScene => "VisScene".to_string(),
+            Type::AABox(2) => "Rectangle".to_string(),
+            Type::AABox(3) => "Box".to_string(),
+            Type::AABox(d) => format!("Box{d}D"),
+            Type::Segment(2) => "Segment".to_string(),
+            Type::Segment(d) => format!("Segment{d}D"),
+            Type::Ray(2) => "Ray".to_string(),
+            Type::Ray(d) => format!("Ray{d}D"),
+            Type::Line(2) => "Line".to_string(),
+            Type::Line(d) => format!("Line{d}D"),
+            Type::Ball(2) => "Circle".to_string(),
+            Type::Ball(3) => "Sphere".to_string(),
+            Type::Ball(d) => format!("Ball{d}D"),
+            Type::Unit => "Unit".to_string(),
+            Type::Never => "Never".to_string(),
+            Type::Null => "null".to_string(),
+            Type::Error => "_".to_string(),
+            Type::Var(_) => "_".to_string(),
+            Type::List(x) => format!("List<{}>", self.display_type_resolved(x)),
+            Type::Set(x) => format!("Set<{}>", self.display_type_resolved(x)),
+            Type::Dict(k, v) => format!(
+                "Dict<{}, {}>",
+                self.display_type_resolved(k),
+                self.display_type_resolved(v)
+            ),
+            Type::Tuple(xs) => format!(
+                "({})",
+                xs.iter()
+                    .map(|x| self.display_type_resolved(x))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Type::Struct { id, args } | Type::Enum { id, args } => {
+                let base = self
+                    .type_names
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("Type#{id}"));
+                if args.is_empty() {
+                    base
+                } else {
+                    format!(
+                        "{base}<{}>",
+                        args.iter()
+                            .map(|a| self.display_type_resolved(a))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                }
+            }
+            Type::Result(ok, err) => format!(
+                "Result<{}, {}>",
+                self.display_type_resolved(ok),
+                self.display_type_resolved(err)
+            ),
+            Type::Ptr { mutable, inner } => {
+                if *mutable {
+                    format!("*mut {}", self.display_type_resolved(inner))
+                } else {
+                    format!("*const {}", self.display_type_resolved(inner))
+                }
+            }
+            Type::NonNull(inner) => format!("NonNull<{}>", self.display_type_resolved(inner)),
+            Type::CStr => "CStr".to_string(),
+            Type::CString => "CString".to_string(),
+            Type::Opaque(id) => self
+                .type_names
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| format!("Opaque#{id}")),
+            Type::ForeignRust { path, args, .. } => {
+                if args.is_empty() {
+                    path.clone()
+                } else {
+                    format!(
+                        "{path}<{}>",
+                        args.iter()
+                            .map(|a| self.display_type_resolved(a))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                }
+            }
+            Type::Future(inner) => format!("Future<{}>", self.display_type_resolved(inner)),
+            Type::Generic(g) => g.clone(),
+            Type::Func { params, ret, .. } => format!(
+                "fn({}) -> {}",
+                params
+                    .iter()
+                    .map(|p| self.display_type_resolved(p))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                self.display_type_resolved(ret)
+            ),
+            Type::Opt(inner) => format!("Opt<{}>", self.display_type_resolved(inner)),
+        }
+    }
+
+    /// Нужен ли компактный формат вместо словесного `types::name` (вложенные контейнеры/кортежи или struct/enum).
+    pub(super) fn prefers_display_type(&self, ty: &Type) -> bool {
+        fn is_compound(t: &Type) -> bool {
+            matches!(
+                t,
+                Type::List(_)
+                    | Type::Set(_)
+                    | Type::Dict(_, _)
+                    | Type::Tuple(_)
+                    | Type::Struct { .. }
+                    | Type::Enum { .. }
+                    | Type::Result(_, _)
+                    | Type::Opt(_)
+                    | Type::Func { .. }
+            )
+        }
+        match self.table.resolve_default(ty) {
+            Type::Struct { .. } | Type::Enum { .. } => true,
+            Type::List(x) | Type::Set(x) | Type::Opt(x) => is_compound(&x),
+            Type::Dict(k, v) | Type::Result(k, v) => is_compound(&k) || is_compound(&v),
+            Type::Tuple(xs) => xs.iter().any(is_compound),
+            _ => false,
+        }
+    }
+
+    /// Проверяет без мутации таблицы типов, совместимы ли два типа по структуре.
+    pub(super) fn types_compatible_readonly(&self, a: &Type, b: &Type) -> bool {
+        let ra = self.table.resolve_default(a);
+        let rb = self.table.resolve_default(b);
+        match (&ra, &rb) {
+            (Type::Var(_), _) | (_, Type::Var(_)) | (Type::Error, _) | (_, Type::Error) => true,
+            (Type::List(x), Type::List(y))
+            | (Type::Set(x), Type::Set(y))
+            | (Type::Opt(x), Type::Opt(y))
+            | (Type::Future(x), Type::Future(y))
+            | (Type::NonNull(x), Type::NonNull(y)) => self.types_compatible_readonly(x, y),
+            (Type::Dict(k1, v1), Type::Dict(k2, v2))
+            | (Type::Result(k1, v1), Type::Result(k2, v2)) => {
+                self.types_compatible_readonly(k1, k2) && self.types_compatible_readonly(v1, v2)
+            }
+            (Type::Tuple(xs), Type::Tuple(ys)) if xs.len() == ys.len() => xs
+                .iter()
+                .zip(ys.iter())
+                .all(|(x, y)| self.types_compatible_readonly(x, y)),
+            (Type::Struct { id: i1, args: a1 }, Type::Struct { id: i2, args: a2 })
+            | (Type::Enum { id: i1, args: a1 }, Type::Enum { id: i2, args: a2 })
+                if i1 == i2 && a1.len() == a2.len() =>
+            {
+                a1.iter()
+                    .zip(a2.iter())
+                    .all(|(x, y)| self.types_compatible_readonly(x, y))
+            }
+            (Type::Array { elem: e1, len: l1 }, Type::Array { elem: e2, len: l2 }) if l1 == l2 => {
+                self.types_compatible_readonly(e1, e2)
+            }
+            _ => ra == rb,
+        }
+    }
+
+    /// Если `actual` — `List<T>` или `Set<T>`, а `expected` совместим с `T`, возвращает вид коллекции.
+    pub(super) fn collection_of_expected(
+        &self,
+        expected: &Type,
+        actual: &Type,
+    ) -> Option<&'static str> {
+        let exp = self.table.resolve_default(expected);
+        if matches!(exp, Type::Var(_) | Type::Error | Type::Never) {
+            return None;
+        }
+        match self.table.resolve_default(actual) {
+            Type::List(elem) if self.types_compatible_readonly(&exp, &elem) => Some("список"),
+            Type::Set(elem) if self.types_compatible_readonly(&exp, &elem) => Some("множество"),
+            _ => None,
+        }
+    }
+
     /// Решённый тип с переменными текущего прохода. Если тип известен только из прошлого прохода,
     /// его структура связывается с типом из свежих переменных: переменные прошлого прохода нельзя
     /// унифицировать с текущими (у них другая нумерация).
@@ -3160,14 +3373,20 @@ impl<'a> Infer<'a> {
                     let arg_expr = self.pos_arg(args, 0);
                     let ret = self.table.fresh();
                     self.func_arg(scope, arg_expr, vec![(**item).clone()], ret.clone(), state);
-                    if matches!(
-                        self.resolved_preserving_opt(&ret, None),
-                        Type::Opt(_) | Type::Null
-                    ) {
-                        self.errors.push(CompileError::new(
-                            line,
-                            "в коллекции не может храниться null: проверьте значение на null до использования",
-                        ));
+                    match self.resolved_preserving_opt(&ret, None) {
+                        Type::Opt(_) | Type::Null => {
+                            self.errors.push(CompileError::new(
+                                line,
+                                "в коллекции не может храниться null: проверьте значение на null до использования",
+                            ));
+                        }
+                        Type::Unit => {
+                            self.error_expr(
+                                arg_expr,
+                                "функция в map не возвращает значения (для побочных эффектов используйте цикл for)",
+                            );
+                        }
+                        _ => {}
                     }
                     return list(ret);
                 }
@@ -3223,14 +3442,20 @@ impl<'a> Infer<'a> {
                             state,
                         );
                         if name == "scan" {
-                            if matches!(
-                                self.resolved_preserving_opt(&acc, None),
-                                Type::Opt(_) | Type::Null
-                            ) {
-                                self.errors.push(CompileError::new(
-                                    line,
-                                    "в коллекции не может храниться null: проверьте значение на null до использования",
-                                ));
+                            match self.resolved_preserving_opt(&acc, None) {
+                                Type::Opt(_) | Type::Null => {
+                                    self.errors.push(CompileError::new(
+                                        line,
+                                        "в коллекции не может храниться null: проверьте значение на null до использования",
+                                    ));
+                                }
+                                Type::Unit => {
+                                    self.error_expr(
+                                        func_expr,
+                                        "функция в scan не возвращает значения (для побочных эффектов используйте цикл for)",
+                                    );
+                                }
+                                _ => {}
                             }
                             return list(acc);
                         }
@@ -3304,17 +3529,37 @@ impl<'a> Infer<'a> {
                         raw_ret.clone(),
                         state,
                     );
+                    let unit_msg = "функция в filter_map не возвращает значения (для побочных эффектов используйте цикл for)";
                     return match self.table.resolve(&raw_ret) {
-                        Type::Opt(inner) => list(*inner),
+                        Type::Opt(inner) => {
+                            if self.resolved(&inner, None) == Type::Unit {
+                                self.error_expr(arg_expr, unit_msg);
+                            }
+                            list(*inner)
+                        }
                         Type::Null => list(self.table.fresh()),
                         Type::Error => Type::Error,
-                        Type::Var(_) => list(self.inner_type(&raw_ret, arg_expr.line)),
+                        Type::Unit => {
+                            self.error_expr(arg_expr, unit_msg);
+                            list(Type::Unit)
+                        }
+                        Type::Var(_) => {
+                            let inner = self.inner_type(&raw_ret, arg_expr.line);
+                            if self.resolved(&inner, None) == Type::Unit {
+                                self.error_expr(arg_expr, unit_msg);
+                            }
+                            list(inner)
+                        }
                         other => {
                             if matches!(
                                 self.resolved_preserving_opt(&raw_ret, None),
                                 Type::Opt(_) | Type::Null
                             ) {
-                                list(self.inner_type(&raw_ret, arg_expr.line))
+                                let inner = self.inner_type(&raw_ret, arg_expr.line);
+                                if self.resolved(&inner, None) == Type::Unit {
+                                    self.error_expr(arg_expr, unit_msg);
+                                }
+                                list(inner)
                             } else {
                                 self.errors.push(CompileError::new(
                                     arg_expr.line,

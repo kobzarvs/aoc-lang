@@ -1,4 +1,4 @@
-//! Сквозная проверка примеров: программы из `aoc-lang/examples` (задачи из каталога базы знаний)
+//! Сквозная проверка примеров: программы из `aoc-lang/examples/aoc` (задачи из каталога базы знаний)
 //! собираются настоящим `cargo build`, запускаются на входах из условия и сравниваются
 //! с ответами из условия Advent of Code.
 
@@ -47,10 +47,17 @@ fn examples_solve_the_samples_from_their_conditions() {
         String::from_utf8_lossy(&build.stdout),
         String::from_utf8_lossy(&build.stderr)
     );
+    let target_dir = match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(dir) if !dir.is_empty() => {
+            let p = std::path::PathBuf::from(dir);
+            if p.is_absolute() { p } else { lang.join(p) }
+        }
+        _ => lang.join("target"),
+    };
     let mut failures = Vec::new();
     for (name, expected) in EXPECTED {
-        let output = Command::new(lang.join("target/debug").join(name))
-            .current_dir(lang.join("examples"))
+        let output = Command::new(target_dir.join("debug").join(name))
+            .current_dir(lang.join("examples/aoc"))
             .output()
             .expect("пример запущен");
         let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");

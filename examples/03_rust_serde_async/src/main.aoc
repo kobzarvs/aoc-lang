@@ -1,0 +1,46 @@
+// Прямой интероп с крейтами Rust: serde, serde_json и tokio.
+// В aoclang.toml включён запрет unsafe-кода в приложении (forbid_unsafe_in_app = true).
+import rust::serde_json
+import rust::tokio
+
+// Условная компиляция: неактивные ветки отсекаются компилятором до кодогенерации.
+when target(os = "macos"):
+    pub fn host_os() -> str:
+        return "macos"
+else:
+    when target(os = "linux"):
+        pub fn host_os() -> str:
+            return "linux"
+    else:
+        pub fn host_os() -> str:
+            return "other"
+
+// Атрибут @derive подключает Rust-трейты serde прямо к структуре aoclang.
+@derive(Serialize, Deserialize)
+pub struct JobReport:
+    pub name: str
+    pub items: i64
+    pub platform: str
+
+// Точка входа с асинхронным рантаймом Tokio.
+@tokio::main
+async fn main():
+    // Создаём отчёт и сериализуем его в JSON через serde_json.
+    report = JobReport {
+        name: "night-sync",
+        items: 128,
+        platform: host_os(),
+    }
+    encoded = serde_json::to_string(report).unwrap()
+
+    // Передаём JSON через асинхронный канал tokio::sync::watch и ждём обновления.
+    tx, rx = tokio::sync::watch::channel("pending")
+    _sent = tx.send(encoded)
+    rx.changed().await.unwrap()
+    received = rx.borrow().clone()
+
+    // Прямой вызов Rust-макроса serde_json::json! с функцией aoclang внутри.
+    meta = serde_json::json!({"ok": true, "host": host_os()})
+
+    print("report:", received)
+    print("meta:", meta.to_string())

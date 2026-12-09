@@ -1,0 +1,12 @@
+lang_edition = "1"
+profile = "core"
+entry = "src/main.aoc"
+
+[package]
+name = "c_ffi_and_bitfields"
+version = "0.1.0"
+
+[c-dependencies.crc]
+headers = ["csrc/crc.h"]
+sources = ["csrc/crc.c"]
+include_dirs = ["csrc"]

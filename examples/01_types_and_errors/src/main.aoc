@@ -1,0 +1,85 @@
+// Пример 1 (Core): struct/enum/impl, точные целые, Result/Opt и конвейеры.
+// Clone, Debug, PartialEq, Eq, Ord, Hash и Show (print/dbg/str) генерируются автоматически.
+
+struct Vec2:
+    x: int
+    y: int
+
+impl Vec2:
+    fn manhattan(self) -> int:
+        return abs(self.x) + abs(self.y)
+
+enum Command:
+    Move(Vec2)
+    Scale(u8)
+    Reset
+
+// Контрольная сумма кадра в точном беззнаковом типе u16.
+fn checksum_u16(frame: Bytes) -> u16:
+    acc: u16 = 0
+    for i in range(len(frame)):
+        acc += frame[i] as u16
+    return acc
+
+// Разбор 3-байтового кадра ("M34", "S20", "R00"): Result отделён от Opt (null / ??).
+fn decode_command(frame: Bytes, bias: Opt<u8>) -> Result<Command, str>:
+    if len(frame) < 3:
+        return Err("кадр короче 3 байт")
+    op: u8 = frame[0]
+    a: i64 = (frame[1] as i64) - 48
+    b: i64 = (frame[2] as i64) - 48
+    shift: i64 = (bias ?? (0 as u8)) as i64
+    match op:
+        77 => return Ok(Command::Move(Vec2 { x: a + shift, y: b })) // 'M'
+        83 =>
+            if a <= 0:
+                return Err("нулевой масштаб")
+            return Ok(Command::Scale(a as u8)) // 'S'
+        82 => return Ok(Command::Reset) // 'R'
+        _ => return Err("неизвестный код команды")
+
+fn run_frames(frames: List<Bytes>, bias: Opt<u8>) -> Result<Vec2, str>:
+    pos = Vec2 { x: 0, y: 0 }
+    for f in frames:
+        cmd = decode_command(f, bias)?
+        match cmd:
+            Command::Move(d) => pos = Vec2 { x: pos.x + d.x, y: pos.y + d.y }
+            Command::Scale(k) => pos = Vec2 { x: pos.x * (k as i64), y: pos.y * (k as i64) }
+            Command::Reset => pos = Vec2 { x: 0, y: 0 }
+    return Ok(pos)
+
+fn main():
+    // 1. Деление вниз (-7 / 2 == -4) против усечения к нулю ((-7).div_trunc(2) == -3).
+    print("div:", -7 / 2, "trunc:", (-7).div_trunc(2))
+    // 2. Bytes::from_static, u16-чексумма, Opt<u8> и явный Result + `?`.
+    f_move = Bytes::from_static("M34")
+    bias: Opt<u8> = 1
+    no_bias: Opt<u8> = null
+    print("checksum:", checksum_u16(f_move))
+    match run_frames([f_move, Bytes::from_static("S20")], bias):
+        Ok(p) => print("pos:", p, "manhattan:", p.manhattan())
+        Err(e) => print("err:", e)
+    match run_frames([Bytes::from_static("S00")], no_bias):
+        Ok(_) => print("unexpected ok")
+        Err(e) => print("expected err:", e)
+    // 3. Конвейер |>> / |> с блок-выражением do { ... } и сквозным dbg(...).
+    pts = [Vec2 { x: 2, y: -1 }, Vec2 { x: -3, y: 4 }, Vec2 { x: 1, y: 2 }]
+    total = pts |>> p => do { d = p.manhattan(); _ = dbg("[", d, "] "); d } |> sum
+    _ = dbg("\n")
+    print("route total:", total)
+
+test "telemetry types, division, Result and Opt":
+    assert -7 / 2 == -4 and (-7).div_trunc(2) == -3
+    assert checksum_u16(Bytes::from_static("M34")) == (77 + 51 + 52) as u16
+    bias: Opt<u8> = 1
+    no_bias: Opt<u8> = null
+    seq = [Bytes::from_static("M99"), Bytes::from_static("R00"), Bytes::from_static("M34"), Bytes::from_static("S20")]
+    match run_frames(seq, bias):
+        Ok(p) => assert p.x == 8 and p.y == 8 and p.manhattan() == 16
+        Err(_) => assert false
+    match run_frames([Bytes::from_static("M34")], no_bias):
+        Ok(p) => assert p.x == 3 and p.y == 4
+        Err(_) => assert false
+    match run_frames([Bytes::from_static("S00")], no_bias):
+        Ok(_) => assert false
+        Err(msg) => assert msg == "нулевой масштаб"

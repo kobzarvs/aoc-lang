@@ -1,0 +1,43 @@
+// Пример 2 (Core): многофайловые импорты, generics, HM-вывод и `mut`-владение.
+import ./stats as st
+import ./stats.{pick_max}
+import ./buffer.{LogBatch, push_checked}
+
+fn main():
+    // Заполняем список через pub fn с явным `mut` и клампингом по st::SCALE.
+    readings: List<int> = []
+    for raw in [-15, 40, 85, 140]:
+        push_checked(readings, raw, 0, st::SCALE)
+
+    batch = LogBatch { tag: "sensor-A", values: readings }
+    score = st::weighted_summary(batch.values)
+
+    // Обобщённые функции <T: Ord + Clone> работают для разных типов (int и str).
+    peak = pick_max(42, score)
+    winner = pick_max("alpha", "gamma")
+    bounded = st::clamp_val("k", "b", "m")
+
+    print("batch:", batch.tag, "values:", batch.values)
+    print("count:", batch.count(), "total:", batch.total(), "span:", batch.span())
+    print("weighted:", score, "peak:", peak)
+    print("generics(str):", winner, bounded)
+
+test "generics work for int and str":
+    assert st::clamp_val(-5, 0, st::SCALE) == 0
+    assert st::clamp_val(250, 0, st::SCALE) == st::SCALE
+    assert st::clamp_val("z", "a", "m") == "m"
+    assert pick_max(10, 25) == 25
+    assert pick_max("beta", "alpha") == "beta"
+
+test "mut push_checked and weighted_summary":
+    xs: List<int> = []
+    push_checked(xs, -10, 0, st::SCALE)
+    push_checked(xs, 50, 0, st::SCALE)
+    push_checked(xs, 90, 0, st::SCALE)
+    push_checked(xs, 150, 0, st::SCALE)
+    batch = LogBatch { tag: "t1", values: xs }
+    assert batch.count() == 4
+    assert batch.total() == 240
+    assert batch.span() == 100
+    // normalize: [0, 50, 180, 200], веса [1, 2, 3, 4] -> 0 + 100 + 540 + 800 = 1440
+    assert st::weighted_summary(batch.values) == 1440

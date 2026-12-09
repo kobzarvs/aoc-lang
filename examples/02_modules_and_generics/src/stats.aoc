@@ -1,0 +1,35 @@
+// Модуль статистики: pub const, generics <T: Ord + Clone> и приватный HM-вывод.
+
+pub const SCALE: int = 100
+
+// Обобщённое ограничение значения в диапазоне [lo, hi] для любого T: Ord + Clone.
+pub fn clamp_val<T: Ord + Clone>(x: T, lo: T, hi: T) -> T:
+    if x < lo:
+        return lo
+    if x > hi:
+        return hi
+    return x
+
+// Обобщённый выбор максимума (работает с int, str и другими упорядоченными типами).
+pub fn pick_max<T: Ord + Clone>(a: T, b: T) -> T:
+    if a >= b:
+        return a
+    return b
+
+// Приватный помощник БЕЗ аннотаций типов — внутри модуля работает полный HM-вывод.
+fn normalize_score(raw):
+    clamped = clamp_val(raw, 0, SCALE)
+    if clamped >= 80:
+        return clamped * 2
+    return clamped
+
+// Второй приватный помощник без аннотаций: линейный вес позиции в выборке.
+fn position_weight(idx):
+    return idx + 1
+
+// На pub-границе типы параметров и результата задаются явно.
+pub fn weighted_summary(xs: List<int>) -> int:
+    total = 0
+    for i in range(len(xs)):
+        total += normalize_score(xs[i]) * position_weight(i)
+    return total

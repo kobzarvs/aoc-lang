@@ -1,0 +1,55 @@
+// Пример #![no_std]-драйвера UART без аллокаций, FPU, рекурсии и скрытых паник.
+import core::mmio::{MmioReg, ReadOnly, WriteOnly, Ordering, fence}
+import core::num::NonZeroU32
+
+// Регистр состояния UART с битовой раскладкой (1 + 1 + 4 бита в u32).
+@repr(C)
+pub bitfield UartStatus(u32):
+    rx_ready: bool : 1
+    tx_empty: bool : 1
+    err_code: u8 : 4
+
+// Упакованный дескриптор DMA: безопасное невыровненное чтение полей в кодогенерации.
+@repr(C, packed)
+pub struct DmaPacket:
+    pub tag: u16
+    pub addr: u64
+
+// Обработчик прерывания UART: чтение статуса, сброс флага и барьер памяти.
+@isr
+@irql(5)
+pub unsafe fn uart_isr_ack(status_reg_ptr: *mut u32, clear_reg_ptr: *mut u32) -> u32:
+    status_reg: MmioReg<u32, ReadOnly> = MmioReg::from_raw(status_reg_ptr)
+    clear_reg: MmioReg<u32, WriteOnly> = MmioReg::from_raw(clear_reg_ptr)
+    raw = status_reg.read()
+    clear_reg.write(raw)
+    fence(Ordering::SeqCst)
+    return raw
+
+// Проверка готовности канала передачи и валидности упакованного адреса DMA.
+pub fn status_ready_for_dma(st: UartStatus, pkt: DmaPacket) -> bool:
+    return st.tx_empty and st.err_code == 0 and pkt.addr != 0
+
+// Сборка типового статуса готовности UART с использованием bitfield-литерала.
+pub fn idle_status() -> UartStatus:
+    return UartStatus { rx_ready: false, tx_empty: true, err_code: 0 }
+
+// Выбор скорости из фиксированного массива без паникоопасной индексации arr[i].
+@no_mangle
+pub extern "C" fn preset_baud(idx: usize) -> u32:
+    presets: [u32; 4] = [9600, 19200, 57600, 115200]
+    return match presets.get(idx):
+        v => v
+        null => 9600
+
+// Расчёт делителя скорости без паники деления на ноль; экспортируется в C-заголовок.
+@no_mangle
+pub extern "C" fn baud_divisor(clock_hz: u32, target_baud: u32) -> u32:
+    return match NonZeroU32::new(target_baud):
+        nz => clock_hz / nz
+        null => 0
+
+// Безопасное чтение невыровненного поля addr из packed-дескриптора по C ABI.
+@no_mangle
+pub extern "C" fn dma_packet_addr(pkt: DmaPacket) -> u64:
+    return pkt.addr

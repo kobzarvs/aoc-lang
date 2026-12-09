@@ -1,0 +1,6 @@
+[package]
+name = "types_and_errors"
+version = "0.1.0"
+lang_edition = "1"
+profile = "core"
+entry = "src/main.aoc"

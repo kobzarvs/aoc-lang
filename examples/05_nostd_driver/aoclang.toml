@@ -1,0 +1,14 @@
+[package]
+name = "uart_drv"
+version = "0.1.0"
+lang_edition = "1"
+profile = "no_std"
+lib = "src/lib.aoc"
+alloc = false
+panic = "abort"
+
+[codegen]
+crate_type = "rlib"
+fpu = "forbid"
+forbid_implicit_panics = true
+forbid_recursion = true

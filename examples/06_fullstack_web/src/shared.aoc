@@ -1,0 +1,53 @@
+// Общий модуль для сервера (axum/tokio) и фронтенда (wasm32/wasm-bindgen).
+// При `json_i64 = "string"` поле `id: i64` сериализуется в JSON как строка,
+// чтобы 64-битные идентификаторы (свыше 2^53) не теряли точность в JavaScript.
+
+@derive(Serialize, Deserialize)
+pub struct TicketEvent:
+    pub id: i64
+    pub title: str
+    pub priority: i32
+    pub points: i32
+    pub sla_score: i32
+    pub sig_tag: u32
+
+// 53-bit+ идентификатор тикета (2^53 + 1), общий для обеих сторон протокола.
+pub const SAMPLE_TICKET_ID: i64 = 9007199254740993
+
+// Общая бизнес-логика расчёта SLA-рейтинга: одинаково исполняется на сервере
+// и в браузерном WebAssembly-модуле без дублирования кода.
+pub fn compute_sla_score(priority: i32, points: i32) -> i32:
+    p: i32 = priority
+    if p < 1:
+        p = 1
+    elif p > 5:
+        p = 5
+    pts: i32 = points
+    if pts < 1:
+        pts = 1
+    elif pts > 21:
+        pts = 21
+    return p * 25 + pts * 4
+
+// Общий конструктор события для сервера и клиента.
+pub fn make_ticket(id: i64, title: str, priority: i32, points: i32, sig_tag: u32) -> TicketEvent:
+    score = compute_sla_score(priority, points)
+    return TicketEvent { id: id, title: title, priority: priority, points: points, sla_score: score, sig_tag: sig_tag }
+
+// Разделение серверного секрета и клиентского кода на этапе компиляции (HIR).
+// Попытка вызвать `@server_only` из `frontend.aoc` отвергается с `E_CROSS_BOUNDARY_LEAK`,
+// а строка секрета физически вырезается из собранного `.wasm`-бинарника.
+when target(feature = "server"):
+    @server_only
+    pub fn signing_secret() -> str:
+        return "BOARD_SERVER_SIGNING_SECRET_TOKEN_9F2A"
+
+    @server_only
+    pub fn sign_ticket(id: i64, score: i32) -> u32:
+        secret_len = len(signing_secret())
+        low_bits = id & 65535
+        mixed = (secret_len * 131 + low_bits + (score as i64) * 17) & 4294967295
+        return mixed as u32
+else:
+    pub fn client_badge() -> str:
+        return "fullstack-board-wasm-ui-v1"

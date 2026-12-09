@@ -1,0 +1,29 @@
+[package]
+name = "fullstack_board"
+version = "0.1.0"
+lang_edition = "1"
+profile = "core"
+
+[codegen]
+json_i64 = "string"
+
+[rust-dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[targets.server]
+entry = "src/server.aoc"
+features = ["server"]
+
+[targets.server.rust-dependencies]
+axum = "0.8"
+tokio = { version = "1.48", features = ["full"] }
+
+[targets.frontend]
+entry = "src/frontend.aoc"
+triple = "wasm32-unknown-unknown"
+crate-type = "cdylib"
+features = ["frontend"]
+
+[targets.frontend.rust-dependencies]
+wasm-bindgen = "0.2"

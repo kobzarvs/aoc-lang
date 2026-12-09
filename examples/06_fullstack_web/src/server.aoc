@@ -1,0 +1,90 @@
+// Серверная часть Full-Stack проекта: живой HTTP-сервер на axum + tokio.
+// Отдаёт интерактивную HTML-панель (`/`), JSON API (`/api/ticket`) и собранный WASM (`/app.wasm`).
+import ./shared
+import rust::axum
+import rust::tokio
+import rust::serde_json
+import rust::std
+import rust::crate as handlers
+
+fn frontend_dist_dir() -> str:
+    dist: str = match std::env::var("AOC_FRONTEND_DIST".as_str()):
+        Ok(d) => d
+        Err(_) => ".aocbuild/client/target"
+    return dist
+
+when cfg(debug_assertions):
+    fn wasm_candidate_paths(dist: str) -> (str, str):
+        first = dist + "/wasm32-unknown-unknown/debug/fullstack_board_frontend.wasm"
+        second = dist + "/wasm32-unknown-unknown/release/fullstack_board_frontend.wasm"
+        return (first, second)
+else:
+    fn wasm_candidate_paths(dist: str) -> (str, str):
+        first = dist + "/wasm32-unknown-unknown/release/fullstack_board_frontend.wasm"
+        second = dist + "/wasm32-unknown-unknown/debug/fullstack_board_frontend.wasm"
+        return (first, second)
+
+fn load_index_html() -> str:
+    dist = frontend_dist_dir()
+    from_dist = dist + "/../../../static/index.html"
+    html: str = match std::fs::read_to_string(from_dist.as_str()):
+        Ok(s) => s
+        Err(_) => match std::fs::read_to_string("static/index.html".as_str()):
+            Ok(s2) => s2
+            Err(_) => match std::fs::read_to_string("examples/06_fullstack_web/static/index.html".as_str()):
+                Ok(s3) => s3
+                Err(_) => "<h1>static/index.html not found</h1>"
+    return html
+
+pub async fn handle_index() -> axum::response::Html<str>:
+    return axum::response::Html(load_index_html())
+
+pub async fn handle_ticket() -> (axum::http::HeaderMap, str):
+    priority: i32 = 4
+    points: i32 = 8
+    score = shared::compute_sla_score(priority, points)
+    sig = shared::sign_ticket(shared::SAMPLE_TICKET_ID, score)
+    evt = shared::make_ticket(shared::SAMPLE_TICKET_ID, "Deploy release pipeline", priority, points, sig)
+    headers = axum::http::HeaderMap::new()
+    _ = headers.insert(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/json; charset=utf-8".as_str()))
+    body: str = match serde_json::to_string(evt):
+        Ok(s) => s
+        Err(_) => "{}"
+    return (headers, body)
+
+pub async fn handle_wasm() -> (axum::http::HeaderMap, Bytes):
+    dist = frontend_dist_dir()
+    first, second = wasm_candidate_paths(dist)
+    bytes: Bytes = match std::fs::read(first.as_str()):
+        Ok(b) => b
+        Err(_) => match std::fs::read(second.as_str()):
+            Ok(b2) => b2
+            Err(_) => Bytes::from_static("")
+    headers = axum::http::HeaderMap::new()
+    _ = headers.insert(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/wasm".as_str()))
+    return (headers, bytes)
+
+fn build_router_and_announce(addr: str) -> axum::Router:
+    root: str = "/"
+    app = axum::Router::new().route(root.as_str(), axum::routing::get(handlers::handle_index)).route("/api/ticket".as_str(), axum::routing::get(handlers::handle_ticket)).route("/app.wasm".as_str(), axum::routing::get(handlers::handle_wasm))
+    print("Full-Stack сервер запущен: http://" + addr)
+    print("  GET /           -> интерактивная панель (HTML + WebAssembly)")
+    print("  GET /api/ticket -> JSON с 64-битным ID (json_i64 = \"string\") и @server_only подписью")
+    print("  GET /app.wasm   -> скомпилированный фронтенд (wasm32-unknown-unknown)")
+    print("Нажмите Ctrl+C для остановки.")
+    return app
+
+async fn run_server(addr: str) -> Result<int, std::io::Error>:
+    _ = axum::serve(tokio::net::TcpListener::bind(addr.as_str()).await?, build_router_and_announce(addr)).await?
+    return Ok(0)
+
+@tokio::main
+async fn main():
+    addr: str = match std::env::var("AOC_DEV_ADDR".as_str()):
+        Ok(a) => a
+        Err(_) => "127.0.0.1:3000"
+    match run_server(addr).await:
+        Ok(_) => pass
+        Err(_) =>
+            print("ошибка: не удалось запустить сервер на " + addr + " (возможно, порт уже занят; задайте другой через --addr или AOC_DEV_ADDR)")
+            std::process::exit(1 as i32)

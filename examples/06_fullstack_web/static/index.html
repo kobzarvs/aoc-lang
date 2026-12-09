@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>aoc-lang Full-Stack Demo (axum + wasm32)</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0f172a;
+      --surface: #1e293b;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #4ade80;
+      --warn: #fbbf24;
+      --err: #f87171;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      font-size: 16px;
+      line-height: 1.5;
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    main {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 2rem 1.25rem 3rem;
+    }
+    header {
+      margin-bottom: 1.75rem;
+    }
+    h1 {
+      margin: 0 0 0.5rem;
+      font-size: 1.75rem;
+      line-height: 1.25;
+    }
+    h2 {
+      margin: 0 0 0.75rem;
+      font-size: 1.125rem;
+      color: var(--accent);
+    }
+    p {
+      margin: 0 0 0.75rem;
+      color: var(--muted);
+    }
+    code, pre {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: max(0.75rem, 0.875rem);
+    }
+    code {
+      background: #0b1120;
+      padding: 0.125rem 0.375rem;
+      border-radius: 0.25rem;
+      color: #e2e8f0;
+    }
+    pre {
+      margin: 0.75rem 0;
+      padding: 0.875rem 1rem;
+      background: #0b1120;
+      border: 1px solid var(--border);
+      border-radius: 0.5rem;
+      overflow-x: auto;
+      color: #e2e8f0;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 1.25rem;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 0.75rem;
+      padding: 1.25rem;
+    }
+    .card-wide {
+      grid-column: 1 / -1;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      margin: 0.625rem 0;
+    }
+    .pill {
+      display: inline-block;
+      padding: 0.2rem 0.6rem;
+      border-radius: 999px;
+      font-size: 0.8125rem;
+      font-weight: 600;
+      background: #0b1120;
+      border: 1px solid var(--border);
+    }
+    .ok { color: var(--ok); border-color: rgba(74, 222, 128, 0.4); }
+    .warn { color: var(--warn); border-color: rgba(251, 191, 36, 0.4); }
+    .err { color: var(--err); border-color: rgba(248, 113, 113, 0.4); }
+    button {
+      background: var(--accent);
+      color: #082f49;
+      border: none;
+      border-radius: 0.5rem;
+      padding: 0.5rem 0.9rem;
+      font-size: 0.875rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover { filter: brightness(1.08); }
+    label {
+      display: block;
+      margin: 0.75rem 0 0.25rem;
+      font-size: 0.9375rem;
+    }
+    input[type="range"] {
+      width: 100%;
+      accent-color: var(--accent);
+    }
+    .score-box {
+      font-size: 2rem;
+      font-weight: 700;
+      color: var(--ok);
+      margin: 0.5rem 0;
+    }
+    .note {
+      font-size: 0.875rem;
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>aoc-lang Full-Stack: <code>axum</code> + <code>wasm32</code></h1>
+      <p>
+        Одна кодовая база (<code>shared.aoc</code>), два таргета: сервер на <code>axum</code> и
+        клиент в WebAssembly с проверкой границ <code>@server_only</code> и безопасной сериализацией <code>i64</code>.
+      </p>
+    </header>
+
+    <section class="grid">
+      <article class="card">
+        <h2>1. Серверный API (<code>GET /api/ticket</code>)</h2>
+        <p class="note">
+          <code>json_i64 = "string"</code> защищает 64-битные ID свыше <code>2^53</code> от потери точности в JS.
+        </p>
+        <pre id="api-raw">Загрузка /api/ticket...</pre>
+        <div class="row">
+          <span>Как <code>BigInt(id)</code>:</span>
+          <code id="id-bigint">—</code>
+        </div>
+        <div class="row">
+          <span>Если бы был <code>Number(id)</code>:</span>
+          <code id="id-number">—</code>
+        </div>
+        <div class="row">
+          <span>Подпись <code>@server_only</code> (<code>sig_tag</code>):</span>
+          <code id="api-sig">—</code>
+        </div>
+        <div class="row">
+          <span>Серверный <code>sla_score</code>:</span>
+          <code id="api-score">—</code>
+        </div>
+        <button id="reload-api" type="button">Обновить /api/ticket</button>
+      </article>
+
+      <article class="card">
+        <h2>2. Клиентский WebAssembly (<code>/app.wasm</code>)</h2>
+        <p class="note">
+          Функция <code>wasm_sla_score(priority, points)</code> вызывает общую формулу <code>shared::compute_sla_score</code> прямо в браузере.
+        </p>
+        <label for="prio">Приоритет (1–5): <strong id="prio-val">4</strong></label>
+        <input id="prio" type="range" min="1" max="5" value="4">
+
+        <label for="pts">Оценка задачи в очках (1–21): <strong id="pts-val">8</strong></label>
+        <input id="pts" type="range" min="1" max="21" value="8">
+
+        <div class="score-box" id="wasm-score">—</div>
+        <div class="row">
+          <span>Статус WASM:</span>
+          <span class="pill" id="wasm-status">загрузка...</span>
+        </div>
+        <div class="row">
+          <span>Сверка с сервером (4, 8):</span>
+          <span class="pill" id="parity-status">ожидание...</span>
+        </div>
+      </article>
+
+      <article class="card card-wide">
+        <h2>3. Бинарный аудит изоляции <code>@server_only</code> прямо в браузере</h2>
+        <p class="note">
+          Браузер сканирует сырые байты скачанного <code>/app.wasm</code>: клиентский бейдж из ветки
+          <code>else</code> должен присутствовать, а серверный секрет из <code>when target(feature = "server")</code> — полностью отсутствовать.
+        </p>
+        <div class="row">
+          <span>Размер <code>/app.wasm</code>:</span>
+          <code id="wasm-size">—</code>
+        </div>
+        <div class="row">
+          <span>Клиентский маркер <code>fullstack-board-wasm-ui-v1</code>:</span>
+          <span class="pill" id="audit-badge">проверка...</span>
+        </div>
+        <div class="row">
+          <span>Серверный секрет <code>BOARD_SERVER_SIGNING_SECRET</code>:</span>
+          <span class="pill" id="audit-secret">проверка...</span>
+        </div>
+      </article>
+    </section>
+  </main>
+
+  <script>
+    let wasmSlaScore = null;
+    let lastServerScore = null;
+
+    function updateParity() {
+      const el = document.getElementById("parity-status");
+      if (wasmSlaScore === null || lastServerScore === null) return;
+      const wasmDefault = wasmSlaScore(4, 8);
+      if (wasmDefault === lastServerScore) {
+        el.textContent = "совпадает (" + wasmDefault + ")";
+        el.className = "pill ok";
+      } else {
+        el.textContent = "расхождение: " + wasmDefault + " vs " + lastServerScore;
+        el.className = "pill err";
+      }
+    }
+
+    function recalcWasm() {
+      const p = Number(document.getElementById("prio").value);
+      const pts = Number(document.getElementById("pts").value);
+      document.getElementById("prio-val").textContent = String(p);
+      document.getElementById("pts-val").textContent = String(pts);
+      if (wasmSlaScore) {
+        document.getElementById("wasm-score").textContent = "SLA = " + wasmSlaScore(p, pts);
+      }
+    }
+
+    async function loadTicket() {
+      const rawEl = document.getElementById("api-raw");
+      try {
+        const resp = await fetch("/api/ticket");
+        const rawText = await resp.text();
+        rawEl.textContent = rawText;
+        const data = JSON.parse(rawText);
+        document.getElementById("id-bigint").textContent = BigInt(data.id).toString() + " (точно)";
+        document.getElementById("id-number").textContent = String(Number(data.id)) + " (искажён!)";
+        document.getElementById("api-sig").textContent = String(data.sig_tag);
+        document.getElementById("api-score").textContent = String(data.sla_score);
+        lastServerScore = data.sla_score;
+        updateParity();
+      } catch (err) {
+        rawEl.textContent = "Ошибка запроса: " + err;
+      }
+    }
+
+    async function loadWasm() {
+      const statusEl = document.getElementById("wasm-status");
+      try {
+        const resp = await fetch("/app.wasm");
+        const buf = await resp.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        document.getElementById("wasm-size").textContent = bytes.length + " байт";
+
+        const decoded = new TextDecoder("latin1").decode(bytes);
+        const hasBadge = decoded.includes("fullstack-board-wasm-ui-v1");
+        const hasSecret = decoded.includes("BOARD_SERVER_SIGNING_SECRET");
+
+        const badgeEl = document.getElementById("audit-badge");
+        badgeEl.textContent = hasBadge ? "НАЙДЕН в .wasm" : "не найден";
+        badgeEl.className = "pill " + (hasBadge ? "ok" : "err");
+
+        const secretEl = document.getElementById("audit-secret");
+        secretEl.textContent = hasSecret ? "УТЕЧКА ОБНАРУЖЕНА!" : "0 байт утечки (вырезан HIR)";
+        secretEl.className = "pill " + (hasSecret ? "err" : "ok");
+
+        const mod = await WebAssembly.compile(bytes);
+        const imports = {};
+        for (const imp of WebAssembly.Module.imports(mod)) {
+          if (!imports[imp.module]) imports[imp.module] = {};
+          imports[imp.module][imp.name] = () => 0;
+        }
+        const instance = await WebAssembly.instantiate(mod, imports);
+        if (typeof instance.exports.wasm_sla_score !== "function") {
+          throw new Error("экспорт wasm_sla_score не найден");
+        }
+        wasmSlaScore = instance.exports.wasm_sla_score;
+        statusEl.textContent = "активен (wasm32)";
+        statusEl.className = "pill ok";
+        recalcWasm();
+        updateParity();
+      } catch (err) {
+        statusEl.textContent = "ошибка: " + err.message;
+        statusEl.className = "pill err";
+      }
+    }
+
+    document.getElementById("prio").addEventListener("input", recalcWasm);
+    document.getElementById("pts").addEventListener("input", recalcWasm);
+    document.getElementById("reload-api").addEventListener("click", loadTicket);
+
+    loadTicket();
+    loadWasm();
+  </script>
+</body>
+</html>

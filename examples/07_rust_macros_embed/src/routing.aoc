@@ -1,0 +1,7 @@
+pub const BASE_PENALTY: int = 2
+
+pub fn route_cost(steps: int, turns: int) -> int:
+    return steps * 10 + turns * BASE_PENALTY
+
+pub fn format_route(steps: int, cost: int) -> str:
+    return "маршрут: " + str(steps) + " шагов, стоимость " + str(cost)

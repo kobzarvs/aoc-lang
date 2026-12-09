@@ -1,0 +1,29 @@
+// Модуль буфера замеров: pub struct LogBatch и явное `mut` на pub-границе.
+import ./stats.{clamp_val}
+
+@derive(Clone, Debug)
+pub struct LogBatch:
+    pub tag: str
+    pub values: List<int>
+
+impl LogBatch:
+    // Методы только для чтения не требуют `mut`.
+    pub fn count(self) -> int:
+        return len(self.values)
+
+    pub fn total(self) -> int:
+        return sum(self.values)
+
+    // Размах значений в пакете (0 для пустого списка).
+    pub fn span(self) -> int:
+        if len(self.values) == 0:
+            return 0
+        return max(self.values) - min(self.values)
+
+// Приватный помощник без аннотаций: в модуле работает полный HM-вывод.
+fn clip_to_range(v, lo, hi):
+    return clamp_val(v, lo, hi)
+
+// Явный режим владения `mut` на pub-границе разрешает менять переданный список.
+pub fn push_checked(mut xs: List<int>, v: int, lo: int, hi: int):
+    xs.append(clip_to_range(v, lo, hi))

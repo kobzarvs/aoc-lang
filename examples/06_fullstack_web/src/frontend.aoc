@@ -1,0 +1,25 @@
+// Фронтенд-часть Full-Stack проекта: компилируется в `wasm32-unknown-unknown` (`cdylib`).
+import ./shared
+import rust::wasm_bindgen
+import rust::serde_json
+
+// Прямой C-ABI экспорт: вызывается в браузере через стандартный `WebAssembly.instantiate`
+// без внешнего JS-бандлера и использует общую формулу из `shared.aoc`.
+@no_mangle
+pub extern "C" fn wasm_sla_score(priority: i32, points: i32) -> i32:
+    return shared::compute_sla_score(priority, points)
+
+// Экспорт под `wasm-bindgen`: сериализует общую структуру `TicketEvent` в JSON-строку.
+@wasm_bindgen
+pub fn render_ticket_json() -> str:
+    badge = shared::client_badge()
+    evt = shared::make_ticket(shared::SAMPLE_TICKET_ID, badge, 4, 8, 0)
+    body: str = match serde_json::to_string(evt):
+        Ok(s) => s
+        Err(_) => "{}"
+    return body
+
+// Экспортирует публичный бейдж клиентской сборки (маркер из `else`-ветки `shared.aoc`).
+@wasm_bindgen
+pub fn frontend_badge() -> str:
+    return shared::client_badge()

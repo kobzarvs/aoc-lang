@@ -1,0 +1,71 @@
+// Интероп с C11 (cc + bindgen), упакованные структуры и битовые поля.
+import c::crc
+
+// Упакованный заголовок кадра без выравнивающих байтов.
+// Доступ к невыровненным полям безопасен: компилятор генерирует addr_of! и read/write_unaligned.
+@repr(C, packed)
+pub struct FrameHeader:
+    pub magic: u8
+    pub payload: i32
+
+// Управляющий регистр шириной 16 бит с именованными битовыми полями.
+@repr(C)
+pub bitfield CtrlFlags(u16):
+    enable: bool : 1
+    mode: u8 : 3
+    channel: u8 : 4
+
+// Экспортируемая C-функция: компилятор оборачивает тело в паникобезопасный трамплин (catch_unwind).
+@no_mangle
+pub extern "C" fn aoc_scale_reading(x: i32) -> i32:
+    return x * 10 + 5
+
+fn main():
+    // Чтение и запись невыровненного поля packed-структуры без unsafe.
+    frame = FrameHeader { magic: 165, payload: 120 }
+    frame.payload += 4
+
+    // Создание и изменение битовых полей.
+    flags = CtrlFlags { enable: true, mode: 3, channel: 7 }
+    flags.mode += 1
+
+    // Вызовы C-библиотеки и extern "C"-трамплина требуют явного блока unsafe.
+    seed: u32 = 42
+    payload = frame.payload
+    scaled: i32 = 0
+    checksum: u32 = 0
+    unsafe:
+        scaled = aoc_scale_reading(payload)
+        checksum = crc::crc_mix(seed, scaled)
+
+    print("frame:", frame.magic, payload)
+    print("flags:", flags.enable, flags.mode, flags.channel)
+    print("scaled:", scaled, "crc:", checksum)
+
+test "packed_bitfield_and_crc":
+    frame = FrameHeader { magic: 165, payload: 120 }
+    frame.payload += 4
+    assert frame.magic == 165
+    assert frame.payload == 124
+
+    flags = CtrlFlags { enable: true, mode: 3, channel: 7 }
+    flags.mode += 1
+    assert flags.enable
+    assert flags.mode == 4
+    assert flags.channel == 7
+
+    seed: u32 = 42
+    payload = frame.payload
+    scaled: i32 = 0
+    c1: u32 = 0
+    c2: u32 = 0
+    c3: u32 = 0
+    unsafe:
+        scaled = aoc_scale_reading(payload)
+        c1 = crc::crc_mix(seed, scaled)
+        c2 = crc::crc_mix(seed, scaled)
+        c3 = crc::crc_mix(seed, scaled + 1)
+    assert scaled == 1245
+    assert c1 == 481855170
+    assert c1 == c2
+    assert c1 != c3

@@ -45,6 +45,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aoclang-example-macros"
+version = "0.1.0"
+dependencies = [
+ "aoclang",
+]
+
+[[package]]
 name = "aoclang-examples"
 version = "0.1.0"
 dependencies = [

@@ -11,6 +11,7 @@ members = [
     "aoclang-rt-core",
     "aoclang-rt-std",
     "aoclang-rustmeta",
-    "examples",
+    "examples/07_rust_macros_embed",
+    "examples/aoc",
     "kb/rust",
 ]

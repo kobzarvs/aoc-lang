@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use aoclang_core::ast::{
-    Cond, Expr, ExprKind, ImportDecl, ImportRoot, ImportSpec, MatchPat, Pattern, Program,
-    SectionKind, Stmt, StmtKind, TopItem,
+    Cond, Expr, ExprKind, GenericParam, ImportDecl, ImportRoot, ImportSpec, MatchPat, Pattern,
+    Program, SectionKind, Stmt, StmtKind, TopItem, TypeExpr,
 };
 use aoclang_core::diag::CompileError;
 use aoclang_core::infer::{self, Analysis, ROOT_MODULE_ID, ResolvedRef, Scope};
@@ -68,6 +68,26 @@ pub struct DefLocation {
     pub end_col: u32,
 }
 
+#[derive(Clone, Debug)]
+pub struct DocumentSymbolInfo {
+    pub name: String,
+    pub detail: Option<String>,
+    pub kind: u32,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub sel_line: u32,
+    pub sel_col: u32,
+    pub sel_end_col: u32,
+    pub children: Vec<DocumentSymbolInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoldingRangeInfo {
+    pub start_line: u32,
+    pub end_line: u32,
+    pub kind: Option<&'static str>,
+}
+
 pub fn format_type(ty: &Type, type_names: &HashMap<TypeId, String>) -> String {
     match ty {
         Type::Int => "Int".to_string(),
@@ -98,6 +118,7 @@ pub fn format_type(ty: &Type, type_names: &HashMap<TypeId, String>) -> String {
         }
         Type::Array { elem, len } => format!("[{}; {len}]", format_type(elem, type_names)),
         Type::Grid => "Grid".to_string(),
+        Type::VisScene => "VisScene".to_string(),
         Type::RectIndex => "RectIndex".to_string(),
         Type::AABox(2) => "Rectangle".to_string(),
         Type::AABox(d) => format!("Box<{d}>"),
@@ -315,12 +336,25 @@ impl UnitAnalysis {
         let dotted = dotted_prefix_before(line_text, tok.start_col);
         let path_prefix = colon_path_before(line_text, tok.start_col);
 
+        // 0. Hover directly on an `import` / `use` declaration line
+        if let Some(prog) = self.program()
+            && let Some(decl) = prog.imports.iter().find(|d| d.line == line)
+            && let Some(md) = self.hover_import_line(decl, &tok.word)
+        {
+            return Some(HoverInfo {
+                markdown: md,
+                line,
+                col: tok.start_col,
+                end_col: tok.end_col,
+            });
+        }
+
         // 1. Check AST expression / resolved reference in GoodSnapshot
         if let Some(good) = &self.good {
             let analysis = &good.analysis;
-            let scope = enclosing_scope(&good.program, line, self.opts.profile);
+            let scope = enclosing_scope(&good.program, Some(analysis), line, self.opts.profile);
 
-            // Declaration line checks (fn, struct, enum, const, type)
+            // Declaration line checks (fn, impl method, struct/union/bitfield + fields, enum + variants, const, type)
             if let Some(md) = hover_top_decl(&good.program, analysis, line, &tok.word) {
                 return Some(HoverInfo {
                     markdown: md,
@@ -331,26 +365,56 @@ impl UnitAnalysis {
             }
 
             // Member hover (`recv.member`)
-            if let Some(recv_str) = dotted
-                && let Some(recv_ty) =
-                    self.infer_receiver_type(good, &scope, line, tok.start_col, &recv_str)
-                && let Some(md) = hover_member(
-                    analysis,
-                    &good.module_graph,
-                    &self.rust_crates,
-                    &recv_ty,
-                    &tok.word,
-                )
-            {
-                return Some(HoverInfo {
-                    markdown: md,
-                    line,
-                    col: tok.start_col,
-                    end_col: tok.end_col,
-                });
+            if let Some(ref recv_str) = dotted {
+                if self.opts.profile != CompileProfile::NoStd
+                    && is_imported_vis_alias(&good.program, recv_str.trim())
+                    && let Some(ve) = builtins::lookup_vis_op(&tok.word)
+                {
+                    return Some(HoverInfo {
+                        markdown: format!("```aoclang\n{}\n```\n{}", ve.signature, ve.doc),
+                        line,
+                        col: tok.start_col,
+                        end_col: tok.end_col,
+                    });
+                }
+                if self.opts.profile == CompileProfile::Aoc
+                    && recv_str.trim() == "Ray"
+                    && lookup_var_type_in_scope(analysis, &scope, "Ray").is_none()
+                    && let Some(entry) = builtins::ray_static_members()
+                        .into_iter()
+                        .find(|e| e.name == tok.word)
+                {
+                    return Some(HoverInfo {
+                        markdown: format!(
+                            "```aoclang\nRay.{}: {}\n```\n{}",
+                            entry.name, entry.signature, entry.doc
+                        ),
+                        line,
+                        col: tok.start_col,
+                        end_col: tok.end_col,
+                    });
+                }
+                if let Some(recv_ty) =
+                    self.resolve_dotted_receiver_type(good, &scope, line, &tok, recv_str)
+                    && let Some(md) = hover_member(
+                        analysis,
+                        &good.module_graph,
+                        &self.rust_crates,
+                        &recv_ty,
+                        &tok.word,
+                    )
+                {
+                    return Some(HoverInfo {
+                        markdown: md,
+                        line,
+                        col: tok.start_col,
+                        end_col: tok.end_col,
+                    });
+                }
+                return None;
             }
 
-            // Colon path hover (`mod::sym`, `Enum::Variant`, `rust::crate::fn`)
+            // Colon path hover (`mod::sym`, `Enum::Variant`, `Struct::method`, `rust::crate::fn`)
             if !path_prefix.is_empty() {
                 let mut full_segs = path_prefix.clone();
                 full_segs.push(tok.word.clone());
@@ -364,8 +428,22 @@ impl UnitAnalysis {
                 }
             }
 
-            // Expression at `(line, col)`
-            if let Some(expr) = find_best_expr(&good.program, line, col, &tok.word) {
+            // Struct literal / match struct pattern field hover (`S { field: val }`)
+            if path_prefix.is_empty()
+                && let Some(md) = self.hover_struct_field_context(good, line, &tok)
+            {
+                return Some(HoverInfo {
+                    markdown: md,
+                    line,
+                    col: tok.start_col,
+                    end_col: tok.end_col,
+                });
+            }
+
+            // Expression at `(line, col)` — only matching expressions covering `tok`
+            if let Some(expr) =
+                find_best_expr(&good.program, line_text, line, &tok, &path_prefix, false)
+            {
                 if let Some(resolved) = analysis.resolved_refs.get(&expr.id)
                     && let Some(md) = hover_resolved_ref(
                         analysis,
@@ -413,8 +491,54 @@ impl UnitAnalysis {
                 }
             }
 
-            // Variable / function / struct / enum in scope
-            if let Some(md) = lookup_scope_hover(analysis, &good.module_graph, &scope, &tok.word) {
+            // Variable / function / local type in scope
+            if path_prefix.is_empty()
+                && let Some(md) = lookup_scope_hover(
+                    &good.program,
+                    analysis,
+                    &good.module_graph,
+                    &scope,
+                    &tok.word,
+                )
+            {
+                return Some(HoverInfo {
+                    markdown: md,
+                    line,
+                    col: tok.start_col,
+                    end_col: tok.end_col,
+                });
+            }
+
+            // Imported type / function / vis alias in scope (e.g. `Scene` from `use vis::{VisScene as Scene}`, `U` from `import ./m::{T as U}`)
+            if path_prefix.is_empty()
+                && let Some(md) = self.hover_imported_alias(
+                    &good.program,
+                    Some(&good.module_graph),
+                    Some(analysis),
+                    &tok.word,
+                )
+            {
+                return Some(HoverInfo {
+                    markdown: md,
+                    line,
+                    col: tok.start_col,
+                    end_col: tok.end_col,
+                });
+            }
+        } else if path_prefix.is_empty()
+            && dotted.is_none()
+            && let Some(prog) = self.program()
+        {
+            // Fallback imported alias & local type alias hover even when typecheck failed elsewhere
+            if let Some(md) = self.hover_imported_alias(prog, self.graph(), None, &tok.word) {
+                return Some(HoverInfo {
+                    markdown: md,
+                    line,
+                    col: tok.start_col,
+                    end_col: tok.end_col,
+                });
+            }
+            if let Some(md) = hover_local_type_alias_ast(prog, &tok.word) {
                 return Some(HoverInfo {
                     markdown: md,
                     line,
@@ -439,21 +563,23 @@ impl UnitAnalysis {
         }
 
         // 3. Builtins & Keywords
-        if let Some(b) = builtins::lookup_builtin(&tok.word, &self.opts) {
-            return Some(HoverInfo {
-                markdown: format!("```aoclang\n{}\n```\n{}", b.signature, b.doc),
-                line,
-                col: tok.start_col,
-                end_col: tok.end_col,
-            });
-        }
-        if let Some((sig, doc)) = builtins::lookup_keyword_or_special(&tok.word, &self.opts) {
-            return Some(HoverInfo {
-                markdown: format!("```aoclang\n{sig}\n```\n{doc}"),
-                line,
-                col: tok.start_col,
-                end_col: tok.end_col,
-            });
+        if dotted.is_none() {
+            if let Some(b) = builtins::lookup_builtin(&tok.word, &self.opts) {
+                return Some(HoverInfo {
+                    markdown: format!("```aoclang\n{}\n```\n{}", b.signature, b.doc),
+                    line,
+                    col: tok.start_col,
+                    end_col: tok.end_col,
+                });
+            }
+            if let Some((sig, doc)) = builtins::lookup_keyword_or_special(&tok.word, &self.opts) {
+                return Some(HoverInfo {
+                    markdown: format!("```aoclang\n{sig}\n```\n{doc}"),
+                    line,
+                    col: tok.start_col,
+                    end_col: tok.end_col,
+                });
+            }
         }
 
         None
@@ -475,8 +601,14 @@ impl UnitAnalysis {
             return self.complete_colon_path(&segs, &prefix);
         }
 
-        // General completion
         let prefix = trailing_ident_prefix(&before_cursor);
+
+        // Check type-annotation completion (`x: My`, `-> My`, `List<My`, `type A = My`, `x as My`)
+        if is_type_annotation_context(&self.source, line, col, line_text, &before_cursor, &prefix) {
+            return self.complete_type_annotation(line, &prefix);
+        }
+
+        // General completion
         self.complete_general(line, &prefix)
     }
 
@@ -489,6 +621,48 @@ impl UnitAnalysis {
     ) -> Vec<CompletionCandidate> {
         let mut out = Vec::new();
         let mut seen = BTreeSet::new();
+
+        if self.opts.profile != CompileProfile::NoStd {
+            let has_vis_alias = self
+                .program()
+                .is_some_and(|p| is_imported_vis_alias(p, recv_expr_str.trim()))
+                || self
+                    .try_parse_without_trailing_dot(line, dot_search_end)
+                    .is_some_and(|p| is_imported_vis_alias(&p, recv_expr_str.trim()));
+            if has_vis_alias {
+                for ve in builtins::VIS_MODULE_ENTRIES {
+                    if ve.name.starts_with(prefix) && seen.insert(ve.name.to_string()) {
+                        out.push(CompletionCandidate {
+                            label: ve.name.to_string(),
+                            kind: 3,
+                            detail: Some(ve.signature.to_string()),
+                            documentation: Some(ve.doc.to_string()),
+                        });
+                    }
+                }
+                return out;
+            }
+        }
+
+        if self.opts.profile == CompileProfile::Aoc && recv_expr_str.trim() == "Ray" {
+            let shadowed = self.good.as_ref().is_some_and(|g| {
+                let sc = enclosing_scope(&g.program, Some(&g.analysis), line, self.opts.profile);
+                lookup_var_type_in_scope(&g.analysis, &sc, "Ray").is_some()
+            });
+            if !shadowed {
+                for entry in builtins::ray_static_members() {
+                    if entry.name.starts_with(prefix) && seen.insert(entry.name.to_string()) {
+                        out.push(CompletionCandidate {
+                            label: entry.name.to_string(),
+                            kind: 2,
+                            detail: Some(entry.signature.to_string()),
+                            documentation: Some(entry.doc.to_string()),
+                        });
+                    }
+                }
+                return out;
+            }
+        }
 
         // Try current good analysis first; if current buffer failed due to trailing `.`, try quick-analyzing stripped source!
         let synth_good;
@@ -509,26 +683,39 @@ impl UnitAnalysis {
         };
 
         let analysis = &good_ref.analysis;
-        let scope = enclosing_scope(&good_ref.program, line, self.opts.profile);
+        let scope = enclosing_scope(&good_ref.program, Some(analysis), line, self.opts.profile);
         let dot_col = (dot_search_end + 1) as u32;
         if let Some(recv_ty) =
             self.infer_receiver_type(good_ref, &scope, line, dot_col, recv_expr_str)
         {
             match &recv_ty {
-                Type::Struct { id, .. } => {
+                Type::Struct { id, args } => {
                     if let Some(sdef) = analysis.struct_defs.get(id) {
                         for (fname, is_pub, fty) in &sdef.fields {
                             if (*is_pub || sdef.module_id == ROOT_MODULE_ID)
                                 && fname.starts_with(prefix)
                                 && seen.insert(fname.clone())
                             {
+                                let resolved = substitute_type_args(
+                                    &analysis.table.resolve(fty),
+                                    &sdef.generics,
+                                    args,
+                                );
+                                let detail = if sdef.is_bitfield
+                                    && let Some((_, bits, _)) =
+                                        sdef.bitfield_fields.iter().find(|(n, _, _)| n == fname)
+                                {
+                                    format!(
+                                        "{} : {bits}",
+                                        format_type(&resolved, &analysis.type_names)
+                                    )
+                                } else {
+                                    format_type(&resolved, &analysis.type_names)
+                                };
                                 out.push(CompletionCandidate {
                                     label: fname.clone(),
                                     kind: 5, // Field
-                                    detail: Some(format_type(
-                                        &analysis.table.resolve(fty),
-                                        &analysis.type_names,
-                                    )),
+                                    detail: Some(detail),
                                     documentation: None,
                                 });
                             }
@@ -652,6 +839,29 @@ impl UnitAnalysis {
         out
     }
 
+    fn try_parse_without_trailing_dot(&self, line: u32, cursor_idx: usize) -> Option<Program> {
+        let mut lines: Vec<String> = self.source.split('\n').map(str::to_string).collect();
+        let target_idx = line.saturating_sub(1) as usize;
+        let raw_line = lines.get(target_idx)?.clone();
+        let chars: Vec<char> = raw_line.chars().collect();
+        let limit = cursor_idx.min(chars.len());
+        let before: String = chars[..limit].iter().collect();
+        let _ = before.rfind('.')?;
+        let (prefix_bom, before_clean) = if target_idx == 0 {
+            match before.strip_prefix('\u{feff}') {
+                Some(rest) => ("\u{feff}", rest),
+                None => ("", before.as_str()),
+            }
+        } else {
+            ("", before.as_str())
+        };
+        let indent_len = before_clean.len() - before_clean.trim_start().len();
+        lines[target_idx] = format!("{prefix_bom}{}pass", &before_clean[..indent_len]);
+        let patched = lines.join("\n");
+        let tokens = lexer::lex_with_profile(&patched, self.opts.profile).ok()?;
+        parser::parse_with_profile(&tokens, self.opts.profile).ok()
+    }
+
     fn try_analyze_without_trailing_dot(
         &self,
         line: u32,
@@ -757,10 +967,13 @@ impl UnitAnalysis {
             }
         }
 
-        // 2. `std::` / `std::aoc::`
+        // 2. `std::` / `std::aoc::` / `std::vis::` / `vis::`
         if segs.first().map(String::as_str) == Some("std") {
             if segs.len() == 1 {
-                for sub in ["aoc", "core", "alloc", "sync", "ffi"] {
+                for sub in ["aoc", "vis", "core", "alloc", "sync", "ffi"] {
+                    if sub == "vis" && self.opts.profile == CompileProfile::NoStd {
+                        continue;
+                    }
                     if sub.starts_with(prefix) && seen.insert(sub.to_string()) {
                         out.push(CompletionCandidate {
                             label: sub.to_string(),
@@ -781,6 +994,21 @@ impl UnitAnalysis {
                         });
                     }
                 }
+            } else if segs.get(1).map(String::as_str) == Some("vis")
+                && self.opts.profile != CompileProfile::NoStd
+            {
+                push_vis_namespace_completions(prefix, &mut seen, &mut out);
+            }
+        }
+        if segs.len() == 1 && self.opts.profile != CompileProfile::NoStd {
+            let has_vis = self
+                .program()
+                .is_some_and(|p| is_imported_vis_alias(p, &segs[0]))
+                || self
+                    .try_parse_imports_only()
+                    .is_some_and(|p| is_imported_vis_alias(&p, &segs[0]));
+            if has_vis {
+                push_vis_namespace_completions(prefix, &mut seen, &mut out);
             }
         }
 
@@ -788,16 +1016,17 @@ impl UnitAnalysis {
         if let (Some(prog), Some(graph)) = (self.program(), self.graph()) {
             for (idx, decl) in prog.imports.iter().enumerate() {
                 if let ImportRoot::Local(rel) = &decl.root
+                    && decl.sub_path.is_empty()
+                    && let ImportSpec::Module { alias } = &decl.spec
                     && let Some(&mod_id) = graph.root_imports.get(&idx)
                     && let Some(loaded) = graph.modules.get(mod_id)
                 {
-                    let mod_alias = match &decl.spec {
-                        ImportSpec::Module { alias: Some(a) } => a.as_str(),
-                        _ => Path::new(rel)
+                    let mod_alias = alias.as_deref().unwrap_or_else(|| {
+                        Path::new(rel)
                             .file_stem()
                             .and_then(|s| s.to_str())
-                            .unwrap_or(""),
-                    };
+                            .unwrap_or("")
+                    });
                     if segs.len() == 1 && segs[0] == mod_alias {
                         self.collect_module_pub_items(
                             loaded,
@@ -1030,6 +1259,26 @@ impl UnitAnalysis {
                         });
                     }
                 }
+                TopItem::Union(u) if u.is_pub => {
+                    if u.name.starts_with(prefix) && seen.insert(u.name.clone()) {
+                        out.push(CompletionCandidate {
+                            label: u.name.clone(),
+                            kind: 22,
+                            detail: Some(format!("pub union {}", u.name)),
+                            documentation: None,
+                        });
+                    }
+                }
+                TopItem::Bitfield(b) if b.is_pub => {
+                    if b.name.starts_with(prefix) && seen.insert(b.name.clone()) {
+                        out.push(CompletionCandidate {
+                            label: b.name.clone(),
+                            kind: 22,
+                            detail: Some(format!("pub bitfield {}", b.name)),
+                            documentation: None,
+                        });
+                    }
+                }
                 TopItem::Enum(e) if e.is_pub => {
                     if e.name.starts_with(prefix) && seen.insert(e.name.clone()) {
                         out.push(CompletionCandidate {
@@ -1056,9 +1305,491 @@ impl UnitAnalysis {
                     out.push(CompletionCandidate {
                         label: ta.name.clone(),
                         kind: 7,
-                        detail: Some("pub type".to_string()),
+                        detail: Some(format!("pub type = {}", format_type_expr(&ta.target))),
                         documentation: None,
                     });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn complete_type_annotation(&self, line: u32, prefix: &str) -> Vec<CompletionCandidate> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+
+        // 1. User-defined types (structs, unions, bitfields, enums, type aliases, extern opaque types)
+        self.collect_local_user_types(line, prefix, &mut seen, &mut out);
+
+        // 2. Imported types & aliases (`import ./m::{T, T as U}`, `import ./m::T as U`, `import ./m::*`, `use vis::{VisScene as Scene}`, `import rust::...`)
+        self.collect_imported_type_completions(prefix, &mut seen, &mut out);
+
+        // 3. Built-in profile-appropriate types (`int`, `bool`, `List`, `Result`, `Grid`, `VisScene`, ...)
+        for (name, doc) in builtins::builtin_types(&self.opts) {
+            if name.starts_with(prefix) && seen.insert(name.to_string()) {
+                out.push(CompletionCandidate {
+                    label: name.to_string(),
+                    kind: 7, // Class / Type
+                    detail: Some("type".to_string()),
+                    documentation: Some(doc.to_string()),
+                });
+            }
+        }
+
+        out
+    }
+
+    fn collect_local_user_types(
+        &self,
+        line: u32,
+        prefix: &str,
+        seen: &mut BTreeSet<String>,
+        out: &mut Vec<CompletionCandidate>,
+    ) {
+        if let Some(good) = &self.good {
+            let analysis = &good.analysis;
+            for sdef in analysis.struct_defs.values() {
+                if sdef.module_id == ROOT_MODULE_ID
+                    && sdef.name.starts_with(prefix)
+                    && seen.insert(sdef.name.clone())
+                {
+                    let kw = if sdef.is_union {
+                        "union"
+                    } else if sdef.is_bitfield {
+                        "bitfield"
+                    } else {
+                        "struct"
+                    };
+                    out.push(CompletionCandidate {
+                        label: sdef.name.clone(),
+                        kind: 22,
+                        detail: Some(format!("{kw} {}", sdef.name)),
+                        documentation: None,
+                    });
+                }
+            }
+            for edef in analysis.enum_defs.values() {
+                if edef.module_id == ROOT_MODULE_ID
+                    && edef.name.starts_with(prefix)
+                    && seen.insert(edef.name.clone())
+                {
+                    out.push(CompletionCandidate {
+                        label: edef.name.clone(),
+                        kind: 13,
+                        detail: Some(format!("enum {}", edef.name)),
+                        documentation: None,
+                    });
+                }
+            }
+        }
+
+        let patched_prog = if self.latest_program.is_none() {
+            self.try_parse_with_line_replaced_by_pass(line)
+        } else {
+            None
+        };
+        let progs: Vec<&Program> = [
+            self.latest_program.as_ref(),
+            patched_prog.as_ref(),
+            self.good.as_ref().map(|g| &g.program),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        for prog in progs {
+            for item in &prog.items {
+                match item {
+                    TopItem::Struct(s)
+                        if s.name.starts_with(prefix) && seen.insert(s.name.clone()) =>
+                    {
+                        out.push(CompletionCandidate {
+                            label: s.name.clone(),
+                            kind: 22,
+                            detail: Some(format!("struct {}", s.name)),
+                            documentation: None,
+                        });
+                    }
+                    TopItem::Union(u)
+                        if u.name.starts_with(prefix) && seen.insert(u.name.clone()) =>
+                    {
+                        out.push(CompletionCandidate {
+                            label: u.name.clone(),
+                            kind: 22,
+                            detail: Some(format!("union {}", u.name)),
+                            documentation: None,
+                        });
+                    }
+                    TopItem::Bitfield(b)
+                        if b.name.starts_with(prefix) && seen.insert(b.name.clone()) =>
+                    {
+                        out.push(CompletionCandidate {
+                            label: b.name.clone(),
+                            kind: 22,
+                            detail: Some(format!("bitfield {}", b.name)),
+                            documentation: None,
+                        });
+                    }
+                    TopItem::Enum(e)
+                        if e.name.starts_with(prefix) && seen.insert(e.name.clone()) =>
+                    {
+                        out.push(CompletionCandidate {
+                            label: e.name.clone(),
+                            kind: 13,
+                            detail: Some(format!("enum {}", e.name)),
+                            documentation: None,
+                        });
+                    }
+                    TopItem::TypeAlias(ta)
+                        if ta.name.starts_with(prefix) && seen.insert(ta.name.clone()) =>
+                    {
+                        out.push(CompletionCandidate {
+                            label: ta.name.clone(),
+                            kind: 7,
+                            detail: Some(format!("type = {}", format_type_expr(&ta.target))),
+                            documentation: None,
+                        });
+                    }
+                    TopItem::Extern(eb) => {
+                        for ei in &eb.items {
+                            if let aoclang_core::ast::ExternItem::Type { name, .. } = ei
+                                && name.starts_with(prefix)
+                                && seen.insert(name.clone())
+                            {
+                                out.push(CompletionCandidate {
+                                    label: name.clone(),
+                                    kind: 7,
+                                    detail: Some("extern type".to_string()),
+                                    documentation: None,
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Line-based recovery catches declarations even in cold or mid-edit syntax-error buffers
+        for (kw, name) in scan_source_type_decls(&self.source) {
+            if name.starts_with(prefix) && seen.insert(name.clone()) {
+                let kind = match kw {
+                    "enum" => 13,
+                    "type" => 7,
+                    _ => 22,
+                };
+                out.push(CompletionCandidate {
+                    label: name.clone(),
+                    kind,
+                    detail: Some(format!("{kw} {name}")),
+                    documentation: None,
+                });
+            }
+        }
+    }
+
+    fn collect_imported_type_completions(
+        &self,
+        prefix: &str,
+        seen: &mut BTreeSet<String>,
+        out: &mut Vec<CompletionCandidate>,
+    ) {
+        let imports_fallback = if self.program().is_none() {
+            self.try_parse_imports_only()
+        } else {
+            None
+        };
+        let Some(prog) = self.program().or(imports_fallback.as_ref()) else {
+            return;
+        };
+        let graph = self.graph();
+
+        for (idx, decl) in prog.imports.iter().enumerate() {
+            match &decl.root {
+                ImportRoot::Local(rel) => {
+                    let loaded = graph
+                        .and_then(|g| g.root_imports.get(&idx))
+                        .and_then(|&mid| graph.and_then(|g| g.modules.get(mid)));
+                    let disk_prog = if loaded.is_none() {
+                        resolve_local_import_file(
+                            rel,
+                            self.entry_file.as_deref().and_then(|p| p.parent()),
+                            &self.opts.import_roots,
+                        )
+                        .and_then(|p| {
+                            let raw = fs::read_to_string(&p).ok()?;
+                            let toks = lexer::lex_with_profile(&raw, CompileProfile::Core).ok()?;
+                            parser::parse_with_profile(&toks, CompileProfile::Core).ok()
+                        })
+                    } else {
+                        None
+                    };
+                    let mod_prog = loaded.map(|l| &l.program).or(disk_prog.as_ref());
+
+                    match (&decl.sub_path[..], &decl.spec) {
+                        ([], ImportSpec::Items(items)) => {
+                            for it in items {
+                                let Some(orig) = it.path.last() else {
+                                    continue;
+                                };
+                                let local = it.alias.as_deref().unwrap_or(orig);
+                                if !local.starts_with(prefix) {
+                                    continue;
+                                }
+                                if let Some(mp) = mod_prog {
+                                    if let Some((kind, detail)) =
+                                        item_type_kind_in_program(mp, orig)
+                                        && seen.insert(local.to_string())
+                                    {
+                                        out.push(CompletionCandidate {
+                                            label: local.to_string(),
+                                            kind,
+                                            detail: Some(detail),
+                                            documentation: None,
+                                        });
+                                    }
+                                } else if local.chars().next().is_some_and(char::is_uppercase)
+                                    && seen.insert(local.to_string())
+                                {
+                                    out.push(CompletionCandidate {
+                                        label: local.to_string(),
+                                        kind: 7,
+                                        detail: Some(format!("imported from {rel}")),
+                                        documentation: None,
+                                    });
+                                }
+                            }
+                        }
+                        ([orig], ImportSpec::Module { alias }) => {
+                            let local = alias.as_deref().unwrap_or(orig);
+                            if local.starts_with(prefix) {
+                                if let Some(mp) = mod_prog {
+                                    if let Some((kind, detail)) =
+                                        item_type_kind_in_program(mp, orig)
+                                        && seen.insert(local.to_string())
+                                    {
+                                        out.push(CompletionCandidate {
+                                            label: local.to_string(),
+                                            kind,
+                                            detail: Some(detail),
+                                            documentation: None,
+                                        });
+                                    }
+                                } else if seen.insert(local.to_string()) {
+                                    out.push(CompletionCandidate {
+                                        label: local.to_string(),
+                                        kind: 7,
+                                        detail: Some(format!("imported from {rel}")),
+                                        documentation: None,
+                                    });
+                                }
+                            }
+                        }
+                        ([], ImportSpec::Glob) => {
+                            if let Some(mp) = mod_prog {
+                                for item in &mp.items {
+                                    match item {
+                                        TopItem::Struct(s)
+                                            if s.is_pub
+                                                && s.name.starts_with(prefix)
+                                                && seen.insert(s.name.clone()) =>
+                                        {
+                                            out.push(CompletionCandidate {
+                                                label: s.name.clone(),
+                                                kind: 22,
+                                                detail: Some(format!("pub struct {}", s.name)),
+                                                documentation: None,
+                                            });
+                                        }
+                                        TopItem::Union(u)
+                                            if u.is_pub
+                                                && u.name.starts_with(prefix)
+                                                && seen.insert(u.name.clone()) =>
+                                        {
+                                            out.push(CompletionCandidate {
+                                                label: u.name.clone(),
+                                                kind: 22,
+                                                detail: Some(format!("pub union {}", u.name)),
+                                                documentation: None,
+                                            });
+                                        }
+                                        TopItem::Bitfield(b)
+                                            if b.is_pub
+                                                && b.name.starts_with(prefix)
+                                                && seen.insert(b.name.clone()) =>
+                                        {
+                                            out.push(CompletionCandidate {
+                                                label: b.name.clone(),
+                                                kind: 22,
+                                                detail: Some(format!("pub bitfield {}", b.name)),
+                                                documentation: None,
+                                            });
+                                        }
+                                        TopItem::Enum(e)
+                                            if e.is_pub
+                                                && e.name.starts_with(prefix)
+                                                && seen.insert(e.name.clone()) =>
+                                        {
+                                            out.push(CompletionCandidate {
+                                                label: e.name.clone(),
+                                                kind: 13,
+                                                detail: Some(format!("pub enum {}", e.name)),
+                                                documentation: None,
+                                            });
+                                        }
+                                        TopItem::TypeAlias(ta)
+                                            if ta.is_pub
+                                                && ta.name.starts_with(prefix)
+                                                && seen.insert(ta.name.clone()) =>
+                                        {
+                                            out.push(CompletionCandidate {
+                                                label: ta.name.clone(),
+                                                kind: 7,
+                                                detail: Some(format!(
+                                                    "pub type = {}",
+                                                    format_type_expr(&ta.target)
+                                                )),
+                                                documentation: None,
+                                            });
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        ([], ImportSpec::Module { alias }) => {
+                            let mod_name = alias.as_deref().unwrap_or_else(|| {
+                                Path::new(rel)
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("")
+                            });
+                            if !mod_name.is_empty()
+                                && mod_name.starts_with(prefix)
+                                && seen.insert(mod_name.to_string())
+                            {
+                                out.push(CompletionCandidate {
+                                    label: mod_name.to_string(),
+                                    kind: 9,
+                                    detail: Some("module".to_string()),
+                                    documentation: None,
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                ImportRoot::Package(pkg)
+                    if self.opts.profile != CompileProfile::NoStd
+                        && (pkg == "vis"
+                            || (pkg == "std"
+                                && decl.sub_path.first().map(String::as_str) == Some("vis"))) =>
+                {
+                    let sub = if pkg == "vis" {
+                        decl.sub_path.as_slice()
+                    } else {
+                        &decl.sub_path[1..]
+                    };
+                    match (sub, &decl.spec) {
+                        ([], ImportSpec::Items(items)) => {
+                            for it in items {
+                                if let [name] = it.path.as_slice()
+                                    && name == "VisScene"
+                                {
+                                    let local = it.alias.as_deref().unwrap_or("VisScene");
+                                    if local.starts_with(prefix) && seen.insert(local.to_string()) {
+                                        out.push(CompletionCandidate {
+                                            label: local.to_string(),
+                                            kind: 7,
+                                            detail: Some("type VisScene".to_string()),
+                                            documentation: Some(
+                                                "Opaque handle to an open visualization scene."
+                                                    .to_string(),
+                                            ),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        ([name], ImportSpec::Module { alias }) if name == "VisScene" => {
+                            let local = alias.as_deref().unwrap_or("VisScene");
+                            if local.starts_with(prefix) && seen.insert(local.to_string()) {
+                                out.push(CompletionCandidate {
+                                    label: local.to_string(),
+                                    kind: 7,
+                                    detail: Some("type VisScene".to_string()),
+                                    documentation: Some(
+                                        "Opaque handle to an open visualization scene.".to_string(),
+                                    ),
+                                });
+                            }
+                        }
+                        ([], ImportSpec::Module { alias }) => {
+                            let local = alias.as_deref().unwrap_or("vis");
+                            if local.starts_with(prefix) && seen.insert(local.to_string()) {
+                                out.push(CompletionCandidate {
+                                    label: local.to_string(),
+                                    kind: 9,
+                                    detail: Some("std::vis".to_string()),
+                                    documentation: None,
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                ImportRoot::Package(pkg) if pkg == "rust" => {
+                    if let Some(crate_seg) = decl.sub_path.first() {
+                        let crate_name = crate_seg.replace('-', "_");
+                        match &decl.spec {
+                            ImportSpec::Items(items) => {
+                                for it in items {
+                                    let local = it
+                                        .alias
+                                        .as_deref()
+                                        .or_else(|| it.path.last().map(String::as_str))
+                                        .unwrap_or("");
+                                    if !local.is_empty()
+                                        && local.starts_with(prefix)
+                                        && seen.insert(local.to_string())
+                                    {
+                                        out.push(CompletionCandidate {
+                                            label: local.to_string(),
+                                            kind: 7,
+                                            detail: Some(format!("rust::{crate_name}")),
+                                            documentation: None,
+                                        });
+                                    }
+                                }
+                            }
+                            ImportSpec::Module { alias } => {
+                                let local = alias
+                                    .as_deref()
+                                    .or_else(|| decl.sub_path.last().map(String::as_str))
+                                    .unwrap_or("");
+                                if !local.is_empty()
+                                    && local.starts_with(prefix)
+                                    && seen.insert(local.to_string())
+                                {
+                                    out.push(CompletionCandidate {
+                                        label: local.to_string(),
+                                        kind: 9,
+                                        detail: Some(format!("rust::{}", decl.sub_path.join("::"))),
+                                        documentation: None,
+                                    });
+                                }
+                            }
+                            ImportSpec::Glob => {
+                                let sub = decl.sub_path.join("::");
+                                self.collect_rust_crate_completions(
+                                    &crate_name,
+                                    &sub,
+                                    prefix,
+                                    seen,
+                                    out,
+                                );
+                            }
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -1071,7 +1802,7 @@ impl UnitAnalysis {
 
         if let Some(good) = &self.good {
             let analysis = &good.analysis;
-            let scope = enclosing_scope(&good.program, line, self.opts.profile);
+            let scope = enclosing_scope(&good.program, Some(analysis), line, self.opts.profile);
 
             // Variables in enclosing scope + Common / Module root
             for ((vscope, vname), ty) in &analysis.vars {
@@ -1117,34 +1848,6 @@ impl UnitAnalysis {
                     });
                 }
             }
-
-            // Structs & Enums in root module or imported directly
-            for sdef in analysis.struct_defs.values() {
-                if sdef.module_id == ROOT_MODULE_ID
-                    && sdef.name.starts_with(prefix)
-                    && seen.insert(sdef.name.clone())
-                {
-                    out.push(CompletionCandidate {
-                        label: sdef.name.clone(),
-                        kind: 22,
-                        detail: Some(format!("struct {}", sdef.name)),
-                        documentation: None,
-                    });
-                }
-            }
-            for edef in analysis.enum_defs.values() {
-                if edef.module_id == ROOT_MODULE_ID
-                    && edef.name.starts_with(prefix)
-                    && seen.insert(edef.name.clone())
-                {
-                    out.push(CompletionCandidate {
-                        label: edef.name.clone(),
-                        kind: 13,
-                        detail: Some(format!("enum {}", edef.name)),
-                        documentation: None,
-                    });
-                }
-            }
         } else if let Some(prog) = self.program() {
             // Partial AST fallback when type inference failed
             for item in &prog.items {
@@ -1162,26 +1865,6 @@ impl UnitAnalysis {
                             });
                         }
                     }
-                    TopItem::Struct(s)
-                        if s.name.starts_with(prefix) && seen.insert(s.name.clone()) =>
-                    {
-                        out.push(CompletionCandidate {
-                            label: s.name.clone(),
-                            kind: 22,
-                            detail: Some("struct".to_string()),
-                            documentation: None,
-                        });
-                    }
-                    TopItem::Enum(e)
-                        if e.name.starts_with(prefix) && seen.insert(e.name.clone()) =>
-                    {
-                        out.push(CompletionCandidate {
-                            label: e.name.clone(),
-                            kind: 13,
-                            detail: Some("enum".to_string()),
-                            documentation: None,
-                        });
-                    }
                     TopItem::Const(c)
                         if c.name.starts_with(prefix) && seen.insert(c.name.clone()) =>
                     {
@@ -1197,42 +1880,66 @@ impl UnitAnalysis {
             }
         }
 
-        // Imported items brought directly into scope via `import ./foo.{a, b as c}` or `*`
-        if let (Some(prog), Some(graph)) = (self.program(), self.graph()) {
+        // All local user types (structs, unions, bitfields, enums, type aliases, extern opaque types)
+        self.collect_local_user_types(line, prefix, &mut seen, &mut out);
+
+        // Imported items brought directly into scope via `import ./foo.{a, b as c}`, `import ./foo::T as U`, or `*`
+        let imports_fallback = if self.program().is_none() {
+            self.try_parse_imports_only()
+        } else {
+            None
+        };
+        if let Some(prog) = self.program().or(imports_fallback.as_ref()) {
             for (idx, decl) in prog.imports.iter().enumerate() {
                 if let ImportRoot::Local(_) = &decl.root
+                    && let Some(graph) = self.graph()
                     && let Some(&mod_id) = graph.root_imports.get(&idx)
                     && let Some(loaded) = graph.modules.get(mod_id)
                 {
-                    match &decl.spec {
-                        ImportSpec::Items(items) => {
+                    let mod_file = loaded
+                        .path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    match (&decl.sub_path[..], &decl.spec) {
+                        ([], ImportSpec::Items(items)) => {
                             for it in items {
-                                let local_name = it
-                                    .alias
-                                    .as_deref()
-                                    .or_else(|| it.path.last().map(String::as_str))
-                                    .unwrap_or("");
+                                let orig = it.path.last().map(String::as_str).unwrap_or("");
+                                let local_name = it.alias.as_deref().unwrap_or(orig);
                                 if !local_name.is_empty()
                                     && local_name.starts_with(prefix)
                                     && seen.insert(local_name.to_string())
                                 {
+                                    let (kind, detail) =
+                                        item_kind_in_program(&loaded.program, orig).unwrap_or_else(
+                                            || (3, format!("imported from {mod_file}")),
+                                        );
                                     out.push(CompletionCandidate {
                                         label: local_name.to_string(),
-                                        kind: 3,
-                                        detail: Some(format!(
-                                            "imported from {}",
-                                            loaded
-                                                .path
-                                                .file_name()
-                                                .map(|s| s.to_string_lossy().into_owned())
-                                                .unwrap_or_default()
-                                        )),
+                                        kind,
+                                        detail: Some(detail),
                                         documentation: None,
                                     });
                                 }
                             }
                         }
-                        ImportSpec::Glob => {
+                        ([orig], ImportSpec::Module { alias }) => {
+                            let local_name = alias.as_deref().unwrap_or(orig);
+                            if !local_name.is_empty()
+                                && local_name.starts_with(prefix)
+                                && seen.insert(local_name.to_string())
+                            {
+                                let (kind, detail) = item_kind_in_program(&loaded.program, orig)
+                                    .unwrap_or_else(|| (3, format!("imported from {mod_file}")));
+                                out.push(CompletionCandidate {
+                                    label: local_name.to_string(),
+                                    kind,
+                                    detail: Some(detail),
+                                    documentation: None,
+                                });
+                            }
+                        }
+                        ([], ImportSpec::Glob) => {
                             self.collect_module_pub_items(
                                 loaded,
                                 self.good.as_ref().map(|g| &g.analysis),
@@ -1241,7 +1948,7 @@ impl UnitAnalysis {
                                 &mut out,
                             );
                         }
-                        ImportSpec::Module { alias } => {
+                        ([], ImportSpec::Module { alias }) => {
                             let mod_name = alias.as_deref().unwrap_or_else(|| {
                                 loaded
                                     .path
@@ -1261,6 +1968,7 @@ impl UnitAnalysis {
                                 });
                             }
                         }
+                        _ => {}
                     }
                 } else if let ImportRoot::Package(pkg) = &decl.root
                     && pkg == "rust"
@@ -1320,8 +2028,89 @@ impl UnitAnalysis {
             }
         }
 
+        let mut vis_glob = false;
+        let mut aoc_glob = false;
+        if self.opts.profile != CompileProfile::NoStd
+            && let Some(prog) = self.program().or(imports_fallback.as_ref())
+        {
+            for decl in &prog.imports {
+                let (is_vis, path) = match &decl.root {
+                    ImportRoot::Package(pkg) if pkg == "vis" => (true, decl.sub_path.as_slice()),
+                    ImportRoot::Package(pkg) if pkg == "std" => match decl.sub_path.split_first() {
+                        Some((name, path)) if name == "vis" || name == "aoc" => {
+                            (name == "vis", path)
+                        }
+                        _ => continue,
+                    },
+                    _ => continue,
+                };
+                let mut add_item = |name: &str, alias: Option<&str>| {
+                    let local = alias.unwrap_or(name);
+                    if !local.starts_with(prefix) || seen.contains(local) {
+                        return;
+                    }
+                    let (kind, detail, doc) = if is_vis && name == "VisScene" {
+                        (7, "type VisScene", None)
+                    } else {
+                        let entry = if is_vis {
+                            builtins::lookup_vis_op(name)
+                        } else {
+                            builtins::lookup_builtin(name, &CompileOptions::aoc_default())
+                        };
+                        let Some(entry) = entry else { return };
+                        (
+                            if entry.is_const { 21 } else { 3 },
+                            entry.signature,
+                            Some(entry.doc.to_owned()),
+                        )
+                    };
+                    seen.insert(local.to_owned());
+                    out.push(CompletionCandidate {
+                        label: local.to_owned(),
+                        kind,
+                        detail: Some(detail.to_owned()),
+                        documentation: doc,
+                    });
+                };
+                match (path, &decl.spec) {
+                    ([], ImportSpec::Items(items)) => {
+                        for it in items {
+                            if let [name] = it.path.as_slice() {
+                                add_item(name, it.alias.as_deref());
+                            }
+                        }
+                    }
+                    ([name], ImportSpec::Module { alias }) => add_item(name, alias.as_deref()),
+                    ([], ImportSpec::Glob) if !is_vis => aoc_glob = true,
+                    ([], spec) if is_vis => {
+                        let name = match spec {
+                            ImportSpec::Module { alias } => alias.as_deref().unwrap_or("vis"),
+                            ImportSpec::Glob => {
+                                vis_glob = true;
+                                "vis"
+                            }
+                            _ => continue,
+                        };
+                        if name.starts_with(prefix) && seen.insert(name.to_owned()) {
+                            out.push(CompletionCandidate {
+                                label: name.to_owned(),
+                                kind: 9,
+                                detail: Some("std::vis".into()),
+                                documentation: None,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         // Profile-aware builtins
-        for b in builtins::active_builtins(&self.opts) {
+        let mut completion_opts = self.opts.clone();
+        if aoc_glob {
+            completion_opts.profile = CompileProfile::Aoc;
+        }
+        for b in builtins::active_builtins(&completion_opts) {
             if b.name.starts_with(prefix) && seen.insert(b.name.to_string()) {
                 out.push(CompletionCandidate {
                     label: b.name.to_string(),
@@ -1330,6 +2119,10 @@ impl UnitAnalysis {
                     documentation: Some(b.doc.to_string()),
                 });
             }
+        }
+
+        if vis_glob {
+            push_vis_namespace_completions(prefix, &mut seen, &mut out);
         }
 
         // Keywords
@@ -1371,7 +2164,7 @@ impl UnitAnalysis {
                 }
             }
         } else {
-            for kw in ["common", "part1", "part2", "X", "Y", "Z"] {
+            for kw in ["common", "part1", "part2", "use", "import", "X", "Y", "Z"] {
                 if kw.starts_with(prefix) && seen.insert(kw.to_string()) {
                     out.push(CompletionCandidate {
                         label: kw.to_string(),
@@ -1394,27 +2187,92 @@ impl UnitAnalysis {
         let line_text = line_slice_trimmed(&self.source, line);
         let prog = self.program()?;
 
-        // 1. Cursor on an `import` line (`import ./foo`, `import ./foo.{bar}`, `import rust::crate::...`)
+        // 1. Cursor on an `import` / `use` line
         if let Some(decl) = prog.imports.iter().find(|d| d.line == line) {
             return self.definition_for_import(decl, line_text, col);
         }
 
         let tok = word_at_col(line_text, col)?;
+        let dotted = dotted_prefix_before(line_text, tok.start_col);
         let path_prefix = colon_path_before(line_text, tok.start_col);
 
         // 2. `rust::...` path anywhere in code
         if !path_prefix.is_empty() && path_prefix.first().map(String::as_str) == Some("rust") {
             let mut segs = path_prefix.clone();
             segs.push(tok.word.clone());
-            if let Some(loc) = self.definition_in_rust_crate(&segs[1..]) {
-                return Some(loc);
+            return self.definition_in_rust_crate(&segs[1..]);
+        }
+
+        // 2.5. Field declaration line (`struct S:\n    field: T`, `union`, `bitfield`)
+        if dotted.is_none()
+            && path_prefix.is_empty()
+            && let Some(loc) = find_field_decl_on_line(prog, &self.source, line, &tok.word)
+        {
+            return Some(loc);
+        }
+
+        // 2.6. Dotted member access (`s.field`, `s.method()`)
+        if let Some(ref recv_str) = dotted {
+            if let Some(good) = &self.good {
+                let analysis = &good.analysis;
+                let scope = enclosing_scope(&good.program, Some(analysis), line, self.opts.profile);
+                if let Some(recv_ty) =
+                    self.resolve_dotted_receiver_type(good, &scope, line, &tok, recv_str)
+                {
+                    match &recv_ty {
+                        Type::Struct { id, .. } => {
+                            if let Some(sdef) = analysis.struct_defs.get(id) {
+                                if sdef.fields.iter().any(|(n, _, _)| n == &tok.word) {
+                                    return self.find_field_by_module_id(
+                                        &good.module_graph,
+                                        sdef.module_id,
+                                        &sdef.name,
+                                        &tok.word,
+                                    );
+                                }
+                                if analysis.impl_methods.contains_key(&(*id, tok.word.clone())) {
+                                    return self.find_method_by_module_id(
+                                        &good.module_graph,
+                                        sdef.module_id,
+                                        &sdef.name,
+                                        &tok.word,
+                                    );
+                                }
+                            }
+                        }
+                        Type::Enum { id, .. } => {
+                            if let Some(edef) = analysis.enum_defs.get(id)
+                                && analysis.impl_methods.contains_key(&(*id, tok.word.clone()))
+                            {
+                                return self.find_method_by_module_id(
+                                    &good.module_graph,
+                                    edef.module_id,
+                                    &edef.name,
+                                    &tok.word,
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
+            return None;
+        }
+
+        // 2.7. Struct literal or match-struct pattern field (`S { field: val }`, `case S { field: p }:`)
+        if path_prefix.is_empty()
+            && let Some(good) = &self.good
+            && let Some(loc) = self.definition_struct_field_context(good, line, &tok)
+        {
+            return Some(loc);
         }
 
         // 3. Resolved references / call targets in Analysis
         if let Some(good) = &self.good {
             let analysis = &good.analysis;
-            if let Some(expr) = find_best_expr(&good.program, line, col, &tok.word) {
+            if let Some(expr) =
+                find_best_expr(&good.program, line_text, line, &tok, &path_prefix, false)
+            {
                 if let Some(resolved) = analysis.resolved_refs.get(&expr.id) {
                     match resolved {
                         ResolvedRef::ModFn { module_id, name }
@@ -1434,13 +2292,22 @@ impl UnitAnalysis {
                                 );
                             }
                         }
-                        ResolvedRef::EnumVariant { type_id, .. } => {
+                        ResolvedRef::EnumVariant { type_id, variant } => {
                             if let Some(edef) = analysis.enum_defs.get(type_id) {
-                                return self.find_decl_by_module_id(
-                                    &good.module_graph,
-                                    edef.module_id,
-                                    &edef.name,
-                                );
+                                return self
+                                    .find_variant_by_module_id(
+                                        &good.module_graph,
+                                        edef.module_id,
+                                        &edef.name,
+                                        variant,
+                                    )
+                                    .or_else(|| {
+                                        self.find_decl_by_module_id(
+                                            &good.module_graph,
+                                            edef.module_id,
+                                            &edef.name,
+                                        )
+                                    });
                             }
                         }
                         ResolvedRef::TypeMethod { type_id, name } => {
@@ -1472,6 +2339,28 @@ impl UnitAnalysis {
                     }
                 }
                 if let Some((call_scope, fn_name)) = analysis.resolved_call_targets.get(&expr.id) {
+                    if let Some((tid, mname)) = parse_impl_internal_name(fn_name) {
+                        if let Some(sdef) = analysis.struct_defs.get(&tid)
+                            && let Some(loc) = self.find_method_by_module_id(
+                                &good.module_graph,
+                                sdef.module_id,
+                                &sdef.name,
+                                mname,
+                            )
+                        {
+                            return Some(loc);
+                        }
+                        if let Some(edef) = analysis.enum_defs.get(&tid)
+                            && let Some(loc) = self.find_method_by_module_id(
+                                &good.module_graph,
+                                edef.module_id,
+                                &edef.name,
+                                mname,
+                            )
+                        {
+                            return Some(loc);
+                        }
+                    }
                     match call_scope {
                         Scope::Module(mid) | Scope::ModFn { module_id: mid, .. }
                             if *mid != ROOT_MODULE_ID =>
@@ -1484,7 +2373,7 @@ impl UnitAnalysis {
                         }
                         _ => {
                             if let Some(loc) =
-                                find_decl_in_program(&good.program, &self.source, fn_name)
+                                find_decl_in_program(&good.program, &self.source, fn_name, false)
                             {
                                 return Some(loc);
                             }
@@ -1494,100 +2383,177 @@ impl UnitAnalysis {
             }
         }
 
-        // 4. Qualified `mod::sym` via import graph (even if analysis had errors elsewhere)
-        if !path_prefix.is_empty()
-            && let Some(graph) = self.graph()
-        {
-            let mod_name = &path_prefix[0];
-            for (idx, decl) in prog.imports.iter().enumerate() {
-                if let ImportRoot::Local(rel) = &decl.root
-                    && let Some(&mod_id) = graph.root_imports.get(&idx)
-                    && let Some(loaded) = graph.modules.get(mod_id)
-                {
-                    let alias = match &decl.spec {
-                        ImportSpec::Module { alias: Some(a) } => a.as_str(),
-                        _ => Path::new(rel)
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or(""),
-                    };
-                    if alias == mod_name
-                        && let Some(loc) = self.find_in_loaded_module(graph, loaded.id, &tok.word)
+        // 4. Qualified `mod::sym`, `Enum::Variant`, `Type::method` (even if analysis had errors elsewhere)
+        if !path_prefix.is_empty() {
+            if let Some(graph) = self.graph() {
+                let mod_name = &path_prefix[0];
+                for (idx, decl) in prog.imports.iter().enumerate() {
+                    if let ImportRoot::Local(rel) = &decl.root
+                        && decl.sub_path.is_empty()
+                        && let ImportSpec::Module { alias } = &decl.spec
+                        && let Some(&mod_id) = graph.root_imports.get(&idx)
+                        && let Some(loaded) = graph.modules.get(mod_id)
                     {
-                        return Some(loc);
-                    }
-                } else if let ImportRoot::Package(pkg) = &decl.root
-                    && pkg == "rust"
-                    && let Some(crate_seg) = decl.sub_path.first()
-                {
-                    let alias = match &decl.spec {
-                        ImportSpec::Module { alias: Some(a) } => a.as_str(),
-                        _ => decl.sub_path.last().map(String::as_str).unwrap_or(""),
-                    };
-                    if alias == mod_name {
-                        let mut segs = decl.sub_path.clone();
-                        segs[0] = crate_seg.replace('-', "_");
-                        segs.extend(path_prefix[1..].iter().cloned());
-                        segs.push(tok.word.clone());
-                        if let Some(loc) = self.definition_in_rust_crate(&segs) {
-                            return Some(loc);
+                        let mod_alias = alias.as_deref().unwrap_or_else(|| {
+                            Path::new(rel)
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("")
+                        });
+                        if mod_alias == mod_name && path_prefix.len() == 1 {
+                            return self.find_in_loaded_module_pub(graph, loaded.id, &tok.word);
                         }
-                    }
-                }
-            }
-        }
-
-        // 5. Directly imported item (`import ./foo.{bar}` or `import rust::crate::item`)
-        if let Some(graph) = self.graph() {
-            for (idx, decl) in prog.imports.iter().enumerate() {
-                match &decl.root {
-                    ImportRoot::Local(_) => {
-                        if let Some(&mod_id) = graph.root_imports.get(&idx) {
-                            let matched_name = match &decl.spec {
-                                ImportSpec::Items(items) => items.iter().find_map(|it| {
-                                    let local = it
-                                        .alias
-                                        .as_deref()
-                                        .or_else(|| it.path.last().map(String::as_str))?;
-                                    if local == tok.word {
-                                        it.path.last().cloned()
-                                    } else {
-                                        None
-                                    }
-                                }),
-                                ImportSpec::Glob => Some(tok.word.clone()),
-                                ImportSpec::Module { .. } => None,
-                            };
-                            if let Some(orig) = matched_name
-                                && let Some(loc) = self.find_in_loaded_module(graph, mod_id, &orig)
-                            {
-                                return Some(loc);
+                    } else if let ImportRoot::Package(pkg) = &decl.root
+                        && pkg == "rust"
+                        && let Some(crate_seg) = decl.sub_path.first()
+                    {
+                        let alias = match &decl.spec {
+                            ImportSpec::Module { alias: Some(a) } => a.as_str(),
+                            ImportSpec::Module { alias: None } => {
+                                decl.sub_path.last().map(String::as_str).unwrap_or("")
                             }
-                        }
-                    }
-                    ImportRoot::Package(pkg) if pkg == "rust" => {
-                        if let ImportSpec::Items(items) = &decl.spec
-                            && let Some(it) = items.iter().find(|it| {
-                                it.alias
-                                    .as_deref()
-                                    .or_else(|| it.path.last().map(String::as_str))
-                                    == Some(tok.word.as_str())
-                            })
-                        {
+                            _ => "",
+                        };
+                        if alias == mod_name {
                             let mut segs = decl.sub_path.clone();
-                            segs.extend(it.path.iter().cloned());
+                            segs[0] = crate_seg.replace('-', "_");
+                            segs.extend(path_prefix[1..].iter().cloned());
+                            segs.push(tok.word.clone());
                             if let Some(loc) = self.definition_in_rust_crate(&segs) {
                                 return Some(loc);
                             }
                         }
                     }
-                    _ => {}
                 }
+            }
+            if path_prefix.len() == 1 {
+                let type_name = &path_prefix[0];
+                if let Some(loc) = find_variant_in_program(prog, &self.source, type_name, &tok.word)
+                {
+                    return Some(loc);
+                }
+                if let Some(loc) = find_method_in_program(prog, &self.source, type_name, &tok.word)
+                {
+                    return Some(loc);
+                }
+                if let Some(good) = &self.good {
+                    if let Some(edef) = good
+                        .analysis
+                        .enum_defs
+                        .values()
+                        .find(|e| e.name == *type_name)
+                        && let Some(loc) = self.find_variant_by_module_id(
+                            &good.module_graph,
+                            edef.module_id,
+                            &edef.name,
+                            &tok.word,
+                        )
+                    {
+                        return Some(loc);
+                    }
+                    if let Some(sdef) = good
+                        .analysis
+                        .struct_defs
+                        .values()
+                        .find(|s| s.name == *type_name)
+                        && let Some(loc) = self.find_method_by_module_id(
+                            &good.module_graph,
+                            sdef.module_id,
+                            &sdef.name,
+                            &tok.word,
+                        )
+                    {
+                        return Some(loc);
+                    }
+                }
+            }
+            return None;
+        }
+
+        // 5. Directly imported item (`import ./foo.{bar as b}`, `import ./foo::bar as b`, `import ./foo::*`, `use vis::{VisScene as Scene}`, `import rust::...`)
+        for (idx, decl) in prog.imports.iter().enumerate() {
+            match &decl.root {
+                ImportRoot::Local(_) => {
+                    if let Some(graph) = self.graph()
+                        && let Some(&mod_id) = graph.root_imports.get(&idx)
+                    {
+                        let matched_name = match (&decl.sub_path[..], &decl.spec) {
+                            ([], ImportSpec::Items(items)) => items.iter().find_map(|it| {
+                                let local = it
+                                    .alias
+                                    .as_deref()
+                                    .or_else(|| it.path.last().map(String::as_str))?;
+                                if local == tok.word {
+                                    it.path.last().cloned()
+                                } else {
+                                    None
+                                }
+                            }),
+                            ([orig], ImportSpec::Module { alias }) => {
+                                let local = alias.as_deref().unwrap_or(orig);
+                                (local == tok.word).then(|| orig.clone())
+                            }
+                            ([], ImportSpec::Glob) => Some(tok.word.clone()),
+                            _ => None,
+                        };
+                        if let Some(orig) = matched_name
+                            && let Some(loc) = self.find_in_loaded_module_pub(graph, mod_id, &orig)
+                        {
+                            return Some(loc);
+                        }
+                    }
+                }
+                ImportRoot::Package(pkg)
+                    if self.opts.profile != CompileProfile::NoStd
+                        && (pkg == "vis"
+                            || (pkg == "std"
+                                && decl.sub_path.first().map(String::as_str) == Some("vis"))) =>
+                {
+                    let sub = if pkg == "vis" {
+                        decl.sub_path.as_slice()
+                    } else {
+                        &decl.sub_path[1..]
+                    };
+                    let matched_local = match (sub, &decl.spec) {
+                        ([], ImportSpec::Items(items)) => items.iter().find_map(|it| {
+                            let [orig] = it.path.as_slice() else {
+                                return None;
+                            };
+                            let local = it.alias.as_deref().unwrap_or(orig);
+                            (local == tok.word).then(|| local.to_string())
+                        }),
+                        ([orig], ImportSpec::Module { alias }) => {
+                            let local = alias.as_deref().unwrap_or(orig);
+                            (local == tok.word).then(|| local.to_string())
+                        }
+                        _ => None,
+                    };
+                    if let Some(local) = matched_local {
+                        return Some(decl_loc_on_line(&self.source, decl.line, &local));
+                    }
+                }
+                ImportRoot::Package(pkg) if pkg == "rust" => {
+                    if let ImportSpec::Items(items) = &decl.spec
+                        && let Some(it) = items.iter().find(|it| {
+                            it.alias
+                                .as_deref()
+                                .or_else(|| it.path.last().map(String::as_str))
+                                == Some(tok.word.as_str())
+                        })
+                    {
+                        let mut segs = decl.sub_path.clone();
+                        segs.extend(it.path.iter().cloned());
+                        if let Some(loc) = self.definition_in_rust_crate(&segs) {
+                            return Some(loc);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
 
         // 6. Local top-level / nested declaration in current file
-        if let Some(loc) = find_decl_in_program(prog, &self.source, &tok.word) {
+        if let Some(loc) = find_decl_in_program(prog, &self.source, &tok.word, false) {
             return Some(loc);
         }
 
@@ -1609,15 +2575,37 @@ impl UnitAnalysis {
                     self.entry_file.as_deref().and_then(|p| p.parent()),
                     &self.opts.import_roots,
                 )?;
+                let loaded_mod_id = self.program().and_then(|prog| {
+                    let idx = prog
+                        .imports
+                        .iter()
+                        .position(|d| d.line == decl.line && d.col == decl.col)?;
+                    self.graph()?.root_imports.get(&idx).copied()
+                });
                 if let (ImportSpec::Items(items), Some(w)) = (&decl.spec, word.as_deref())
                     && let Some(it) = items.iter().find(|it| {
                         it.path.last().map(String::as_str) == Some(w)
                             || it.alias.as_deref() == Some(w)
                     })
-                    && let Some(orig) = it.path.last()
-                    && let Some(loc) = find_decl_in_file(&target, orig)
                 {
-                    return Some(loc);
+                    let orig = it.path.last()?;
+                    if let (Some(graph), Some(mod_id)) = (self.graph(), loaded_mod_id)
+                        && let Some(loc) = self.find_in_loaded_module_pub(graph, mod_id, orig)
+                    {
+                        return Some(loc);
+                    }
+                    return find_decl_in_file(&target, orig);
+                }
+                if let ([orig], ImportSpec::Module { alias }, Some(w)) =
+                    (decl.sub_path.as_slice(), &decl.spec, word.as_deref())
+                    && (w == orig || alias.as_deref() == Some(w))
+                {
+                    if let (Some(graph), Some(mod_id)) = (self.graph(), loaded_mod_id)
+                        && let Some(loc) = self.find_in_loaded_module_pub(graph, mod_id, orig)
+                    {
+                        return Some(loc);
+                    }
+                    return find_decl_in_file(&target, orig);
                 }
                 Some(DefLocation {
                     target_file: Some(target),
@@ -1625,6 +2613,30 @@ impl UnitAnalysis {
                     col: 1,
                     end_col: 1,
                 })
+            }
+            ImportRoot::Package(pkg)
+                if self.opts.profile != CompileProfile::NoStd
+                    && (pkg == "vis"
+                        || (pkg == "std"
+                            && decl.sub_path.first().map(String::as_str) == Some("vis"))) =>
+            {
+                let w = word.as_deref()?;
+                let sub = if pkg == "vis" {
+                    decl.sub_path.as_slice()
+                } else {
+                    &decl.sub_path[1..]
+                };
+                let is_alias = match (sub, &decl.spec) {
+                    ([], ImportSpec::Items(items)) => items.iter().any(|it| {
+                        it.alias.as_deref() == Some(w)
+                            || it.path.last().map(String::as_str) == Some(w)
+                    }),
+                    ([orig], ImportSpec::Module { alias }) => {
+                        orig == w || alias.as_deref() == Some(w)
+                    }
+                    _ => false,
+                };
+                is_alias.then(|| decl_loc_on_line(&self.source, decl.line, w))
             }
             ImportRoot::Package(pkg) if pkg == "rust" => {
                 let mut segs = decl.sub_path.clone();
@@ -1648,20 +2660,67 @@ impl UnitAnalysis {
         module_id: usize,
         sym: &str,
     ) -> Option<DefLocation> {
+        let mut visited = BTreeSet::new();
+        self.find_in_loaded_module_rec(graph, module_id, sym, &mut visited, false)
+    }
+
+    fn find_in_loaded_module_pub(
+        &self,
+        graph: &ModuleGraph,
+        module_id: usize,
+        sym: &str,
+    ) -> Option<DefLocation> {
+        let mut visited = BTreeSet::new();
+        self.find_in_loaded_module_rec(graph, module_id, sym, &mut visited, true)
+    }
+
+    fn find_in_loaded_module_rec(
+        &self,
+        graph: &ModuleGraph,
+        module_id: usize,
+        sym: &str,
+        visited: &mut BTreeSet<usize>,
+        require_pub: bool,
+    ) -> Option<DefLocation> {
+        if !visited.insert(module_id) {
+            return None;
+        }
         let loaded = graph.modules.get(module_id)?;
-        let src = fs::read_to_string(&loaded.path).ok();
-        if let Some(ref s) = src
-            && let Some(mut loc) = find_decl_in_program(&loaded.program, s, sym)
-        {
+        let src = fs::read_to_string(&loaded.path).ok()?;
+        if let Some(mut loc) = find_decl_in_program(&loaded.program, &src, sym, require_pub) {
             loc.target_file = Some(loaded.path.clone());
             return Some(loc);
         }
-        Some(DefLocation {
-            target_file: Some(loaded.path.clone()),
-            line: 1,
-            col: 1,
-            end_col: 1,
-        })
+        for re in &loaded.local_imports {
+            let Some(decl) = loaded.program.imports.get(re.decl_index) else {
+                continue;
+            };
+            if !decl.is_pub {
+                continue;
+            }
+            let target_sym = match (&decl.sub_path[..], &decl.spec) {
+                ([], ImportSpec::Items(items)) => items.iter().find_map(|it| {
+                    let local = it
+                        .alias
+                        .as_deref()
+                        .or_else(|| it.path.last().map(String::as_str))?;
+                    (local == sym).then(|| it.path.last().cloned()).flatten()
+                }),
+                ([orig], ImportSpec::Module { alias }) => {
+                    let local = alias.as_deref().unwrap_or(orig);
+                    (local == sym).then(|| orig.clone())
+                }
+                ([], ImportSpec::Glob) => Some(sym.to_string()),
+                _ => None,
+            };
+            if let Some(orig) = target_sym
+                && let Some(loc) =
+                    self.find_in_loaded_module_rec(graph, re.target_module_id, &orig, visited, true)
+            {
+                return Some(loc);
+            }
+        }
+        None
     }
 
     fn find_decl_by_module_id(
@@ -1672,9 +2731,76 @@ impl UnitAnalysis {
     ) -> Option<DefLocation> {
         if module_id == ROOT_MODULE_ID {
             let prog = self.program()?;
-            return find_decl_in_program(prog, &self.source, sym);
+            return find_decl_in_program(prog, &self.source, sym, false);
         }
         self.find_in_loaded_module(graph, module_id, sym)
+    }
+
+    fn find_field_by_module_id(
+        &self,
+        graph: &ModuleGraph,
+        module_id: usize,
+        type_name: &str,
+        field_name: &str,
+    ) -> Option<DefLocation> {
+        if module_id == ROOT_MODULE_ID {
+            let prog = self.program()?;
+            return find_field_in_program(prog, &self.source, type_name, field_name);
+        }
+        let loaded = graph.modules.get(module_id)?;
+        let src = fs::read_to_string(&loaded.path).ok()?;
+        let mut loc = find_field_in_program(&loaded.program, &src, type_name, field_name)?;
+        loc.target_file = Some(loaded.path.clone());
+        Some(loc)
+    }
+
+    fn find_variant_by_module_id(
+        &self,
+        graph: &ModuleGraph,
+        module_id: usize,
+        enum_name: &str,
+        variant_name: &str,
+    ) -> Option<DefLocation> {
+        if module_id == ROOT_MODULE_ID {
+            let prog = self.program()?;
+            return find_variant_in_program(prog, &self.source, enum_name, variant_name);
+        }
+        let loaded = graph.modules.get(module_id)?;
+        let src = fs::read_to_string(&loaded.path).ok()?;
+        let mut loc = find_variant_in_program(&loaded.program, &src, enum_name, variant_name)?;
+        loc.target_file = Some(loaded.path.clone());
+        Some(loc)
+    }
+
+    fn find_variant_field_by_module_id(
+        &self,
+        graph: &ModuleGraph,
+        module_id: usize,
+        enum_name: &str,
+        variant_name: &str,
+        field_name: &str,
+    ) -> Option<DefLocation> {
+        if module_id == ROOT_MODULE_ID {
+            let prog = self.program()?;
+            return find_variant_field_in_program(
+                prog,
+                &self.source,
+                enum_name,
+                variant_name,
+                field_name,
+            );
+        }
+        let loaded = graph.modules.get(module_id)?;
+        let src = fs::read_to_string(&loaded.path).ok()?;
+        let mut loc = find_variant_field_in_program(
+            &loaded.program,
+            &src,
+            enum_name,
+            variant_name,
+            field_name,
+        )?;
+        loc.target_file = Some(loaded.path.clone());
+        Some(loc)
     }
 
     fn find_method_by_module_id(
@@ -1755,6 +2881,48 @@ impl UnitAnalysis {
         None
     }
 
+    fn resolve_dotted_receiver_type(
+        &self,
+        good: &GoodSnapshot,
+        scope: &Scope,
+        line: u32,
+        tok: &WordSpan,
+        recv_expr_str: &str,
+    ) -> Option<Type> {
+        let analysis = &good.analysis;
+        let expected_dots = recv_expr_str.chars().filter(|&c| c == '.').count();
+        let mut exprs = Vec::new();
+        collect_program_exprs(&good.program, &mut exprs);
+
+        // Prefer exact AST `ExprKind::Attr` / `ExprKind::Method` whose receiver owns this member
+        if let Some(recv) = exprs
+            .into_iter()
+            .filter_map(|e| match &e.kind {
+                ExprKind::Attr { recv, name } | ExprKind::Method { recv, name, .. }
+                    if name == &tok.word && e.line == line && e.col <= tok.start_col =>
+                {
+                    let depth_diff = expr_dot_depth(recv).abs_diff(expected_dots);
+                    Some((
+                        depth_diff,
+                        tok.start_col.saturating_sub(e.col),
+                        recv.as_ref(),
+                    ))
+                }
+                _ => None,
+            })
+            .min_by_key(|(dd, dist, _)| (*dd, *dist))
+            .map(|(_, _, r)| r)
+            && let Some(raw) = analysis.expr_types.get(&recv.id)
+        {
+            let res = analysis.table.resolve(raw);
+            if !matches!(res, Type::Var(_) | Type::Error) {
+                return Some(res);
+            }
+        }
+
+        self.infer_receiver_type(good, scope, line, tok.start_col, recv_expr_str)
+    }
+
     fn infer_receiver_type(
         &self,
         good: &GoodSnapshot,
@@ -1780,6 +2948,875 @@ impl UnitAnalysis {
         }
         None
     }
+
+    fn hover_import_line(&self, decl: &ImportDecl, word: &str) -> Option<String> {
+        match &decl.root {
+            ImportRoot::Package(pkg)
+                if self.opts.profile != CompileProfile::NoStd
+                    && (pkg == "vis"
+                        || (pkg == "std"
+                            && decl.sub_path.first().map(String::as_str) == Some("vis"))) =>
+            {
+                let sub = if pkg == "vis" {
+                    decl.sub_path.as_slice()
+                } else {
+                    &decl.sub_path[1..]
+                };
+                match (sub, &decl.spec) {
+                    ([], ImportSpec::Items(items)) => {
+                        for it in items {
+                            let [orig] = it.path.as_slice() else {
+                                continue;
+                            };
+                            let local = it.alias.as_deref().unwrap_or(orig);
+                            if word == orig || word == local {
+                                return format_vis_item_hover(orig, it.alias.as_deref());
+                            }
+                        }
+                    }
+                    ([orig], ImportSpec::Module { alias }) => {
+                        let local = alias.as_deref().unwrap_or(orig);
+                        if word == orig || word == local {
+                            return format_vis_item_hover(orig, alias.as_deref());
+                        }
+                    }
+                    _ => {}
+                }
+                None
+            }
+            ImportRoot::Local(_) => {
+                let graph = self.graph()?;
+                let prog = self.program()?;
+                let idx = prog
+                    .imports
+                    .iter()
+                    .position(|d| d.line == decl.line && d.col == decl.col)?;
+                let &mod_id = graph.root_imports.get(&idx)?;
+                let analysis = self.good.as_ref().map(|g| &g.analysis);
+                match (&decl.sub_path[..], &decl.spec) {
+                    ([], ImportSpec::Items(items)) => {
+                        for it in items {
+                            let Some(orig) = it.path.last() else {
+                                continue;
+                            };
+                            let local = it.alias.as_deref().unwrap_or(orig);
+                            if word == orig || word == local {
+                                return hover_module_item(
+                                    graph,
+                                    analysis,
+                                    mod_id,
+                                    orig,
+                                    (local != orig).then_some(local),
+                                );
+                            }
+                        }
+                    }
+                    ([orig], ImportSpec::Module { alias }) => {
+                        let local = alias.as_deref().unwrap_or(orig);
+                        if word == orig || word == local {
+                            return hover_module_item(
+                                graph,
+                                analysis,
+                                mod_id,
+                                orig,
+                                (local != orig).then_some(local),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn hover_imported_alias(
+        &self,
+        prog: &Program,
+        graph: Option<&ModuleGraph>,
+        analysis: Option<&Analysis>,
+        word: &str,
+    ) -> Option<String> {
+        for (idx, decl) in prog.imports.iter().enumerate() {
+            match &decl.root {
+                ImportRoot::Package(pkg)
+                    if self.opts.profile != CompileProfile::NoStd
+                        && (pkg == "vis"
+                            || (pkg == "std"
+                                && decl.sub_path.first().map(String::as_str) == Some("vis"))) =>
+                {
+                    let sub = if pkg == "vis" {
+                        decl.sub_path.as_slice()
+                    } else {
+                        &decl.sub_path[1..]
+                    };
+                    match (sub, &decl.spec) {
+                        ([], ImportSpec::Items(items)) => {
+                            for it in items {
+                                let [orig] = it.path.as_slice() else {
+                                    continue;
+                                };
+                                let local = it.alias.as_deref().unwrap_or(orig);
+                                if local == word {
+                                    return format_vis_item_hover(orig, it.alias.as_deref());
+                                }
+                            }
+                        }
+                        ([orig], ImportSpec::Module { alias }) => {
+                            let local = alias.as_deref().unwrap_or(orig);
+                            if local == word {
+                                return format_vis_item_hover(orig, alias.as_deref());
+                            }
+                        }
+                        ([], ImportSpec::Glob) if word == "VisScene" => {
+                            return format_vis_item_hover("VisScene", None);
+                        }
+                        _ => {}
+                    }
+                }
+                ImportRoot::Local(_) => {
+                    if let Some(graph) = graph
+                        && let Some(&mod_id) = graph.root_imports.get(&idx)
+                    {
+                        match (&decl.sub_path[..], &decl.spec) {
+                            ([], ImportSpec::Items(items)) => {
+                                for it in items {
+                                    let Some(orig) = it.path.last() else {
+                                        continue;
+                                    };
+                                    let local = it.alias.as_deref().unwrap_or(orig);
+                                    if local == word {
+                                        return hover_module_item(
+                                            graph,
+                                            analysis,
+                                            mod_id,
+                                            orig,
+                                            (local != orig).then_some(local),
+                                        );
+                                    }
+                                }
+                            }
+                            ([orig], ImportSpec::Module { alias }) => {
+                                let local = alias.as_deref().unwrap_or(orig);
+                                if local == word {
+                                    return hover_module_item(
+                                        graph,
+                                        analysis,
+                                        mod_id,
+                                        orig,
+                                        (local != orig).then_some(local),
+                                    );
+                                }
+                            }
+                            ([], ImportSpec::Glob) => {
+                                if let Some(md) =
+                                    hover_module_item(graph, analysis, mod_id, word, None)
+                                {
+                                    return Some(md);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn resolve_enclosing_struct_field(
+        &self,
+        good: &GoodSnapshot,
+        line: u32,
+        tok: &WordSpan,
+    ) -> Option<StructFieldSite> {
+        let line_text = line_slice_trimmed(&self.source, line);
+        // Must be a field label before `:` (not `::`) inside `{ ... }`
+        let chars: Vec<char> = line_text.chars().collect();
+        let after_idx = tok.end_col.saturating_sub(1) as usize;
+        let rest: String = chars.get(after_idx..)?.iter().collect();
+        let rest_trim = rest.trim_start();
+        if !rest_trim.starts_with(':') || rest_trim.starts_with("::") {
+            return None;
+        }
+        let (open_brace_line, open_brace_col) =
+            find_enclosing_open_brace_pos(&self.source, line, tok.start_col)?;
+        let analysis = &good.analysis;
+
+        // 1. Check `ExprKind::StructLit` starting on `open_brace_line` at or before `open_brace_col`
+        let mut exprs = Vec::new();
+        collect_program_exprs(&good.program, &mut exprs);
+        let mut lit_cands: Vec<&Expr> = exprs
+            .into_iter()
+            .filter(|e| {
+                e.line == open_brace_line
+                    && e.col <= open_brace_col
+                    && matches!(&e.kind, ExprKind::StructLit { fields, .. } if fields.iter().any(|(f, _)| f == &tok.word))
+            })
+            .collect();
+        lit_cands.sort_by_key(|e| std::cmp::Reverse(e.col));
+        for lit in lit_cands {
+            if let Some(ResolvedRef::EnumVariant { type_id, variant }) =
+                analysis.resolved_refs.get(&lit.id)
+                && let Some(edef) = analysis.enum_defs.get(type_id)
+                && let Some((_, infer::EnumVariantInfo::Struct(vfields))) =
+                    edef.variants.iter().find(|(vn, _)| vn == variant)
+                && let Some((_, _, fty)) = vfields.iter().find(|(fnm, _, _)| fnm == &tok.word)
+            {
+                let args = match analysis
+                    .expr_types
+                    .get(&lit.id)
+                    .map(|t| analysis.table.resolve(t))
+                {
+                    Some(Type::Enum { args, .. }) => args,
+                    _ => Vec::new(),
+                };
+                let sub = substitute_type_args(&analysis.table.resolve(fty), &edef.generics, &args);
+                return Some(StructFieldSite::EnumVariantField {
+                    module_id: edef.module_id,
+                    enum_name: edef.name.clone(),
+                    variant_name: variant.clone(),
+                    field_name: tok.word.clone(),
+                    field_ty: sub,
+                });
+            }
+            let struct_info = match analysis
+                .expr_types
+                .get(&lit.id)
+                .map(|t| analysis.table.resolve(t))
+            {
+                Some(Type::Struct { id, args }) => Some((id, args)),
+                _ => match analysis.resolved_refs.get(&lit.id) {
+                    Some(ResolvedRef::StructCtor { type_id }) => Some((*type_id, Vec::new())),
+                    _ => None,
+                },
+            };
+            if let Some((sid, args)) = struct_info
+                && let Some(sdef) = analysis.struct_defs.get(&sid)
+                && let Some((_, _, fty)) = sdef.fields.iter().find(|(fnm, _, _)| fnm == &tok.word)
+            {
+                let sub = substitute_type_args(&analysis.table.resolve(fty), &sdef.generics, &args);
+                let bits = sdef
+                    .bitfield_fields
+                    .iter()
+                    .find(|(n, _, _)| n == &tok.word)
+                    .map(|(_, b, _)| *b);
+                return Some(StructFieldSite::StructField {
+                    module_id: sdef.module_id,
+                    struct_name: sdef.name.clone(),
+                    field_name: tok.word.clone(),
+                    field_ty: sub,
+                    bits,
+                });
+            }
+        }
+
+        // 2. Check `MatchPat::Struct` on `open_brace_line`
+        if let Some(pat_path) =
+            find_match_struct_pat_on_line(&good.program, open_brace_line, &tok.word)
+            && let Some(type_name) = pat_path.last()
+            && let Some(sdef) = resolve_struct_def_by_name(&good.program, good, type_name)
+            && let Some((_, _, fty)) = sdef.fields.iter().find(|(fnm, _, _)| fnm == &tok.word)
+        {
+            let bits = sdef
+                .bitfield_fields
+                .iter()
+                .find(|(n, _, _)| n == &tok.word)
+                .map(|(_, b, _)| *b);
+            return Some(StructFieldSite::StructField {
+                module_id: sdef.module_id,
+                struct_name: sdef.name.clone(),
+                field_name: tok.word.clone(),
+                field_ty: analysis.table.resolve(fty),
+                bits,
+            });
+        }
+
+        None
+    }
+
+    fn hover_struct_field_context(
+        &self,
+        good: &GoodSnapshot,
+        line: u32,
+        tok: &WordSpan,
+    ) -> Option<String> {
+        let analysis = &good.analysis;
+        match self.resolve_enclosing_struct_field(good, line, tok)? {
+            StructFieldSite::StructField {
+                struct_name,
+                field_name,
+                field_ty,
+                bits,
+                ..
+            } => {
+                let ty_str = format_type(&field_ty, &analysis.type_names);
+                if let Some(b) = bits {
+                    Some(format!(
+                        "```aoclang\n{struct_name}.{field_name}: {ty_str} : {b}\n```"
+                    ))
+                } else {
+                    Some(format!(
+                        "```aoclang\n{struct_name}.{field_name}: {ty_str}\n```"
+                    ))
+                }
+            }
+            StructFieldSite::EnumVariantField {
+                enum_name,
+                variant_name,
+                field_name,
+                field_ty,
+                ..
+            } => Some(format!(
+                "```aoclang\n{enum_name}::{variant_name}.{field_name}: {}\n```",
+                format_type(&field_ty, &analysis.type_names)
+            )),
+        }
+    }
+
+    fn definition_struct_field_context(
+        &self,
+        good: &GoodSnapshot,
+        line: u32,
+        tok: &WordSpan,
+    ) -> Option<DefLocation> {
+        match self.resolve_enclosing_struct_field(good, line, tok)? {
+            StructFieldSite::StructField {
+                module_id,
+                struct_name,
+                field_name,
+                ..
+            } => self.find_field_by_module_id(
+                &good.module_graph,
+                module_id,
+                &struct_name,
+                &field_name,
+            ),
+            StructFieldSite::EnumVariantField {
+                module_id,
+                enum_name,
+                variant_name,
+                field_name,
+                ..
+            } => self.find_variant_field_by_module_id(
+                &good.module_graph,
+                module_id,
+                &enum_name,
+                &variant_name,
+                &field_name,
+            ),
+        }
+    }
+
+    fn try_parse_with_line_replaced_by_pass(&self, line: u32) -> Option<Program> {
+        let mut lines: Vec<String> = self.source.split('\n').map(str::to_string).collect();
+        let target_idx = line.saturating_sub(1) as usize;
+        let raw_line = lines.get(target_idx)?.clone();
+        let (prefix_bom, clean) = if target_idx == 0 {
+            match raw_line.strip_prefix('\u{feff}') {
+                Some(rest) => ("\u{feff}", rest),
+                None => ("", raw_line.as_str()),
+            }
+        } else {
+            ("", raw_line.as_str())
+        };
+        let indent_len = clean.len() - clean.trim_start().len();
+        let indent = &clean[..indent_len];
+        // Truncate from current line onward (or replace line with pass) to parse declarations above
+        lines[target_idx] = if indent.is_empty() {
+            prefix_bom.to_string()
+        } else {
+            format!("{prefix_bom}{indent}pass")
+        };
+        let patched = lines.join("\n");
+        if let Ok(tokens) = lexer::lex_with_profile(&patched, self.opts.profile)
+            && let Ok(prog) = parser::parse_with_profile(&tokens, self.opts.profile)
+        {
+            return Some(prog);
+        }
+        // Fallback: parse prefix before the broken line
+        if target_idx > 0 {
+            let prefix_src = lines[..target_idx].join("\n");
+            if let Ok(tokens) = lexer::lex_with_profile(&prefix_src, self.opts.profile)
+                && let Ok(prog) = parser::parse_with_profile(&tokens, self.opts.profile)
+            {
+                return Some(prog);
+            }
+        }
+        None
+    }
+
+    pub fn document_symbols(&self) -> Vec<DocumentSymbolInfo> {
+        let Some(prog) = self.program() else {
+            return Vec::new();
+        };
+        let analysis = self.good.as_ref().map(|g| &g.analysis);
+        let mut symbols = Vec::new();
+
+        for sec in &prog.sections {
+            let sec_name = match sec.kind {
+                SectionKind::Const => "const",
+                SectionKind::Common => "common",
+                SectionKind::Part1 => "part1",
+                SectionKind::Part2 => "part2",
+            };
+            let header_line = find_section_header_line(&self.source, sec_name, &sec.body);
+            let end_line = sec
+                .body
+                .iter()
+                .map(stmt_max_line)
+                .max()
+                .unwrap_or(header_line)
+                .max(header_line);
+            let sel = decl_loc_on_line(&self.source, header_line, sec_name);
+            let mut children = Vec::new();
+            for stmt in &sec.body {
+                match &stmt.kind {
+                    StmtKind::FnDef { name, .. } => {
+                        let f_end = stmt_max_line(stmt).max(stmt.line);
+                        let fsel = decl_loc_on_line(&self.source, stmt.line, name);
+                        let detail = analysis.and_then(|a| {
+                            let sec_scope = match sec.kind {
+                                SectionKind::Const | SectionKind::Common => Scope::Common,
+                                other => Scope::Part(other),
+                            };
+                            format_fn_sig_short(a, &sec_scope, name).or_else(|| {
+                                format_fn_sig_short(
+                                    a,
+                                    &Scope::Fn {
+                                        section: sec.kind,
+                                        name: name.clone(),
+                                    },
+                                    name,
+                                )
+                            })
+                        });
+                        children.push(DocumentSymbolInfo {
+                            name: name.clone(),
+                            detail,
+                            kind: 12, // Function
+                            start_line: stmt.line,
+                            end_line: f_end,
+                            sel_line: fsel.line,
+                            sel_col: fsel.col,
+                            sel_end_col: fsel.end_col,
+                            children: Vec::new(),
+                        });
+                    }
+                    StmtKind::Assign { targets, .. } if sec.kind == SectionKind::Const => {
+                        for t in targets {
+                            if let ExprKind::Name(cname) = &t.kind {
+                                let csel = decl_loc_on_line(&self.source, stmt.line, cname);
+                                children.push(DocumentSymbolInfo {
+                                    name: cname.clone(),
+                                    detail: Some("const".to_string()),
+                                    kind: 14, // Constant
+                                    start_line: stmt.line,
+                                    end_line: stmt.line,
+                                    sel_line: csel.line,
+                                    sel_col: csel.col,
+                                    sel_end_col: csel.end_col,
+                                    children: Vec::new(),
+                                });
+                            }
+                        }
+                    }
+                    StmtKind::TypedAssign { name, ty, .. } if sec.kind == SectionKind::Const => {
+                        let csel = decl_loc_on_line(&self.source, stmt.line, name);
+                        children.push(DocumentSymbolInfo {
+                            name: name.clone(),
+                            detail: ty.as_ref().map(format_type_expr),
+                            kind: 14, // Constant
+                            start_line: stmt.line,
+                            end_line: stmt.line,
+                            sel_line: csel.line,
+                            sel_col: csel.col,
+                            sel_end_col: csel.end_col,
+                            children: Vec::new(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            symbols.push(DocumentSymbolInfo {
+                name: sec_name.to_string(),
+                detail: None,
+                kind: 2, // Module
+                start_line: header_line,
+                end_line,
+                sel_line: sel.line,
+                sel_col: sel.col,
+                sel_end_col: sel.end_col,
+                children,
+            });
+        }
+
+        for item in &prog.items {
+            match item {
+                TopItem::Fn { stmt, .. } => {
+                    if let StmtKind::FnDef { name, .. } = &stmt.kind {
+                        let end_line = stmt_max_line(stmt).max(stmt.line);
+                        let sel = decl_loc_on_line(&self.source, stmt.line, name);
+                        let detail = analysis.and_then(|a| {
+                            format_fn_sig_short(a, &Scope::Module(ROOT_MODULE_ID), name)
+                                .or_else(|| {
+                                    format_fn_sig_short(
+                                        a,
+                                        &Scope::ModFn {
+                                            module_id: ROOT_MODULE_ID,
+                                            name: name.clone(),
+                                        },
+                                        name,
+                                    )
+                                })
+                                .or_else(|| format_fn_sig_short(a, &Scope::Common, name))
+                        });
+                        symbols.push(DocumentSymbolInfo {
+                            name: name.clone(),
+                            detail,
+                            kind: 12, // Function
+                            start_line: stmt.line,
+                            end_line,
+                            sel_line: sel.line,
+                            sel_col: sel.col,
+                            sel_end_col: sel.end_col,
+                            children: Vec::new(),
+                        });
+                    }
+                }
+                TopItem::Struct(s) => {
+                    let end_line = s.fields.last().map_or(s.line, |f| f.line).max(s.line);
+                    let sel = decl_loc_on_line(&self.source, s.line, &s.name);
+                    let children = s
+                        .fields
+                        .iter()
+                        .map(|f| {
+                            let fsel = decl_loc_on_line(&self.source, f.line, &f.name);
+                            DocumentSymbolInfo {
+                                name: f.name.clone(),
+                                detail: Some(format_type_expr(&f.ty)),
+                                kind: 8, // Field
+                                start_line: f.line,
+                                end_line: f.line,
+                                sel_line: fsel.line,
+                                sel_col: fsel.col,
+                                sel_end_col: fsel.end_col,
+                                children: Vec::new(),
+                            }
+                        })
+                        .collect();
+                    symbols.push(DocumentSymbolInfo {
+                        name: s.name.clone(),
+                        detail: Some("struct".to_string()),
+                        kind: 23, // Struct
+                        start_line: s.line,
+                        end_line,
+                        sel_line: sel.line,
+                        sel_col: sel.col,
+                        sel_end_col: sel.end_col,
+                        children,
+                    });
+                }
+                TopItem::Union(u) => {
+                    let end_line = u.fields.last().map_or(u.line, |f| f.line).max(u.line);
+                    let sel = decl_loc_on_line(&self.source, u.line, &u.name);
+                    let children = u
+                        .fields
+                        .iter()
+                        .map(|f| {
+                            let fsel = decl_loc_on_line(&self.source, f.line, &f.name);
+                            DocumentSymbolInfo {
+                                name: f.name.clone(),
+                                detail: Some(format_type_expr(&f.ty)),
+                                kind: 8,
+                                start_line: f.line,
+                                end_line: f.line,
+                                sel_line: fsel.line,
+                                sel_col: fsel.col,
+                                sel_end_col: fsel.end_col,
+                                children: Vec::new(),
+                            }
+                        })
+                        .collect();
+                    symbols.push(DocumentSymbolInfo {
+                        name: u.name.clone(),
+                        detail: Some("union".to_string()),
+                        kind: 23,
+                        start_line: u.line,
+                        end_line,
+                        sel_line: sel.line,
+                        sel_col: sel.col,
+                        sel_end_col: sel.end_col,
+                        children,
+                    });
+                }
+                TopItem::Bitfield(b) => {
+                    let end_line = b.fields.last().map_or(b.line, |f| f.line).max(b.line);
+                    let sel = decl_loc_on_line(&self.source, b.line, &b.name);
+                    let children = b
+                        .fields
+                        .iter()
+                        .map(|f| {
+                            let fsel = decl_loc_on_line(&self.source, f.line, &f.name);
+                            DocumentSymbolInfo {
+                                name: f.name.clone(),
+                                detail: Some(format!("{} : {}", format_type_expr(&f.ty), f.bits)),
+                                kind: 8,
+                                start_line: f.line,
+                                end_line: f.line,
+                                sel_line: fsel.line,
+                                sel_col: fsel.col,
+                                sel_end_col: fsel.end_col,
+                                children: Vec::new(),
+                            }
+                        })
+                        .collect();
+                    symbols.push(DocumentSymbolInfo {
+                        name: b.name.clone(),
+                        detail: Some(format!("bitfield : {}", format_type_expr(&b.backing))),
+                        kind: 23,
+                        start_line: b.line,
+                        end_line,
+                        sel_line: sel.line,
+                        sel_col: sel.col,
+                        sel_end_col: sel.end_col,
+                        children,
+                    });
+                }
+                TopItem::Enum(e) => {
+                    let end_line = e.variants.last().map_or(e.line, |v| v.line).max(e.line);
+                    let sel = decl_loc_on_line(&self.source, e.line, &e.name);
+                    let children = e
+                        .variants
+                        .iter()
+                        .map(|v| {
+                            let vsel = decl_loc_on_line(&self.source, v.line, &v.name);
+                            DocumentSymbolInfo {
+                                name: v.name.clone(),
+                                detail: None,
+                                kind: 22, // EnumMember
+                                start_line: v.line,
+                                end_line: v.line,
+                                sel_line: vsel.line,
+                                sel_col: vsel.col,
+                                sel_end_col: vsel.end_col,
+                                children: Vec::new(),
+                            }
+                        })
+                        .collect();
+                    symbols.push(DocumentSymbolInfo {
+                        name: e.name.clone(),
+                        detail: Some("enum".to_string()),
+                        kind: 10, // Enum
+                        start_line: e.line,
+                        end_line,
+                        sel_line: sel.line,
+                        sel_col: sel.col,
+                        sel_end_col: sel.end_col,
+                        children,
+                    });
+                }
+                TopItem::Impl(imp) => {
+                    let end_line = imp
+                        .methods
+                        .iter()
+                        .map(|(_, m)| stmt_max_line(m))
+                        .max()
+                        .unwrap_or(imp.line)
+                        .max(imp.line);
+                    let sel = decl_loc_on_line(&self.source, imp.line, &imp.target);
+                    let children = imp
+                        .methods
+                        .iter()
+                        .filter_map(|(_, mstmt)| {
+                            let StmtKind::FnDef { name, .. } = &mstmt.kind else {
+                                return None;
+                            };
+                            let mend = stmt_max_line(mstmt).max(mstmt.line);
+                            let msel = decl_loc_on_line(&self.source, mstmt.line, name);
+                            let detail = analysis.and_then(|a| {
+                                find_impl_method_scope_key(a, &imp.target, name)
+                                    .and_then(|(sc, k)| format_fn_sig_short(a, &sc, &k))
+                            });
+                            Some(DocumentSymbolInfo {
+                                name: name.clone(),
+                                detail,
+                                kind: 6, // Method
+                                start_line: mstmt.line,
+                                end_line: mend,
+                                sel_line: msel.line,
+                                sel_col: msel.col,
+                                sel_end_col: msel.end_col,
+                                children: Vec::new(),
+                            })
+                        })
+                        .collect();
+                    symbols.push(DocumentSymbolInfo {
+                        name: format!("impl {}", imp.target),
+                        detail: None,
+                        kind: 3, // Namespace
+                        start_line: imp.line,
+                        end_line,
+                        sel_line: sel.line,
+                        sel_col: sel.col,
+                        sel_end_col: sel.end_col,
+                        children,
+                    });
+                }
+                TopItem::Const(c) => {
+                    let sel = decl_loc_on_line(&self.source, c.line, &c.name);
+                    let detail = c.ty_expr.as_ref().map(format_type_expr).or_else(|| {
+                        analysis
+                            .and_then(|a| a.expr_types.get(&c.value.id))
+                            .map(|t| {
+                                format_type(
+                                    &analysis.unwrap().table.resolve(t),
+                                    &analysis.unwrap().type_names,
+                                )
+                            })
+                    });
+                    symbols.push(DocumentSymbolInfo {
+                        name: c.name.clone(),
+                        detail,
+                        kind: 14, // Constant
+                        start_line: c.line,
+                        end_line: c.line,
+                        sel_line: sel.line,
+                        sel_col: sel.col,
+                        sel_end_col: sel.end_col,
+                        children: Vec::new(),
+                    });
+                }
+                TopItem::TypeAlias(ta) => {
+                    let sel = decl_loc_on_line(&self.source, ta.line, &ta.name);
+                    symbols.push(DocumentSymbolInfo {
+                        name: ta.name.clone(),
+                        detail: Some(format!("= {}", format_type_expr(&ta.target))),
+                        kind: 5, // Class / Type
+                        start_line: ta.line,
+                        end_line: ta.line,
+                        sel_line: sel.line,
+                        sel_col: sel.col,
+                        sel_end_col: sel.end_col,
+                        children: Vec::new(),
+                    });
+                }
+                TopItem::Test(t) => {
+                    let end_line = t
+                        .body
+                        .iter()
+                        .map(stmt_max_line)
+                        .max()
+                        .unwrap_or(t.line)
+                        .max(t.line);
+                    let sel = decl_loc_on_line(&self.source, t.line, "test");
+                    symbols.push(DocumentSymbolInfo {
+                        name: format!("test \"{}\"", t.desc),
+                        detail: None,
+                        kind: 12,
+                        start_line: t.line,
+                        end_line,
+                        sel_line: sel.line,
+                        sel_col: sel.col,
+                        sel_end_col: sel.end_col,
+                        children: Vec::new(),
+                    });
+                }
+                TopItem::Extern(eb) => {
+                    let mut end_line = eb.line;
+                    let mut children = Vec::new();
+                    for ei in &eb.items {
+                        match ei {
+                            aoclang_core::ast::ExternItem::Fn(ef) => {
+                                end_line = end_line.max(ef.line);
+                                let esel = decl_loc_on_line(&self.source, ef.line, &ef.name);
+                                children.push(DocumentSymbolInfo {
+                                    name: ef.name.clone(),
+                                    detail: Some(format!("extern \"{}\"", eb.abi)),
+                                    kind: 12,
+                                    start_line: ef.line,
+                                    end_line: ef.line,
+                                    sel_line: esel.line,
+                                    sel_col: esel.col,
+                                    sel_end_col: esel.end_col,
+                                    children: Vec::new(),
+                                });
+                            }
+                            aoclang_core::ast::ExternItem::Static { line, name, ty, .. } => {
+                                end_line = end_line.max(*line);
+                                let esel = decl_loc_on_line(&self.source, *line, name);
+                                children.push(DocumentSymbolInfo {
+                                    name: name.clone(),
+                                    detail: Some(format_type_expr(ty)),
+                                    kind: 13, // Variable
+                                    start_line: *line,
+                                    end_line: *line,
+                                    sel_line: esel.line,
+                                    sel_col: esel.col,
+                                    sel_end_col: esel.end_col,
+                                    children: Vec::new(),
+                                });
+                            }
+                            aoclang_core::ast::ExternItem::Type { line, name, .. } => {
+                                end_line = end_line.max(*line);
+                                let esel = decl_loc_on_line(&self.source, *line, name);
+                                children.push(DocumentSymbolInfo {
+                                    name: name.clone(),
+                                    detail: Some("extern type".to_string()),
+                                    kind: 5,
+                                    start_line: *line,
+                                    end_line: *line,
+                                    sel_line: esel.line,
+                                    sel_col: esel.col,
+                                    sel_end_col: esel.end_col,
+                                    children: Vec::new(),
+                                });
+                            }
+                        }
+                    }
+                    let sel = decl_loc_on_line(&self.source, eb.line, "extern");
+                    symbols.push(DocumentSymbolInfo {
+                        name: format!("extern \"{}\"", eb.abi),
+                        detail: None,
+                        kind: 3,
+                        start_line: eb.line,
+                        end_line,
+                        sel_line: sel.line,
+                        sel_col: sel.col,
+                        sel_end_col: sel.end_col,
+                        children,
+                    });
+                }
+                TopItem::When(_) => {}
+            }
+        }
+
+        symbols.sort_by_key(|s| (s.start_line, s.sel_col));
+        symbols
+    }
+
+    pub fn folding_ranges(&self) -> Vec<FoldingRangeInfo> {
+        compute_folding_ranges(&self.source)
+    }
+}
+
+enum StructFieldSite {
+    StructField {
+        module_id: usize,
+        struct_name: String,
+        field_name: String,
+        field_ty: Type,
+        bits: Option<u8>,
+    },
+    EnumVariantField {
+        module_id: usize,
+        enum_name: String,
+        variant_name: String,
+        field_name: String,
+        field_ty: Type,
+    },
 }
 
 fn resolve_local_import_file(
@@ -1847,37 +3884,43 @@ fn find_decl_in_file(path: &Path, sym: &str) -> Option<DefLocation> {
     let src = fs::read_to_string(path).ok()?;
     let tokens = lexer::lex_with_profile(&src, CompileProfile::Core).ok()?;
     let prog = parser::parse_with_profile(&tokens, CompileProfile::Core).ok()?;
-    let mut loc = find_decl_in_program(&prog, &src, sym)?;
+    let mut loc = find_decl_in_program(&prog, &src, sym, false)?;
     loc.target_file = Some(path.to_path_buf());
     Some(loc)
 }
 
-fn find_decl_in_program(program: &Program, source: &str, sym: &str) -> Option<DefLocation> {
+fn find_decl_in_program(
+    program: &Program,
+    source: &str,
+    sym: &str,
+    require_pub: bool,
+) -> Option<DefLocation> {
     for item in &program.items {
         match item {
-            TopItem::Fn { stmt, .. } => {
-                if let StmtKind::FnDef { name, .. } = &stmt.kind
+            TopItem::Fn { is_pub, stmt } => {
+                if (!require_pub || *is_pub)
+                    && let StmtKind::FnDef { name, .. } = &stmt.kind
                     && name == sym
                 {
                     return Some(decl_loc_on_line(source, stmt.line, sym));
                 }
             }
-            TopItem::Struct(s) if s.name == sym => {
+            TopItem::Struct(s) if s.name == sym && (!require_pub || s.is_pub) => {
                 return Some(decl_loc_on_line(source, s.line, sym));
             }
-            TopItem::Enum(e) if e.name == sym => {
+            TopItem::Enum(e) if e.name == sym && (!require_pub || e.is_pub) => {
                 return Some(decl_loc_on_line(source, e.line, sym));
             }
-            TopItem::Const(c) if c.name == sym => {
+            TopItem::Const(c) if c.name == sym && (!require_pub || c.is_pub) => {
                 return Some(decl_loc_on_line(source, c.line, sym));
             }
-            TopItem::TypeAlias(t) if t.name == sym => {
+            TopItem::TypeAlias(t) if t.name == sym && (!require_pub || t.is_pub) => {
                 return Some(decl_loc_on_line(source, t.line, sym));
             }
-            TopItem::Union(u) if u.name == sym => {
+            TopItem::Union(u) if u.name == sym && (!require_pub || u.is_pub) => {
                 return Some(decl_loc_on_line(source, u.line, sym));
             }
-            TopItem::Bitfield(b) if b.name == sym => {
+            TopItem::Bitfield(b) if b.name == sym && (!require_pub || b.is_pub) => {
                 return Some(decl_loc_on_line(source, b.line, sym));
             }
             TopItem::Extern(eb) => {
@@ -1899,21 +3942,136 @@ fn find_decl_in_program(program: &Program, source: &str, sym: &str) -> Option<De
             _ => {}
         }
     }
-    for sec in &program.sections {
-        for stmt in &sec.body {
-            if let StmtKind::FnDef { name, .. } = &stmt.kind
-                && name == sym
-            {
-                return Some(decl_loc_on_line(source, stmt.line, sym));
+    if !require_pub {
+        for sec in &program.sections {
+            for stmt in &sec.body {
+                if let StmtKind::FnDef { name, .. } = &stmt.kind
+                    && name == sym
+                {
+                    return Some(decl_loc_on_line(source, stmt.line, sym));
+                }
+                if sec.kind == SectionKind::Const {
+                    if let StmtKind::Assign { targets, .. } = &stmt.kind
+                        && targets
+                            .iter()
+                            .any(|t| matches!(&t.kind, ExprKind::Name(n) if n == sym))
+                    {
+                        return Some(decl_loc_on_line(source, stmt.line, sym));
+                    }
+                    if let StmtKind::TypedAssign { name, .. } = &stmt.kind
+                        && name == sym
+                    {
+                        return Some(decl_loc_on_line(source, stmt.line, sym));
+                    }
+                }
             }
-            if sec.kind == SectionKind::Const
-                && let StmtKind::Assign { targets, .. } = &stmt.kind
-                && targets
-                    .iter()
-                    .any(|t| matches!(&t.kind, ExprKind::Name(n) if n == sym))
-            {
-                return Some(decl_loc_on_line(source, stmt.line, sym));
+        }
+    }
+    None
+}
+
+fn find_field_decl_on_line(
+    program: &Program,
+    source: &str,
+    line: u32,
+    word: &str,
+) -> Option<DefLocation> {
+    for item in &program.items {
+        match item {
+            TopItem::Struct(s) => {
+                if s.fields.iter().any(|f| f.line == line && f.name == word) {
+                    return Some(decl_loc_on_line(source, line, word));
+                }
             }
+            TopItem::Union(u) => {
+                if u.fields.iter().any(|f| f.line == line && f.name == word) {
+                    return Some(decl_loc_on_line(source, line, word));
+                }
+            }
+            TopItem::Bitfield(b) => {
+                if b.fields.iter().any(|f| f.line == line && f.name == word) {
+                    return Some(decl_loc_on_line(source, line, word));
+                }
+            }
+            TopItem::Enum(e) => {
+                for v in &e.variants {
+                    if v.line == line && v.name == word {
+                        return Some(decl_loc_on_line(source, line, word));
+                    }
+                    if let aoclang_core::ast::EnumVariantKind::Struct(vfields) = &v.kind
+                        && vfields.iter().any(|f| f.line == line && f.name == word)
+                    {
+                        return Some(decl_loc_on_line(source, line, word));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_field_in_program(
+    program: &Program,
+    source: &str,
+    type_name: &str,
+    field_name: &str,
+) -> Option<DefLocation> {
+    for item in &program.items {
+        match item {
+            TopItem::Struct(s) if s.name == type_name => {
+                if let Some(f) = s.fields.iter().find(|f| f.name == field_name) {
+                    return Some(decl_loc_on_line(source, f.line, field_name));
+                }
+            }
+            TopItem::Union(u) if u.name == type_name => {
+                if let Some(f) = u.fields.iter().find(|f| f.name == field_name) {
+                    return Some(decl_loc_on_line(source, f.line, field_name));
+                }
+            }
+            TopItem::Bitfield(b) if b.name == type_name => {
+                if let Some(f) = b.fields.iter().find(|f| f.name == field_name) {
+                    return Some(decl_loc_on_line(source, f.line, field_name));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_variant_in_program(
+    program: &Program,
+    source: &str,
+    enum_name: &str,
+    variant_name: &str,
+) -> Option<DefLocation> {
+    for item in &program.items {
+        if let TopItem::Enum(e) = item
+            && e.name == enum_name
+            && let Some(v) = e.variants.iter().find(|v| v.name == variant_name)
+        {
+            return Some(decl_loc_on_line(source, v.line, variant_name));
+        }
+    }
+    None
+}
+
+fn find_variant_field_in_program(
+    program: &Program,
+    source: &str,
+    enum_name: &str,
+    variant_name: &str,
+    field_name: &str,
+) -> Option<DefLocation> {
+    for item in &program.items {
+        if let TopItem::Enum(e) = item
+            && e.name == enum_name
+            && let Some(v) = e.variants.iter().find(|v| v.name == variant_name)
+            && let aoclang_core::ast::EnumVariantKind::Struct(vfields) = &v.kind
+            && let Some(f) = vfields.iter().find(|f| f.name == field_name)
+        {
+            return Some(decl_loc_on_line(source, f.line, field_name));
         }
     }
     None
@@ -2202,7 +4360,12 @@ fn search_rust_symbol_in_file(path: &Path, sym: &str) -> Option<DefLocation> {
         format!("pub mod {sym}"),
     ];
     for (idx, line) in text.lines().enumerate() {
-        let trimmed = line.trim_start();
+        let line_clean = if idx == 0 {
+            line.strip_prefix('\u{feff}').unwrap_or(line)
+        } else {
+            line
+        };
+        let trimmed = line_clean.trim_start();
         for needle in &needles {
             if let Some(rest) = trimmed.strip_prefix(needle.as_str()) {
                 let boundary = rest.is_empty()
@@ -2228,7 +4391,12 @@ fn search_rust_symbol_in_file(path: &Path, sym: &str) -> Option<DefLocation> {
 
 // ------------------------------------------------------------------ Scope & AST Lookup
 
-fn enclosing_scope(program: &Program, line: u32, profile: CompileProfile) -> Scope {
+fn enclosing_scope(
+    program: &Program,
+    analysis: Option<&Analysis>,
+    line: u32,
+    profile: CompileProfile,
+) -> Scope {
     let mut best: Option<(u32, Scope)> = None;
     let is_module_root = matches!(profile, CompileProfile::Core | CompileProfile::NoStd);
 
@@ -2261,7 +4429,10 @@ fn enclosing_scope(program: &Program, line: u32, profile: CompileProfile) -> Sco
                         && line <= stmt_max_line(mstmt)
                         && best.as_ref().is_none_or(|(bl, _)| mstmt.line >= *bl)
                     {
-                        let internal_name = format!("{}::{name}", imp.target);
+                        let internal_name = analysis
+                            .and_then(|a| find_impl_method_scope_key(a, &imp.target, name))
+                            .map(|(_, k)| k)
+                            .unwrap_or_else(|| format!("{}::{name}", imp.target));
                         best = Some((
                             mstmt.line,
                             Scope::ModFn {
@@ -2609,28 +4780,80 @@ fn collect_program_exprs<'a>(program: &'a Program, out: &mut Vec<&'a Expr>) {
     }
 }
 
-fn find_best_expr<'a>(program: &'a Program, line: u32, col: u32, word: &str) -> Option<&'a Expr> {
+fn expr_dot_depth(expr: &Expr) -> usize {
+    match &expr.kind {
+        ExprKind::Attr { recv, .. } | ExprKind::Method { recv, .. } => 1 + expr_dot_depth(recv),
+        _ => 0,
+    }
+}
+
+fn line_chars_between(line_text: &str, start_col_1based: u32, end_col_1based: u32) -> String {
+    let start = start_col_1based.saturating_sub(1) as usize;
+    let end = end_col_1based.saturating_sub(1) as usize;
+    if start >= end {
+        return String::new();
+    }
+    line_text.chars().skip(start).take(end - start).collect()
+}
+
+fn find_best_expr<'a>(
+    program: &'a Program,
+    line_text: &str,
+    line: u32,
+    tok: &WordSpan,
+    path_prefix: &[String],
+    allow_dotted: bool,
+) -> Option<&'a Expr> {
     let mut exprs = Vec::new();
     collect_program_exprs(program, &mut exprs);
 
-    // Prefer expressions whose own identifier/method/path matches `word`, closest to `(line, col)`.
     exprs
-        .iter()
-        .copied()
-        .filter(|e| e.line == line)
-        .min_by_key(|e| {
-            let name_match = match &e.kind {
-                ExprKind::Name(n) => n == word,
-                ExprKind::Method { name, .. } | ExprKind::Attr { name, .. } => name == word,
-                ExprKind::Path(segs) => segs.last().is_some_and(|s| s == word),
-                ExprKind::StructLit { path, .. } => path.last().is_some_and(|s| s == word),
+        .into_iter()
+        .filter(|e| {
+            if e.line != line {
+                return false;
+            }
+            match &e.kind {
+                ExprKind::Name(n) => {
+                    path_prefix.is_empty() && n == &tok.word && e.col == tok.start_col
+                }
+                ExprKind::It => {
+                    path_prefix.is_empty() && tok.word == "it" && e.col == tok.start_col
+                }
+                ExprKind::Path(segs) => {
+                    segs.last().is_some_and(|s| s == &tok.word)
+                        && segs.len() == path_prefix.len() + 1
+                        && segs[..path_prefix.len()] == *path_prefix
+                        && e.col <= tok.start_col
+                        && line_chars_between(line_text, e.col, tok.start_col)
+                            .chars()
+                            .all(|c| {
+                                c.is_alphanumeric()
+                                    || c == '_'
+                                    || c == '-'
+                                    || c == ':'
+                                    || c.is_whitespace()
+                            })
+                }
+                ExprKind::StructLit { path, .. } => {
+                    path.last().is_some_and(|s| s == &tok.word)
+                        && path.len() == path_prefix.len() + 1
+                        && path[..path_prefix.len()] == *path_prefix
+                        && e.col <= tok.start_col
+                        && !line_chars_between(line_text, e.col, tok.start_col).contains('{')
+                }
+                ExprKind::Method { name, .. } | ExprKind::Attr { name, .. } => {
+                    allow_dotted && name == &tok.word && e.col <= tok.start_col
+                }
                 _ => false,
-            };
+            }
+        })
+        .min_by_key(|e| {
             let is_leaf = matches!(
                 &e.kind,
-                ExprKind::Name(_) | ExprKind::Path(_) | ExprKind::It | ExprKind::Int { .. }
+                ExprKind::Name(_) | ExprKind::Path(_) | ExprKind::It
             );
-            (!name_match, e.col.abs_diff(col), !is_leaf)
+            (tok.start_col.saturating_sub(e.col), !is_leaf)
         })
 }
 
@@ -2667,29 +4890,149 @@ fn hover_top_decl(program: &Program, analysis: &Analysis, line: u32, word: &str)
                     && name == word
                 {
                     let pub_kw = if *is_pub { "pub " } else { "" };
-                    let scope = Scope::ModFn {
-                        module_id: ROOT_MODULE_ID,
-                        name: name.clone(),
-                    };
-                    if let Some(sig) = format_fn_sig_short(analysis, &scope, name).or_else(|| {
-                        format_fn_sig_short(
-                            analysis,
-                            &Scope::Fn {
-                                section: SectionKind::Common,
-                                name: name.clone(),
-                            },
-                            name,
-                        )
-                    }) {
+                    if let Some(sig) =
+                        format_fn_sig_short(analysis, &Scope::Module(ROOT_MODULE_ID), name)
+                            .or_else(|| {
+                                format_fn_sig_short(
+                                    analysis,
+                                    &Scope::ModFn {
+                                        module_id: ROOT_MODULE_ID,
+                                        name: name.clone(),
+                                    },
+                                    name,
+                                )
+                            })
+                            .or_else(|| format_fn_sig_short(analysis, &Scope::Common, name))
+                            .or_else(|| {
+                                format_fn_sig_short(
+                                    analysis,
+                                    &Scope::Fn {
+                                        section: SectionKind::Common,
+                                        name: name.clone(),
+                                    },
+                                    name,
+                                )
+                            })
+                    {
                         return Some(format!("```aoclang\n{pub_kw}{sig}\n```"));
                     }
                 }
             }
-            TopItem::Struct(s) if s.line == line && s.name == word => {
-                return Some(format_struct_hover(analysis, s.name.as_str()));
+            TopItem::Impl(imp) => {
+                for (m_pub, mstmt) in &imp.methods {
+                    if mstmt.line == line
+                        && let StmtKind::FnDef { name, .. } = &mstmt.kind
+                        && name == word
+                        && let Some((sc, key)) =
+                            find_impl_method_scope_key(analysis, &imp.target, name)
+                        && let Some(sig) = format_fn_sig_short(analysis, &sc, &key)
+                    {
+                        let pub_kw = if *m_pub { "pub " } else { "" };
+                        return Some(format!("```aoclang\n{pub_kw}{sig}\n```"));
+                    }
+                }
             }
-            TopItem::Enum(e) if e.line == line && e.name == word => {
-                return Some(format_enum_hover(analysis, e.name.as_str()));
+            TopItem::Struct(s) => {
+                if s.line == line && s.name == word {
+                    return Some(format_struct_hover_in_module(
+                        analysis,
+                        ROOT_MODULE_ID,
+                        s.name.as_str(),
+                    ));
+                }
+                if let Some(f) = s.fields.iter().find(|f| f.line == line && f.name == word) {
+                    let pub_kw = if f.is_pub { "pub " } else { "" };
+                    let ty_str = analysis
+                        .struct_defs
+                        .values()
+                        .find(|sd| sd.module_id == ROOT_MODULE_ID && sd.name == s.name)
+                        .and_then(|sd| sd.fields.iter().find(|(n, _, _)| n == &f.name))
+                        .map(|(_, _, t)| {
+                            format_type(&analysis.table.resolve(t), &analysis.type_names)
+                        })
+                        .unwrap_or_else(|| format_type_expr(&f.ty));
+                    return Some(format!(
+                        "```aoclang\n{pub_kw}{}.{}: {ty_str}\n```",
+                        s.name, f.name
+                    ));
+                }
+            }
+            TopItem::Union(u) => {
+                if u.line == line && u.name == word {
+                    return Some(format_struct_hover_in_module(
+                        analysis,
+                        ROOT_MODULE_ID,
+                        u.name.as_str(),
+                    ));
+                }
+                if let Some(f) = u.fields.iter().find(|f| f.line == line && f.name == word) {
+                    let pub_kw = if f.is_pub { "pub " } else { "" };
+                    let ty_str = analysis
+                        .struct_defs
+                        .values()
+                        .find(|sd| sd.module_id == ROOT_MODULE_ID && sd.name == u.name)
+                        .and_then(|sd| sd.fields.iter().find(|(n, _, _)| n == &f.name))
+                        .map(|(_, _, t)| {
+                            format_type(&analysis.table.resolve(t), &analysis.type_names)
+                        })
+                        .unwrap_or_else(|| format_type_expr(&f.ty));
+                    return Some(format!(
+                        "```aoclang\n{pub_kw}{}.{}: {ty_str}\n```",
+                        u.name, f.name
+                    ));
+                }
+            }
+            TopItem::Bitfield(b) => {
+                if b.line == line && b.name == word {
+                    return Some(format_struct_hover_in_module(
+                        analysis,
+                        ROOT_MODULE_ID,
+                        b.name.as_str(),
+                    ));
+                }
+                if let Some(f) = b.fields.iter().find(|f| f.line == line && f.name == word) {
+                    let ty_str = analysis
+                        .struct_defs
+                        .values()
+                        .find(|sd| sd.module_id == ROOT_MODULE_ID && sd.name == b.name)
+                        .and_then(|sd| sd.fields.iter().find(|(n, _, _)| n == &f.name))
+                        .map(|(_, _, t)| {
+                            format_type(&analysis.table.resolve(t), &analysis.type_names)
+                        })
+                        .unwrap_or_else(|| format_type_expr(&f.ty));
+                    return Some(format!(
+                        "```aoclang\n{}.{}: {ty_str} : {}\n```",
+                        b.name, f.name, f.bits
+                    ));
+                }
+            }
+            TopItem::Enum(e) => {
+                if e.line == line && e.name == word {
+                    return Some(format_enum_hover_in_module(
+                        analysis,
+                        ROOT_MODULE_ID,
+                        e.name.as_str(),
+                    ));
+                }
+                for v in &e.variants {
+                    if v.line == line && v.name == word {
+                        return Some(format!("```aoclang\n{}::{}\n```", e.name, v.name));
+                    }
+                    if let aoclang_core::ast::EnumVariantKind::Struct(vfields) = &v.kind
+                        && let Some(f) = vfields.iter().find(|f| f.line == line && f.name == word)
+                    {
+                        return Some(format!(
+                            "```aoclang\n{}::{}.{}: {}\n```",
+                            e.name,
+                            v.name,
+                            f.name,
+                            format_type_expr(&f.ty)
+                        ));
+                    }
+                }
+            }
+            TopItem::TypeAlias(ta) if ta.line == line && ta.name == word => {
+                return hover_local_type_alias_ast(program, word);
             }
             TopItem::Const(c) if c.line == line && c.name == word => {
                 if let Some(ty) = analysis.expr_types.get(&c.value.id) {
@@ -2704,99 +5047,176 @@ fn hover_top_decl(program: &Program, analysis: &Analysis, line: u32, word: &str)
             _ => {}
         }
     }
+    for sec in &program.sections {
+        for stmt in &sec.body {
+            if stmt.line == line
+                && let StmtKind::FnDef { name, .. } = &stmt.kind
+                && name == word
+            {
+                let sec_scope = match sec.kind {
+                    SectionKind::Const | SectionKind::Common => Scope::Common,
+                    other => Scope::Part(other),
+                };
+                if let Some(sig) = format_fn_sig_short(analysis, &sec_scope, name).or_else(|| {
+                    format_fn_sig_short(
+                        analysis,
+                        &Scope::Fn {
+                            section: sec.kind,
+                            name: name.clone(),
+                        },
+                        name,
+                    )
+                }) {
+                    return Some(format!("```aoclang\n{sig}\n```"));
+                }
+            }
+        }
+    }
     None
 }
 
-fn format_struct_hover(analysis: &Analysis, name: &str) -> String {
-    if let Some(sdef) = analysis.struct_defs.values().find(|s| s.name == name) {
-        let mut out = format!("```aoclang\nstruct {}", sdef.name);
-        if !sdef.generics.is_empty() {
-            let gs: Vec<_> = sdef.generics.iter().map(|g| g.name.as_str()).collect();
-            out.push_str(&format!("<{}>", gs.join(", ")));
-        }
-        out.push_str(" {\n");
-        for (fname, is_pub, fty) in &sdef.fields {
-            let pub_kw = if *is_pub { "pub " } else { "" };
-            let rty = analysis.table.resolve(fty);
+fn format_struct_def_hover(analysis: &Analysis, sdef: &infer::StructDefInfo) -> String {
+    let kw = if sdef.is_union {
+        "union"
+    } else if sdef.is_bitfield {
+        "bitfield"
+    } else {
+        "struct"
+    };
+    let mut out = format!("```aoclang\n{kw} {}", sdef.name);
+    if !sdef.generics.is_empty() {
+        let gs: Vec<_> = sdef.generics.iter().map(|g| g.name.as_str()).collect();
+        out.push_str(&format!("<{}>", gs.join(", ")));
+    }
+    if sdef.is_bitfield
+        && let Some(ref backing) = sdef.bitfield_backing
+    {
+        let r = analysis.table.resolve(backing);
+        out.push_str(&format!(" : {}", format_type(&r, &analysis.type_names)));
+    }
+    out.push_str(" {\n");
+    for (fname, is_pub, fty) in &sdef.fields {
+        let pub_kw = if *is_pub { "pub " } else { "" };
+        let rty = analysis.table.resolve(fty);
+        if sdef.is_bitfield
+            && let Some((_, bits, _)) = sdef.bitfield_fields.iter().find(|(n, _, _)| n == fname)
+        {
+            out.push_str(&format!(
+                "    {pub_kw}{fname}: {} : {bits}\n",
+                format_type(&rty, &analysis.type_names)
+            ));
+        } else {
             out.push_str(&format!(
                 "    {pub_kw}{fname}: {}\n",
                 format_type(&rty, &analysis.type_names)
             ));
         }
-        out.push_str("}\n```");
-        out
+    }
+    out.push_str("}\n```");
+    out
+}
+
+fn format_struct_hover_in_module(analysis: &Analysis, module_id: usize, name: &str) -> String {
+    if let Some(sdef) = analysis
+        .struct_defs
+        .values()
+        .find(|s| s.module_id == module_id && s.name == name)
+        .or_else(|| analysis.struct_defs.values().find(|s| s.name == name))
+    {
+        format_struct_def_hover(analysis, sdef)
     } else {
         format!("```aoclang\nstruct {name}\n```")
     }
 }
 
-fn format_enum_hover(analysis: &Analysis, name: &str) -> String {
-    if let Some(edef) = analysis.enum_defs.values().find(|e| e.name == name) {
-        let mut out = format!("```aoclang\nenum {}", edef.name);
-        if !edef.generics.is_empty() {
-            let gs: Vec<_> = edef.generics.iter().map(|g| g.name.as_str()).collect();
-            out.push_str(&format!("<{}>", gs.join(", ")));
-        }
-        out.push_str(" {\n");
-        for (vname, vinfo) in &edef.variants {
-            match vinfo {
-                infer::EnumVariantInfo::Unit => out.push_str(&format!("    {vname}\n")),
-                infer::EnumVariantInfo::Tuple(tys) => {
-                    let ts: Vec<_> = tys
-                        .iter()
-                        .map(|t| format_type(&analysis.table.resolve(t), &analysis.type_names))
-                        .collect();
-                    out.push_str(&format!("    {vname}({})\n", ts.join(", ")));
-                }
-                infer::EnumVariantInfo::Struct(flds) => {
-                    let fs: Vec<_> = flds
-                        .iter()
-                        .map(|(fnm, _, t)| {
-                            format!(
-                                "{fnm}: {}",
-                                format_type(&analysis.table.resolve(t), &analysis.type_names)
-                            )
-                        })
-                        .collect();
-                    out.push_str(&format!("    {vname} {{ {} }}\n", fs.join(", ")));
-                }
+fn format_enum_def_hover(analysis: &Analysis, edef: &infer::EnumDefInfo) -> String {
+    let mut out = format!("```aoclang\nenum {}", edef.name);
+    if !edef.generics.is_empty() {
+        let gs: Vec<_> = edef.generics.iter().map(|g| g.name.as_str()).collect();
+        out.push_str(&format!("<{}>", gs.join(", ")));
+    }
+    out.push_str(" {\n");
+    for (vname, vinfo) in &edef.variants {
+        match vinfo {
+            infer::EnumVariantInfo::Unit => out.push_str(&format!("    {vname}\n")),
+            infer::EnumVariantInfo::Tuple(tys) => {
+                let ts: Vec<_> = tys
+                    .iter()
+                    .map(|t| format_type(&analysis.table.resolve(t), &analysis.type_names))
+                    .collect();
+                out.push_str(&format!("    {vname}({})\n", ts.join(", ")));
+            }
+            infer::EnumVariantInfo::Struct(flds) => {
+                let fs: Vec<_> = flds
+                    .iter()
+                    .map(|(fnm, _, t)| {
+                        format!(
+                            "{fnm}: {}",
+                            format_type(&analysis.table.resolve(t), &analysis.type_names)
+                        )
+                    })
+                    .collect();
+                out.push_str(&format!("    {vname} {{ {} }}\n", fs.join(", ")));
             }
         }
-        out.push_str("}\n```");
-        out
+    }
+    out.push_str("}\n```");
+    out
+}
+
+fn format_enum_hover_in_module(analysis: &Analysis, module_id: usize, name: &str) -> String {
+    if let Some(edef) = analysis
+        .enum_defs
+        .values()
+        .find(|e| e.module_id == module_id && e.name == name)
+        .or_else(|| analysis.enum_defs.values().find(|e| e.name == name))
+    {
+        format_enum_def_hover(analysis, edef)
     } else {
         format!("```aoclang\nenum {name}\n```")
     }
 }
 
+fn display_fn_name(name: &str) -> &str {
+    if let Some((_, mname)) = parse_impl_internal_name(name) {
+        mname
+    } else {
+        name.rsplit("::").next().unwrap_or(name)
+    }
+}
+
 fn format_fn_sig_short(analysis: &Analysis, scope: &Scope, name: &str) -> Option<String> {
+    let short_name = display_fn_name(name);
     if let Some(rfs) = analysis.fn_sigs.get(&(scope.clone(), name.to_string())) {
         let info = analysis.functions.get(&(scope.clone(), name.to_string()));
-        let mut params = Vec::new();
-        for (idx, p) in rfs.sig.params.iter().enumerate() {
-            let own = match p.ownership {
-                aoclang_core::ast::OwnershipMode::Default => "",
-                aoclang_core::ast::OwnershipMode::Mut => "mut ",
-                aoclang_core::ast::OwnershipMode::Own => "own ",
-            };
-            let ty_str = info
-                .and_then(|inf| inf.params.get(idx))
-                .map(|t| format_type(&analysis.table.resolve(t), &analysis.type_names))
-                .unwrap_or_else(|| "?".to_string());
-            params.push(format!("{own}{}: {ty_str}", p.name));
+        let use_sig_params =
+            !rfs.sig.params.is_empty() || info.is_none_or(|inf| inf.params.is_empty());
+        if use_sig_params {
+            let mut params = Vec::new();
+            for (idx, p) in rfs.sig.params.iter().enumerate() {
+                let own = match p.ownership {
+                    aoclang_core::ast::OwnershipMode::Default => "",
+                    aoclang_core::ast::OwnershipMode::Mut => "mut ",
+                    aoclang_core::ast::OwnershipMode::Own => "own ",
+                };
+                let ty_str = info
+                    .and_then(|inf| inf.params.get(idx))
+                    .map(|t| format_type(&analysis.table.resolve(t), &analysis.type_names))
+                    .unwrap_or_else(|| "?".to_string());
+                params.push(format!("{own}{}: {ty_str}", p.name));
+            }
+            let ret = info
+                .map(|inf| {
+                    let r = analysis.table.resolve(&inf.ret);
+                    if inf.may_return_null && !matches!(r, Type::Opt(_)) {
+                        format!("{}?", format_type(&r, &analysis.type_names))
+                    } else {
+                        format_type(&r, &analysis.type_names)
+                    }
+                })
+                .unwrap_or_else(|| "Unit".to_string());
+            return Some(format!("fn {short_name}({}) -> {ret}", params.join(", ")));
         }
-        let ret = info
-            .map(|inf| {
-                let r = analysis.table.resolve(&inf.ret);
-                if inf.may_return_null && !matches!(r, Type::Opt(_)) {
-                    format!("{}?", format_type(&r, &analysis.type_names))
-                } else {
-                    format_type(&r, &analysis.type_names)
-                }
-            })
-            .unwrap_or_else(|| "Unit".to_string());
-        let short_name = name.rsplit("::").next().unwrap_or(name);
-        return Some(format!("fn {short_name}({}) -> {ret}", params.join(", ")));
     }
     if let Some(inf) = analysis.functions.get(&(scope.clone(), name.to_string())) {
         let params: Vec<_> = inf
@@ -2810,7 +5230,6 @@ fn format_fn_sig_short(analysis: &Analysis, scope: &Scope, name: &str) -> Option
         } else {
             format_type(&ret_r, &analysis.type_names)
         };
-        let short_name = name.rsplit("::").next().unwrap_or(name);
         return Some(format!("fn {short_name}({}) -> {ret}", params.join(", ")));
     }
     None
@@ -2828,16 +5247,22 @@ fn hover_member(
     member: &str,
 ) -> Option<String> {
     match recv_ty {
-        Type::Struct { id, .. } => {
+        Type::Struct { id, args } => {
             if let Some(sdef) = analysis.struct_defs.get(id)
                 && let Some((fname, _, fty)) = sdef.fields.iter().find(|(n, _, _)| n == member)
             {
-                let rty = analysis.table.resolve(fty);
-                return Some(format!(
-                    "```aoclang\n{}.{fname}: {}\n```",
-                    sdef.name,
-                    format_type(&rty, &analysis.type_names)
-                ));
+                let rty = substitute_type_args(&analysis.table.resolve(fty), &sdef.generics, args);
+                let ty_str = format_type(&rty, &analysis.type_names);
+                if sdef.is_bitfield
+                    && let Some((_, bits, _)) =
+                        sdef.bitfield_fields.iter().find(|(n, _, _)| n == fname)
+                {
+                    return Some(format!(
+                        "```aoclang\n{}.{fname}: {ty_str} : {bits}\n```",
+                        sdef.name
+                    ));
+                }
+                return Some(format!("```aoclang\n{}.{fname}: {ty_str}\n```", sdef.name));
             }
             if let Some((mscope, fn_key)) = analysis.impl_methods.get(&(*id, member.to_string())) {
                 return format_fn_hover(analysis, mscope, fn_key);
@@ -2887,88 +5312,88 @@ fn hover_colon_path(
     if segs.first().map(String::as_str) == Some("rust") {
         return hover_rust_segments(rust_crates, &segs[1..]);
     }
+    if (segs.len() == 2 && is_imported_vis_alias(&good.program, &segs[0]))
+        || (segs.len() == 3 && segs[0] == "std" && segs[1] == "vis")
+    {
+        return format_vis_item_hover(word, None);
+    }
     if segs.len() == 2 {
         // Local imported module
         for (idx, decl) in good.program.imports.iter().enumerate() {
             if let ImportRoot::Local(rel) = &decl.root
+                && decl.sub_path.is_empty()
+                && let ImportSpec::Module { alias } = &decl.spec
                 && let Some(&mod_id) = good.module_graph.root_imports.get(&idx)
-                && let Some(loaded) = good.module_graph.modules.get(mod_id)
             {
-                let alias = match &decl.spec {
-                    ImportSpec::Module { alias: Some(a) } => a.as_str(),
-                    _ => Path::new(rel)
+                let mod_alias = alias.as_deref().unwrap_or_else(|| {
+                    Path::new(rel)
                         .file_stem()
                         .and_then(|s| s.to_str())
-                        .unwrap_or(""),
-                };
-                if alias == segs[0] {
-                    let mod_scope = Scope::Module(loaded.id);
-                    if let Some(md) = format_fn_hover(&good.analysis, &mod_scope, word) {
-                        return Some(md);
-                    }
-                    let mod_fn_scope = Scope::ModFn {
-                        module_id: loaded.id,
-                        name: word.to_string(),
-                    };
-                    if let Some(md) = format_fn_hover(&good.analysis, &mod_fn_scope, word) {
-                        return Some(md);
-                    }
-                    if let Some(sdef) = good
-                        .analysis
-                        .struct_defs
-                        .values()
-                        .find(|s| s.module_id == loaded.id && s.name == word)
-                    {
-                        return Some(format_struct_hover(&good.analysis, &sdef.name));
-                    }
-                    if let Some(edef) = good
-                        .analysis
-                        .enum_defs
-                        .values()
-                        .find(|e| e.module_id == loaded.id && e.name == word)
-                    {
-                        return Some(format_enum_hover(&good.analysis, &edef.name));
-                    }
+                        .unwrap_or("")
+                });
+                if mod_alias == segs[0] {
+                    return hover_module_item(
+                        &good.module_graph,
+                        Some(&good.analysis),
+                        mod_id,
+                        word,
+                        None,
+                    );
                 }
             }
         }
-        // Enum variant
-        if let Some(edef) = good.analysis.enum_defs.values().find(|e| e.name == segs[0])
-            && let Some((_, vinfo)) = edef.variants.iter().find(|(vn, _)| vn == word)
-        {
-            return Some(match vinfo {
-                infer::EnumVariantInfo::Unit => {
-                    format!("```aoclang\n{}::{word}\n```", edef.name)
-                }
-                infer::EnumVariantInfo::Tuple(tys) => {
-                    let ts: Vec<_> = tys
-                        .iter()
-                        .map(|t| {
-                            format_type(&good.analysis.table.resolve(t), &good.analysis.type_names)
-                        })
-                        .collect();
-                    format!("```aoclang\n{}::{word}({})\n```", edef.name, ts.join(", "))
-                }
-                infer::EnumVariantInfo::Struct(fs) => {
-                    let fstrs: Vec<_> = fs
-                        .iter()
-                        .map(|(n, _, t)| {
-                            format!(
-                                "{n}: {}",
+        // Enum variant or static method
+        if let Some(edef) = good.analysis.enum_defs.values().find(|e| e.name == segs[0]) {
+            if let Some((_, vinfo)) = edef.variants.iter().find(|(vn, _)| vn == word) {
+                return Some(match vinfo {
+                    infer::EnumVariantInfo::Unit => {
+                        format!("```aoclang\n{}::{word}\n```", edef.name)
+                    }
+                    infer::EnumVariantInfo::Tuple(tys) => {
+                        let ts: Vec<_> = tys
+                            .iter()
+                            .map(|t| {
                                 format_type(
                                     &good.analysis.table.resolve(t),
-                                    &good.analysis.type_names
+                                    &good.analysis.type_names,
                                 )
-                            )
-                        })
-                        .collect();
-                    format!(
-                        "```aoclang\n{}::{word} {{ {} }}\n```",
-                        edef.name,
-                        fstrs.join(", ")
-                    )
-                }
-            });
+                            })
+                            .collect();
+                        format!("```aoclang\n{}::{word}({})\n```", edef.name, ts.join(", "))
+                    }
+                    infer::EnumVariantInfo::Struct(fs) => {
+                        let fstrs: Vec<_> = fs
+                            .iter()
+                            .map(|(n, _, t)| {
+                                format!(
+                                    "{n}: {}",
+                                    format_type(
+                                        &good.analysis.table.resolve(t),
+                                        &good.analysis.type_names
+                                    )
+                                )
+                            })
+                            .collect();
+                        format!(
+                            "```aoclang\n{}::{word} {{ {} }}\n```",
+                            edef.name,
+                            fstrs.join(", ")
+                        )
+                    }
+                });
+            }
+            if let Some((mscope, fn_key)) =
+                good.analysis.impl_methods.get(&(edef.id, word.to_string()))
+            {
+                return format_fn_hover(&good.analysis, mscope, fn_key);
+            }
+        }
+        // Struct / union / bitfield static `impl` method (`Pt::new`)
+        if let Some(sdef) = resolve_struct_def_by_name(&good.program, good, &segs[0])
+            && let Some((mscope, fn_key)) =
+                good.analysis.impl_methods.get(&(sdef.id, word.to_string()))
+        {
+            return format_fn_hover(&good.analysis, mscope, fn_key);
         }
     }
     None
@@ -3041,7 +5466,7 @@ fn hover_resolved_ref(
         ResolvedRef::StructCtor { type_id } => analysis
             .struct_defs
             .get(type_id)
-            .map(|s| format_struct_hover(analysis, &s.name)),
+            .map(|s| format_struct_def_hover(analysis, s)),
         ResolvedRef::EnumVariant { type_id, variant } => analysis
             .enum_defs
             .get(type_id)
@@ -3064,11 +5489,66 @@ fn hover_resolved_ref(
                 )
             })
         }
+        ResolvedRef::Builtin(bname) => {
+            if let Some(op) = aoclang_core::infer::vis::strip_vis_builtin(bname)
+                && let Some(ve) = builtins::lookup_vis_op(op)
+            {
+                return Some(format!("```aoclang\n{}\n```\n{}", ve.signature, ve.doc));
+            }
+            None
+        }
         _ => None,
     }
 }
 
+fn is_vis_import_decl(decl: &ImportDecl) -> bool {
+    match &decl.root {
+        ImportRoot::Package(pkg) if pkg == "vis" => decl.sub_path.is_empty(),
+        ImportRoot::Package(pkg) if pkg == "std" => {
+            decl.sub_path.len() == 1 && decl.sub_path[0] == "vis"
+        }
+        _ => false,
+    }
+}
+
+fn is_imported_vis_alias(prog: &Program, ident: &str) -> bool {
+    prog.imports.iter().any(|decl| {
+        is_vis_import_decl(decl)
+            && match &decl.spec {
+                ImportSpec::Module { alias } => alias.as_deref().unwrap_or("vis") == ident,
+                ImportSpec::Glob => ident == "vis",
+                ImportSpec::Items(_) => false,
+            }
+    })
+}
+
+fn push_vis_namespace_completions(
+    prefix: &str,
+    seen: &mut BTreeSet<String>,
+    out: &mut Vec<CompletionCandidate>,
+) {
+    for ve in builtins::VIS_MODULE_ENTRIES {
+        if ve.name.starts_with(prefix) && seen.insert(ve.name.to_string()) {
+            out.push(CompletionCandidate {
+                label: ve.name.to_string(),
+                kind: 3,
+                detail: Some(ve.signature.to_string()),
+                documentation: Some(ve.doc.to_string()),
+            });
+        }
+    }
+    if "VisScene".starts_with(prefix) && seen.insert("VisScene".to_string()) {
+        out.push(CompletionCandidate {
+            label: "VisScene".to_string(),
+            kind: 7,
+            detail: Some("type VisScene".to_string()),
+            documentation: Some("Opaque handle to an open visualization scene.".to_string()),
+        });
+    }
+}
+
 fn lookup_scope_hover(
+    program: &Program,
     analysis: &Analysis,
     graph: &ModuleGraph,
     scope: &Scope,
@@ -3100,11 +5580,22 @@ fn lookup_scope_hover(
             return Some(md);
         }
     }
-    if analysis.struct_defs.values().any(|s| s.name == word) {
-        return Some(format_struct_hover(analysis, word));
+    if let Some(sdef) = analysis
+        .struct_defs
+        .values()
+        .find(|s| s.module_id == ROOT_MODULE_ID && s.name == word)
+    {
+        return Some(format_struct_def_hover(analysis, sdef));
     }
-    if analysis.enum_defs.values().any(|e| e.name == word) {
-        return Some(format_enum_hover(analysis, word));
+    if let Some(edef) = analysis
+        .enum_defs
+        .values()
+        .find(|e| e.module_id == ROOT_MODULE_ID && e.name == word)
+    {
+        return Some(format_enum_def_hover(analysis, edef));
+    }
+    if let Some(md) = hover_local_type_alias_ast(program, word) {
+        return Some(md);
     }
     let _ = graph;
     None
@@ -3324,4 +5815,1324 @@ fn extract_receiver_expr(s: &str) -> String {
         i -= 1;
     }
     chars[i..].iter().collect::<String>().trim().to_string()
+}
+
+impl UnitAnalysis {
+    fn try_parse_imports_only(&self) -> Option<Program> {
+        let mut header_lines = Vec::new();
+        for (idx, l) in self.source.lines().enumerate() {
+            let clean = if idx == 0 {
+                l.strip_prefix('\u{feff}').unwrap_or(l)
+            } else {
+                l
+            };
+            let t = clean.trim_start();
+            if t.is_empty()
+                || t.starts_with("//")
+                || t.starts_with("use ")
+                || t.starts_with("import ")
+                || t.starts_with("pub import ")
+                || t.starts_with("pub use ")
+            {
+                header_lines.push(clean);
+            } else {
+                break;
+            }
+        }
+        if header_lines.is_empty() {
+            return None;
+        }
+        let mut snippet = header_lines.join("\n");
+        if self.opts.profile == CompileProfile::Aoc {
+            snippet.push_str("\npart1:\n    pass\n");
+        } else {
+            snippet.push_str("\nfn __lsp_stub():\n    pass\n");
+        }
+        let tokens = lexer::lex_with_profile(&snippet, self.opts.profile).ok()?;
+        parser::parse_with_profile(&tokens, self.opts.profile).ok()
+    }
+}
+
+// ------------------------------------------------------------------ Type, Alias, Field, Symbol & Folding Helpers
+
+fn substitute_type_args(ty: &Type, generics: &[GenericParam], args: &[Type]) -> Type {
+    if generics.is_empty() || args.is_empty() {
+        return ty.clone();
+    }
+    match ty {
+        Type::Generic(name) => generics
+            .iter()
+            .position(|g| g.name == *name)
+            .and_then(|i| args.get(i))
+            .cloned()
+            .unwrap_or_else(|| ty.clone()),
+        Type::List(t) => Type::List(Box::new(substitute_type_args(t, generics, args))),
+        Type::Set(t) => Type::Set(Box::new(substitute_type_args(t, generics, args))),
+        Type::Dict(k, v) => Type::Dict(
+            Box::new(substitute_type_args(k, generics, args)),
+            Box::new(substitute_type_args(v, generics, args)),
+        ),
+        Type::Tuple(ts) => Type::Tuple(
+            ts.iter()
+                .map(|t| substitute_type_args(t, generics, args))
+                .collect(),
+        ),
+        Type::Opt(t) => Type::Opt(Box::new(substitute_type_args(t, generics, args))),
+        Type::Result(ok, err) => Type::Result(
+            Box::new(substitute_type_args(ok, generics, args)),
+            Box::new(substitute_type_args(err, generics, args)),
+        ),
+        Type::Slice { elem, mutable } => Type::Slice {
+            elem: Box::new(substitute_type_args(elem, generics, args)),
+            mutable: *mutable,
+        },
+        Type::Array { elem, len } => Type::Array {
+            elem: Box::new(substitute_type_args(elem, generics, args)),
+            len: *len,
+        },
+        Type::Ptr { mutable, inner } => Type::Ptr {
+            mutable: *mutable,
+            inner: Box::new(substitute_type_args(inner, generics, args)),
+        },
+        Type::NonNull(t) => Type::NonNull(Box::new(substitute_type_args(t, generics, args))),
+        Type::Future(t) => Type::Future(Box::new(substitute_type_args(t, generics, args))),
+        Type::Struct { id, args: sargs } => Type::Struct {
+            id: *id,
+            args: sargs
+                .iter()
+                .map(|a| substitute_type_args(a, generics, args))
+                .collect(),
+        },
+        Type::Enum { id, args: eargs } => Type::Enum {
+            id: *id,
+            args: eargs
+                .iter()
+                .map(|a| substitute_type_args(a, generics, args))
+                .collect(),
+        },
+        Type::ForeignRust {
+            path,
+            args: rargs,
+            copy,
+            send_sync,
+        } => Type::ForeignRust {
+            path: path.clone(),
+            args: rargs
+                .iter()
+                .map(|a| substitute_type_args(a, generics, args))
+                .collect(),
+            copy: *copy,
+            send_sync: *send_sync,
+        },
+        Type::Func { tier, params, ret } => Type::Func {
+            tier: *tier,
+            params: params
+                .iter()
+                .map(|p| substitute_type_args(p, generics, args))
+                .collect(),
+            ret: Box::new(substitute_type_args(ret, generics, args)),
+        },
+        _ => ty.clone(),
+    }
+}
+
+fn format_type_expr(ty: &TypeExpr) -> String {
+    match ty {
+        TypeExpr::Named { path, args } => {
+            let base = path.join("::");
+            if args.is_empty() {
+                base
+            } else {
+                let arg_strs: Vec<_> = args.iter().map(format_type_expr).collect();
+                format!("{base}<{}>", arg_strs.join(", "))
+            }
+        }
+        TypeExpr::Opt(inner) => format!("{}?", format_type_expr(inner)),
+        TypeExpr::Tuple(items) => {
+            let strs: Vec<_> = items.iter().map(format_type_expr).collect();
+            format!("({})", strs.join(", "))
+        }
+        TypeExpr::Slice { elem, mutable } => {
+            if *mutable {
+                format!("&mut [{}]", format_type_expr(elem))
+            } else {
+                format!("&[{}]", format_type_expr(elem))
+            }
+        }
+        TypeExpr::StrSlice => "&str".to_string(),
+        TypeExpr::Array { elem, len } => format!("[{}; {len}]", format_type_expr(elem)),
+        TypeExpr::FnPtr { tier, params, ret } => {
+            let prefix = match tier {
+                FuncTier::FnPtr | FuncTier::Local => "fn",
+                FuncTier::Sync => "sync fn",
+                FuncTier::ExternC => "extern \"C\" fn",
+            };
+            let pstrs: Vec<_> = params.iter().map(format_type_expr).collect();
+            match ret {
+                Some(r) => format!("{prefix}({}) -> {}", pstrs.join(", "), format_type_expr(r)),
+                None => format!("{prefix}({})", pstrs.join(", ")),
+            }
+        }
+        TypeExpr::Ptr { mutable, inner } => {
+            if *mutable {
+                format!("*mut {}", format_type_expr(inner))
+            } else {
+                format!("*const {}", format_type_expr(inner))
+            }
+        }
+        TypeExpr::Unit => "()".to_string(),
+    }
+}
+
+fn parse_impl_internal_name(name: &str) -> Option<(TypeId, &str)> {
+    let rest = name.strip_prefix("__impl_")?;
+    let (id_str, mname) = rest.split_once('_')?;
+    let id = id_str.parse::<TypeId>().ok()?;
+    Some((id, mname))
+}
+
+fn find_impl_method_scope_key(
+    analysis: &Analysis,
+    target: &str,
+    method: &str,
+) -> Option<(Scope, String)> {
+    let tid = analysis
+        .struct_defs
+        .values()
+        .find(|s| s.module_id == ROOT_MODULE_ID && s.name == target)
+        .map(|s| s.id)
+        .or_else(|| {
+            analysis
+                .enum_defs
+                .values()
+                .find(|e| e.module_id == ROOT_MODULE_ID && e.name == target)
+                .map(|e| e.id)
+        })
+        .or_else(|| {
+            analysis
+                .struct_defs
+                .values()
+                .find(|s| s.name == target)
+                .map(|s| s.id)
+        })
+        .or_else(|| {
+            analysis
+                .enum_defs
+                .values()
+                .find(|e| e.name == target)
+                .map(|e| e.id)
+        })?;
+    analysis
+        .impl_methods
+        .get(&(tid, method.to_string()))
+        .cloned()
+}
+
+fn collect_code_braces_on_line(line_text: &str, char_limit: usize) -> Vec<(u32, char)> {
+    let mut braces = Vec::new();
+    let chars: Vec<char> = line_text.chars().collect();
+    let limit = char_limit.min(chars.len());
+    let mut i = 0;
+    let mut in_str = false;
+    while i < limit {
+        let ch = chars[i];
+        if in_str {
+            if ch == '\\' {
+                i += 2;
+                continue;
+            }
+            if ch == '"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '/' && i + 1 < limit && chars[i + 1] == '/' {
+            break;
+        }
+        if ch == '"' {
+            in_str = true;
+        } else if ch == '{' || ch == '}' {
+            braces.push((i as u32 + 1, ch));
+        }
+        i += 1;
+    }
+    braces
+}
+
+fn find_enclosing_open_brace_pos(source: &str, line: u32, col: u32) -> Option<(u32, u32)> {
+    let lines: Vec<&str> = source.split('\n').collect();
+    let target_idx = line.saturating_sub(1) as usize;
+    if target_idx >= lines.len() {
+        return None;
+    }
+    let mut depth = 0i32;
+    for idx in (0..=target_idx).rev() {
+        let raw = lines[idx].strip_suffix('\r').unwrap_or(lines[idx]);
+        let limit = if idx == target_idx {
+            col.saturating_sub(1) as usize
+        } else {
+            usize::MAX
+        };
+        let braces = collect_code_braces_on_line(raw, limit);
+        for (bcol, ch) in braces.into_iter().rev() {
+            match ch {
+                '}' => depth += 1,
+                '{' => {
+                    if depth == 0 {
+                        return Some((idx as u32 + 1, bcol));
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn find_match_struct_pat_in_pat(pat: &MatchPat, field_name: &str) -> Option<Vec<String>> {
+    match pat {
+        MatchPat::Struct { path, fields } => {
+            if fields.iter().any(|(f, _)| f == field_name) {
+                return Some(path.clone());
+            }
+            for (_, sub) in fields {
+                if let Some(p) = find_match_struct_pat_in_pat(sub, field_name) {
+                    return Some(p);
+                }
+            }
+            None
+        }
+        MatchPat::Tuple(ps) | MatchPat::Or(ps) | MatchPat::Variant { args: ps, .. } => {
+            for p in ps {
+                if let Some(found) = find_match_struct_pat_in_pat(p, field_name) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        MatchPat::List { prefix, rest } => {
+            for p in prefix {
+                if let Some(found) = find_match_struct_pat_in_pat(p, field_name) {
+                    return Some(found);
+                }
+            }
+            rest.as_deref()
+                .and_then(|r| find_match_struct_pat_in_pat(r, field_name))
+        }
+        MatchPat::Parse { inner, .. } => inner
+            .as_deref()
+            .and_then(|i| find_match_struct_pat_in_pat(i, field_name)),
+        _ => None,
+    }
+}
+
+fn find_match_struct_pat_on_line(
+    program: &Program,
+    line: u32,
+    field_name: &str,
+) -> Option<Vec<String>> {
+    fn visit_stmt(stmt: &Stmt, line: u32, field_name: &str) -> Option<Vec<String>> {
+        match &stmt.kind {
+            StmtKind::Match { arms, .. } => {
+                for arm in arms {
+                    if arm.line == line
+                        && let Some(p) = find_match_struct_pat_in_pat(&arm.pat, field_name)
+                    {
+                        return Some(p);
+                    }
+                    for s in &arm.body {
+                        if let Some(p) = visit_stmt(s, line, field_name) {
+                            return Some(p);
+                        }
+                    }
+                }
+                None
+            }
+            StmtKind::If { arms, otherwise } => {
+                for (_, body) in arms {
+                    for s in body {
+                        if let Some(p) = visit_stmt(s, line, field_name) {
+                            return Some(p);
+                        }
+                    }
+                }
+                if let Some(body) = otherwise {
+                    for s in body {
+                        if let Some(p) = visit_stmt(s, line, field_name) {
+                            return Some(p);
+                        }
+                    }
+                }
+                None
+            }
+            StmtKind::While { body, .. }
+            | StmtKind::For { body, .. }
+            | StmtKind::FnDef { body, .. }
+            | StmtKind::Unsafe { body } => {
+                for s in body {
+                    if let Some(p) = visit_stmt(s, line, field_name) {
+                        return Some(p);
+                    }
+                }
+                None
+            }
+            StmtKind::When {
+                body, otherwise, ..
+            } => {
+                for s in body {
+                    if let Some(p) = visit_stmt(s, line, field_name) {
+                        return Some(p);
+                    }
+                }
+                if let Some(alt) = otherwise {
+                    for s in alt {
+                        if let Some(p) = visit_stmt(s, line, field_name) {
+                            return Some(p);
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    for sec in &program.sections {
+        for s in &sec.body {
+            if let Some(p) = visit_stmt(s, line, field_name) {
+                return Some(p);
+            }
+        }
+    }
+    for item in &program.items {
+        match item {
+            TopItem::Fn { stmt, .. } => {
+                if let Some(p) = visit_stmt(stmt, line, field_name) {
+                    return Some(p);
+                }
+            }
+            TopItem::Impl(imp) => {
+                for (_, m) in &imp.methods {
+                    if let Some(p) = visit_stmt(m, line, field_name) {
+                        return Some(p);
+                    }
+                }
+            }
+            TopItem::Test(t) => {
+                for s in &t.body {
+                    if let Some(p) = visit_stmt(s, line, field_name) {
+                        return Some(p);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut exprs = Vec::new();
+    collect_program_exprs(program, &mut exprs);
+    for e in exprs {
+        if let ExprKind::Match { arms, .. } = &e.kind {
+            for arm in arms {
+                if arm.line == line
+                    && let Some(p) = find_match_struct_pat_in_pat(&arm.pat, field_name)
+                {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_struct_def_by_name<'a>(
+    program: &Program,
+    good: &'a GoodSnapshot,
+    name: &str,
+) -> Option<&'a infer::StructDefInfo> {
+    if let Some(sdef) = good
+        .analysis
+        .struct_defs
+        .values()
+        .find(|s| s.module_id == ROOT_MODULE_ID && s.name == name)
+    {
+        return Some(sdef);
+    }
+    for (idx, decl) in program.imports.iter().enumerate() {
+        if let ImportRoot::Local(_) = &decl.root
+            && let Some(&mod_id) = good.module_graph.root_imports.get(&idx)
+        {
+            let orig = match (&decl.sub_path[..], &decl.spec) {
+                ([], ImportSpec::Items(items)) => items.iter().find_map(|it| {
+                    let local = it
+                        .alias
+                        .as_deref()
+                        .or_else(|| it.path.last().map(String::as_str))?;
+                    (local == name)
+                        .then(|| it.path.last().map(String::as_str))
+                        .flatten()
+                }),
+                ([o], ImportSpec::Module { alias }) => {
+                    let local = alias.as_deref().unwrap_or(o);
+                    (local == name).then_some(o.as_str())
+                }
+                ([], ImportSpec::Glob) => Some(name),
+                _ => None,
+            };
+            if let Some(orig) = orig
+                && let Some(sdef) = good
+                    .analysis
+                    .struct_defs
+                    .values()
+                    .find(|s| s.module_id == mod_id && s.name == orig)
+            {
+                return Some(sdef);
+            }
+        }
+    }
+    good.analysis.struct_defs.values().find(|s| s.name == name)
+}
+
+fn format_vis_item_hover(orig: &str, alias: Option<&str>) -> Option<String> {
+    if orig == "VisScene" {
+        return Some(match alias {
+            Some(a) if a != "VisScene" => format!(
+                "```aoclang\ntype {a} = vis::VisScene\n```\nOpaque handle to an open visualization scene."
+            ),
+            _ => "```aoclang\ntype VisScene\n```\nOpaque handle to an open visualization scene."
+                .to_string(),
+        });
+    }
+    let ve = builtins::lookup_vis_op(orig)?;
+    Some(match alias {
+        Some(a) if a != orig => format!(
+            "```aoclang\n// alias {a} -> vis::{orig}\n{}\n```\n{}",
+            ve.signature, ve.doc
+        ),
+        _ => format!("```aoclang\n{}\n```\n{}", ve.signature, ve.doc),
+    })
+}
+
+fn wrap_alias_hover(md: String, alias: Option<&str>, orig: &str) -> String {
+    let Some(a) = alias else {
+        return md;
+    };
+    if a == orig {
+        return md;
+    }
+    if let Some(rest) = md.strip_prefix("```aoclang\n") {
+        format!("```aoclang\n// alias {a} -> {orig}\n{rest}")
+    } else {
+        format!("`{a}` (alias for `{orig}`)\n\n{md}")
+    }
+}
+
+fn hover_module_item(
+    graph: &ModuleGraph,
+    analysis: Option<&Analysis>,
+    module_id: usize,
+    orig: &str,
+    alias: Option<&str>,
+) -> Option<String> {
+    let mut visited = BTreeSet::new();
+    hover_module_item_rec(graph, analysis, module_id, orig, alias, &mut visited)
+}
+
+fn hover_module_item_rec(
+    graph: &ModuleGraph,
+    analysis: Option<&Analysis>,
+    module_id: usize,
+    orig: &str,
+    alias: Option<&str>,
+    visited: &mut BTreeSet<usize>,
+) -> Option<String> {
+    if !visited.insert(module_id) {
+        return None;
+    }
+    let loaded = graph.modules.get(module_id)?;
+
+    if let Some(a) = analysis {
+        if let Some(md) = format_fn_hover(a, &Scope::Module(loaded.id), orig).or_else(|| {
+            format_fn_hover(
+                a,
+                &Scope::ModFn {
+                    module_id: loaded.id,
+                    name: orig.to_string(),
+                },
+                orig,
+            )
+        }) {
+            return Some(wrap_alias_hover(md, alias, orig));
+        }
+        if let Some(sdef) = a
+            .struct_defs
+            .values()
+            .find(|s| s.module_id == loaded.id && s.name == orig)
+        {
+            let md = format_struct_def_hover(a, sdef);
+            return Some(wrap_alias_hover(md, alias, orig));
+        }
+        if let Some(edef) = a
+            .enum_defs
+            .values()
+            .find(|e| e.module_id == loaded.id && e.name == orig)
+        {
+            let md = format_enum_def_hover(a, edef);
+            return Some(wrap_alias_hover(md, alias, orig));
+        }
+    }
+
+    // AST fallback (also handles `TopItem::TypeAlias` and `TopItem::Const`!)
+    for item in &loaded.program.items {
+        match item {
+            TopItem::TypeAlias(ta) if ta.name == orig => {
+                let pub_kw = if ta.is_pub { "pub " } else { "" };
+                let gens = if ta.generics.is_empty() {
+                    String::new()
+                } else {
+                    let gs: Vec<_> = ta.generics.iter().map(|g| g.name.as_str()).collect();
+                    format!("<{}>", gs.join(", "))
+                };
+                let md = format!(
+                    "```aoclang\n{pub_kw}type {}{gens} = {}\n```",
+                    ta.name,
+                    format_type_expr(&ta.target)
+                );
+                return Some(wrap_alias_hover(md, alias, orig));
+            }
+            TopItem::Struct(s) if s.name == orig => {
+                let mut out = format!("```aoclang\nstruct {} {{\n", s.name);
+                for f in &s.fields {
+                    let pub_kw = if f.is_pub { "pub " } else { "" };
+                    out.push_str(&format!(
+                        "    {pub_kw}{}: {}\n",
+                        f.name,
+                        format_type_expr(&f.ty)
+                    ));
+                }
+                out.push_str("}\n```");
+                return Some(wrap_alias_hover(out, alias, orig));
+            }
+            TopItem::Union(u) if u.name == orig => {
+                let mut out = format!("```aoclang\nunion {} {{\n", u.name);
+                for f in &u.fields {
+                    let pub_kw = if f.is_pub { "pub " } else { "" };
+                    out.push_str(&format!(
+                        "    {pub_kw}{}: {}\n",
+                        f.name,
+                        format_type_expr(&f.ty)
+                    ));
+                }
+                out.push_str("}\n```");
+                return Some(wrap_alias_hover(out, alias, orig));
+            }
+            TopItem::Bitfield(b) if b.name == orig => {
+                let mut out = format!(
+                    "```aoclang\nbitfield {} : {} {{\n",
+                    b.name,
+                    format_type_expr(&b.backing)
+                );
+                for f in &b.fields {
+                    out.push_str(&format!(
+                        "    {}: {} : {}\n",
+                        f.name,
+                        format_type_expr(&f.ty),
+                        f.bits
+                    ));
+                }
+                out.push_str("}\n```");
+                return Some(wrap_alias_hover(out, alias, orig));
+            }
+            TopItem::Enum(e) if e.name == orig => {
+                let mut out = format!("```aoclang\nenum {} {{\n", e.name);
+                for v in &e.variants {
+                    out.push_str(&format!("    {}\n", v.name));
+                }
+                out.push_str("}\n```");
+                return Some(wrap_alias_hover(out, alias, orig));
+            }
+            TopItem::Const(c) if c.name == orig => {
+                let ty_str = analysis
+                    .and_then(|a| {
+                        a.expr_types
+                            .get(&c.value.id)
+                            .map(|t| format_type(&a.table.resolve(t), &a.type_names))
+                    })
+                    .or_else(|| c.ty_expr.as_ref().map(format_type_expr))
+                    .unwrap_or_else(|| "?".to_string());
+                let md = format!("```aoclang\nconst {}: {ty_str}\n```", c.name);
+                return Some(wrap_alias_hover(md, alias, orig));
+            }
+            TopItem::Fn { is_pub, stmt } => {
+                if let StmtKind::FnDef { name, params, .. } = &stmt.kind
+                    && name == orig
+                {
+                    let pub_kw = if *is_pub { "pub " } else { "" };
+                    let sig = if let Some(fsig) = loaded.program.fn_sigs.get(&stmt.id)
+                        && !fsig.params.is_empty()
+                    {
+                        let ps: Vec<_> = fsig
+                            .params
+                            .iter()
+                            .map(|p| match &p.ty {
+                                Some(t) => format!("{}: {}", p.name, format_type_expr(t)),
+                                None => p.name.clone(),
+                            })
+                            .collect();
+                        let ret = fsig
+                            .ret
+                            .as_ref()
+                            .map(|r| format!(" -> {}", format_type_expr(r)))
+                            .unwrap_or_default();
+                        format!("{pub_kw}fn {name}({}){ret}", ps.join(", "))
+                    } else {
+                        format!("{pub_kw}fn {name}({})", params.join(", "))
+                    };
+                    let md = format!("```aoclang\n{sig}\n```");
+                    return Some(wrap_alias_hover(md, alias, orig));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Follow `pub import` re-exports
+    for re in &loaded.local_imports {
+        let Some(decl) = loaded.program.imports.get(re.decl_index) else {
+            continue;
+        };
+        if !decl.is_pub {
+            continue;
+        }
+        let target_sym = match (&decl.sub_path[..], &decl.spec) {
+            ([], ImportSpec::Items(items)) => items.iter().find_map(|it| {
+                let local = it
+                    .alias
+                    .as_deref()
+                    .or_else(|| it.path.last().map(String::as_str))?;
+                (local == orig).then(|| it.path.last().cloned()).flatten()
+            }),
+            ([o], ImportSpec::Module { alias: re_alias }) => {
+                let local = re_alias.as_deref().unwrap_or(o);
+                (local == orig).then(|| o.clone())
+            }
+            ([], ImportSpec::Glob) => Some(orig.to_string()),
+            _ => None,
+        };
+        if let Some(next_orig) = target_sym
+            && let Some(md) = hover_module_item_rec(
+                graph,
+                analysis,
+                re.target_module_id,
+                &next_orig,
+                alias.or(Some(orig)),
+                visited,
+            )
+        {
+            return Some(md);
+        }
+    }
+    None
+}
+
+fn hover_local_type_alias_ast(prog: &Program, word: &str) -> Option<String> {
+    for item in &prog.items {
+        if let TopItem::TypeAlias(ta) = item
+            && ta.name == word
+        {
+            let pub_kw = if ta.is_pub { "pub " } else { "" };
+            let gens = if ta.generics.is_empty() {
+                String::new()
+            } else {
+                let gs: Vec<_> = ta.generics.iter().map(|g| g.name.as_str()).collect();
+                format!("<{}>", gs.join(", "))
+            };
+            return Some(format!(
+                "```aoclang\n{pub_kw}type {}{gens} = {}\n```",
+                ta.name,
+                format_type_expr(&ta.target)
+            ));
+        }
+    }
+    None
+}
+
+fn is_inside_enum_decl(source: &str, line: u32) -> bool {
+    let lines: Vec<&str> = source.split('\n').collect();
+    let target_idx = line.saturating_sub(1) as usize;
+    for idx in (0..target_idx.min(lines.len())).rev() {
+        let raw = lines[idx].strip_suffix('\r').unwrap_or(lines[idx]);
+        let clean = if idx == 0 {
+            raw.strip_prefix('\u{feff}').unwrap_or(raw)
+        } else {
+            raw
+        };
+        if clean.trim().is_empty() || clean.trim_start().starts_with("//") {
+            continue;
+        }
+        if !clean.starts_with([' ', '\t']) {
+            let t = clean.trim_start();
+            return t.starts_with("enum ") || t.starts_with("pub enum ");
+        }
+    }
+    false
+}
+
+fn is_type_annotation_context(
+    source: &str,
+    line: u32,
+    col: u32,
+    line_text: &str,
+    before_cursor: &str,
+    prefix: &str,
+) -> bool {
+    let line_clean = line_text.strip_prefix('\u{feff}').unwrap_or(line_text);
+    let trimmed_line = line_clean.trim_start();
+    // Never treat `import`/`use` lines as type annotations
+    if trimmed_line.starts_with("import ")
+        || trimmed_line.starts_with("pub import ")
+        || trimmed_line.starts_with("use ")
+        || trimmed_line.starts_with("pub use ")
+    {
+        return false;
+    }
+
+    let before_raw = &before_cursor[..before_cursor.len().saturating_sub(prefix.len())];
+    let before_no_bom = before_raw.strip_prefix('\u{feff}').unwrap_or(before_raw);
+
+    // Unwrap trailing type prefix modifiers (`&mut`, `&`, `*const`, `*mut`, `[`, `(`)
+    let mut cur = before_no_bom.trim_end();
+    loop {
+        if let Some(r) = cur.strip_suffix("*const") {
+            cur = r.trim_end();
+        } else if let Some(r) = cur.strip_suffix("*mut") {
+            cur = r.trim_end();
+        } else if let Some(r) = cur.strip_suffix("&mut") {
+            cur = r.trim_end();
+        } else if let Some(r) = cur.strip_suffix('&')
+            && !r.ends_with('&')
+        {
+            cur = r.trim_end();
+        } else if let Some(r) = cur.strip_suffix('[') {
+            cur = r.trim_end();
+        } else if let Some(r) = cur.strip_suffix('(') {
+            // Only unwrap `(` when preceded by a type opener (not a function call `foo(`)
+            let rt = r.trim_end();
+            if rt.ends_with(':') || rt.ends_with("->") || rt.ends_with('<') || rt.ends_with(',') {
+                cur = rt;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+
+    // 1. Return type `-> T`
+    if cur.ends_with("->") {
+        return true;
+    }
+
+    // 2. Cast expression `expr as T`
+    if let Some(before_as) = cur.strip_suffix("as")
+        && before_as
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_whitespace() || c == ')')
+    {
+        return true;
+    }
+
+    // 3. `type Alias = ...`
+    if (trimmed_line.starts_with("type ") || trimmed_line.starts_with("pub type "))
+        && before_no_bom.contains('=')
+        && (cur.ends_with('=') || cur.ends_with(',') || cur.ends_with('<'))
+    {
+        return true;
+    }
+
+    // 4. Generic type arguments `List<T`, `Dict<Str, T`, `Result<T, E`
+    if cur.ends_with('<') || cur.ends_with(',') {
+        let chars: Vec<char> = cur.chars().collect();
+        let mut angle_depth = 0i32;
+        for i in (0..chars.len()).rev() {
+            match chars[i] {
+                '>' => angle_depth += 1,
+                '<' => {
+                    if angle_depth == 0 {
+                        // Identifier immediately touching `<` (no space) with uppercase initial
+                        // (e.g., `List<`, `Result<`, `Box<`, `MyType<`) -> generic type arg!
+                        if i > 0 && is_word_char(chars[i - 1]) {
+                            let mut j = i;
+                            while j > 0 && is_word_char(chars[j - 1]) {
+                                j -= 1;
+                            }
+                            if chars[j].is_uppercase() {
+                                return true;
+                            }
+                        }
+                        break;
+                    }
+                    angle_depth -= 1;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 5. After single `:` (not `::`): `fn f(x: T)`, `let x: T`, `const X: T`, `bitfield F : T`,
+    //    struct/union/bitfield field `x: T`, or AoC typed binding `x: T = ...`
+    if let Some(before_colon) = cur.strip_suffix(':')
+        && !before_colon.ends_with(':')
+    {
+        let bc = before_colon.trim_end();
+        // Inside unclosed `{ ... }` -> struct literal / dict literal unless inside an `enum` variant
+        if find_enclosing_open_brace_pos(source, line, col).is_some()
+            && !is_inside_enum_decl(source, line)
+        {
+            return false;
+        }
+        // Inside unclosed `(...)` (fn parameter list)
+        let mut paren_depth = 0i32;
+        for ch in bc.chars().rev() {
+            match ch {
+                ')' => paren_depth += 1,
+                '(' => {
+                    if paren_depth == 0 {
+                        return true;
+                    }
+                    paren_depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        let bc_trimmed = bc.trim_start();
+        if bc_trimmed.starts_with("let ")
+            || bc_trimmed.starts_with("const ")
+            || bc_trimmed.starts_with("pub const ")
+            || bc_trimmed.starts_with("bitfield ")
+            || bc_trimmed.starts_with("pub bitfield ")
+        {
+            return true;
+        }
+        // Struct/union field (`pub field:` or `field:`) or typed assign (`x:`)
+        let candidate_ident = bc_trimmed.strip_prefix("pub ").unwrap_or(bc_trimmed).trim();
+        if is_ident(candidate_ident)
+            && !matches!(
+                candidate_ident,
+                "common"
+                    | "const"
+                    | "part1"
+                    | "part2"
+                    | "else"
+                    | "unsafe"
+                    | "do"
+                    | "default"
+                    | "otherwise"
+            )
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn scan_source_type_decls(source: &str) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    for (idx, raw) in source.lines().enumerate() {
+        let clean = if idx == 0 {
+            raw.strip_prefix('\u{feff}').unwrap_or(raw)
+        } else {
+            raw
+        };
+        let t = clean.trim_start();
+        let after_pub = t.strip_prefix("pub ").unwrap_or(t);
+        let matched = [
+            ("struct ", "struct"),
+            ("enum ", "enum"),
+            ("union ", "union"),
+            ("bitfield ", "bitfield"),
+            ("type ", "type"),
+        ]
+        .into_iter()
+        .find_map(|(pfx, kw)| after_pub.strip_prefix(pfx).map(|rest| (kw, rest)));
+        if let Some((kw, rest)) = matched {
+            let name: String = rest
+                .trim_start()
+                .chars()
+                .take_while(|c| is_word_char(*c))
+                .collect();
+            if is_ident(&name) {
+                out.push((kw, name));
+            }
+        }
+    }
+    out
+}
+
+fn item_type_kind_in_program(prog: &Program, name: &str) -> Option<(u32, String)> {
+    for item in &prog.items {
+        match item {
+            TopItem::Struct(s) if s.name == name => {
+                return Some((22, format!("struct {}", s.name)));
+            }
+            TopItem::Union(u) if u.name == name => {
+                return Some((22, format!("union {}", u.name)));
+            }
+            TopItem::Bitfield(b) if b.name == name => {
+                return Some((22, format!("bitfield {}", b.name)));
+            }
+            TopItem::Enum(e) if e.name == name => {
+                return Some((13, format!("enum {}", e.name)));
+            }
+            TopItem::TypeAlias(ta) if ta.name == name => {
+                return Some((7, format!("type = {}", format_type_expr(&ta.target))));
+            }
+            TopItem::Extern(eb) => {
+                for ei in &eb.items {
+                    if let aoclang_core::ast::ExternItem::Type { name: ename, .. } = ei
+                        && ename == name
+                    {
+                        return Some((7, "extern type".to_string()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn item_kind_in_program(prog: &Program, name: &str) -> Option<(u32, String)> {
+    if let Some(res) = item_type_kind_in_program(prog, name) {
+        return Some(res);
+    }
+    for item in &prog.items {
+        match item {
+            TopItem::Fn { stmt, .. } => {
+                if let StmtKind::FnDef { name: fname, .. } = &stmt.kind
+                    && fname == name
+                {
+                    return Some((3, format!("fn {fname}")));
+                }
+            }
+            TopItem::Const(c) if c.name == name => {
+                return Some((21, "const".to_string()));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_section_header_line(source: &str, sec_name: &str, body: &[Stmt]) -> u32 {
+    let first_body_line = body.first().map(|s| s.line);
+    let mut best: Option<u32> = None;
+    for (idx, raw) in source.lines().enumerate() {
+        let clean = if idx == 0 {
+            raw.strip_prefix('\u{feff}').unwrap_or(raw)
+        } else {
+            raw
+        };
+        let t = clean.trim_start();
+        if let Some(rest) = t.strip_prefix(sec_name)
+            && rest.trim_start().starts_with(':')
+        {
+            let line_no = idx as u32 + 1;
+            if let Some(fbl) = first_body_line {
+                if line_no <= fbl {
+                    best = Some(line_no);
+                }
+            } else {
+                return line_no;
+            }
+        }
+    }
+    best.or(first_body_line).unwrap_or(1)
+}
+
+fn line_indent_width(s: &str) -> usize {
+    let mut w = 0;
+    for ch in s.chars() {
+        match ch {
+            ' ' => w += 1,
+            '\t' => w += 4,
+            _ => break,
+        }
+    }
+    w
+}
+
+fn strip_line_comment(s: &str) -> &str {
+    let mut in_str = false;
+    let mut escaped = false;
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            return &s[..i];
+        }
+        i += 1;
+    }
+    s
+}
+
+fn compute_folding_ranges(source: &str) -> Vec<FoldingRangeInfo> {
+    let lines: Vec<&str> = source
+        .split('\n')
+        .enumerate()
+        .map(|(idx, l)| {
+            let no_cr = l.strip_suffix('\r').unwrap_or(l);
+            if idx == 0 {
+                no_cr.strip_prefix('\u{feff}').unwrap_or(no_cr)
+            } else {
+                no_cr
+            }
+        })
+        .collect();
+    let n = lines.len();
+    let mut raw_ranges: Vec<FoldingRangeInfo> = Vec::new();
+
+    // 1. Consecutive `//` comment blocks
+    let mut i = 0;
+    while i < n {
+        if lines[i].trim_start().starts_with("//") {
+            let start = i;
+            while i + 1 < n && lines[i + 1].trim_start().starts_with("//") {
+                i += 1;
+            }
+            if i > start {
+                raw_ranges.push(FoldingRangeInfo {
+                    start_line: start as u32 + 1,
+                    end_line: i as u32 + 1,
+                    kind: Some("comment"),
+                });
+            }
+        }
+        i += 1;
+    }
+
+    // 2. Consecutive `import` / `use` blocks
+    let is_import_line = |s: &str| {
+        let t = s.trim_start();
+        t.starts_with("import ")
+            || t.starts_with("pub import ")
+            || t.starts_with("use ")
+            || t.starts_with("pub use ")
+    };
+    let mut i = 0;
+    while i < n {
+        if is_import_line(lines[i]) {
+            let start = i;
+            while i + 1 < n && is_import_line(lines[i + 1]) {
+                i += 1;
+            }
+            if i > start {
+                raw_ranges.push(FoldingRangeInfo {
+                    start_line: start as u32 + 1,
+                    end_line: i as u32 + 1,
+                    kind: Some("imports"),
+                });
+            }
+        }
+        i += 1;
+    }
+
+    // 3. Indentation-scoped blocks (`part1:`, `fn foo():`, `struct S:`, `if ...:`, etc.)
+    for start in 0..n {
+        let code = strip_line_comment(lines[start]).trim_end();
+        if code.trim().is_empty() || !code.ends_with(':') {
+            continue;
+        }
+        let base_indent = line_indent_width(lines[start]);
+        let mut last_content = start;
+        for (j, l) in lines.iter().enumerate().skip(start + 1) {
+            if l.trim().is_empty() {
+                continue;
+            }
+            if line_indent_width(l) > base_indent {
+                last_content = j;
+            } else {
+                break;
+            }
+        }
+        if last_content > start {
+            raw_ranges.push(FoldingRangeInfo {
+                start_line: start as u32 + 1,
+                end_line: last_content as u32 + 1,
+                kind: None,
+            });
+        }
+    }
+
+    // 4. Multi-line delimited blocks `{ ... }`, `[ ... ]`, `( ... )`
+    let mut stack: Vec<(char, u32)> = Vec::new();
+    for (idx, l) in lines.iter().enumerate() {
+        let line_no = idx as u32 + 1;
+        let code = strip_line_comment(l);
+        let mut in_str = false;
+        let mut escaped = false;
+        for ch in code.chars() {
+            if in_str {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_str = true,
+                '{' | '[' | '(' => stack.push((ch, line_no)),
+                '}' | ']' | ')' => {
+                    let expected = match ch {
+                        '}' => '{',
+                        ']' => '[',
+                        _ => '(',
+                    };
+                    if let Some(pos) = stack.iter().rposition(|(c, _)| *c == expected) {
+                        let (_, sline) = stack.remove(pos);
+                        if line_no > sline {
+                            raw_ranges.push(FoldingRangeInfo {
+                                start_line: sline,
+                                end_line: line_no,
+                                kind: None,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    raw_ranges.sort_by_key(|r| (r.start_line, r.end_line));
+    let mut deduped: Vec<FoldingRangeInfo> = Vec::with_capacity(raw_ranges.len());
+    for r in raw_ranges {
+        if let Some(last) = deduped.last_mut()
+            && last.start_line == r.start_line
+            && last.end_line == r.end_line
+        {
+            if last.kind.is_none() && r.kind.is_some() {
+                last.kind = r.kind;
+            }
+            continue;
+        }
+        deduped.push(r);
+    }
+    deduped
+}
+
+#[cfg(test)]
+mod vis_lsp_tests {
+    use super::*;
+
+    #[test]
+    fn vis_glob_yields_to_prelude_and_explicit_imports() {
+        for (imports, visual) in [
+            ("use vis::*", false),
+            ("use vis::*\nuse vis::path", true),
+            ("use vis::{path}\nuse vis::*", true),
+        ] {
+            let code = format!("{imports}\npart1:\n    pass");
+            let ua = analyze_unit(
+                &code,
+                CompileOptions::aoc_default(),
+                None,
+                BTreeMap::new(),
+                None,
+            );
+            let line = code.lines().count() as u32;
+            let choices = ua.complete_at(line, 5);
+            let path = choices.iter().find(|c| c.label == "path").unwrap();
+            let vis_signature = builtins::lookup_vis_op("path").unwrap().signature;
+            assert_eq!(
+                path.detail.as_deref() == Some(vis_signature),
+                visual,
+                "{imports}"
+            );
+        }
+    }
+
+    #[test]
+    fn vis_dot_colon_and_scene_handle_completions_and_hover_work_cold() {
+        let cold_dot = "use vis\npart1:\n    vis.";
+        let ua_dot = analyze_unit(
+            cold_dot,
+            CompileOptions::aoc_default(),
+            None,
+            BTreeMap::new(),
+            None,
+        );
+        let cands_dot = ua_dot.complete_at(3, 9);
+        assert!(cands_dot.iter().any(|c| c.label == "scene"));
+        assert!(cands_dot.iter().any(|c| c.label == "midpoint"));
+
+        let cold_colon = "use vis as v\npart1:\n    v::";
+        let ua_colon = analyze_unit(
+            cold_colon,
+            CompileOptions::aoc_default(),
+            None,
+            BTreeMap::new(),
+            None,
+        );
+        let cands_colon = ua_colon.complete_at(3, 8);
+        assert!(cands_colon.iter().any(|c| c.label == "arrow"));
+        assert!(cands_colon.iter().any(|c| c.label == "VisScene"));
+
+        let valid = "use vis\npart1:\n    sc = vis.scene(\"A\")\n    sc.point((1, 2))\n";
+        let ua_valid = analyze_unit(
+            valid,
+            CompileOptions::aoc_default(),
+            None,
+            BTreeMap::new(),
+            None,
+        );
+        assert!(
+            ua_valid.diagnostics.is_empty(),
+            "{:?}",
+            ua_valid.diagnostics
+        );
+        let hover_sc = ua_valid.hover_at(3, 5).expect("hover on sc");
+        assert!(
+            hover_sc.markdown.contains("VisScene"),
+            "{}",
+            hover_sc.markdown
+        );
+
+        let with_handle_dot = "use vis\npart1:\n    sc = vis.scene(\"A\")\n    sc.";
+        let ua_hdot = analyze_unit(
+            with_handle_dot,
+            CompileOptions::aoc_default(),
+            None,
+            BTreeMap::new(),
+            ua_valid.good.clone(),
+        );
+        let cands_h = ua_hdot.complete_at(4, 8);
+        let step = cands_h.iter().find(|c| c.label == "step").unwrap();
+        assert_eq!(
+            step.detail.as_deref(),
+            Some("fn step([caption], [focus=...], [ms=800])")
+        );
+        assert!(!cands_h.iter().any(|c| c.label == "title"));
+    }
 }

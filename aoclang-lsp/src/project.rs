@@ -253,6 +253,7 @@ fn value_as_string_list(val: Option<&toml::Value>) -> Vec<String> {
 }
 
 pub fn parse_manifest_toml(text: &str, manifest_dir: &Path) -> ManifestConfig {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let Ok(raw) = toml::from_str::<RawManifest>(text) else {
         return ManifestConfig::default();
     };
@@ -653,7 +654,12 @@ fn collect_rust_crate_names(
         return;
     }
 
-    for raw_line in source.lines() {
+    for (idx, raw_line) in source.lines().enumerate() {
+        let raw_line = if idx == 0 {
+            raw_line.strip_prefix('\u{feff}').unwrap_or(raw_line)
+        } else {
+            raw_line
+        };
         let trimmed = raw_line.trim();
         let rest = trimmed
             .strip_prefix("pub import ")
@@ -746,5 +752,6 @@ pub fn to_extern_crate_meta(rm: &RustCrateMeta) -> ExternCrateMeta {
         structs,
         macros: rm.macros.clone(),
         traits: rm.traits.iter().map(|t| t.path.clone()).collect(),
+        cfg_out_fns: rm.cfg_out_fns.clone(),
     }
 }

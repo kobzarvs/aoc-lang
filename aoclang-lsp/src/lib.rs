@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::analysis::{GoodSnapshot, UnitAnalysis, analyze_unit};
+use crate::analysis::{DocumentSymbolInfo, GoodSnapshot, UnitAnalysis, analyze_unit};
 use crate::project::resolve_project_context;
 use crate::protocol::{
     char_col_to_utf16, line_slice_trimmed, path_to_uri, read_message, uri_to_path,
@@ -98,7 +98,9 @@ impl LspServer {
                                 "completionProvider": {
                                     "triggerCharacters": [".", ":", "@"]
                                 },
-                                "definitionProvider": true
+                                "definitionProvider": true,
+                                "documentSymbolProvider": true,
+                                "foldingRangeProvider": true
                             },
                             "serverInfo": {
                                 "name": "aoclang-lsp",
@@ -213,6 +215,30 @@ impl LspServer {
                         .get("params")
                         .and_then(|p| self.handle_definition(p))
                         .unwrap_or(Value::Null);
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap_or(Value::Null),
+                        "result": result
+                    });
+                    write_message(&mut writer, &resp)?;
+                }
+                Some("textDocument/documentSymbol") => {
+                    let result = msg
+                        .get("params")
+                        .map(|p| self.handle_document_symbol(p))
+                        .unwrap_or_else(|| json!([]));
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap_or(Value::Null),
+                        "result": result
+                    });
+                    write_message(&mut writer, &resp)?;
+                }
+                Some("textDocument/foldingRange") => {
+                    let result = msg
+                        .get("params")
+                        .map(|p| self.handle_folding_range(p))
+                        .unwrap_or_else(|| json!([]));
                     let resp = json!({
                         "jsonrpc": "2.0",
                         "id": id.unwrap_or(Value::Null),
@@ -601,6 +627,221 @@ impl LspServer {
             }
         }
     }
+
+    fn handle_document_symbol(&self, params: &Value) -> Value {
+        let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
+            return json!([]);
+        };
+        let Some(doc) = self.documents.get(uri) else {
+            return json!([]);
+        };
+        match &doc.analyzed {
+            AnalyzedDoc::Aoc(unit) => {
+                let items: Vec<Value> = unit
+                    .document_symbols()
+                    .iter()
+                    .map(|s| doc_symbol_to_json_aoc(s, &doc.text))
+                    .collect();
+                Value::Array(items)
+            }
+            AnalyzedDoc::Rust(blocks) => {
+                let items: Vec<Value> = blocks
+                    .iter()
+                    .map(|(block, unit)| {
+                        let start_line = block.body_start_line.saturating_sub(1);
+                        let end_line = block
+                            .body_end_line
+                            .max(block.body_start_line)
+                            .saturating_sub(1);
+                        let end_line_text = line_slice_trimmed(
+                            &doc.text,
+                            block.body_end_line.max(block.body_start_line),
+                        );
+                        let end_char = char_col_to_utf16(
+                            end_line_text,
+                            end_line_text.chars().count() as u32 + 1,
+                        );
+                        let start_line_text = line_slice_trimmed(&doc.text, block.body_start_line);
+                        let start_char =
+                            char_col_to_utf16(start_line_text, block.first_line_col_offset + 1);
+                        let children: Vec<Value> = unit
+                            .document_symbols()
+                            .iter()
+                            .map(|s| doc_symbol_to_json_rs(s, block, &unit.source, &doc.text))
+                            .collect();
+                        json!({
+                            "name": block.name,
+                            "kind": 2,
+                            "range": {
+                                "start": { "line": start_line, "character": start_char },
+                                "end": { "line": end_line, "character": end_char }
+                            },
+                            "selectionRange": {
+                                "start": { "line": start_line, "character": start_char },
+                                "end": { "line": start_line, "character": start_char }
+                            },
+                            "children": children
+                        })
+                    })
+                    .collect();
+                Value::Array(items)
+            }
+        }
+    }
+
+    fn handle_folding_range(&self, params: &Value) -> Value {
+        let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
+            return json!([]);
+        };
+        let Some(doc) = self.documents.get(uri) else {
+            return json!([]);
+        };
+        let mut ranges: Vec<(u32, u32, Option<&'static str>)> = Vec::new();
+        match &doc.analyzed {
+            AnalyzedDoc::Aoc(unit) => {
+                for r in unit.folding_ranges() {
+                    let s = r.start_line.saturating_sub(1);
+                    let e = r.end_line.saturating_sub(1);
+                    if e > s {
+                        ranges.push((s, e, r.kind));
+                    }
+                }
+            }
+            AnalyzedDoc::Rust(blocks) => {
+                for (block, unit) in blocks {
+                    let b_start = block.body_start_line.saturating_sub(1);
+                    let b_end = block.body_end_line.saturating_sub(1);
+                    if b_end > b_start {
+                        ranges.push((b_start, b_end, None));
+                    }
+                    for r in unit.folding_ranges() {
+                        let s = b_start + r.start_line.saturating_sub(1);
+                        let e = (b_start + r.end_line.saturating_sub(1)).min(b_end);
+                        if e > s {
+                            ranges.push((s, e, r.kind));
+                        }
+                    }
+                }
+            }
+        }
+        ranges.sort_by_key(|(s, e, _)| (*s, *e));
+        let mut deduped: Vec<(u32, u32, Option<&'static str>)> = Vec::with_capacity(ranges.len());
+        for r in ranges {
+            if let Some(last) = deduped.last_mut()
+                && last.0 == r.0
+                && last.1 == r.1
+            {
+                if last.2.is_none() && r.2.is_some() {
+                    last.2 = r.2;
+                }
+                continue;
+            }
+            deduped.push(r);
+        }
+        let items: Vec<Value> = deduped
+            .into_iter()
+            .map(|(s, e, kind)| {
+                let mut obj = json!({
+                    "startLine": s,
+                    "endLine": e
+                });
+                if let Some(k) = kind {
+                    obj["kind"] = json!(k);
+                }
+                obj
+            })
+            .collect();
+        Value::Array(items)
+    }
+}
+
+fn doc_symbol_to_json_aoc(sym: &DocumentSymbolInfo, doc_text: &str) -> Value {
+    let start_line_1 = sym.start_line.max(1);
+    let end_line_1 = sym.end_line.max(start_line_1);
+    let end_line_text = line_slice_trimmed(doc_text, end_line_1);
+    let mut end_char = char_col_to_utf16(end_line_text, end_line_text.chars().count() as u32 + 1);
+
+    let sel_line_1 = sym.sel_line.clamp(start_line_1, end_line_1);
+    let sel_line_text = line_slice_trimmed(doc_text, sel_line_1);
+    let sel_start = char_col_to_utf16(sel_line_text, sym.sel_col);
+    let sel_end = char_col_to_utf16(sel_line_text, sym.sel_end_col).max(sel_start);
+    if sel_line_1 == end_line_1 && sel_end > end_char {
+        end_char = sel_end;
+    }
+
+    let children: Vec<Value> = sym
+        .children
+        .iter()
+        .map(|c| doc_symbol_to_json_aoc(c, doc_text))
+        .collect();
+    let mut obj = json!({
+        "name": sym.name,
+        "kind": sym.kind,
+        "range": {
+            "start": { "line": start_line_1 - 1, "character": 0 },
+            "end": { "line": end_line_1 - 1, "character": end_char }
+        },
+        "selectionRange": {
+            "start": { "line": sel_line_1 - 1, "character": sel_start },
+            "end": { "line": sel_line_1 - 1, "character": sel_end }
+        },
+        "children": children
+    });
+    if let Some(ref d) = sym.detail {
+        obj["detail"] = json!(d);
+    }
+    obj
+}
+
+fn doc_symbol_to_json_rs(
+    sym: &DocumentSymbolInfo,
+    block: &ExtractedBlock,
+    unit_text: &str,
+    rs_text: &str,
+) -> Value {
+    let start_line_1 = sym.start_line.max(1);
+    let end_line_1 = sym.end_line.max(start_line_1);
+    let end_unit_line = line_slice_trimmed(unit_text, end_line_1);
+    let end_unit_col = end_unit_line.chars().count() as u32 + 1;
+
+    let (rs_start_line, rs_start_char) = unit_pos_to_rs(block, rs_text, start_line_1, 1);
+    let (rs_end_line, mut rs_end_char) = unit_pos_to_rs(block, rs_text, end_line_1, end_unit_col);
+
+    let sel_line_1 = sym.sel_line.clamp(start_line_1, end_line_1);
+    let (rs_sel_line, rs_sel_start) = unit_pos_to_rs(block, rs_text, sel_line_1, sym.sel_col);
+    let (_, rs_sel_end_raw) = unit_pos_to_rs(block, rs_text, sel_line_1, sym.sel_end_col);
+    let rs_sel_end = rs_sel_end_raw.max(rs_sel_start);
+    let rs_start_char_adj = if rs_sel_line == rs_start_line {
+        rs_start_char.min(rs_sel_start)
+    } else {
+        rs_start_char
+    };
+    if rs_sel_line == rs_end_line && rs_sel_end > rs_end_char {
+        rs_end_char = rs_sel_end;
+    }
+
+    let children: Vec<Value> = sym
+        .children
+        .iter()
+        .map(|c| doc_symbol_to_json_rs(c, block, unit_text, rs_text))
+        .collect();
+    let mut obj = json!({
+        "name": sym.name,
+        "kind": sym.kind,
+        "range": {
+            "start": { "line": rs_start_line, "character": rs_start_char_adj },
+            "end": { "line": rs_end_line, "character": rs_end_char }
+        },
+        "selectionRange": {
+            "start": { "line": rs_sel_line, "character": rs_sel_start },
+            "end": { "line": rs_sel_line, "character": rs_sel_end }
+        },
+        "children": children
+    });
+    if let Some(ref d) = sym.detail {
+        obj["detail"] = json!(d);
+    }
+    obj
 }
 
 fn analyze_doc_with_root(

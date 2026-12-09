@@ -498,8 +498,16 @@ fn stdio_standalone_aoc_profile_defaults_and_grid_completion() {
         .filter_map(|it| it.get("label").and_then(Value::as_str))
         .collect();
     assert!(
-        dot_labels.contains(&"neighbors4"),
-        "Grid method expected: {dot_labels:?}"
+        dot_labels.contains(&"neighbors"),
+        "Grid method `neighbors` expected: {dot_labels:?}"
+    );
+    assert!(
+        dot_labels.contains(&"cols") && dot_labels.contains(&"bfs"),
+        "Grid real members `cols`/`bfs` expected: {dot_labels:?}"
+    );
+    assert!(
+        !dot_labels.contains(&"neighbors4") && !dot_labels.contains(&"in_bounds"),
+        "phantom Grid methods must be absent: {dot_labels:?}"
     );
     assert!(
         dot_labels.contains(&"w"),
@@ -1130,5 +1138,1374 @@ fn stdio_definition_rejects_parent_traversal_outside_project_root() {
         Some(&Value::Null),
         "definition must not escape project root via .. traversal: {def}"
     );
+    assert_eq!(lsp.shutdown_and_exit(), 0);
+}
+
+#[test]
+fn stdio_s07_builtin_members_geometry_and_grid_parity() {
+    let tmp = TempDir::new("s07_builtins");
+    let day_path = tmp.path().join("day_geom.aoc");
+    let day_src = concat!(
+        "part1:\n",
+        "    g = Grid([\"#.\", \"..\"])\n",
+        "    ri = RectIndex([(0, 0), (1, 1)])\n",
+        "    r2 = Rectangle((0, 0), (2, 2))\n",
+        "    b3 = Box((0, 0, 0), (2, 2, 2))\n",
+        "    seg = Segment((0, 0), (2, 2))\n",
+        "    ray = Ray((0, 0), (1, 0))\n",
+        "    ln = Line((0, 0), (1, 0))\n",
+        "    circ = Circle((0, 0), 3)\n",
+        "    sph = Sphere((0, 0, 0), 3)\n",
+        "    n = 65\n",
+        "    print(g.w + r2.area + b3.volume + n)\n",
+        "    print(seg.len + (circ.r as float) + (sph.r as float))\n",
+    );
+    fs::write(&day_path, day_src).unwrap();
+    let day_uri = path_to_uri(&day_path);
+
+    let mut lsp = LspHarness::spawn();
+    lsp.initialize(tmp.path());
+    lsp.notify(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": day_uri,
+                "languageId": "aoclang",
+                "version": 1,
+                "text": day_src
+            }
+        }),
+    );
+    let diags = lsp.wait_diagnostics(&day_uri);
+    assert!(diags.is_empty(), "expected clean AoC geom file: {diags:?}");
+
+    let mut version = 2i64;
+    let mut dot_labels_for = |expr: &str| -> Vec<String> {
+        let src = format!("{day_src}    _ = {expr}.\n");
+        let line = day_src.lines().count() as u32;
+        let col = (9 + expr.len()) as u32;
+        lsp.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": day_uri, "version": version },
+                "contentChanges": [{ "text": src }]
+            }),
+        );
+        version += 1;
+        let _ = lsp.wait_diagnostics(&day_uri);
+        let resp = lsp.request(
+            "textDocument/completion",
+            json!({
+                "textDocument": { "uri": day_uri },
+                "position": { "line": line, "character": col }
+            }),
+        );
+        resp.get("result")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(|it| it.get("label").and_then(Value::as_str).map(str::to_string))
+            .collect()
+    };
+
+    let ri = dot_labels_for("ri");
+    assert!(
+        ri.contains(&"any".to_string()) && ri.contains(&"count".to_string()),
+        "ri: {ri:?}"
+    );
+    assert!(
+        !ri.contains(&"area".to_string()) && !ri.contains(&"corners".to_string()),
+        "ri: {ri:?}"
+    );
+
+    let r2 = dot_labels_for("r2");
+    assert!(
+        r2.contains(&"area".to_string()) && r2.contains(&"resize".to_string()),
+        "r2: {r2:?}"
+    );
+    assert!(
+        !r2.contains(&"volume".to_string()),
+        "2D Rectangle must not have volume: {r2:?}"
+    );
+
+    let b3 = dot_labels_for("b3");
+    assert!(
+        b3.contains(&"volume".to_string()) && b3.contains(&"resize".to_string()),
+        "b3: {b3:?}"
+    );
+    assert!(
+        !b3.contains(&"area".to_string()),
+        "3D Box must not have area: {b3:?}"
+    );
+
+    let seg = dot_labels_for("seg");
+    assert!(
+        seg.contains(&"a".to_string()) && seg.contains(&"intersect".to_string()),
+        "seg: {seg:?}"
+    );
+
+    let ray = dot_labels_for("ray");
+    assert!(
+        ray.contains(&"origin".to_string()) && ray.contains(&"at".to_string()),
+        "ray: {ray:?}"
+    );
+
+    let ray_static = dot_labels_for("Ray");
+    assert!(
+        ray_static.contains(&"through".to_string()),
+        "Ray static members: {ray_static:?}"
+    );
+
+    let ln = dot_labels_for("ln");
+    assert!(
+        ln.contains(&"dir".to_string()) && ln.contains(&"project".to_string()),
+        "ln: {ln:?}"
+    );
+
+    let circ = dot_labels_for("circ");
+    assert!(
+        circ.contains(&"center".to_string()) && circ.contains(&"r".to_string()),
+        "circ: {circ:?}"
+    );
+
+    let sph = dot_labels_for("sph");
+    assert!(
+        sph.contains(&"center".to_string()) && sph.contains(&"contains".to_string()),
+        "sph: {sph:?}"
+    );
+
+    let int_m = dot_labels_for("n");
+    assert!(
+        int_m.contains(&"chr".to_string()) && int_m.contains(&"checked_div".to_string()),
+        "int: {int_m:?}"
+    );
+
+    assert_eq!(lsp.shutdown_and_exit(), 0);
+}
+
+#[test]
+fn stdio_s08_utf8_bom_diagnostics_hover_completion_definition_and_manifest() {
+    let tmp = TempDir::new("s08_bom");
+    fs::create_dir_all(tmp.path().join("src")).unwrap();
+    // BOM-prefixed aoclang.toml
+    fs::write(
+        tmp.path().join("aoclang.toml"),
+        "\u{feff}lang_edition = \"1\"\nprofile = \"core\"\nentry = \"src/main.aoc\"\n",
+    )
+    .unwrap();
+    // BOM-prefixed imported module
+    let helper_path = tmp.path().join("src/helper.aoc");
+    fs::write(
+        &helper_path,
+        "\u{feff}pub fn ping(x: i64) -> i64:\n    return x + 1\n",
+    )
+    .unwrap();
+
+    // BOM-prefixed main file
+    let main_path = tmp.path().join("src/main.aoc");
+    let bom_clean =
+        "\u{feff}import ./helper\n\nfn main():\n    v = helper::ping(41)\n    print(v)\n";
+    fs::write(&main_path, bom_clean).unwrap();
+    let main_uri = path_to_uri(&main_path);
+    let helper_uri = path_to_uri(&helper_path);
+
+    let mut lsp = LspHarness::spawn();
+    lsp.initialize(tmp.path());
+    lsp.notify(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": main_uri,
+                "languageId": "aoclang",
+                "version": 1,
+                "text": bom_clean
+            }
+        }),
+    );
+    let diags = lsp.wait_diagnostics(&main_uri);
+    assert!(
+        diags.is_empty(),
+        "valid UTF-8 BOM file + BOM manifest + BOM module must have 0 diagnostics, got {diags:?}"
+    );
+
+    // Definition on `helper::ping` jumps to BOM-prefixed helper.aoc line 0 with character AFTER BOM (`pub fn ` -> col >= 8)
+    let def_ping = lsp.request(
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 3, "character": 17 }
+        }),
+    );
+    assert_eq!(
+        def_ping.pointer("/result/uri").and_then(Value::as_str),
+        Some(helper_uri.as_str())
+    );
+    assert_eq!(
+        def_ping
+            .pointer("/result/range/start/line")
+            .and_then(Value::as_u64),
+        Some(0)
+    );
+    // Line 0 of helper.aoc is `\u{feff}pub fn ping(...)`: BOM=0, p=1, u=2, b=3, ' '=4, f=5, n=6, ' '=7, p(ing)=8
+    assert_eq!(
+        def_ping
+            .pointer("/result/range/start/character")
+            .and_then(Value::as_u64),
+        Some(8),
+        "BOM-prefixed line 0 definition must preserve UTF-16 offset after BOM: {def_ping}"
+    );
+
+    // Line-0 error on a BOM-prefixed file must NOT shift diagnostic span onto the BOM (character 0)
+    let bom_err = "\u{feff}fn bad(x: NoSuchType):\n    pass\n";
+    lsp.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": main_uri, "version": 2 },
+            "contentChanges": [{ "text": bom_err }]
+        }),
+    );
+    let err_diags = lsp.wait_diagnostics(&main_uri);
+    assert!(
+        !err_diags.is_empty(),
+        "expected error diagnostic for NoSuchType"
+    );
+    assert_eq!(
+        err_diags[0]
+            .pointer("/range/start/line")
+            .and_then(Value::as_u64),
+        Some(0)
+    );
+    let err_start_char = err_diags[0]
+        .pointer("/range/start/character")
+        .and_then(Value::as_u64)
+        .unwrap();
+    assert!(
+        err_start_char >= 1,
+        "diagnostic on BOM line 0 must start after BOM (char >= 1), got {err_start_char}: {err_diags:?}"
+    );
+
+    // Hover on line 0 of a BOM-prefixed file (`\u{feff}fn foo(a: i64) -> i64:`)
+    let bom_line0 = "\u{feff}fn foo(a: i64) -> i64:\n    return a\n";
+    lsp.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": main_uri, "version": 3 },
+            "contentChanges": [{ "text": bom_line0 }]
+        }),
+    );
+    let clean2 = lsp.wait_diagnostics(&main_uri);
+    assert!(clean2.is_empty(), "got {clean2:?}");
+    // `\u{feff}fn foo`: BOM=0, f=1, n=2, ' '=3, f(oo)=4..7
+    let hover_foo = lsp.request(
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 0, "character": 5 }
+        }),
+    );
+    let hover_foo_md = hover_foo
+        .pointer("/result/contents/value")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(hover_foo_md.contains("fn foo"), "got: {hover_foo_md}");
+    assert_eq!(
+        hover_foo
+            .pointer("/result/range/start/character")
+            .and_then(Value::as_u64),
+        Some(4),
+        "hover range on BOM line 0 must start at `foo` (char 4): {hover_foo}"
+    );
+
+    assert_eq!(lsp.shutdown_and_exit(), 0);
+}
+
+#[test]
+fn stdio_s09_1_struct_fields_literals_and_impl_methods() {
+    let tmp = TempDir::new("s09_1_fields");
+    fs::create_dir_all(tmp.path().join("src")).unwrap();
+    fs::write(
+        tmp.path().join("aoclang.toml"),
+        "lang_edition = \"1\"\nprofile = \"core\"\nentry = \"src/main.aoc\"\n",
+    )
+    .unwrap();
+
+    let geom_path = tmp.path().join("src/geom.aoc");
+    fs::write(
+        &geom_path,
+        concat!(
+            "pub struct Pt:\n",
+            "    pub x: i64\n",
+            "    pub y: i64\n",
+            "\n",
+            "impl Pt:\n",
+            "    pub fn len_sq(self) -> i64:\n",
+            "        return self.x * self.x + self.y * self.y\n",
+        ),
+    )
+    .unwrap();
+
+    let main_path = tmp.path().join("src/main.aoc");
+    let main_src = concat!(
+        "import ./geom.{Pt}\n",
+        "\n",
+        "struct Wrap<T>:\n",
+        "    val: T\n",
+        "\n",
+        "struct Outer:\n",
+        "    inner: Pt\n",
+        "    tag: i64\n",
+        "\n",
+        "bitfield Flags : u8:\n",
+        "    ready: bool : 1\n",
+        "    mode: u8 : 3\n",
+        "\n",
+        "fn make_pt() -> Pt:\n",
+        "    return Pt { x: 3, y: 4 }\n",
+        "\n",
+        "fn main():\n",
+        "    o = Outer { inner: Pt { x: 1, y: 2 }, tag: 9 }\n",
+        "    w = Wrap { val: 42 }\n",
+        "    f = Flags { ready: true, mode: 2 }\n",
+        "    a = o.inner.x + make_pt().y + w.val + o.inner.len_sq()\n",
+        "    b = f.mode\n",
+        "    print(a + (b as i64))\n",
+    );
+    fs::write(&main_path, main_src).unwrap();
+    let main_uri = path_to_uri(&main_path);
+    let geom_uri = path_to_uri(&geom_path);
+
+    let mut lsp = LspHarness::spawn();
+    lsp.initialize(tmp.path());
+    lsp.notify(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": main_uri,
+                "languageId": "aoclang",
+                "version": 1,
+                "text": main_src
+            }
+        }),
+    );
+    let diags = lsp.wait_diagnostics(&main_uri);
+    assert!(diags.is_empty(), "expected clean diagnostics: {diags:?}");
+
+    // 1. Hover & def on chained `o.inner.x` (line 20: `    a = o.inner.x + make_pt().y + w.val + o.inner.len_sq()`)
+    let hover_x = lsp.request(
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 20, "character": 16 }
+        }),
+    );
+    let md_x = hover_x
+        .pointer("/result/contents/value")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(
+        md_x.contains("Pt.x") && md_x.contains("Int"),
+        "o.inner.x hover: {md_x}"
+    );
+
+    let def_x = lsp.request(
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 20, "character": 16 }
+        }),
+    );
+    assert_eq!(
+        def_x.pointer("/result/uri").and_then(Value::as_str),
+        Some(geom_uri.as_str())
+    );
+    assert_eq!(
+        def_x
+            .pointer("/result/range/start/line")
+            .and_then(Value::as_u64),
+        Some(1)
+    );
+
+    // 2. Hover & def on call receiver `make_pt().y` (line 20, char 30)
+    let hover_y = lsp.request(
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 20, "character": 30 }
+        }),
+    );
+    let md_y = hover_y
+        .pointer("/result/contents/value")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(
+        md_y.contains("Pt.y") && md_y.contains("Int"),
+        "make_pt().y hover: {md_y}"
+    );
+
+    let def_y = lsp.request(
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 20, "character": 30 }
+        }),
+    );
+    assert_eq!(
+        def_y.pointer("/result/uri").and_then(Value::as_str),
+        Some(geom_uri.as_str())
+    );
+    assert_eq!(
+        def_y
+            .pointer("/result/range/start/line")
+            .and_then(Value::as_u64),
+        Some(2)
+    );
+
+    // 3. Generic struct field `w.val` substitutes `T` -> `Int` (line 20, char 36)
+    let hover_val = lsp.request(
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 20, "character": 36 }
+        }),
+    );
+    let md_val = hover_val
+        .pointer("/result/contents/value")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(
+        md_val.contains("Wrap.val: Int"),
+        "generic w.val hover should substitute T->Int: {md_val}"
+    );
+
+    // 4. Impl method `o.inner.len_sq()` (line 20, char 51) — no `__impl_` leak + goto-def to geom.aoc line 5!
+    let hover_m = lsp.request(
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 20, "character": 51 }
+        }),
+    );
+    let md_m = hover_m
+        .pointer("/result/contents/value")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(
+        md_m.contains("fn len_sq") && !md_m.contains("__impl_"),
+        "impl method hover: {md_m}"
+    );
+
+    let def_m = lsp.request(
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 20, "character": 51 }
+        }),
+    );
+    assert_eq!(
+        def_m.pointer("/result/uri").and_then(Value::as_str),
+        Some(geom_uri.as_str())
+    );
+    assert_eq!(
+        def_m
+            .pointer("/result/range/start/line")
+            .and_then(Value::as_u64),
+        Some(5)
+    );
+
+    // 5. Bitfield field `f.mode` (line 21, char 11) shows `: 3` and jumps to line 11
+    let hover_bf = lsp.request(
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 21, "character": 11 }
+        }),
+    );
+    let md_bf = hover_bf
+        .pointer("/result/contents/value")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(
+        md_bf.contains("Flags.mode: u8 : 3"),
+        "bitfield hover: {md_bf}"
+    );
+    let def_bf = lsp.request(
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 21, "character": 11 }
+        }),
+    );
+    assert_eq!(
+        def_bf.pointer("/result/uri").and_then(Value::as_str),
+        Some(main_uri.as_str())
+    );
+    assert_eq!(
+        def_bf
+            .pointer("/result/range/start/line")
+            .and_then(Value::as_u64),
+        Some(11)
+    );
+
+    // 6. Nested same-line struct literal `Outer { inner: Pt { x: 1, y: 2 }, tag: 9 }` (line 17)
+    // `inner` at char 16 -> Outer.inner (line 6)
+    let hover_lit_inner = lsp.request(
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 17, "character": 16 }
+        }),
+    );
+    let md_li = hover_lit_inner
+        .pointer("/result/contents/value")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(
+        md_li.contains("Outer.inner: Pt"),
+        "struct lit `inner` hover: {md_li}"
+    );
+    let def_lit_inner = lsp.request(
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 17, "character": 16 }
+        }),
+    );
+    assert_eq!(
+        def_lit_inner
+            .pointer("/result/range/start/line")
+            .and_then(Value::as_u64),
+        Some(6)
+    );
+
+    // `x` inside inner `Pt { x: 1, y: 2 }` at char 28 -> Pt.x (geom.aoc line 1)
+    let hover_lit_x = lsp.request(
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 17, "character": 28 }
+        }),
+    );
+    let md_lx = hover_lit_x
+        .pointer("/result/contents/value")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(
+        md_lx.contains("Pt.x: Int"),
+        "inner struct lit `x` hover: {md_lx}"
+    );
+    let def_lit_x = lsp.request(
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 17, "character": 28 }
+        }),
+    );
+    assert_eq!(
+        def_lit_x.pointer("/result/uri").and_then(Value::as_str),
+        Some(geom_uri.as_str())
+    );
+    assert_eq!(
+        def_lit_x
+            .pointer("/result/range/start/line")
+            .and_then(Value::as_u64),
+        Some(1)
+    );
+
+    // `tag` at char 42 -> Outer.tag (line 7)
+    let def_lit_tag = lsp.request(
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 17, "character": 42 }
+        }),
+    );
+    assert_eq!(
+        def_lit_tag.pointer("/result/uri").and_then(Value::as_str),
+        Some(main_uri.as_str())
+    );
+    assert_eq!(
+        def_lit_tag
+            .pointer("/result/range/start/line")
+            .and_then(Value::as_u64),
+        Some(7)
+    );
+
+    // 7. Hover on `self` inside `impl Pt` when geom.aoc is opened directly
+    let geom_src = fs::read_to_string(&geom_path).unwrap();
+    lsp.notify(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": geom_uri,
+                "languageId": "aoclang",
+                "version": 1,
+                "text": geom_src
+            }
+        }),
+    );
+    let g_diags = lsp.wait_diagnostics(&geom_uri);
+    assert!(g_diags.is_empty(), "geom diags: {g_diags:?}");
+    // Line 6: `        return self.x * self.x + self.y * self.y`, `self` at char 15
+    let hover_self = lsp.request(
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": geom_uri },
+            "position": { "line": 6, "character": 16 }
+        }),
+    );
+    let md_self = hover_self
+        .pointer("/result/contents/value")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(
+        md_self.contains("Pt"),
+        "hover on `self` inside impl must resolve to Pt: {md_self}"
+    );
+
+    assert_eq!(lsp.shutdown_and_exit(), 0);
+}
+
+#[test]
+fn stdio_s09_2_imported_type_aliases_vis_and_local_modules() {
+    let tmp = TempDir::new("s09_2_aliases");
+    fs::create_dir_all(tmp.path().join("src")).unwrap();
+    fs::write(
+        tmp.path().join("aoclang.toml"),
+        "lang_edition = \"1\"\nprofile = \"core\"\nentry = \"src/main.aoc\"\n",
+    )
+    .unwrap();
+
+    let types_path = tmp.path().join("src/types.aoc");
+    fs::write(
+        &types_path,
+        concat!(
+            "pub struct Vec2:\n",
+            "    pub x: i64\n",
+            "    pub y: i64\n",
+            "\n",
+            "pub type Coord = i64\n",
+            "\n",
+            "pub fn origin() -> Vec2:\n",
+            "    return Vec2 { x: 0, y: 0 }\n",
+        ),
+    )
+    .unwrap();
+
+    let main_path = tmp.path().join("src/main.aoc");
+    let main_src = concat!(
+        "use vis\n",
+        "use vis::{VisScene as Scene}\n",
+        "use vis::VisScene as S2\n",
+        "import ./types\n",
+        "import ./types::{Vec2 as V2}\n",
+        "import ./types.{Coord as C}\n",
+        "\n",
+        "fn draw(s: Scene, s2: S2, v: V2, c: C) -> V2:\n",
+        "    s.step()\n",
+        "    s2.step()\n",
+        "    return Vec2_unused_guard(v, c)\n",
+        "\n",
+        "fn Vec2_unused_guard(v: V2, c: C) -> V2:\n",
+        "    return V2 { x: v.x + c, y: v.y }\n",
+        "\n",
+        "fn main():\n",
+        "    s: Scene = vis.scene(\"A\")\n",
+        "    v: V2 = types::origin()\n",
+        "    _ = draw(s, s, v, 1)\n",
+    );
+    fs::write(&main_path, main_src).unwrap();
+    let main_uri = path_to_uri(&main_path);
+    let types_uri = path_to_uri(&types_path);
+
+    let mut lsp = LspHarness::spawn();
+    lsp.initialize(tmp.path());
+    lsp.notify(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": main_uri,
+                "languageId": "aoclang",
+                "version": 1,
+                "text": main_src
+            }
+        }),
+    );
+    let diags = lsp.wait_diagnostics(&main_uri);
+    assert!(diags.is_empty(), "expected clean diagnostics: {diags:?}");
+
+    // 1. Hover & def on `Scene` in `s: Scene = vis.scene("A")` (line 16, char 8) — NOT stolen by `vis.scene(...)`!
+    let h_scene = lsp.request(
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 16, "character": 8 }
+        }),
+    );
+    let md_scene = h_scene
+        .pointer("/result/contents/value")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(
+        md_scene.contains("VisScene") && md_scene.contains("Scene"),
+        "hover on `Scene` alias: {md_scene}"
+    );
+    let d_scene = lsp.request(
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 16, "character": 8 }
+        }),
+    );
+    assert_eq!(
+        d_scene.pointer("/result/uri").and_then(Value::as_str),
+        Some(main_uri.as_str())
+    );
+    assert_eq!(
+        d_scene
+            .pointer("/result/range/start/line")
+            .and_then(Value::as_u64),
+        Some(1)
+    );
+
+    // 1b. Hover & def on `S2` (unbraced `use vis::VisScene as S2`, line 7 char 22)
+    let h_s2 = lsp.request(
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 7, "character": 22 }
+        }),
+    );
+    let md_s2 = h_s2
+        .pointer("/result/contents/value")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(
+        md_s2.contains("VisScene") && md_s2.contains("S2"),
+        "hover on `S2`: {md_s2}"
+    );
+    let d_s2 = lsp.request(
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 7, "character": 22 }
+        }),
+    );
+    assert_eq!(
+        d_s2.pointer("/result/uri").and_then(Value::as_str),
+        Some(main_uri.as_str())
+    );
+    assert_eq!(
+        d_s2.pointer("/result/range/start/line")
+            .and_then(Value::as_u64),
+        Some(2)
+    );
+
+    // 2. Hover & def on `V2` in `v: V2 = types::origin()` (line 17, char 7) — NOT stolen by `types::origin()`!
+    let h_v2 = lsp.request(
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 17, "character": 7 }
+        }),
+    );
+    let md_v2 = h_v2
+        .pointer("/result/contents/value")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(
+        md_v2.contains("struct Vec2"),
+        "hover on `V2` alias: {md_v2}"
+    );
+    let d_v2 = lsp.request(
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 17, "character": 7 }
+        }),
+    );
+    assert_eq!(
+        d_v2.pointer("/result/uri").and_then(Value::as_str),
+        Some(types_uri.as_str())
+    );
+    assert_eq!(
+        d_v2.pointer("/result/range/start/line")
+            .and_then(Value::as_u64),
+        Some(0)
+    );
+
+    // 3. Hover & def on `C` (`import ./types.{Coord as C}`, line 7 char 36)
+    let h_c = lsp.request(
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 7, "character": 36 }
+        }),
+    );
+    let md_c = h_c
+        .pointer("/result/contents/value")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(
+        md_c.contains("Coord") && md_c.contains("i64"),
+        "hover on `C` alias: {md_c}"
+    );
+    let d_c = lsp.request(
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 7, "character": 36 }
+        }),
+    );
+    assert_eq!(
+        d_c.pointer("/result/uri").and_then(Value::as_str),
+        Some(types_uri.as_str())
+    );
+    assert_eq!(
+        d_c.pointer("/result/range/start/line")
+            .and_then(Value::as_u64),
+        Some(4)
+    );
+
+    assert_eq!(lsp.shutdown_and_exit(), 0);
+}
+
+#[test]
+fn stdio_s09_3_type_annotation_completion_user_types_and_aliases() {
+    let tmp = TempDir::new("s09_3_type_comp");
+    fs::create_dir_all(tmp.path().join("src")).unwrap();
+    fs::write(
+        tmp.path().join("aoclang.toml"),
+        "lang_edition = \"1\"\nprofile = \"core\"\nentry = \"src/main.aoc\"\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("src/mod_t.aoc"),
+        "pub struct RemoteStruct:\n    pub k: i64\n",
+    )
+    .unwrap();
+
+    // Open COLD with an incomplete type annotation (parse error!) to verify recovery works cold!
+    let main_path = tmp.path().join("src/main.aoc");
+    let cold_src = concat!(
+        "use vis::{VisScene as Scene}\n",
+        "import ./mod_t::{RemoteStruct as RStruct}\n",
+        "\n",
+        "struct LocalStruct:\n",
+        "    x: i64\n",
+        "\n",
+        "enum LocalEnum:\n",
+        "    A\n",
+        "\n",
+        "union LocalUnion:\n",
+        "    a: u32\n",
+        "    b: f32\n",
+        "\n",
+        "bitfield LocalBits : u8:\n",
+        "    flag: bool : 1\n",
+        "\n",
+        "type LocalAlias = i64\n",
+        "\n",
+        "fn take(p: \n",
+    );
+    fs::write(&main_path, cold_src).unwrap();
+    let main_uri = path_to_uri(&main_path);
+
+    let mut lsp = LspHarness::spawn();
+    lsp.initialize(tmp.path());
+    lsp.notify(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": main_uri,
+                "languageId": "aoclang",
+                "version": 1,
+                "text": cold_src
+            }
+        }),
+    );
+    let _ = lsp.wait_diagnostics(&main_uri);
+
+    let comp = lsp.request(
+        "textDocument/completion",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 18, "character": 11 }
+        }),
+    );
+    let labels: Vec<&str> = comp
+        .get("result")
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(|it| it.get("label").and_then(Value::as_str))
+        .collect();
+    for expected in [
+        "LocalStruct",
+        "LocalEnum",
+        "LocalUnion",
+        "LocalBits",
+        "LocalAlias",
+        "Scene",
+        "RStruct",
+        "i64",
+        "bool",
+        "List",
+    ] {
+        assert!(
+            labels.contains(&expected),
+            "expected `{expected}` in cold type-annotation completion: {labels:?}"
+        );
+    }
+    // Should NOT dump value-only keywords like `while` or `return` inside type position
+    assert!(
+        !labels.contains(&"while"),
+        "control-flow keyword `while` should not pollute type-annotation completion"
+    );
+
+    // Return-type position `fn make() -> ` and generic `List<`
+    let ret_src = cold_src.replace("fn take(p: \n", "fn make() -> \n");
+    lsp.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": main_uri, "version": 2 },
+            "contentChanges": [{ "text": ret_src }]
+        }),
+    );
+    let _ = lsp.wait_diagnostics(&main_uri);
+    let comp_ret = lsp.request(
+        "textDocument/completion",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 18, "character": 13 }
+        }),
+    );
+    let ret_labels: Vec<&str> = comp_ret
+        .get("result")
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(|it| it.get("label").and_then(Value::as_str))
+        .collect();
+    assert!(
+        ret_labels.contains(&"LocalStruct") && ret_labels.contains(&"Scene"),
+        "ret: {ret_labels:?}"
+    );
+
+    // Struct literal value position `s = LocalStruct { x: ` must NOT switch to type-only completion (should offer local variable `my_val`)
+    let lit_src = format!(
+        "{}\nfn f():\n    my_val = 10\n    _ = LocalStruct {{ x: my_val }}\n",
+        cold_src.replace("fn take(p: \n", "")
+    );
+    lsp.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": main_uri, "version": 3 },
+            "contentChanges": [{ "text": lit_src }]
+        }),
+    );
+    let clean = lsp.wait_diagnostics(&main_uri);
+    assert!(clean.is_empty(), "lit_src should typecheck: {clean:?}");
+    let comp_lit = lsp.request(
+        "textDocument/completion",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 21, "character": 27 }
+        }),
+    );
+    let lit_labels: Vec<&str> = comp_lit
+        .get("result")
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(|it| it.get("label").and_then(Value::as_str))
+        .collect();
+    assert!(
+        lit_labels.contains(&"my_val"),
+        "struct literal value completion should include local var `my_val`: {lit_labels:?}"
+    );
+
+    assert_eq!(lsp.shutdown_and_exit(), 0);
+}
+
+#[test]
+fn stdio_s09_4_broken_buffer_goto_def_no_1_1_fallback_and_reexports() {
+    let tmp = TempDir::new("s09_4_broken_def");
+    fs::create_dir_all(tmp.path().join("src")).unwrap();
+    fs::write(
+        tmp.path().join("aoclang.toml"),
+        "lang_edition = \"1\"\nprofile = \"core\"\nentry = \"src/main.aoc\"\n",
+    )
+    .unwrap();
+
+    let inner_path = tmp.path().join("src/inner.aoc");
+    fs::write(
+        &inner_path,
+        "pub fn deep_fn(x: i64) -> i64:\n    return x * 3\n",
+    )
+    .unwrap();
+
+    let m_path = tmp.path().join("src/m.aoc");
+    fs::write(
+        &m_path,
+        concat!(
+            "pub import ./inner::{deep_fn}\n",
+            "\n",
+            "fn secret_priv() -> i64:\n",
+            "    return 0\n",
+            "\n",
+            "pub fn real_fn() -> i64:\n",
+            "    return 7\n",
+        ),
+    )
+    .unwrap();
+
+    // Buffer has an unrelated error (`broken_var`) AND tests `m::missing_sym`, `m::real_fn`, `m::deep_fn`, plus `import ./m::*` with local var!
+    let main_path = tmp.path().join("src/main.aoc");
+    let main_src = concat!(
+        "import ./m\n",
+        "import ./m::*\n",
+        "\n",
+        "fn main():\n",
+        "    local_x = 123\n",
+        "    _ = m::missing_sym()\n",
+        "    _ = m::real_fn()\n",
+        "    _ = m::deep_fn(local_x)\n",
+        "    _ = unrelated_broken_var\n",
+    );
+    fs::write(&main_path, main_src).unwrap();
+    let main_uri = path_to_uri(&main_path);
+    let m_uri = path_to_uri(&m_path);
+    let inner_uri = path_to_uri(&inner_path);
+
+    let mut lsp = LspHarness::spawn();
+    lsp.initialize(tmp.path());
+    lsp.notify(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": main_uri,
+                "languageId": "aoclang",
+                "version": 1,
+                "text": main_src
+            }
+        }),
+    );
+    let diags = lsp.wait_diagnostics(&main_uri);
+    assert!(!diags.is_empty(), "expected errors in broken buffer");
+
+    // 1. `m::missing_sym` MUST return null — NEVER jump to m.aoc:1:1!
+    let def_missing = lsp.request(
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 5, "character": 14 }
+        }),
+    );
+    assert_eq!(
+        def_missing.get("result"),
+        Some(&Value::Null),
+        "m::missing_sym must return null, not 1:1 fallback: {def_missing}"
+    );
+
+    // 2. `m::real_fn` resolves to m.aoc line 5 (`pub fn real_fn`) even with broken buffer!
+    let def_real = lsp.request(
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 6, "character": 14 }
+        }),
+    );
+    assert_eq!(
+        def_real.pointer("/result/uri").and_then(Value::as_str),
+        Some(m_uri.as_str())
+    );
+    assert_eq!(
+        def_real
+            .pointer("/result/range/start/line")
+            .and_then(Value::as_u64),
+        Some(5)
+    );
+
+    // 3. `m::deep_fn` follows `pub import ./inner::{deep_fn}` re-export to inner.aoc line 0!
+    let def_reexport = lsp.request(
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 7, "character": 14 }
+        }),
+    );
+    assert_eq!(
+        def_reexport.pointer("/result/uri").and_then(Value::as_str),
+        Some(inner_uri.as_str())
+    );
+    assert_eq!(
+        def_reexport
+            .pointer("/result/range/start/line")
+            .and_then(Value::as_u64),
+        Some(0)
+    );
+
+    // 4. `local_x` in `m::deep_fn(local_x)` MUST resolve to local line 4 (NOT hijacked by `import ./m::*` to m.aoc:1:1!)
+    let def_local = lsp.request(
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 7, "character": 22 }
+        }),
+    );
+    assert_eq!(
+        def_local.pointer("/result/uri").and_then(Value::as_str),
+        Some(main_uri.as_str())
+    );
+    assert_eq!(
+        def_local
+            .pointer("/result/range/start/line")
+            .and_then(Value::as_u64),
+        Some(4)
+    );
+
+    assert_eq!(lsp.shutdown_and_exit(), 0);
+}
+
+#[test]
+fn stdio_s09_5_capabilities_document_symbols_and_folding_ranges() {
+    let tmp = TempDir::new("s09_5_sym_fold");
+    fs::create_dir_all(tmp.path().join("src")).unwrap();
+    fs::write(
+        tmp.path().join("aoclang.toml"),
+        "lang_edition = \"1\"\nprofile = \"core\"\nentry = \"src/main.aoc\"\n",
+    )
+    .unwrap();
+
+    let main_path = tmp.path().join("src/main.aoc");
+    let core_src = concat!(
+        "// Header line 1\n",
+        "// Header line 2\n",
+        "use vis\n",
+        "use vis::{VisScene as Scene}\n",
+        "\n",
+        "const LIMIT: i64 = 10\n",
+        "type Alias = i64\n",
+        "\n",
+        "struct Pt:\n",
+        "    x: i64\n",
+        "    y: i64\n",
+        "\n",
+        "impl Pt:\n",
+        "    fn sum(self) -> i64:\n",
+        "        return self.x + self.y\n",
+        "\n",
+        "enum Dir:\n",
+        "    Up\n",
+        "    Down\n",
+        "\n",
+        "fn main():\n",
+        "    p = Pt {\n",
+        "        x: 1,\n",
+        "        y: 2\n",
+        "    }\n",
+        "    _ = vis.scene(\"s\")\n",
+        "    print(p.sum() + LIMIT)\n",
+    );
+    fs::write(&main_path, core_src).unwrap();
+    let main_uri = path_to_uri(&main_path);
+
+    let mut lsp = LspHarness::spawn();
+    let init = lsp.initialize(tmp.path());
+    let caps = init.pointer("/result/capabilities").unwrap();
+    assert_eq!(caps.get("documentSymbolProvider"), Some(&json!(true)));
+    assert_eq!(caps.get("foldingRangeProvider"), Some(&json!(true)));
+    // Deferred methods must NOT be falsely advertised
+    assert!(caps.get("referencesProvider").is_none());
+    assert!(caps.get("renameProvider").is_none());
+    assert!(caps.get("signatureHelpProvider").is_none());
+
+    lsp.notify(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": main_uri,
+                "languageId": "aoclang",
+                "version": 1,
+                "text": core_src
+            }
+        }),
+    );
+    let diags = lsp.wait_diagnostics(&main_uri);
+    assert!(diags.is_empty(), "core_src diags: {diags:?}");
+
+    // 1. Document symbols for Core file
+    let syms = lsp.request(
+        "textDocument/documentSymbol",
+        json!({ "textDocument": { "uri": main_uri } }),
+    );
+    let sym_arr = syms.get("result").and_then(Value::as_array).unwrap();
+    let top_names: Vec<&str> = sym_arr
+        .iter()
+        .filter_map(|s| s.get("name").and_then(Value::as_str))
+        .collect();
+    for expected in ["LIMIT", "Alias", "Pt", "impl Pt", "Dir", "main"] {
+        assert!(
+            top_names.contains(&expected),
+            "missing symbol `{expected}` in {top_names:?}"
+        );
+    }
+    let pt_sym = sym_arr
+        .iter()
+        .find(|s| s.get("name") == Some(&json!("Pt")))
+        .unwrap();
+    let pt_fields: Vec<&str> = pt_sym
+        .get("children")
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(|c| c.get("name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(pt_fields, vec!["x", "y"]);
+
+    let impl_sym = sym_arr
+        .iter()
+        .find(|s| s.get("name") == Some(&json!("impl Pt")))
+        .unwrap();
+    let sum_sym = impl_sym
+        .get("children")
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .find(|c| c.get("name") == Some(&json!("sum")))
+        .expect("impl Pt method `sum`");
+    let sum_detail = sum_sym.get("detail").and_then(Value::as_str).unwrap_or("");
+    assert!(
+        sum_detail.contains("fn sum") && !sum_detail.contains("__impl_"),
+        "impl method symbol detail: {sum_detail}"
+    );
+
+    // 2. Folding ranges for Core file: comment (0..1), imports (2..3), struct/impl/enum/fn, multiline `{ ... }` (21..24)
+    let folds = lsp.request(
+        "textDocument/foldingRange",
+        json!({ "textDocument": { "uri": main_uri } }),
+    );
+    let fold_arr = folds.get("result").and_then(Value::as_array).unwrap();
+    assert!(
+        fold_arr
+            .iter()
+            .any(|f| f.get("startLine") == Some(&json!(0))
+                && f.get("endLine") == Some(&json!(1))
+                && f.get("kind") == Some(&json!("comment"))),
+        "expected comment fold 0..1 in {fold_arr:?}"
+    );
+    assert!(
+        fold_arr
+            .iter()
+            .any(|f| f.get("startLine") == Some(&json!(2))
+                && f.get("endLine") == Some(&json!(3))
+                && f.get("kind") == Some(&json!("imports"))),
+        "expected imports fold 2..3 in {fold_arr:?}"
+    );
+    assert!(
+        fold_arr
+            .iter()
+            .any(|f| f.get("startLine") == Some(&json!(8)) && f.get("endLine") == Some(&json!(10))),
+        "expected struct Pt fold 8..10 in {fold_arr:?}"
+    );
+    assert!(
+        fold_arr.iter().any(|f| f.get("startLine") == Some(&json!(21))
+            && f.get("endLine") == Some(&json!(24))),
+        "expected multiline brace fold 21..24 in {fold_arr:?}"
+    );
+
+    // 3. Document symbols & folding ranges for standalone AoC file (separate workspace without core aoclang.toml)
+    let aoc_tmp = TempDir::new("s09_5_aoc");
+    let aoc_path = aoc_tmp.path().join("day.aoc");
+    let aoc_src = concat!(
+        "const:\n",
+        "    N = 5\n",
+        "common:\n",
+        "    fn helper(x):\n",
+        "        return x + N\n",
+        "part1:\n",
+        "    print(helper(1))\n",
+    );
+    fs::write(&aoc_path, aoc_src).unwrap();
+    let aoc_uri = path_to_uri(&aoc_path);
+    let mut aoc_lsp = LspHarness::spawn();
+    aoc_lsp.initialize(aoc_tmp.path());
+    aoc_lsp.notify(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": aoc_uri,
+                "languageId": "aoclang",
+                "version": 1,
+                "text": aoc_src
+            }
+        }),
+    );
+    let aoc_diags = aoc_lsp.wait_diagnostics(&aoc_uri);
+    assert!(aoc_diags.is_empty(), "aoc_src diags: {aoc_diags:?}");
+    let aoc_syms = aoc_lsp.request(
+        "textDocument/documentSymbol",
+        json!({ "textDocument": { "uri": aoc_uri } }),
+    );
+    let aoc_arr = aoc_syms.get("result").and_then(Value::as_array).unwrap();
+    let sec_names: Vec<&str> = aoc_arr
+        .iter()
+        .filter_map(|s| s.get("name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(sec_names, vec!["const", "common", "part1"]);
+    let common_children: Vec<&str> = aoc_arr[1]
+        .get("children")
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(|c| c.get("name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(common_children, vec!["helper"]);
+    assert_eq!(aoc_lsp.shutdown_and_exit(), 0);
+
+    // 4. Document symbols & folding ranges inside `.rs` macro block
+    let rs_path = tmp.path().join("blocks.rs");
+    let rs_src = concat!(
+        "program! { demo {\n",
+        "    fn greet() -> i64:\n",
+        "        return 1\n",
+        "} }\n",
+    );
+    fs::write(&rs_path, rs_src).unwrap();
+    let rs_uri = path_to_uri(&rs_path);
+    lsp.notify(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": rs_uri,
+                "languageId": "rust",
+                "version": 1,
+                "text": rs_src
+            }
+        }),
+    );
+    let _ = lsp.wait_diagnostics(&rs_uri);
+    let rs_syms = lsp.request(
+        "textDocument/documentSymbol",
+        json!({ "textDocument": { "uri": rs_uri } }),
+    );
+    let rs_arr = rs_syms.get("result").and_then(Value::as_array).unwrap();
+    assert_eq!(rs_arr.len(), 1);
+    assert_eq!(rs_arr[0].get("name"), Some(&json!("demo")));
+    let rs_children = rs_arr[0].get("children").and_then(Value::as_array).unwrap();
+    assert_eq!(rs_children[0].get("name"), Some(&json!("greet")));
+    assert_eq!(
+        rs_children[0]
+            .pointer("/range/start/line")
+            .and_then(Value::as_u64),
+        Some(1)
+    );
+    let rs_folds = lsp.request(
+        "textDocument/foldingRange",
+        json!({ "textDocument": { "uri": rs_uri } }),
+    );
+    let rs_fold_arr = rs_folds.get("result").and_then(Value::as_array).unwrap();
+    assert!(!rs_fold_arr.is_empty(), "expected folds in .rs macro block");
+
     assert_eq!(lsp.shutdown_and_exit(), 0);
 }

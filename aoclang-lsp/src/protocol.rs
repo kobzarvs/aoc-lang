@@ -223,8 +223,12 @@ pub fn compute_token_span(source: &str, line: u32, col: Option<u32>) -> (u32, u3
     let line_chars: Vec<char> = line_text.chars().collect();
     let total_chars = line_chars.len();
 
+    let has_leading_bom = line == 1 && line_chars.first() == Some(&'\u{feff}');
     if let Some(c) = col {
-        let start_idx = (c.max(1) as usize - 1).min(total_chars);
+        let mut start_idx = (c.max(1) as usize - 1).min(total_chars);
+        if has_leading_bom && start_idx == 0 && total_chars > 1 {
+            start_idx = 1;
+        }
         let tok_len = token_char_len(&line_chars[start_idx..]);
         let end_idx = (start_idx + tok_len).min(total_chars);
         let end_idx = if end_idx == start_idx {
@@ -234,14 +238,16 @@ pub fn compute_token_span(source: &str, line: u32, col: Option<u32>) -> (u32, u3
         };
         (line, (start_idx + 1) as u32, (end_idx + 1) as u32)
     } else {
-        let first_non_ws = line_chars
+        let search_start = usize::from(has_leading_bom);
+        let first_non_ws = line_chars[search_start..]
             .iter()
             .position(|c| !c.is_whitespace())
-            .unwrap_or(0);
-        let last_non_ws = line_chars
+            .map(|p| p + search_start)
+            .unwrap_or(search_start);
+        let last_non_ws = line_chars[search_start..]
             .iter()
             .rposition(|c| !c.is_whitespace())
-            .map(|p| p + 1)
+            .map(|p| p + search_start + 1)
             .unwrap_or(first_non_ws + 1);
         let start = (first_non_ws + 1) as u32;
         let end = ((last_non_ws + 1) as u32).max(start + 1);

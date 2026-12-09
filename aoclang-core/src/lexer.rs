@@ -83,10 +83,12 @@ fn is_comment(chars: &[char], pos: usize) -> bool {
 
 /// Отступ первой содержательной строки (не пустой и не из одних комментариев).
 fn base_indent(source: &str) -> u32 {
-    for raw in source.split('\n') {
+    for (index, raw) in source.split('\n').enumerate() {
         let raw = raw.trim_end_matches('\r');
         let chars: Vec<char> = raw.chars().collect();
-        let (width, start) = leading_indent(&chars);
+        let offset = usize::from(index == 0 && chars.first() == Some(&'\u{feff}'));
+        let (width, rel_start) = leading_indent(&chars[offset..]);
+        let start = offset + rel_start;
         let blank = chars[start..].iter().all(|c| c.is_whitespace());
         if !blank && !is_comment(&chars, start) {
             return width;
@@ -157,7 +159,9 @@ pub fn lex_with_profile(source: &str, profile: CompileProfile) -> Result<Vec<Tok
         let line = index as u32 + 1;
         let raw = raw.trim_end_matches('\r');
         let chars: Vec<char> = raw.chars().collect();
-        let (width, start) = leading_indent(&chars);
+        let offset = usize::from(index == 0 && chars.first() == Some(&'\u{feff}'));
+        let (width, rel_start) = leading_indent(&chars[offset..]);
+        let start = offset + rel_start;
         let rest_blank = chars[start..].iter().all(|c| c.is_whitespace());
         if rest_blank || is_comment(&chars, start) {
             continue; // пустые строки и комментарии не влияют на отступы
@@ -1001,5 +1005,44 @@ mod tests {
         assert!(toks.contains(&Tok::Punct("->")));
         assert!(toks.contains(&Tok::Punct("??")));
         assert!(toks.contains(&Tok::Punct("?")));
+    }
+
+    #[test]
+    fn utf8_bom_leading_skipped_with_exact_cols_and_midfile_rejected() {
+        // Обычный файл с ведущим BOM: колонка первого токена строки 1 = 2 (после '\u{feff}'),
+        // отступ игнорирует BOM, строка 2 начинается с колонки 1/5.
+        let toks = lex("\u{feff}part1:\n    print(1)\n").expect("leading BOM allowed");
+        assert_eq!(toks[0].tok, Tok::Ident("part1".into()));
+        assert_eq!(toks[0].line, 1);
+        assert_eq!(toks[0].col, 2);
+        let print_tok = toks
+            .iter()
+            .find(|t| t.tok == Tok::Ident("print".into()))
+            .expect("print token");
+        assert_eq!(print_tok.line, 2);
+        assert_eq!(print_tok.col, 5);
+
+        // Ведущий BOM + общий отступ блока (как внутри aoc!).
+        let indented = lex("\u{feff}    part1:\n        print(1)\n").expect("indented BOM");
+        assert_eq!(indented[0].tok, Tok::Ident("part1".into()));
+        assert_eq!(indented[0].col, 6);
+
+        // BOM на пустой строке 1 и перед комментарием.
+        let blank_line = lex("\u{feff}\npart1:\n    pass\n").expect("BOM blank line 1");
+        assert_eq!(blank_line[0].tok, Tok::Ident("part1".into()));
+        assert_eq!(blank_line[0].line, 2);
+        assert_eq!(blank_line[0].col, 1);
+
+        let comment_line = lex("\u{feff}// hi\npart1:\n    pass\n").expect("BOM comment line 1");
+        assert_eq!(comment_line[0].tok, Tok::Ident("part1".into()));
+        assert_eq!(comment_line[0].line, 2);
+
+        let bom_only = lex("\u{feff}").expect("BOM-only file");
+        assert_eq!(bom_only.len(), 1);
+        assert_eq!(bom_only[0].tok, Tok::Eof);
+
+        // Двойной BOM и BOM в середине файла по-прежнему отвергаются.
+        assert!(lex("\u{feff}\u{feff}part1:\n    pass\n").is_err());
+        assert!(lex("part1:\n    \u{feff}print(1)\n").is_err());
     }
 }

@@ -3,6 +3,28 @@
 
 use super::*;
 
+/// A stored function inside a captured value needs an independent environment on clone.
+fn can_hold_stateful_callback(ty: &Type) -> bool {
+    match ty {
+        Type::Func {
+            tier: FuncTier::Local,
+            ..
+        }
+        | Type::Struct { .. }
+        | Type::Enum { .. }
+        | Type::Generic(_)
+        | Type::ForeignRust { .. } => true,
+        Type::List(elem) | Type::Set(elem) | Type::Opt(elem) | Type::Array { elem, .. } => {
+            can_hold_stateful_callback(elem)
+        }
+        Type::Dict(key, value) | Type::Result(key, value) => {
+            can_hold_stateful_callback(key) || can_hold_stateful_callback(value)
+        }
+        Type::Tuple(fields) => fields.iter().any(can_hold_stateful_callback),
+        _ => false,
+    }
+}
+
 /// Часть элемента перебора, соответствующая одному имени образца.
 #[derive(Clone, Debug)]
 enum Part {
@@ -323,21 +345,19 @@ impl<'a> Gen<'a> {
         let line = expr.line;
         let ty = self.ty(expr);
         let recv_ty = self.ty(recv);
-        let packed_attr = if matches!(
-            &recv_ty,
-            Type::Bytes | Type::Array { .. } | Type::Slice { .. }
-        ) && let ExprKind::Attr {
-            recv: struct_recv,
-            name: field_name,
-        } = &recv.kind
+        let packed_attr = if let Type::Array { len, .. } = &recv_ty
+            && let ExprKind::Attr {
+                recv: struct_recv,
+                name: field_name,
+            } = &recv.kind
             && let Type::Struct { id, .. } = self.ty(struct_recv)
-            && self.is_packed_struct(id)
+            && self.is_packed_non_union_struct(id)
         {
-            Some((struct_recv, field_name.as_str()))
+            Some((struct_recv, field_name.as_str(), *len))
         } else {
             None
         };
-        let r = if let Some((struct_recv, _)) = packed_attr {
+        let r = if let Some((struct_recv, _, _)) = packed_attr {
             self.expr(struct_recv)
         } else {
             self.expr(recv)
@@ -387,19 +407,12 @@ impl<'a> Gen<'a> {
                 };
                 let cidx = self.fresh();
                 pre.push(stmt_line(format!("let {cidx}: usize = {conv};")));
-                if let Some((_, field_name)) = packed_attr {
+                if let Some((_, field_name, len)) = packed_attr {
                     let base_place = r.place();
-                    let elem_ty = self.rust_type(&ty);
                     let ident = super::rust_item_ident(field_name);
-                    let len_expr = match &recv_ty {
-                        Type::Array { len, .. } => format!("{len}usize"),
-                        _ => format!(
-                            "unsafe {{ core::ptr::addr_of!({base_place}.{ident}).read_unaligned() }}.len()"
-                        ),
-                    };
-                    pre.push(stmt_line(format!("if {cidx} >= {len_expr} {{ {oob} }}")));
+                    pre.push(stmt_line(format!("if {cidx} >= {len}usize {{ {oob} }}")));
                     Val::Owned(format!(
-                        "unsafe {{ core::ptr::addr_of!({base_place}.{ident}).cast::<{elem_ty}>().add({cidx}).read_unaligned() }}"
+                        "{{ let __arr = ({base_place}).{ident}; __arr[{cidx}] }}"
                     ))
                 } else {
                     pre.push(stmt_line(format!(
@@ -692,7 +705,7 @@ impl<'a> Gen<'a> {
             _ => None,
         };
         if items.is_empty() {
-            let elem_ty = elem.map_or_else(|| "()".to_string(), rust_type);
+            let elem_ty = elem.map_or_else(|| "()".to_string(), |t| self.rust_type(t));
             return Code::owned(format!("Vec::<{elem_ty}>::new()"), ty);
         }
         let (pre, parts, deferred_effect) = self.values_as(items, elem);
@@ -711,7 +724,7 @@ impl<'a> Gen<'a> {
             _ => None,
         };
         if items.is_empty() {
-            let elem_ty = elem.map_or_else(|| "()".to_string(), rust_type);
+            let elem_ty = elem.map_or_else(|| "()".to_string(), |t| self.rust_type(t));
             return Code::owned(
                 format!("std::collections::BTreeSet::<{elem_ty}>::new()"),
                 ty,
@@ -737,8 +750,8 @@ impl<'a> Gen<'a> {
             _ => (None, None),
         };
         if pairs.is_empty() {
-            let kt = key_ty.map_or_else(|| "()".to_string(), rust_type);
-            let vt = val_ty.map_or_else(|| "()".to_string(), rust_type);
+            let kt = key_ty.map_or_else(|| "()".to_string(), |t| self.rust_type(t));
+            let vt = val_ty.map_or_else(|| "()".to_string(), |t| self.rust_type(t));
             return Code::owned(
                 format!("std::collections::BTreeMap::<{kt}, {vt}>::new()"),
                 ty,
@@ -781,7 +794,28 @@ impl<'a> Gen<'a> {
 
     pub(super) fn tuple_literal(&mut self, expr: &Expr, items: &[Expr]) -> Code {
         let ty = self.ty(expr);
-        let (pre, parts, deferred_effect) = self.values_as(items, None);
+        let elem_tys: Option<&[Type]> = match &ty {
+            Type::Tuple(ts) if ts.len() == items.len() => Some(ts.as_slice()),
+            _ => None,
+        };
+        let raw: Vec<Code> = items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let hint = elem_tys.and_then(|ts| ts.get(i));
+                self.expr_as(item, hint)
+            })
+            .collect();
+        let (pre, codes) = self.materialize(raw);
+        let deferred_effect = codes.iter().any(|c| c.deferred_effect);
+        let parts: Vec<String> = codes
+            .iter()
+            .enumerate()
+            .map(|(i, c)| match elem_tys.and_then(|ts| ts.get(i)) {
+                Some(target) => self.stored(target, c),
+                None => c.value(),
+            })
+            .collect();
         Code {
             pre,
             val: Val::Owned(format!("({},)", parts.join(", "))),
@@ -1188,6 +1222,21 @@ impl<'a> Gen<'a> {
                 "(*{saved}.as_ref().unwrap_or_else(|| {}))",
                 it.refer()
             ));
+        } else if let ExprKind::Name(name) = &iter.kind
+            && matches!(it.ty, Type::List(_) | Type::Dict(..))
+            && self.owner_of(&self.name_key(iter)) == Scope::Common
+            && self.analysis.common_rebound_by_fns.contains(name)
+            && self
+                .loop_strings
+                .last()
+                .is_some_and(|frame| frame.modified.contains(name))
+        {
+            let saved = self.fresh();
+            pre.push(stmt_line(format!(
+                "let {saved} = ({}).clone();",
+                it.refer()
+            )));
+            saved_source = Some(saved);
         }
         let (current, dict) = self.iteration_setup(iter, saved_source, &it, &mut pre);
         self.emit(&Code {
@@ -1406,8 +1455,33 @@ impl<'a> Gen<'a> {
     // ---------------------------------------------------------------- стрелочные функции
 
     /// Замыкание: параметры — по ссылке; сохранённое замыкание захватывает снимки внешних переменных.
-    pub(super) fn lambda(&mut self, expr: &Expr, params: &[String], body: &Expr) -> Code {
-        let ty = self.ty(expr);
+    pub(super) fn lambda(
+        &mut self,
+        expr: &Expr,
+        params: &[String],
+        body: &Expr,
+        hint: Option<&Type>,
+    ) -> Code {
+        let mut ty = self.ty(expr);
+        if let Some(expected) = hint {
+            let expected_inner = match expected {
+                Type::Opt(inner) => inner.as_ref(),
+                other => other,
+            };
+            if let (
+                Type::Func {
+                    tier: tier @ crate::types::FuncTier::FnPtr,
+                    ..
+                },
+                Type::Func {
+                    tier: crate::types::FuncTier::ExternC,
+                    ..
+                },
+            ) = (&mut ty, expected_inner)
+            {
+                *tier = crate::types::FuncTier::ExternC;
+            }
+        }
         let Type::Func {
             tier: fn_tier,
             params: param_types,
@@ -1586,12 +1660,20 @@ impl<'a> Gen<'a> {
             if params.contains(&key) {
                 continue;
             }
-            let declaration = format!(
-                "let mut {}: {} = {};",
-                rust_ident(&key),
-                self.rust_var_type(&lambda_scope, &key, &ty),
-                self.default_value(&ty)
-            );
+            let declaration = if self.needs_generic_default(&ty) {
+                format!(
+                    "let mut {}: {};",
+                    rust_ident(&key),
+                    self.rust_var_type(&lambda_scope, &key, &ty),
+                )
+            } else {
+                format!(
+                    "let mut {}: {} = {};",
+                    rust_ident(&key),
+                    self.rust_var_type(&lambda_scope, &key, &ty),
+                    self.default_value(&ty)
+                )
+            };
             self.line(&declaration);
         }
         let code = self.expr_as(body, Some(ret_ty));
@@ -1648,58 +1730,44 @@ impl<'a> Gen<'a> {
         }
         let wrapped = match fn_tier {
             crate::types::FuncTier::FnPtr => {
-                if snapshot_lines.is_empty() && !uses_common_fn && !mutates_state {
+                debug_assert!(
+                    snapshot_lines.is_empty() && !mutates_state,
+                    "FnPtr lambda cannot capture or mutate state"
+                );
+                format!(
+                    "(({}) as {})",
+                    closure.replacen("move |", "|", 1),
+                    self.rust_type(&ty)
+                )
+            }
+            crate::types::FuncTier::Local if mutates_state => {
+                if self.is_standalone_core() {
                     format!(
-                        "(({}) as {})",
-                        closure.replacen("move |", "|", 1),
-                        self.rust_type(&ty)
+                        "aoclang_rt_alloc::LocalFunc{}::new_value_mut_with(|__l| aoclang_rt_core::fail_core({}, aoclang_rt_core::RuntimeErrorKind::ReentrantBorrow, __l, \"reentrant borrow\"), {}, {closure})",
+                        params.len(),
+                        self.runtime_policy_expr(),
+                        expr.line
                     )
-                } else if mutates_state {
-                    if !self.is_standalone_core() {
-                        format!(
-                            "aoclang::rt::LocalFunc{}::new_mut_with(aoclang::rt::reentrant_borrow_fail, {}, {closure})",
-                            params.len(),
-                            expr.line
-                        )
-                    } else {
-                        format!(
-                            "aoclang_rt_alloc::LocalFunc{}::new_mut_with(|__l| aoclang_rt_core::fail_core({}, aoclang_rt_core::RuntimeErrorKind::ReentrantBorrow, __l, \"reentrant borrow\"), {}, {closure})",
-                            params.len(),
-                            self.runtime_policy_expr(),
-                            expr.line
-                        )
-                    }
                 } else {
                     format!(
-                        "{}::LocalFunc{}::new({closure})",
-                        self.func_mod(),
-                        params.len()
+                        "aoclang::rt::LocalFunc{}::new_value_mut_with(aoclang::rt::reentrant_borrow_fail, {}, {closure})",
+                        params.len(),
+                        expr.line
                     )
                 }
             }
             crate::types::FuncTier::Local => {
-                if mutates_state {
-                    if !self.is_standalone_core() {
-                        format!(
-                            "aoclang::rt::LocalFunc{}::new_mut_with(aoclang::rt::reentrant_borrow_fail, {}, {closure})",
-                            params.len(),
-                            expr.line
-                        )
-                    } else {
-                        format!(
-                            "aoclang_rt_alloc::LocalFunc{}::new_mut_with(|__l| aoclang_rt_core::fail_core({}, aoclang_rt_core::RuntimeErrorKind::ReentrantBorrow, __l, \"reentrant borrow\"), {}, {closure})",
-                            params.len(),
-                            self.runtime_policy_expr(),
-                            expr.line
-                        )
-                    }
-                } else {
-                    format!(
-                        "{}::LocalFunc{}::new({closure})",
-                        self.func_mod(),
-                        params.len()
-                    )
-                }
+                // A captured callback can carry state even if the outer closure itself is Fn.
+                let nested_state = uses_common_fn
+                    || captures
+                        .iter()
+                        .any(|(scope, key)| can_hold_stateful_callback(self.var_type(scope, key)));
+                let ctor = if nested_state { "new_value" } else { "new" };
+                format!(
+                    "{}::LocalFunc{}::{ctor}({closure})",
+                    self.func_mod(),
+                    params.len()
+                )
             }
             crate::types::FuncTier::Sync => format!(
                 "{}::SyncFunc{}::new({closure})",
@@ -1708,11 +1776,7 @@ impl<'a> Gen<'a> {
             ),
             crate::types::FuncTier::ExternC => closure.replacen("move |", "|", 1),
         };
-        if snapshot_lines.is_empty()
-            && matches!(fn_tier, crate::types::FuncTier::FnPtr)
-            && !uses_common_fn
-            && !mutates_state
-        {
+        if matches!(fn_tier, crate::types::FuncTier::FnPtr) {
             return Code::owned(wrapped, ty);
         }
         // { let mut v_x = (v_x).clone(); …; aoclang::rt::FuncN::new(move |…| { … }) }
@@ -1738,6 +1802,9 @@ impl<'a> Gen<'a> {
     /// Ищет внешнюю область переменной по её внутреннему имени `key` (до входа в саму лямбду).
     fn outer_owner_of(&self, key: &str) -> Option<Scope> {
         for scope in self.scopes.iter().rev() {
+            if matches!(scope, Scope::Module(_)) {
+                continue;
+            }
             if self
                 .analysis
                 .vars
@@ -2481,12 +2548,10 @@ impl<'a> Gen<'a> {
                         deferred_effect: r.deferred_effect,
                     };
                 }
-                if self.is_packed_struct(*id) {
+                if self.is_packed_non_union_struct(*id) {
                     return Code {
                         pre: r.pre,
-                        val: Val::Owned(format!(
-                            "unsafe {{ core::ptr::addr_of!({place}.{ident}).read_unaligned() }}"
-                        )),
+                        val: Val::Owned(format!("({{ ({place}).{ident} }})")),
                         ty,
                         deferred_effect: r.deferred_effect,
                     };
@@ -2596,6 +2661,9 @@ impl<'a> Gen<'a> {
             return self.result(text, ty, pre);
         }
         let recv_ty = self.ty(recv);
+        if recv_ty == Type::VisScene {
+            return self.codegen_vis_call(expr, name, Some(recv), args);
+        }
         let mutating = MUTATING.contains(&name);
         let cb_mut_ctx = self.inline_args_need_mut_ctx(args);
         let mut raw = Vec::with_capacity(args.len() + 1);

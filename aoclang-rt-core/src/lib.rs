@@ -603,6 +603,15 @@ impl<T: ShowCore + ?Sized> ShowCore for &T {
     }
 }
 
+impl<T: ShowCore + ?Sized> ShowCore for &mut T {
+    fn show_core(&self, out: &mut dyn fmt::Write) -> fmt::Result {
+        (**self).show_core(out)
+    }
+    fn show_core_top(&self, out: &mut dyn fmt::Write) -> fmt::Result {
+        (**self).show_core_top(out)
+    }
+}
+
 impl<T: ShowCore> ShowCore for Option<T> {
     fn show_core(&self, out: &mut dyn fmt::Write) -> fmt::Result {
         match self {
@@ -648,6 +657,102 @@ impl<T: ShowCore> ShowCore for [T] {
     }
 }
 
+impl<T: ShowCore, const N: usize> ShowCore for [T; N] {
+    fn show_core(&self, out: &mut dyn fmt::Write) -> fmt::Result {
+        self.as_slice().show_core(out)
+    }
+}
+
+impl<T: ?Sized> ShowCore for *const T {
+    fn show_core(&self, out: &mut dyn fmt::Write) -> fmt::Result {
+        write!(out, "{self:p}")
+    }
+}
+
+impl<T: ?Sized> ShowCore for *mut T {
+    fn show_core(&self, out: &mut dyn fmt::Write) -> fmt::Result {
+        write!(out, "{self:p}")
+    }
+}
+
+impl<T: ?Sized> ShowCore for core::ptr::NonNull<T> {
+    fn show_core(&self, out: &mut dyn fmt::Write) -> fmt::Result {
+        write!(out, "{:p}", self.as_ptr())
+    }
+}
+
+impl<A: ShowCore> ShowCore for (A,) {
+    fn show_core(&self, out: &mut dyn fmt::Write) -> fmt::Result {
+        out.write_char('(')?;
+        self.0.show_core(out)?;
+        out.write_str(",)")
+    }
+}
+
+macro_rules! impl_show_core_for_tuple {
+    ($($t:ident => $i:tt),*) => {
+        impl<$($t: ShowCore),*> ShowCore for ($($t,)*) {
+            fn show_core(&self, out: &mut dyn fmt::Write) -> fmt::Result {
+                out.write_char('(')?;
+                let mut first = true;
+                $(
+                    if !first {
+                        out.write_str(", ")?;
+                    }
+                    first = false;
+                    self.$i.show_core(out)?;
+                )*
+                out.write_char(')')
+            }
+        }
+    };
+}
+
+impl_show_core_for_tuple!(A => 0, B => 1);
+impl_show_core_for_tuple!(A => 0, B => 1, C => 2);
+impl_show_core_for_tuple!(A => 0, B => 1, C => 2, D => 3);
+impl_show_core_for_tuple!(A => 0, B => 1, C => 2, D => 3, E => 4);
+impl_show_core_for_tuple!(A => 0, B => 1, C => 2, D => 3, E => 4, F => 5);
+impl_show_core_for_tuple!(A => 0, B => 1, C => 2, D => 3, E => 4, F => 5, G => 6);
+impl_show_core_for_tuple!(A => 0, B => 1, C => 2, D => 3, E => 4, F => 5, G => 6, H => 7);
+impl_show_core_for_tuple!(A => 0, B => 1, C => 2, D => 3, E => 4, F => 5, G => 6, H => 7, I => 8);
+impl_show_core_for_tuple!(A => 0, B => 1, C => 2, D => 3, E => 4, F => 5, G => 6, H => 7, I => 8, J => 9);
+impl_show_core_for_tuple!(A => 0, B => 1, C => 2, D => 3, E => 4, F => 5, G => 6, H => 7, I => 8, J => 9, K => 10);
+impl_show_core_for_tuple!(A => 0, B => 1, C => 2, D => 3, E => 4, F => 5, G => 6, H => 7, I => 8, J => 9, K => 10, L => 11);
+
+macro_rules! impl_show_core_for_fn {
+    ($(($($t:ident),*)),* $(,)?) => {
+        $(
+            impl<R, $($t),*> ShowCore for fn($(&$t),*) -> R {
+                fn show_core(&self, out: &mut dyn fmt::Write) -> fmt::Result {
+                    out.write_str("<fn>")
+                }
+            }
+            impl<R, $($t),*> ShowCore for extern "C" fn($($t),*) -> R {
+                fn show_core(&self, out: &mut dyn fmt::Write) -> fmt::Result {
+                    out.write_str("<fn>")
+                }
+            }
+        )*
+    };
+}
+
+impl_show_core_for_fn!(
+    (),
+    (T0),
+    (T0, T1),
+    (T0, T1, T2),
+    (T0, T1, T2, T3),
+    (T0, T1, T2, T3, T4),
+    (T0, T1, T2, T3, T4, T5),
+    (T0, T1, T2, T3, T4, T5, T6),
+    (T0, T1, T2, T3, T4, T5, T6, T7),
+    (T0, T1, T2, T3, T4, T5, T6, T7, T8),
+    (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9),
+    (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10),
+    (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11),
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -675,5 +780,32 @@ mod tests {
         assert_eq!(ishr_policy(-8, 1, 1, RuntimePolicy::TrapAbort), -4);
         assert_eq!(int_abs_policy(-42, 1, RuntimePolicy::TrapAbort), 42);
         check_unpack_len_policy(2, 2, 1, RuntimePolicy::TrapAbort);
+    }
+
+    #[test]
+    fn show_core_supports_mut_ref_and_mut_slice() {
+        struct Buf {
+            data: [u8; 64],
+            len: usize,
+        }
+        impl fmt::Write for Buf {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                let bytes = s.as_bytes();
+                if self.len + bytes.len() > self.data.len() {
+                    return Err(fmt::Error);
+                }
+                self.data[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+                self.len += bytes.len();
+                Ok(())
+            }
+        }
+        let mut arr = [1i64, 2, 3];
+        let mut_slice: &mut [i64] = &mut arr;
+        let mut buf = Buf {
+            data: [0; 64],
+            len: 0,
+        };
+        mut_slice.show_core_top(&mut buf).unwrap();
+        assert_eq!(core::str::from_utf8(&buf.data[..buf.len]), Ok("[1, 2, 3]"));
     }
 }

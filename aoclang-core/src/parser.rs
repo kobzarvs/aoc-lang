@@ -277,14 +277,26 @@ impl<'a> Parser<'a> {
     // ---------------------------------------------------------------- программа и секции
 
     fn at_import_start(&self) -> bool {
+        let at_use = matches!(&self.peek().tok, Tok::Ident(w) if w == "use")
+            && !matches!(
+                self.after(),
+                Tok::Punct(":") | Tok::Punct("=") | Tok::Punct("(")
+            );
         match self.profile {
             CompileProfile::Core | CompileProfile::NoStd => {
                 self.at_kw("import")
-                    || (self.at_kw("pub") && matches!(self.after(), Tok::Kw("import")))
+                    || at_use
+                    || (self.at_kw("pub")
+                        && (matches!(self.after(), Tok::Kw("import"))
+                            || matches!(self.after(), Tok::Ident(w) if w == "use")))
             }
             CompileProfile::Aoc => {
-                matches!(&self.peek().tok, Tok::Ident(w) if w == "import")
-                    && !matches!(self.after(), Tok::Punct(":") | Tok::Punct("="))
+                (matches!(&self.peek().tok, Tok::Ident(w) if w == "import")
+                    && !matches!(
+                        self.after(),
+                        Tok::Punct(":") | Tok::Punct("=") | Tok::Punct("(")
+                    ))
+                    || at_use
             }
         }
     }
@@ -453,14 +465,102 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn at_prologue_decl(&self) -> bool {
-        let next_not_colon_eq = !matches!(self.after(), Tok::Punct(":" | "="));
-        self.at_import_start()
-            || self.at_punct("@")
-            || (self.at_word("struct") && next_not_colon_eq)
-            || (self.at_word("enum") && next_not_colon_eq)
-            || (self.at_word("impl") && next_not_colon_eq)
-            || (self.at_word("type") && next_not_colon_eq)
+    fn skip_angle_group(&self, start: usize) -> Option<usize> {
+        if !matches!(self.toks.get(start).map(|t| &t.tok), Some(Tok::Punct("<"))) {
+            return None;
+        }
+        let mut i = start;
+        let mut depth = 0usize;
+        while let Some(tok) = self.toks.get(i) {
+            match &tok.tok {
+                Tok::Punct("<") => depth += 1,
+                Tok::Punct(">") => {
+                    if depth == 0 {
+                        return None;
+                    }
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i + 1);
+                    }
+                }
+                Tok::Punct(">>") => {
+                    if depth < 2 {
+                        return None;
+                    }
+                    depth -= 2;
+                    if depth == 0 {
+                        return Some(i + 1);
+                    }
+                }
+                Tok::Newline | Tok::Eof | Tok::Indent | Tok::Dedent => return None,
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn is_contextual_decl_name(tok: Option<&Tok>) -> bool {
+        matches!(tok, Some(Tok::Ident(w)) if w != "as")
+    }
+
+    fn is_impl_generic_header_at(&self, pos: usize) -> bool {
+        let Some(after_gen) = self.skip_angle_group(pos + 1) else {
+            return false;
+        };
+        if !Self::is_contextual_decl_name(self.toks.get(after_gen).map(|t| &t.tok)) {
+            return false;
+        }
+        let mut cur = after_gen + 1;
+        if matches!(self.toks.get(cur).map(|t| &t.tok), Some(Tok::Punct("<"))) {
+            let Some(after_args) = self.skip_angle_group(cur) else {
+                return false;
+            };
+            cur = after_args;
+        }
+        matches!(self.toks.get(cur).map(|t| &t.tok), Some(Tok::Punct(":")))
+    }
+
+    fn at_contextual_type_decl(&self) -> bool {
+        if self.at_punct("@") {
+            return true;
+        }
+        if self.at_word("pub") {
+            let keyword = match self.after() {
+                Tok::Kw(w) => *w,
+                Tok::Ident(w) => w.as_str(),
+                _ => return false,
+            };
+            let next = self.toks.get(self.pos + 2).map(|t| &t.tok);
+            return matches!(keyword, "struct" | "enum" | "type" | "impl")
+                && Self::is_contextual_decl_name(next)
+                || (keyword == "impl" && self.is_impl_generic_header_at(self.pos + 1));
+        }
+        (self.at_word("struct") && Self::is_contextual_decl_name(Some(self.after())))
+            || (self.at_word("enum") && Self::is_contextual_decl_name(Some(self.after())))
+            || (self.at_word("type") && Self::is_contextual_decl_name(Some(self.after())))
+            || (self.at_word("impl")
+                && (Self::is_contextual_decl_name(Some(self.after()))
+                    || self.is_impl_generic_header_at(self.pos)))
+    }
+
+    fn parse_contextual_type_item(&mut self) -> PResult<TopItem> {
+        let attrs = self.parse_attrs()?;
+        let is_pub = self.eat_word("pub");
+        if self.at_word("struct") {
+            Ok(TopItem::Struct(self.parse_struct_decl(is_pub, attrs)?))
+        } else if self.at_word("enum") {
+            Ok(TopItem::Enum(self.parse_enum_decl(is_pub, attrs)?))
+        } else if self.at_word("impl") {
+            if is_pub {
+                return self.error("блок «impl» не может иметь модификатор «pub»");
+            }
+            Ok(TopItem::Impl(self.parse_impl_block()?))
+        } else if self.at_word("type") {
+            Ok(TopItem::TypeAlias(self.parse_type_alias(is_pub)?))
+        } else {
+            self.error("атрибут «@» в профиле AoC допустим перед struct или enum")
+        }
     }
 
     fn parse_attrs(&mut self) -> PResult<Vec<Attr>> {
@@ -975,31 +1075,20 @@ impl<'a> Parser<'a> {
         let mut items = Vec::new();
         let mut sections = Vec::new();
         self.eat_newlines();
-        while self.at_prologue_decl() {
+        while !self.at(&Tok::Eof) {
             if self.at_import_start() {
+                if !sections.is_empty() {
+                    return self
+                        .error("директивы import должны находиться в начале файла до секций");
+                }
                 imports.push(self.import_decl(false)?);
                 self.eat_newlines();
                 continue;
             }
-            let attrs = self.parse_attrs()?;
-            if self.at_word("struct") {
-                items.push(TopItem::Struct(self.parse_struct_decl(false, attrs)?));
-            } else if self.at_word("enum") {
-                items.push(TopItem::Enum(self.parse_enum_decl(false, attrs)?));
-            } else if self.at_word("impl") {
-                items.push(TopItem::Impl(self.parse_impl_block()?));
-            } else if self.at_word("type") {
-                items.push(TopItem::TypeAlias(self.parse_type_alias(false)?));
-            } else if !attrs.is_empty() {
-                return self.error("в прологе AoC атрибут «@» допустим перед struct или enum");
-            } else {
-                break;
-            }
-            self.eat_newlines();
-        }
-        while !self.at(&Tok::Eof) {
-            if self.at_import_start() {
-                return self.error("директивы import должны находиться в начале файла до секций");
+            if self.at_contextual_type_decl() {
+                items.push(self.parse_contextual_type_item()?);
+                self.eat_newlines();
+                continue;
             }
             let kind = match &self.peek().tok {
                 Tok::Kw("const") => SectionKind::Const,
@@ -1014,7 +1103,7 @@ impl<'a> Parser<'a> {
             self.bump();
             self.expect_punct(":")?;
             self.expect_newline()?;
-            let body = self.block()?;
+            let body = self.section_block(&mut items)?;
             sections.push(Section { kind, body });
             self.eat_newlines();
         }
@@ -1619,6 +1708,36 @@ impl<'a> Parser<'a> {
 
     fn block(&mut self) -> PResult<Vec<Stmt>> {
         self.nested(Self::block_inner)
+    }
+
+    fn section_block(&mut self, items: &mut Vec<TopItem>) -> PResult<Vec<Stmt>> {
+        self.nested(|p| p.section_block_inner(items))
+    }
+
+    fn section_block_inner(&mut self, items: &mut Vec<TopItem>) -> PResult<Vec<Stmt>> {
+        if !self.at(&Tok::Indent) {
+            return self.expected("блок с отступом");
+        }
+        self.bump();
+        self.eat_newlines();
+        let mut stmts = Vec::new();
+        let mut saw_item = false;
+        while !self.at(&Tok::Dedent) && !self.at(&Tok::Eof) {
+            if self.at_contextual_type_decl() {
+                items.push(self.parse_contextual_type_item()?);
+                saw_item = true;
+            } else {
+                stmts.push(self.stmt()?);
+            }
+            self.eat_newlines();
+        }
+        if self.at(&Tok::Dedent) {
+            self.bump();
+        }
+        if stmts.is_empty() && !saw_item {
+            return self.error("пустой блок: напишите pass");
+        }
+        Ok(stmts)
     }
 
     /// Тело составного оператора после `:`: либо блок с отступом на следующей строке,
@@ -2517,6 +2636,10 @@ impl<'a> Parser<'a> {
     }
 
     fn simple_stmt(&mut self) -> PResult<StmtKind> {
+        if self.profile == CompileProfile::Aoc && self.at_contextual_type_decl() {
+            return self
+                .error("объявления типов допустимы только на верхнем уровне файла или секции");
+        }
         let line = self.peek().line;
         if self.at_kw("return") {
             self.bump();
@@ -4175,7 +4298,7 @@ fn format_rust_macro_tokens(tokens: &[Token]) -> String {
     out.trim().to_string()
 }
 
-fn format_type_expr(ty: &TypeExpr) -> String {
+pub(crate) fn format_type_expr(ty: &TypeExpr) -> String {
     match ty {
         TypeExpr::Named { path, args } => {
             if args.is_empty() {
@@ -5865,5 +5988,63 @@ mod review_limits {
         );
         assert!(prog.fn_sigs.values().any(|s| s.is_async));
         assert!(async_fn.line > 0);
+    }
+
+    #[test]
+    fn k08_impl_comparison_and_contextual_as_casts_in_aoc() {
+        let cmp_prog = "common:\n    impl = 5\n    a = 3\n    b = 7\npart1:\n    impl < a > b\n    impl < a > b < a > b\n    print(1)\n";
+        let toks = crate::lexer::lex(cmp_prog).unwrap();
+        assert!(
+            crate::parser::parse(&toks).is_ok(),
+            "impl < a > b must stay valid in AoC"
+        );
+
+        let as_prog = "part1:\n    struct = 1\n    enum = 2\n    type = 3\n    impl = 4\n    struct as float\n    enum as float\n    type as float\n    impl as float\n    print(struct + enum + type + impl)\n";
+        let toks = crate::lexer::lex(as_prog).unwrap();
+        assert!(
+            crate::parser::parse(&toks).is_ok(),
+            "contextual vars followed by `as` cast must parse as statements"
+        );
+
+        let gen_impl = "struct Pair<T>:\n    a: T\nimpl <T> Pair<T>:\n    fn fst(self) -> T:\n        return self.a\nstruct Wrap<T>:\n    x: T\nimpl <T: Clone> Wrap<Pair<T>>:\n    fn get(self) -> Pair<T>:\n        return self.x\npart1:\n    pass\n";
+        let toks = crate::lexer::lex(gen_impl).unwrap();
+        let prog = crate::parser::parse(&toks).expect("generic impl headers must parse");
+        let impl_count = prog
+            .items
+            .iter()
+            .filter(|i| matches!(i, crate::ast::TopItem::Impl(_)))
+            .count();
+        assert_eq!(impl_count, 2);
+
+        let pub_gen_impl = "common:\n    struct P<T>:\n        x: T\n    pub impl <T> P<T>:\n        fn f(self) -> T:\n            return self.x\n";
+        let toks = crate::lexer::lex(pub_gen_impl).unwrap();
+        let err = crate::parser::parse(&toks).unwrap_err();
+        assert!(
+            err.message.contains("модификатор «pub»"),
+            "unexpected pub impl error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn k09_contextual_type_decl_rejected_in_all_one_line_suites() {
+        let cases = [
+            "part1:\n    if true: struct S:\n        x: int\n",
+            "part1:\n    if false:\n        pass\n    elif true: enum E:\n        A\n",
+            "part1:\n    if false:\n        pass\n    else: type T = int\n",
+            "part1:\n    while false: struct S:\n        x: int\n",
+            "part1:\n    for i in [1]: struct S:\n        x: int\n",
+            "part1:\n    fn f(): struct S:\n        x: int\n",
+            "part1:\n    match 1:\n        1 => struct S:\n            x: int\n",
+            "part1:\n    x = do { struct S:\n        a: int\n    }\n",
+        ];
+        for src in cases {
+            let toks = crate::lexer::lex(src).unwrap();
+            let err = crate::parser::parse(&toks).expect_err(src);
+            assert!(
+                err.message
+                    .contains("объявления типов допустимы только на верхнем уровне"),
+                "expected clear contextual decl error for `{src}`, got: {err:?}"
+            );
+        }
     }
 }

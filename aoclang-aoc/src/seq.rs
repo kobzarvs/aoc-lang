@@ -31,6 +31,24 @@ impl AocCmp for crate::Grid {
     }
 }
 
+impl AocCmp for crate::RectIndex {
+    fn aoc_cmp(&self, other: &Self) -> Ordering {
+        self.cmp(other)
+    }
+}
+
+macro_rules! geometry_cmp {
+    ($($name:ident),+) => {
+        $(impl<const D: usize> AocCmp for crate::$name<D> {
+            fn aoc_cmp(&self, other: &Self) -> Ordering {
+                self.cmp(other)
+            }
+        })+
+    };
+}
+
+geometry_cmp!(AABox, Segment, Ray, Line, Ball);
+
 /// Минимум и максимум списка; пустой список останавливает программу.
 pub fn min_of<T: PartialOrd + Clone>(xs: &[T], line: u32) -> T {
     xs.iter()

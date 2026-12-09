@@ -27,6 +27,39 @@ fn core_opts_for_target(os: &str, arch: &str, family: &str) -> CompileOptions {
 }
 
 #[test]
+fn rejects_bitfield_layouts_that_cannot_round_trip() {
+    let mut opts = CompileOptions::core_default();
+    opts.entry_mode = EntryMode::Lib;
+    for (backing, fields, message) in [
+        ("str", "a: bool", "основа bitfield"),
+        ("i16", "a: bool", "основа bitfield"),
+        ("u8", "a: 5\n    b: 5", "10 бит"),
+        ("u16", "a: 0", "от 1"),
+        ("u16", "a: bool : 2", "от 1 до 1"),
+        ("u16", "a: u8 : 9", "от 1 до 8"),
+        ("u8", "a: str : 4", "тип bool или целое"),
+    ] {
+        let src = format!("pub bitfield Reg({backing}):\n    {fields}\n");
+        let err = compile_with_options_and_entry("invalid", &src, &opts, None).expect_err(&src);
+        assert!(
+            err.iter().any(|e| e.message.contains(message)),
+            "{src} {err:?}"
+        );
+    }
+    let valid = "pub bitfield Reg(u64):\n    flag: bool\n    payload: u64 : 63\n";
+    compile_with_options_and_entry("reg", valid, &opts, None).unwrap();
+
+    opts.target.pointer_width = 32;
+    let valid = "pub bitfield Word(usize):\n    value: 32\n";
+    let art = compile_with_options_and_entry("word", valid, &opts, None).unwrap();
+    let meta = AocMeta::from_json(&art.aocmeta.unwrap()).unwrap();
+    assert_eq!(
+        (meta.layouts[0].size, meta.layouts[0].align),
+        (Some(4), Some(4))
+    );
+}
+
+#[test]
 fn packed_union_bitfield_and_unsafe_enforcement() {
     let ok_src = "\
 @repr(C, packed)
@@ -68,8 +101,13 @@ pub fn inspect(h: PktHeader, p: PackedPayload, w: RawWord) -> u32:
         art.rust_code
     );
     assert!(
-        art.rust_code.contains("addr_of!") && art.rust_code.contains("read_unaligned()"),
-        "ожидалось чтение packed-полей через addr_of!/read_unaligned:\n{}",
+        !art.rust_code.contains("addr_of!") && !art.rust_code.contains("read_unaligned()"),
+        "packed-чтения должны выполняться безопасно копированием без unsafe/addr_of!:\n{}",
+        art.rust_code
+    );
+    assert!(
+        art.rust_code.contains("unsafe { (*v_w).u }"),
+        "чтение union-поля по-прежнему требует unsafe:\n{}",
         art.rust_code
     );
     assert!(
@@ -247,6 +285,7 @@ fn main():
         structs: Vec::new(),
         macros: vec!["json!".to_string()],
         traits: Vec::new(),
+        cfg_out_fns: Default::default(),
     });
 
     let art = compile_with_options_and_entry("serde_app", src, &opts, None)
@@ -411,8 +450,8 @@ pub fn mutate_all(flag: bool) -> u32:
         art.rust_code
     );
     assert!(
-        art.rust_code.contains("write_unaligned("),
-        "запись в packed-поле должна использовать write_unaligned:\n{}",
+        !art.rust_code.contains("write_unaligned(") && art.rust_code.contains("v_h.len = 99u32;"),
+        "запись в packed-поле должна быть безопасным присваиванием без write_unaligned:\n{}",
         art.rust_code
     );
     assert!(
@@ -452,6 +491,101 @@ pub fn bad():
     p.missing = 2
 ";
     assert!(compile_with_options_and_entry("bad_field", bad_field, &opts, None).is_err());
+
+    // Регрессия: сгенерированные сеттеры bitfield (в т.ч. сдвиг >= 32 на u64) должны
+    // компилироваться настоящим rustc без ошибок разбора `as u32 << shift`.
+    let bf_src = "\
+@repr(C)
+pub bitfield WideReg(u64):
+    lo_flag: bool : 1
+    mode: u8 : 4
+    reserved: u32 : 31
+    hi_flag: bool : 1
+    channel: u8 : 6
+
+pub type Flag = bool
+pub bitfield SignedReg(u16):
+    flag: Flag : 1
+    delta: i8 : 4
+
+pub fn step_wide(v: u8) -> u64:
+    r = WideReg { lo_flag: true, mode: 3, reserved: 0, hi_flag: false, channel: v }
+    r.mode += 1
+    r.hi_flag = true
+    return (r.mode as u64) + (r.channel as u64)
+";
+    let mut nostd_opts = CompileOptions::nostd_default();
+    nostd_opts.entry_mode = EntryMode::Lib;
+    nostd_opts.alloc = false;
+    nostd_opts.forbid_implicit_panics = true;
+    let bf_art = compile_with_options_and_entry("bitfield_rustc_ok", bf_src, &nostd_opts, None)
+        .expect("WideReg bitfield должен компилироваться");
+    assert!(
+        bf_art.rust_code.contains("!((") && bf_art.rust_code.contains("(1 as u64) << 36"),
+        "ожидались скобки вокруг cast и типизированный сдвиг bool:\n{}",
+        bf_art.rust_code
+    );
+
+    let tmp_dir = std::env::temp_dir().join(format!("aoclang_bf_rustc_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let rt_core_src =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../aoclang-rt-core/src/lib.rs");
+    let rlib_path = tmp_dir.join("libaoclang_rt_core.rlib");
+    let rt_status = std::process::Command::new("rustc")
+        .args([
+            "--edition",
+            "2024",
+            "--crate-type",
+            "rlib",
+            "--crate-name",
+            "aoclang_rt_core",
+            "-o",
+        ])
+        .arg(&rlib_path)
+        .arg(&rt_core_src)
+        .status()
+        .expect("invoke rustc for aoclang_rt_core");
+    assert!(rt_status.success(), "aoclang_rt_core compile failed");
+
+    let rs_path = tmp_dir.join("bf.rs");
+    let test_path = tmp_dir.join(format!("bf_test{}", std::env::consts::EXE_SUFFIX));
+    let probe = r#"
+#[test]
+fn bitfield_values_match_backing_bits() {
+    let mut reg = SignedReg::new(0);
+    reg.set_flag(true);
+    reg.set_delta(-4);
+    assert!(reg.flag());
+    assert_eq!(reg.delta(), -4);
+    assert_eq!(reg.0, 0b11001);
+    reg.set_delta(15);
+    assert_eq!(reg.delta(), -1);
+    assert_eq!(step_wide(63), 67);
+}
+"#;
+    std::fs::write(&rs_path, format!("{}{probe}", bf_art.rust_code)).unwrap();
+    let rustc_out = std::process::Command::new("rustc")
+        .args(["--edition", "2024", "--test", "--extern"])
+        .arg(format!("aoclang_rt_core={}", rlib_path.display()))
+        .arg("-o")
+        .arg(&test_path)
+        .arg(&rs_path)
+        .output()
+        .expect("invoke rustc on generated bitfield module");
+    assert!(
+        rustc_out.status.success(),
+        "сгенерированный bitfield-код не прошёл rustc:\n{}\n--- code ---\n{}",
+        String::from_utf8_lossy(&rustc_out.stderr),
+        bf_art.rust_code
+    );
+    let probe = std::process::Command::new(test_path).output().unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert!(
+        probe.status.success(),
+        "{}",
+        String::from_utf8_lossy(&probe.stdout)
+    );
 }
 
 #[test]
@@ -555,6 +689,7 @@ fn main():
         structs: Vec::new(),
         macros: Vec::new(),
         traits: Vec::new(),
+        cfg_out_fns: Default::default(),
     });
     let art = compile_with_options_and_entry("ext_refs", src, &opts, None)
         .expect("ExternalPath с &T и &mut T должен компилироваться");
@@ -812,6 +947,317 @@ fn main():
         !oob_write_out.status.success(),
         "packed OOB write p.words[3] = 99 должен завершаться ошибкой"
     );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn phase2b_codegen_k05_s01_s02_s03_s06a_compile_and_run() {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let tmp = std::env::temp_dir().join("aoclang-phase2b-codegen-run");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root")
+        .to_path_buf();
+
+    let rt_core_rlib = tmp.join("libaoclang_rt_core.rlib");
+    let rt_alloc_rlib = tmp.join("libaoclang_rt_alloc.rlib");
+    let rt_std_rlib = tmp.join("libaoclang_rt_std.rlib");
+
+    assert!(
+        Command::new("rustc")
+            .args([
+                "--edition",
+                "2024",
+                "--crate-type",
+                "rlib",
+                "--crate-name",
+                "aoclang_rt_core",
+                "-o",
+            ])
+            .arg(&rt_core_rlib)
+            .arg(repo_root.join("aoclang-rt-core/src/lib.rs"))
+            .status()
+            .unwrap()
+            .success(),
+        "rustc aoclang_rt_core failed"
+    );
+    assert!(
+        Command::new("rustc")
+            .args([
+                "--edition",
+                "2024",
+                "--crate-type",
+                "rlib",
+                "--crate-name",
+                "aoclang_rt_alloc",
+                "--extern",
+            ])
+            .arg(format!("aoclang_rt_core={}", rt_core_rlib.display()))
+            .arg("-o")
+            .arg(&rt_alloc_rlib)
+            .arg(repo_root.join("aoclang-rt-alloc/src/lib.rs"))
+            .status()
+            .unwrap()
+            .success(),
+        "rustc aoclang_rt_alloc failed"
+    );
+    assert!(
+        Command::new("rustc")
+            .args([
+                "--edition",
+                "2024",
+                "--crate-type",
+                "rlib",
+                "--crate-name",
+                "aoclang_rt_std",
+                "-L",
+            ])
+            .arg(&tmp)
+            .arg("--extern")
+            .arg(format!("aoclang_rt_core={}", rt_core_rlib.display()))
+            .arg("--extern")
+            .arg(format!("aoclang_rt_alloc={}", rt_alloc_rlib.display()))
+            .arg("-o")
+            .arg(&rt_std_rlib)
+            .arg(repo_root.join("aoclang-rt-std/src/lib.rs"))
+            .status()
+            .unwrap()
+            .success(),
+        "rustc aoclang_rt_std failed"
+    );
+
+    let run_core = |name: &str, src: &str, forbid_unsafe: bool| {
+        let mut opts = CompileOptions::core_default();
+        opts.standalone_rt = true;
+        opts.forbid_unsafe_in_app = forbid_unsafe;
+        let art = compile_with_options_and_entry(name, src, &opts, None)
+            .unwrap_or_else(|e| panic!("{name} aoclang compile failed: {e:?}"));
+        let rs_path = tmp.join(format!("{name}.rs"));
+        let bin_path = tmp.join(format!("{name}_bin"));
+        fs::write(&rs_path, &art.rust_code).unwrap();
+        let out_bin = Command::new("rustc")
+            .args(["--edition", "2024", "-L"])
+            .arg(&tmp)
+            .arg("--extern")
+            .arg(format!("aoclang_rt_core={}", rt_core_rlib.display()))
+            .arg("--extern")
+            .arg(format!("aoclang_rt_alloc={}", rt_alloc_rlib.display()))
+            .arg("--extern")
+            .arg(format!("aoclang_rt_std={}", rt_std_rlib.display()))
+            .arg("-o")
+            .arg(&bin_path)
+            .arg(&rs_path)
+            .output()
+            .unwrap();
+        assert!(
+            out_bin.status.success(),
+            "{name} rustc failed:\n{}\n---\n{}",
+            String::from_utf8_lossy(&out_bin.stderr),
+            art.rust_code
+        );
+        Command::new(&bin_path).output().unwrap()
+    };
+
+    // 1. С-03 + С-01: packed structs under forbid_unsafe_in_app = true (reads, writes, +=,
+    //    nested packed struct writes, packed bitfield writes, packed array writes, match,
+    //    print, ==, <, in, dict key, sorted, float packed, explicit @derive(PartialEq, Debug))
+    let packed_src = "\
+bitfield Flags(u8):
+    lo: bool : 1
+    hi: u8 : 3
+
+@repr(C, packed)
+struct Inner:
+    x: u32
+    words: [u16; 2]
+
+@repr(C, packed)
+struct Outer:
+    tag: u8
+    inner: Inner
+    flags: Flags
+
+@repr(C, packed)
+@derive(PartialEq, Debug)
+struct PFloat:
+    a: u8
+    b: float
+
+fn main():
+    o = Outer { tag: 7, inner: Inner { x: 10, words: [3, 4] }, flags: Flags { lo: true, hi: 2 } }
+    o.inner.x = 20
+    o.inner.x += 5
+    o.inner.words[1] += 6
+    o.flags.hi = 6
+    p = Inner { x: 25, words: [3, 10] }
+    q = Inner { x: 1, words: [0, 0] }
+    xs = [p, q]
+    d = {p: 99, q: 11}
+    s = sorted(xs)
+    f1 = PFloat { a: 1, b: 0.5 }
+    f2 = PFloat { a: 1, b: 0.5 }
+    f3 = PFloat { a: 1, b: 1.5 }
+    sf = sorted([f3, f1])
+    print(o.tag, o.inner.x, o.inner.words[1], o.flags.hi)
+    print(o.inner == p, p in xs, d[p], s[0] == q, f1 == f2, sf[0] == f1)
+    print(p)
+    match o.inner:
+        Inner { x: 25, words } => print(words[0], words[1])
+        _ => print(0)
+";
+    let packed_out = run_core("s01_s03_forbid_unsafe", packed_src, true);
+    assert!(
+        packed_out.status.success(),
+        "s01_s03_forbid_unsafe failed: {}",
+        String::from_utf8_lossy(&packed_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&packed_out.stdout),
+        "7 25 10 6\ntrue true 99 true true true\nInner { x: 25, words: [3, 10] }\n3 10\n"
+    );
+
+    // 2. С-02: negative big int literals in float/f32/const/Opt/match + -i64::MIN checked trap
+    let s02_src = "\
+const C64: float = -3000000000
+const C32: f32 = -3000000000
+
+fn main():
+    o: float? = -3000000000
+    f: f32 = -3000000000
+    g: float = -3000000000
+    m1 = 0
+    match g:
+        1.5 => m1 = 1
+        -3000000000.0 => m1 = 2
+        _ => m1 = 3
+    h: float = 1.5
+    m2 = 0
+    match h:
+        1.5 => m2 = 10
+        _ => m2 = 20
+    big: i128 = -(-9223372036854775808)
+    print(-3000000000 * 1.5, C64 == o!, C32 == f, m1, m2, big)
+";
+    let s02_out = run_core("s02_floats", s02_src, true);
+    assert!(
+        s02_out.status.success(),
+        "s02_floats failed: {}",
+        String::from_utf8_lossy(&s02_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&s02_out.stdout),
+        "-4500000000.0 true true 2 10 9223372036854775808\n"
+    );
+
+    let s02_min_src = "\
+fn main():
+    y = -9223372036854775808
+    x = -y
+    print(x)
+";
+    let s02_min_out = run_core("s02_neg_i64_min", s02_min_src, true);
+    assert!(
+        !s02_min_out.status.success(),
+        "-(-i64::MIN) в checked-режиме должен завершаться ошибкой переполнения во время выполнения"
+    );
+
+    // 3. К-05: generics (k05a..d, p22h, x15, local T/W<T>, generic enum w/ non-Default struct,
+    //    sorted([a]), custom Show impl on generic struct)
+    let k05_src = "\
+struct NoDef:
+    x: int
+
+struct W<T>:
+    v: T
+    n: int
+
+impl <T> W<T>:
+    fn fst(self) -> T:
+        return self.v
+    fn show(self) -> str:
+        return \"W(\" + str(self.v) + \")\"
+
+enum Boxed<T>:
+    Val(T)
+
+fn ident<T>(x: T) -> T:
+    y = x
+    w = W { v: y, n: 1 }
+    return w.v
+
+fn bigger<T: Ord>(a: T, b: T) -> T:
+    if a < b:
+        return b
+    return a
+
+fn show_any<T: PartialEq>(a: T):
+    print(a)
+
+fn key<T: Hash>(a: T) -> int:
+    d = {a: 7}
+    return d[a]
+
+fn srt<T>(xs: List<T>) -> List<T>:
+    return sorted(xs)
+
+fn main():
+    w = W { v: 10, n: 2 }
+    b = Boxed::Val(NoDef { x: 9 })
+    print(w, w.fst(), ident(1), ident(\"a\"), bigger(2, 5), bigger(\"a\", \"z\"))
+    show_any(3)
+    print(key(42), srt([3, 1, 2]), b)
+";
+    let k05_out = run_core("k05_generics", k05_src, true);
+    assert!(
+        k05_out.status.success(),
+        "k05_generics failed: {}",
+        String::from_utf8_lossy(&k05_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&k05_out.stdout),
+        "W(10) 10 1 a 5 z\n3\n7 [1, 2, 3] Val(NoDef { x: 9 })\n"
+    );
+
+    // 4. С-06а: upward FnPtr -> Local coercions in call_user_fn, Option, tuple, and Core const/helper
+    let s06a_src = "\
+const K: int = 10
+
+fn helper(x: int) -> int:
+    return x * 2
+
+fn apply_ptr(g: fn(int) -> int, x: int) -> int:
+    return g(x)
+
+fn apply_any(g, x: int) -> int:
+    return g(x)
+
+fn main():
+    c = 5
+    a = apply_ptr(x => helper(x) + K, 3)
+    b = apply_any(x => x + c, 2)
+    d = apply_any(x => x + 1, 2)
+    opt = x => x + c
+    opt = null
+    opt = x => x + 1
+    f = opt!
+    t = (x => x + c, 1)
+    t = (x => x + 2, 2)
+    print(a, b, d, f(4), t[0](4))
+";
+    let s06a_out = run_core("s06a_coercions", s06a_src, true);
+    assert!(
+        s06a_out.status.success(),
+        "s06a_coercions failed: {}",
+        String::from_utf8_lossy(&s06a_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&s06a_out.stdout), "16 7 3 5 6\n");
 
     let _ = fs::remove_dir_all(&tmp);
 }

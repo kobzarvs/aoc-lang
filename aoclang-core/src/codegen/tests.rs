@@ -48,6 +48,7 @@ fn a_small_program_in_full() {
         r#"// aoclang: блок «day01», сгенерировано макросом aoc!
 const AOC_NAME: &str = "day01";
 #[derive(Clone)]
+#[allow(non_snake_case, dead_code)]
 struct AocCommon {{
     c_n: i64,
 }}
@@ -69,6 +70,7 @@ fn aoc_part1(__ctx: &mut AocCommon) {{
 {allow}
 fn main() {{
     aoclang::rt::set_program(AOC_NAME);
+    let _aoc_vis_flush = aoclang::vis::FlushGuard;
     let __common = aoc_common();
     aoclang::rt::run_part(&__common, "part1", 1, aoc_part1);
 }}
@@ -1119,4 +1121,221 @@ fn in_rect_hoists_loop_cache_only_when_invariant() {
     ));
     assert!(single.contains("aoclang::rt::in_rect_point("), "{single}");
     assert!(!single.contains("LoopRectCache"), "{single}");
+}
+
+#[test]
+fn k05_generics_inferred_bounds_defaults_and_uninit_locals() {
+    // k05a + k05b + k05c + k05d + local T/W<T> + generic enum + sorted([a]) + impl <T> W<T>
+    let code = generated(concat!(
+        "struct NoDef:\n",
+        "    x: int\n",
+        "struct W<T>:\n",
+        "    v: T\n",
+        "    n: int\n",
+        "enum Boxed<T>:\n",
+        "    Val(T)\n",
+        "impl <T> W<T>:\n",
+        "    fn fst(self) -> T:\n",
+        "        return self.v\n",
+        "    fn show(self) -> str:\n",
+        "        return \"W(\" + str(self.v) + \")\"\n",
+        "common:\n",
+        "    fn ident<T>(x: T) -> T:\n",
+        "        y = x\n",
+        "        w = W { v: y, n: 1 }\n",
+        "        return w.v\n",
+        "    fn show_it<T: PartialEq>(a: T):\n",
+        "        print(a)\n",
+        "    fn key<T: Hash>(a: T) -> int:\n",
+        "        d = {a: 1}\n",
+        "        return d[a]\n",
+        "    fn srt<T>(xs: List<T>) -> List<T>:\n",
+        "        return sorted(xs)\n",
+        "part1:\n",
+        "    w = W { v: 1, n: 2 }\n",
+        "    b = Boxed::Val(NoDef { x: 7 })\n",
+        "    print(w, b, ident(1), ident(\"a\"), key(42), srt([2, 1]), w.fst())\n",
+        "    show_it(1)\n",
+    ));
+    assert!(
+        code.contains("fn aoc_fn_common_ident<T: Clone>"),
+        "ident<T> должен получить выведенное ограничение Clone:\n{code}"
+    );
+    assert!(
+        code.contains("let mut v_y: T;") && code.contains("let mut v_w: W<T>;"),
+        "локальные переменные типов T и W<T> не должны требовать Default::default():\n{code}"
+    );
+    assert!(
+        code.contains("let mut v_w: W<i64> = W::<i64> { v: 0, n: 0 };"),
+        "обобщённая структура должна инициализироваться по полям:\n{code}"
+    );
+    assert!(
+        code.contains("Boxed::<NoDef>::Val(NoDef { x: 0 })"),
+        "обобщённый enum должен подставлять аргументы типа в default_value:\n{code}"
+    );
+    assert!(
+        code.contains("aoclang::Show")
+            && code.contains("fn aoc_fn_common_show_it<T: PartialEq + aoclang::Show>"),
+        "show_it должен получить выведенное ограничение Show:\n{code}"
+    );
+    assert!(
+        code.contains("fn aoc_fn_common_key<T:")
+            && code.contains("Ord")
+            && code.contains("core::fmt::Debug")
+            && code.contains("Clone"),
+        "key<T: Hash> должен получить выведенные Ord + Debug + Clone:\n{code}"
+    );
+    assert!(
+        code.contains("fn aoc_fn_common_srt<T:") && code.contains("aoclang::seq::AocCmp"),
+        "srt<T> должен получить выведенное ограничение AocCmp:\n{code}"
+    );
+    assert!(
+        code.contains("impl<T: Clone + aoclang::Show> aoclang::Show for W<T>"),
+        "custom Show override должен включать выведенные ограничения метода show:\n{code}"
+    );
+    assert!(
+        !code.contains("Default::default()"),
+        "не должно быть Default::default() для W<i64>, Boxed<NoDef> или локальных T:\n{code}"
+    );
+}
+
+#[test]
+fn s01_and_s03_packed_derives_and_zero_unsafe_under_forbid_unsafe() {
+    let src = "\
+@repr(C, packed)
+@derive(Debug, PartialEq)
+struct PInt:
+    a: u8
+    b: u32
+    words: [u16; 2]
+
+@repr(C, packed)
+struct PFloat:
+    a: u8
+    b: float
+
+fn main():
+    p = PInt { a: 1, b: 2, words: [3, 4] }
+    q = PInt { a: 1, b: 2, words: [3, 4] }
+    p.b += 1
+    p.words[1] += 2
+    f1 = PFloat { a: 1, b: 0.5 }
+    f2 = PFloat { a: 1, b: 0.5 }
+    print(p, p == q, f1 == f2, p.words[1])
+    match p:
+        PInt { a: 1, b } => print(b)
+        _ => pass
+";
+    let mut opts = crate::CompileOptions::core_default();
+    opts.forbid_unsafe_in_app = true;
+    let art = crate::compile_with_options("packed_safe", src, &opts)
+        .expect("packed struct под forbid_unsafe_in_app должен компилироваться");
+    let code = &art.rust_code;
+    assert!(code.contains("#![forbid(unsafe_code)]"), "{code}");
+    assert!(
+        !code.contains("unsafe {"),
+        "в сгенерированном коде для packed struct не должно быть unsafe:\n{code}"
+    );
+    assert!(
+        code.contains("#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]"),
+        "PInt должен получить полный набор derive без дублей:\n{code}"
+    );
+    assert!(
+        code.contains("#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]"),
+        "PFloat должен получить PartialEq и PartialOrd:\n{code}"
+    );
+    assert!(
+        !code.contains("impl core::fmt::Debug for PInt"),
+        "не должно быть дублирующей ручной реализации Debug для packed struct:\n{code}"
+    );
+    assert!(
+        code.contains("Show for PInt") && code.contains("AocCmp for PInt"),
+        "Show и AocCmp должны генерироваться и при forbid_unsafe_in_app = true:\n{code}"
+    );
+}
+
+#[test]
+fn s02_negative_int_literals_in_float_const_opt_match_and_i64_min() {
+    let aoc_code = generated("part1:\n    print(-3000000000 * 1.5, -9223372036854775808 * 1.0)\n");
+    assert!(
+        aoc_code.contains("(-3000000000f64)") && aoc_code.contains("(-9223372036854775808f64)"),
+        "отрицательные большие целые в float-контексте должны использовать f64-суффикс:\n{aoc_code}"
+    );
+    assert!(
+        !aoc_code.contains("-(3000000000 as f64)"),
+        "не должно быть нетипизированного -(3000000000 as f64):\n{aoc_code}"
+    );
+
+    let core_src = "\
+const C64: float = -3000000000
+const C32: f32 = -3000000000
+
+fn main():
+    o: float? = -3000000000
+    f: f32 = -3000000000
+    g: float = -3000000000
+    match g:
+        1.5 => print(1)
+        -3000000000.0 => print(2)
+        _ => print(0)
+    x: i128 = -(-9223372036854775808)
+    print(C64, C32, o!, f, x)
+";
+    let art =
+        crate::compile_with_options("s02_core", core_src, &crate::CompileOptions::core_default())
+            .expect("С-02 Core-программа должна компилироваться");
+    let code = &art.rust_code;
+    assert!(
+        code.contains("const C64: f64 = (-3000000000f64);"),
+        "{code}"
+    );
+    assert!(
+        code.contains("const C32: f32 = (-3000000000f32);"),
+        "{code}"
+    );
+    assert!(code.contains("Some((-3000000000f64))"), "{code}");
+    assert!(code.contains("(-3000000000f32)"), "{code}");
+    assert!(code.contains("9223372036854775808i128"), "{code}");
+}
+
+#[test]
+fn s06a_fnptr_lowering_and_upward_coercions() {
+    let code = generated(concat!(
+        "common:\n",
+        "    fn apply(g, x):\n",
+        "        return g(x)\n",
+        "part1:\n",
+        "    c = 5\n",
+        "    print(apply(x => x + c, 2))\n",
+        "    print(apply(x => x + 1, 2))\n",
+        "    t = (x => x + c, 1)\n",
+        "    t = (x => x + 1, 2)\n",
+        "    print(t[0](3))\n",
+    ));
+    assert!(
+        code.contains("LocalFunc1::new("),
+        "FnPtr -> Local в call_user_fn и tuple_literal должен оборачиваться в LocalFunc1::new:\n{code}"
+    );
+}
+
+#[test]
+fn annotated_void_functions_do_not_emit_no_return() {
+    let code = generated(concat!(
+        "common:\n",
+        "    fn show<T: PartialEq>(a: T):\n",
+        "        print(a)\n",
+        "    fn log(x: int):\n",
+        "        print(x)\n",
+        "part1:\n",
+        "    show(1)\n",
+        "    log(2)\n",
+    ));
+    assert!(
+        !code.contains("no_return"),
+        "процедуры с явными типами параметров не должны вызывать no_return:\n{code}"
+    );
+    assert!(
+        !code.contains("-> ()"),
+        "процедуры не должны генерировать лишний -> ():\n{code}"
+    );
 }

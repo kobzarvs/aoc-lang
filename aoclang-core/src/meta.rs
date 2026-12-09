@@ -4,7 +4,7 @@
 //! - компактный детерминированный JSON-сериализатор/парсер без внешних зависимостей и `ExternEnv`
 //!   для независимого модульного вывода типов.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use crate::types::{FuncTier, Type, TypeId};
@@ -56,6 +56,210 @@ pub struct PubFieldMeta {
     pub canonical_type: String,
 }
 
+/// Максимальное допустимое выравнивание Rust (`2^29` байт).
+pub const MAX_REPR_ALIGNMENT: usize = 1 << 29;
+
+/// Вид объявления типа для валидации атрибутов `@repr(...)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReprTargetKind {
+    Struct,
+    Union,
+    Bitfield,
+    Enum,
+}
+
+/// Выравнивание из аргументов `repr`, используемое и метаданными, и C-заголовком.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct ReprAlignment {
+    pub packed: Option<usize>,
+    pub aligned: Option<usize>,
+}
+
+fn parse_repr_alignment_arg(part: &str, prefix: &str) -> Option<Result<usize, ()>> {
+    let inner = part.strip_prefix(prefix)?.strip_suffix(')')?.trim();
+    match inner.parse::<usize>() {
+        Ok(n) if n >= 1 && n.is_power_of_two() && n <= MAX_REPR_ALIGNMENT => Some(Ok(n)),
+        _ => Some(Err(())),
+    }
+}
+
+/// Проверяет все атрибуты `@repr(...)` объявления типа и возвращает извлечённое выравнивание.
+pub fn validate_repr(
+    kind: ReprTargetKind,
+    attrs: &[crate::ast::Attr],
+) -> Result<ReprAlignment, Vec<(u32, String)>> {
+    let mut errors = Vec::new();
+    let mut layout = ReprAlignment::default();
+    let mut has_c = false;
+    let mut has_rust = false;
+    let mut has_transparent = false;
+    let mut int_repr: Option<&str> = None;
+    let mut last_repr_line = 1u32;
+    let mut saw_bitfield_invalid = false;
+
+    for attr in attrs {
+        if attr.name != "repr" {
+            continue;
+        }
+        last_repr_line = attr.line;
+        if attr.args.is_empty() {
+            errors.push((
+                attr.line,
+                "атрибут @repr требует хотя бы один аргумент".to_string(),
+            ));
+            continue;
+        }
+        for raw_arg in &attr.args {
+            let part = raw_arg.trim();
+            if kind == ReprTargetKind::Bitfield {
+                match part {
+                    "C" => has_c = true,
+                    "transparent" => has_transparent = true,
+                    _ => {
+                        if !saw_bitfield_invalid {
+                            saw_bitfield_invalid = true;
+                            errors.push((
+                                attr.line,
+                                "bitfield наследует раскладку своей основы; допустимы @repr(C) и @repr(transparent)".to_string(),
+                            ));
+                        }
+                    }
+                }
+                continue;
+            }
+            match part {
+                "C" => has_c = true,
+                "Rust" => has_rust = true,
+                "transparent" => has_transparent = true,
+                "packed" => {
+                    if kind == ReprTargetKind::Enum {
+                        errors.push((
+                            attr.line,
+                            "@repr(packed) недопустим для перечисления (enum)".to_string(),
+                        ));
+                    } else {
+                        layout.packed = Some(1);
+                    }
+                }
+                "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64"
+                | "i128" | "isize" => {
+                    if kind != ReprTargetKind::Enum {
+                        errors.push((
+                            attr.line,
+                            format!(
+                                "целочисленное представление @repr({part}) допустимо только для перечисления (enum)"
+                            ),
+                        ));
+                    } else if let Some(prev) = int_repr
+                        && prev != part
+                    {
+                        errors.push((
+                            attr.line,
+                            format!(
+                                "конфликтующие представления перечисления: «{prev}» и «{part}»"
+                            ),
+                        ));
+                    } else {
+                        int_repr = Some(part);
+                    }
+                }
+                _ => {
+                    if let Some(res) = parse_repr_alignment_arg(part, "packed(") {
+                        if kind == ReprTargetKind::Enum {
+                            errors.push((
+                                attr.line,
+                                "@repr(packed) недопустим для перечисления (enum)".to_string(),
+                            ));
+                        } else {
+                            match res {
+                                Ok(n) => {
+                                    layout.packed = Some(layout.packed.map_or(n, |p| p.min(n)));
+                                }
+                                Err(()) => errors.push((
+                                    attr.line,
+                                    format!(
+                                        "некорректное значение выравнивания в @repr({part}): ожидается степень двойки от 1 до {MAX_REPR_ALIGNMENT}"
+                                    ),
+                                )),
+                            }
+                        }
+                    } else if let Some(res) = parse_repr_alignment_arg(part, "align(") {
+                        match res {
+                            Ok(n) => {
+                                layout.aligned = Some(layout.aligned.map_or(n, |a| a.max(n)));
+                            }
+                            Err(()) => errors.push((
+                                attr.line,
+                                format!(
+                                    "некорректное значение выравнивания в @repr({part}): ожидается степень двойки от 1 до {MAX_REPR_ALIGNMENT}"
+                                ),
+                            )),
+                        }
+                    } else {
+                        errors.push((
+                            attr.line,
+                            format!("неизвестный аргумент атрибута @repr: «{part}»"),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if layout.packed.is_some() && layout.aligned.is_some() {
+        errors.push((
+            last_repr_line,
+            "конфликтующие атрибуты @repr: packed и align нельзя указывать вместе".to_string(),
+        ));
+    }
+    if has_transparent
+        && (has_c
+            || has_rust
+            || int_repr.is_some()
+            || layout.packed.is_some()
+            || layout.aligned.is_some())
+    {
+        errors.push((
+            last_repr_line,
+            "@repr(transparent) нельзя сочетать с другими аргументами @repr".to_string(),
+        ));
+    }
+    if has_c && has_rust {
+        errors.push((
+            last_repr_line,
+            "конфликтующие атрибуты @repr: C и Rust нельзя указывать вместе".to_string(),
+        ));
+    }
+    if has_rust && int_repr.is_some() {
+        errors.push((
+            last_repr_line,
+            "конфликтующие атрибуты @repr: Rust и целочисленное представление нельзя указывать вместе".to_string(),
+        ));
+    }
+
+    if errors.is_empty() {
+        Ok(layout)
+    } else {
+        Err(errors)
+    }
+}
+
+impl ReprAlignment {
+    pub fn from_repr(repr: Option<&str>) -> Self {
+        let mut layout = Self::default();
+        for part in repr.unwrap_or_default().split(',').map(str::trim) {
+            if part == "packed" {
+                layout.packed = Some(1);
+            } else if let Some(Ok(n)) = parse_repr_alignment_arg(part, "packed(") {
+                layout.packed = Some(layout.packed.map_or(n, |p| p.min(n)));
+            } else if let Some(Ok(n)) = parse_repr_alignment_arg(part, "align(") {
+                layout.aligned = Some(layout.aligned.map_or(n, |p| p.max(n)));
+            }
+        }
+        layout
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PubStructMeta {
     pub name: String,
@@ -65,6 +269,8 @@ pub struct PubStructMeta {
     pub derives: Vec<String>,
     pub size: Option<usize>,
     pub align: Option<usize>,
+    pub is_union: bool,
+    pub bitfield_backing: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -137,6 +343,7 @@ pub struct ExternCrateMeta {
     pub structs: Vec<ExternStructMeta>,
     pub macros: Vec<String>,
     pub traits: Vec<String>,
+    pub cfg_out_fns: BTreeSet<String>,
 }
 
 /// Внешнее read-only окружение зависимостей для модульной проверки типов.
@@ -195,6 +402,7 @@ pub fn canonical_type_str(ty: &Type, type_names: &HashMap<TypeId, String>) -> St
         }
         Type::Grid => "Grid".to_string(),
         Type::RectIndex => "RectIndex".to_string(),
+        Type::VisScene => "VisScene".to_string(),
         Type::AABox(d) => format!("AABox<{d}>"),
         Type::Segment(d) => format!("Segment<{d}>"),
         Type::Ray(d) => format!("Ray<{d}>"),
@@ -466,6 +674,9 @@ impl AocMeta {
             push_opt_usize(&mut out, s.size);
             out.push_str(",\"align\":");
             push_opt_usize(&mut out, s.align);
+            let _ = write!(out, ",\"is_union\":{}", s.is_union);
+            out.push_str(",\"bitfield_backing\":");
+            push_opt_str(&mut out, s.bitfield_backing.as_deref());
             out.push('}');
         }
         out.push(']');
@@ -664,6 +875,14 @@ impl AocMeta {
                     .collect::<Result<_, _>>()?,
                 size: so.get("size").ok_or("size")?.as_opt_usize()?,
                 align: so.get("align").ok_or("align")?.as_opt_usize()?,
+                is_union: match so.get("is_union") {
+                    Some(v) => v.as_bool()?,
+                    None => false,
+                },
+                bitfield_backing: match so.get("bitfield_backing") {
+                    Some(v) => v.as_opt_str()?.map(str::to_string),
+                    None => None,
+                },
             });
         }
         let mut enums = Vec::new();
@@ -1034,6 +1253,8 @@ mod tests {
                 derives: vec!["Clone".to_string(), "Debug".to_string()],
                 size: Some(4),
                 align: Some(4),
+                is_union: false,
+                bitfield_backing: None,
             }],
             enums: vec![],
             type_aliases: vec![],
@@ -1047,5 +1268,68 @@ mod tests {
         let json = meta.to_json();
         let parsed = AocMeta::from_json(&json).expect("roundtrip parse");
         assert_eq!(parsed, meta);
+    }
+
+    #[test]
+    fn validate_repr_rejects_invalid_and_conflicting_attributes() {
+        let attr = |args: &[&str]| {
+            vec![crate::ast::Attr {
+                line: 1,
+                name: "repr".to_string(),
+                args: args.iter().map(|s| s.to_string()).collect(),
+            }]
+        };
+        // Валидные формы
+        assert_eq!(
+            validate_repr(ReprTargetKind::Struct, &attr(&["C", "packed"])).unwrap(),
+            ReprAlignment {
+                packed: Some(1),
+                aligned: None
+            }
+        );
+        assert_eq!(
+            validate_repr(ReprTargetKind::Struct, &attr(&["C", "packed(2)"])).unwrap(),
+            ReprAlignment {
+                packed: Some(2),
+                aligned: None
+            }
+        );
+        assert_eq!(
+            validate_repr(ReprTargetKind::Struct, &attr(&["C", "align(4096)"])).unwrap(),
+            ReprAlignment {
+                packed: None,
+                aligned: Some(4096)
+            }
+        );
+        assert!(validate_repr(ReprTargetKind::Struct, &attr(&["align(536870912)"])).is_ok());
+        assert!(validate_repr(ReprTargetKind::Enum, &attr(&["C", "u8"])).is_ok());
+        assert!(validate_repr(ReprTargetKind::Bitfield, &attr(&["C"])).is_ok());
+        assert!(validate_repr(ReprTargetKind::Bitfield, &attr(&["transparent"])).is_ok());
+
+        // Некорректные значения выравнивания и конфликты
+        for bad in [
+            &["C", "packed(3)"][..],
+            &["C", "align(3)"][..],
+            &["C", "packed(0)"][..],
+            &["C", "align(0)"][..],
+            &["C", "packed(-2)"][..],
+            &["C", "align(1073741824)"][..],
+            &["C", "packed(abc)"][..],
+            &[][..],
+            &["C", "packed", "align(4)"][..],
+            &["C", "transparent"][..],
+            &["u8"][..],
+            &["foo"][..],
+        ] {
+            assert!(
+                validate_repr(ReprTargetKind::Struct, &attr(bad)).is_err(),
+                "expected error for Struct @repr({bad:?})"
+            );
+        }
+        assert!(validate_repr(ReprTargetKind::Enum, &attr(&["packed"])).is_err());
+        assert!(validate_repr(ReprTargetKind::Enum, &attr(&["packed(2)"])).is_err());
+        assert!(validate_repr(ReprTargetKind::Enum, &attr(&["u8", "u16"])).is_err());
+        assert!(validate_repr(ReprTargetKind::Bitfield, &attr(&["C", "transparent"])).is_err());
+        assert!(validate_repr(ReprTargetKind::Bitfield, &attr(&["packed"])).is_err());
     }
 }

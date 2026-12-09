@@ -254,6 +254,7 @@ const METHODS: &[(&str, &[&str])] = &[
         ],
     ),
     ("сферы", &["contains", "intersects"]),
+    ("сцены VisScene", super::vis::VIS_SCENE_METHODS),
 ];
 
 pub(super) fn plural(n: usize, one: &str, few: &str, many: &str) -> String {
@@ -263,32 +264,6 @@ pub(super) fn plural(n: usize, one: &str, few: &str, many: &str) -> String {
         _ => many,
     };
     format!("{n} {word}")
-}
-
-/// Может ли тип быть ключом словаря или элементом множества.
-pub(super) fn is_key_type(ty: &Type) -> bool {
-    match ty {
-        t if t.is_int() => true,
-        Type::Bool
-        | Type::Str
-        | Type::StrSlice
-        | Type::Char
-        | Type::Bytes
-        | Type::CStr
-        | Type::CString
-        | Type::Ptr { .. }
-        | Type::NonNull(_)
-        | Type::AABox(_)
-        | Type::Never => true,
-        Type::Tuple(items) => items.iter().all(is_key_type),
-        Type::Slice {
-            elem,
-            mutable: false,
-        }
-        | Type::Array { elem, .. } => is_key_type(elem),
-        Type::Result(ok, err) => is_key_type(ok) && is_key_type(err),
-        _ => false,
-    }
 }
 
 fn list(item: Type) -> Type {
@@ -332,6 +307,7 @@ pub(super) fn owner_name(ty: &Type) -> &'static str {
         Type::Enum { .. } => "перечисления",
         Type::Grid => "сетки",
         Type::RectIndex => "индекса точек",
+        Type::VisScene => "сцены VisScene",
         Type::AABox(2) => "прямоугольника",
         Type::AABox(_) => "параллелепипеда",
         Type::Segment(2) => "отрезка",
@@ -464,6 +440,7 @@ impl<'a> Infer<'a> {
             | Type::Char
             | Type::Grid
             | Type::RectIndex
+            | Type::VisScene
             | Type::AABox(_)
             | Type::Segment(_)
             | Type::Ray(_)
@@ -748,10 +725,11 @@ impl<'a> Infer<'a> {
         if let ExprKind::Name(fname) = &arg.kind {
             self.check_stored_lambda_use(arg.line, scope, fname, state);
         }
+        let src = self.unwrap_fnptr_source(ty);
         self.unify_at_expr(
             line,
             arg,
-            ty,
+            &src,
             &Type::Func {
                 tier: crate::types::FuncTier::Local,
                 params,
@@ -973,7 +951,8 @@ impl<'a> Infer<'a> {
                 self.check_stored_lambda_use(element.line, scope, fname, state);
             }
             if self.check_collection_item(expr.line, element, &ty) {
-                self.unify_expr(element, &item, &ty);
+                let elem_src = self.unwrap_fnptr_source(&ty);
+                self.unify_expr(element, &item, &elem_src);
             }
         }
         list(item)
@@ -990,7 +969,8 @@ impl<'a> Infer<'a> {
         for element in items {
             let ty = self.expr(scope, element, state);
             if self.check_collection_item(expr.line, element, &ty) {
-                self.unify_expr(element, &item, &ty);
+                let elem_src = self.unwrap_fnptr_source(&ty);
+                self.unify_expr(element, &item, &elem_src);
             }
         }
         self.key_sites.push((expr.line, item.clone()));
@@ -1018,7 +998,8 @@ impl<'a> Infer<'a> {
                 self.unify_expr(k, &key, &kt);
             }
             if v_ok {
-                self.unify_expr(v, &value, &vt);
+                let val_src = self.unwrap_fnptr_source(&vt);
+                self.unify_expr(v, &value, &val_src);
             }
         }
         self.key_sites.push((expr.line, key.clone()));
@@ -1242,10 +1223,12 @@ impl<'a> Infer<'a> {
         let index_ty = self.expr(scope, index, state);
         let index_ok = !self.unchecked(index, &index_ty);
         let item_ok = self.check_collection_item(target.line, value_expr, value);
+        let val_src = self.unwrap_fnptr_source(value);
         match &kind {
             Type::List(item) | Type::Array { elem: item, .. } => {
                 if index_ok && self.integer_index(index, &index_ty) && item_ok {
-                    self.unify_expr(value_expr, item, value);
+                    self.record_fn_tier_check(value_expr.line, item, value, value_expr);
+                    self.unify_expr(value_expr, item, &val_src);
                     self.mark_mutated(scope, recv);
                 }
             }
@@ -1253,14 +1236,16 @@ impl<'a> Infer<'a> {
                 if !*mutable {
                     self.error(target.line, "неизменяемый срез нельзя менять по индексу");
                 } else if index_ok && self.integer_index(index, &index_ty) && item_ok {
-                    self.unify_expr(value_expr, elem, value);
+                    self.record_fn_tier_check(value_expr.line, elem, value, value_expr);
+                    self.unify_expr(value_expr, elem, &val_src);
                     self.mark_mutated(scope, recv);
                 }
             }
             Type::Dict(key, item) => {
                 if index_ok && item_ok {
                     self.unify_expr(index, key, &index_ty);
-                    self.unify_expr(value_expr, item, value);
+                    self.record_fn_tier_check(value_expr.line, item, value, value_expr);
+                    self.unify_expr(value_expr, item, &val_src);
                     self.mark_mutated(scope, recv);
                 }
             }
@@ -1354,6 +1339,7 @@ impl<'a> Infer<'a> {
                     .collect();
                 let field_ty = Self::substitute_type(fty, &gmap);
                 self.mark_mutated(scope, recv);
+                self.record_fn_tier_check(target.line, &field_ty, value, value_expr);
                 if !self.check_explicit_optional(
                     value_expr,
                     Some(value_expr),
@@ -1361,7 +1347,8 @@ impl<'a> Infer<'a> {
                     value,
                     false,
                 ) {
-                    self.unify_at_expr(target.line, value_expr, &field_ty, value);
+                    let val_src = self.unwrap_fnptr_source(value);
+                    self.unify_at_expr(target.line, value_expr, &field_ty, &val_src);
                 }
             }
             Type::ForeignRust { .. } => {
@@ -1457,7 +1444,7 @@ impl<'a> Infer<'a> {
         }
         match self.resolved_fresh(expr.line, &container_ty, Some(container)) {
             Type::List(element) => {
-                self.cmp_sites.push((expr.line, (*element).clone()));
+                self.eq_sites.push((expr.line, (*element).clone()));
                 if !self.unchecked(item, &item_ty) {
                     self.unify(item.line, &element, &item_ty);
                 }
@@ -1593,8 +1580,15 @@ impl<'a> Infer<'a> {
                 || super::contains_func(&self.resolved(&right, Some(rhs)));
             if func {
                 self.error_expr(expr, "функцию-значение нельзя сравнивать");
-            } else if !self.defer_unknown(&left, &right) {
-                self.unify(expr.line, &left, &right);
+            } else {
+                if !self.defer_unknown(&left, &right) {
+                    self.unify(expr.line, &left, &right);
+                }
+                if matches!(op, CmpOp::Eq | CmpOp::Ne) {
+                    self.eq_sites.push((expr.line, left.clone()));
+                } else {
+                    self.ord_sites.push((expr.line, left.clone()));
+                }
             }
             left = right;
             left_expr = rhs;
@@ -2561,8 +2555,14 @@ impl<'a> Infer<'a> {
             if self.vars.contains_key(&(lambda_scope.clone(), internal)) {
                 continue;
             }
-            if self.find_var(&lambda_scope, &name).is_some()
-                || self.function_key(&lambda_scope, &name).is_some()
+            if let Some((owner, _, _)) = self.find_var(&lambda_scope, &name) {
+                let is_mod_const =
+                    matches!(owner, Scope::Module(mid) if self.is_module_const(mid, &name));
+                if !is_mod_const {
+                    has_any_capture = true;
+                }
+            } else if let Some((fn_owner, _)) = self.function_key(&lambda_scope, &name)
+                && !matches!(fn_owner, Scope::Module(_))
             {
                 has_any_capture = true;
             }
@@ -2682,6 +2682,19 @@ impl<'a> Infer<'a> {
         name: &str,
         state: &FlowState,
     ) -> Type {
+        if let ExprKind::Name(rname) = &recv.kind
+            && self.is_std_vis_namespace(scope, rname)
+        {
+            if super::vis::is_vis_module_op(name) {
+                return self.error_expr(
+                    expr,
+                    format!(
+                        "«{rname}.{name}» — функция модуля vis: для вызова нужны скобки, {rname}.{name}(…)"
+                    ),
+                );
+            }
+            return self.error_expr(expr, format!("в модуле «vis» нет элемента «{name}»"));
+        }
         let recv_ty = self.expr(scope, recv, state);
         if self.unchecked(recv, &recv_ty) {
             return Type::Error;
@@ -2767,6 +2780,28 @@ impl<'a> Infer<'a> {
         args: &[Arg],
         state: &FlowState,
     ) -> Type {
+        if let ExprKind::Name(rname) = &recv.kind
+            && self.is_std_vis_namespace(scope, rname)
+        {
+            let path_func = Expr {
+                id: self.synth_id(expr.id, 0),
+                line: recv.line,
+                col: recv.col,
+                kind: ExprKind::Path(vec![rname.clone(), name.to_string()]),
+            };
+            let lowered_call = Expr {
+                id: self.synth_id(expr.id, 1),
+                line: expr.line,
+                col: expr.col,
+                kind: ExprKind::Call {
+                    func: Box::new(path_func),
+                    args: args.to_vec(),
+                },
+            };
+            let ty = self.expr(scope, &lowered_call, state);
+            self.lowered.insert(expr.id, lowered_call);
+            return ty;
+        }
         if let ExprKind::Name(rname) = &recv.kind
             && rname == "Ray"
             && name == "through"
@@ -2956,7 +2991,9 @@ impl<'a> Infer<'a> {
                         self.check_stored_lambda_use(arg_expr.line, scope, fname, state);
                     }
                     if self.check_collection_item(line, &arg_expr, &ty) {
-                        self.unify_at_expr(line, &arg_expr, item, &ty);
+                        self.record_fn_tier_check(line, item, &ty, &arg_expr);
+                        let src = self.unwrap_fnptr_source(&ty);
+                        self.unify_at_expr(line, &arg_expr, item, &src);
                     }
                 }
                 self.mark_mutated(scope, recv);
@@ -2968,10 +3005,13 @@ impl<'a> Infer<'a> {
                     if !self.unchecked(&arg_expr, &ty) {
                         match self.resolved_fresh(line, &ty, Some(&arg_expr)) {
                             Type::Set(other_item) => {
+                                self.record_fn_tier_check(line, item, &other_item, &arg_expr);
                                 self.unify_at_expr(line, &arg_expr, item, &other_item);
                             }
                             _ => {
-                                self.unify_at_expr(line, &arg_expr, &list((**item).clone()), &ty);
+                                let expected = list((**item).clone());
+                                self.record_fn_tier_check(line, &expected, &ty, &arg_expr);
+                                self.unify_at_expr(line, &arg_expr, &expected, &ty);
                             }
                         }
                         if matches!(rec, Type::Set(_)) {
@@ -2999,14 +3039,16 @@ impl<'a> Infer<'a> {
                         self.check_stored_lambda_use(value_expr.line, scope, fname, state);
                     }
                     if self.check_collection_item(line, &value_expr, &value) {
-                        self.unify_at_expr(line, &value_expr, item, &value);
+                        self.record_fn_tier_check(line, item, &value, &value_expr);
+                        let src = self.unwrap_fnptr_source(&value);
+                        self.unify_at_expr(line, &value_expr, item, &src);
                     }
                 }
                 self.mark_mutated(scope, recv);
                 Type::Unit
             }
             (Type::List(item), "remove") => {
-                self.cmp_sites.push((line, (**item).clone()));
+                self.eq_sites.push((line, (**item).clone()));
                 if self.arity(line, name, args, 1..=1, &[]) {
                     let (arg_expr, ty) = self.arg(scope, args, 0, state);
                     if !self.unchecked(&arg_expr, &ty) {
@@ -3017,7 +3059,7 @@ impl<'a> Infer<'a> {
                 Type::Unit
             }
             (Type::List(item), "index") | (Type::List(item) | Type::Set(item), "count") => {
-                self.cmp_sites.push((line, (**item).clone()));
+                self.eq_sites.push((line, (**item).clone()));
                 if self.arity(line, name, args, 1..=1, &[]) {
                     let (arg_expr, ty) = self.arg(scope, args, 0, state);
                     if !self.unchecked(&arg_expr, &ty) {
@@ -3073,7 +3115,7 @@ impl<'a> Infer<'a> {
                 }
             }
             (Type::List(item), "rotate_to" | "roll_to" | "rotate_to!" | "roll_to!") => {
-                self.cmp_sites.push((line, (**item).clone()));
+                self.eq_sites.push((line, (**item).clone()));
                 if self.arity(line, name, args, 1..=1, &["dir"]) {
                     let (arg_expr, ty) = self.arg(scope, args, 0, state);
                     if !self.unchecked(&arg_expr, &ty) {
@@ -3098,7 +3140,7 @@ impl<'a> Infer<'a> {
             }
             (Type::List(item), "period_len") => {
                 self.need_element(line, item, name);
-                self.cmp_sites.push((line, (**item).clone()));
+                self.eq_sites.push((line, (**item).clone()));
                 if self.arity(line, name, args, 0..=0, &["wild"]) {
                     self.item_option(scope, args, "wild", item, state);
                 }
@@ -3106,7 +3148,7 @@ impl<'a> Infer<'a> {
             }
             (Type::List(item), "period") => {
                 self.need_element(line, item, name);
-                self.cmp_sites.push((line, (**item).clone()));
+                self.eq_sites.push((line, (**item).clone()));
                 if self.arity(line, name, args, 0..=0, &["wild", "fill"]) {
                     self.item_option(scope, args, "wild", item, state);
                     self.item_option(scope, args, "fill", item, state);
@@ -3357,7 +3399,9 @@ impl<'a> Infer<'a> {
                     }
                     let (default_expr, default) = self.arg(scope, args, 1, state);
                     if self.check_collection_item(line, &default_expr, &default) {
-                        self.unify_at_expr(line, &default_expr, value, &default);
+                        self.record_fn_tier_check(line, value, &default, &default_expr);
+                        let src = self.unwrap_fnptr_source(&default);
+                        self.unify_at_expr(line, &default_expr, value, &src);
                     }
                 }
                 (**value).clone()
@@ -3393,12 +3437,9 @@ impl<'a> Infer<'a> {
                 if self.arity(line, name, args, 1..=1, &[]) {
                     let (arg_expr, ty) = self.arg(scope, args, 0, state);
                     if !self.unchecked(&arg_expr, &ty) {
-                        self.unify_at_expr(
-                            line,
-                            &arg_expr,
-                            &Type::Dict(key.clone(), value.clone()),
-                            &ty,
-                        );
+                        let expected = Type::Dict(key.clone(), value.clone());
+                        self.record_fn_tier_check(line, &expected, &ty, &arg_expr);
+                        self.unify_at_expr(line, &arg_expr, &expected, &ty);
                     }
                 }
                 self.mark_mutated(scope, recv);
@@ -3548,6 +3589,12 @@ impl<'a> Infer<'a> {
                 }
                 list(list(point()))
             }
+            (Type::VisScene, _)
+                if super::vis::is_vis_scene_method(name)
+                    || matches!(name, "title" | "scene" | "view") =>
+            {
+                self.check_vis_op(scope, expr, name, true, args, state)
+            }
             // ---- индекс точек
             (Type::RectIndex, "any" | "count") => {
                 if self.arity(line, name, args, 1..=2, &["border"]) {
@@ -3585,7 +3632,11 @@ impl<'a> Infer<'a> {
                         !self.unchecked(&arg_expr, &ty)
                     };
                     if ok {
-                        self.unify(line, item, &ty);
+                        if name == "add" {
+                            self.record_fn_tier_check(line, item, &ty, &arg_expr);
+                        }
+                        let src = self.unwrap_fnptr_source(&ty);
+                        self.unify(line, item, &src);
                         if name == "add" {
                             self.key_sites.push((line, (**item).clone()));
                         }
@@ -3607,7 +3658,9 @@ impl<'a> Infer<'a> {
             (Type::Result(ok, _), "unwrap_or") => {
                 if self.arity(line, name, args, 1..=1, &[]) {
                     let (def_expr, def_ty) = self.arg(scope, args, 0, state);
-                    self.unify_at_expr(line, &def_expr, ok, &def_ty);
+                    self.record_fn_tier_check(line, ok, &def_ty, &def_expr);
+                    let src = self.unwrap_fnptr_source(&def_ty);
+                    self.unify_at_expr(line, &def_expr, ok, &src);
                 }
                 (**ok).clone()
             }
@@ -4615,7 +4668,16 @@ impl<'a> Infer<'a> {
                 }
             }
             "path" => {
-                if !self.arity(line, name, args, 3..=3, &[]) {
+                let vis_glob = self
+                    .module_envs
+                    .get(&Self::env_id_for_scope(scope))
+                    .is_some_and(|e| e.vis_glob);
+                let display = if vis_glob {
+                    "path (прелюдия AoC)"
+                } else {
+                    name
+                };
+                if !self.arity(line, display, args, 3..=3, &[]) {
                     Type::Error
                 } else {
                     let (start, start_ty) = self.arg(scope, args, 0, state);
@@ -4700,14 +4762,23 @@ impl<'a> Infer<'a> {
                 }
             }
             "graph" | "digraph" => {
-                if !self.arity(line, name, args, 1..=1, &[]) {
+                let vis_glob = self
+                    .module_envs
+                    .get(&Self::env_id_for_scope(scope))
+                    .is_some_and(|e| e.vis_glob);
+                let display = if name == "graph" && vis_glob {
+                    "graph (прелюдия AoC)"
+                } else {
+                    name
+                };
+                if !self.arity(line, display, args, 1..=1, &[]) {
                     Type::Error
                 } else {
                     let (edges, edges_ty) = self.arg(scope, args, 0, state);
-                    if let Some(edge) = self.seq_element(line, name, &edges, &edges_ty) {
+                    if let Some(edge) = self.seq_element(line, display, &edges, &edges_ty) {
                         let v = self.table.fresh();
                         self.unify(edges.line, &edge, &Type::Tuple(vec![v.clone(), v.clone()]));
-                        self.need_element(line, &v, name);
+                        self.need_element(line, &v, display);
                         self.key_sites.push((line, v.clone()));
                         Type::Dict(Box::new(v.clone()), Box::new(list(v)))
                     } else {

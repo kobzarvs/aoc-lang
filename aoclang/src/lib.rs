@@ -7,7 +7,7 @@ pub use aoclang_rt_core as rt_core;
 pub use aoclang_rt_std as rt_std;
 pub use aoclang_rt_std as show;
 
-pub use aoclang_aoc::{AABox, Ball, Grid, Line, Ray, RectIndex, Segment};
+pub use aoclang_aoc::{AABox, Ball, Grid, Line, Ray, RectIndex, Segment, VisScene, vis};
 pub use aoclang_rt_std::{Show, dbg_concat, dbg_write, print, to_str};
 
 #[cfg(feature = "macros")]

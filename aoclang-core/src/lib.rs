@@ -230,6 +230,8 @@ impl Default for CompileOptions {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompileArtifact {
+    /// Доменный рантайм нужен также для импортов из транзитивных локальных модулей.
+    pub needs_aoc_runtime: bool,
     pub rust_code: String,
     pub aocmap: Option<String>,
     pub aocmeta: Option<String>,
@@ -811,6 +813,7 @@ pub fn compile_with_options_and_entry(
         &entry_aoc_file,
     );
     Ok(CompileArtifact {
+        needs_aoc_runtime: analysis.needs_aoc_runtime,
         rust_code,
         aocmap: Some(aocmap_json),
         aocmeta,

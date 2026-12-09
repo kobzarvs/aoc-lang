@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 pub mod desktop_sink;
 pub mod mobile_sink;
+pub mod vis;
 pub mod web;
 
 pub use desktop_sink::{DesktopSink, dispatch_desktop_panic, install_desktop_panic_hook};
@@ -206,6 +207,7 @@ pub fn fail_with_policy(
         RuntimePolicy::Exit101 => {
             let line_msg = format!("aoc! {program}, строка {line}: {message}\n");
             emit_stderr(&line_msg);
+            vis::flush();
             std::process::exit(101)
         }
         RuntimePolicy::Panic | RuntimePolicy::ReturnResult => {
@@ -215,6 +217,7 @@ pub fn fail_with_policy(
             let line_msg =
                 format!("aoclang trap ({program}, строка {line}, {kind:?}): {message}\n");
             emit_stderr(&line_msg);
+            vis::flush();
             std::process::abort()
         }
     }
@@ -387,6 +390,24 @@ macro_rules! define_sync_mut_funcs {
                 }
             }
 
+            impl<'a $(, $T: 'a)*, R: 'a> core::fmt::Debug for $SyncMut<'a $(, $T)*, R> {
+                fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                    f.write_str("<fn>")
+                }
+            }
+
+            impl<'a $(, $T: 'a)*, R: 'a> ShowCore for $SyncMut<'a $(, $T)*, R> {
+                fn show_core(&self, out: &mut dyn core::fmt::Write) -> core::fmt::Result {
+                    out.write_str("<fn>")
+                }
+            }
+
+            impl<'a $(, $T: 'a)*, R: 'a> Show for $SyncMut<'a $(, $T)*, R> {
+                fn show(&self, out: &mut String) {
+                    out.push_str("<fn>");
+                }
+            }
+
             impl<'a $(, $T: 'a)*, R: 'a> $SyncMut<'a $(, $T)*, R> {
                 #[inline]
                 pub fn new<F>(f: F) -> Self
@@ -485,5 +506,55 @@ mod tests {
         assert_eq!(rounded_int(42.0, 1), 42);
         let div0 = std::panic::catch_unwind(|| fdiv(1.0, 0.0, 1));
         assert!(div0.is_err());
+    }
+
+    #[test]
+    fn exit101_policy_flushes_vis_trace_before_exiting() {
+        const CHILD_ENV: &str = "AOC_TEST_EXIT101_VIS_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            vis::set_section("part1");
+            let sc = vis::scene("s", "plane", None, "auto", true, true, "");
+            vis::point(
+                Some(sc),
+                (1i64, 2i64),
+                "before",
+                "",
+                "",
+                None,
+                false,
+                false,
+                None,
+                "",
+                false,
+                false,
+            );
+            vis::step(Some(sc), "кадр 1", None, None);
+            fail_with_policy(
+                RuntimePolicy::Exit101,
+                RuntimeErrorKind::IndexOutOfBounds,
+                8,
+                "k22",
+                "индекс 5 вне списка длины 1",
+            );
+        }
+        let trace_path =
+            std::env::temp_dir().join(format!("aoclang-k22-exit101-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&trace_path);
+        let output = std::process::Command::new(std::env::current_exe().expect("test exe"))
+            .args([
+                "--exact",
+                "tests::exit101_policy_flushes_vis_trace_before_exiting",
+            ])
+            .env(CHILD_ENV, "1")
+            .env("AOC_VIS_OUT", &trace_path)
+            .output()
+            .expect("spawn child test");
+        assert_eq!(output.status.code(), Some(101));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("индекс 5 вне списка длины 1"), "{stderr}");
+        let json = std::fs::read_to_string(&trace_path).expect("vis trace written on Exit101");
+        let _ = std::fs::remove_file(&trace_path);
+        assert!(json.contains("\"label\":\"before\""), "{json}");
+        assert!(json.contains("\"caption\":\"кадр 1\""), "{json}");
     }
 }

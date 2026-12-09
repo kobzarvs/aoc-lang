@@ -77,6 +77,12 @@ impl<T: AocCmp + ?Sized> AocCmp for &T {
     }
 }
 
+impl<T: AocCmp + ?Sized> AocCmp for &mut T {
+    fn aoc_cmp(&self, other: &Self) -> Ordering {
+        (**self).aoc_cmp(&**other)
+    }
+}
+
 impl AocCmp for () {
     fn aoc_cmp(&self, _other: &Self) -> Ordering {
         Ordering::Equal
@@ -153,6 +159,65 @@ impl_aoc_cmp_for_tuple!(A => 0, B => 1, C => 2, D => 3, E => 4, F => 5, G => 6, 
 impl_aoc_cmp_for_tuple!(A => 0, B => 1, C => 2, D => 3, E => 4, F => 5, G => 6, H => 7, I => 8, J => 9);
 impl_aoc_cmp_for_tuple!(A => 0, B => 1, C => 2, D => 3, E => 4, F => 5, G => 6, H => 7, I => 8, J => 9, K => 10);
 impl_aoc_cmp_for_tuple!(A => 0, B => 1, C => 2, D => 3, E => 4, F => 5, G => 6, H => 7, I => 8, J => 9, K => 10, L => 11);
+
+impl<T: AocCmp> AocCmp for [T] {
+    fn aoc_cmp(&self, other: &Self) -> Ordering {
+        for (a, b) in self.iter().zip(other.iter()) {
+            match a.aoc_cmp(b) {
+                Ordering::Equal => continue,
+                ord => return ord,
+            }
+        }
+        self.len().cmp(&other.len())
+    }
+}
+
+impl<T: AocCmp, const N: usize> AocCmp for [T; N] {
+    fn aoc_cmp(&self, other: &Self) -> Ordering {
+        self.as_slice().aoc_cmp(other.as_slice())
+    }
+}
+
+impl<T: AocCmp, E: AocCmp> AocCmp for Result<T, E> {
+    fn aoc_cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Ok(a), Ok(b)) => a.aoc_cmp(b),
+            (Ok(_), Err(_)) => Ordering::Less,
+            (Err(_), Ok(_)) => Ordering::Greater,
+            (Err(a), Err(b)) => a.aoc_cmp(b),
+        }
+    }
+}
+
+impl<T> AocCmp for *const T {
+    fn aoc_cmp(&self, other: &Self) -> Ordering {
+        (*self).cmp(other)
+    }
+}
+
+impl<T> AocCmp for *mut T {
+    fn aoc_cmp(&self, other: &Self) -> Ordering {
+        (*self).cmp(other)
+    }
+}
+
+impl<T> AocCmp for core::ptr::NonNull<T> {
+    fn aoc_cmp(&self, other: &Self) -> Ordering {
+        self.cmp(other)
+    }
+}
+
+impl AocCmp for core::ffi::CStr {
+    fn aoc_cmp(&self, other: &Self) -> Ordering {
+        self.cmp(other)
+    }
+}
+
+impl AocCmp for alloc::ffi::CString {
+    fn aoc_cmp(&self, other: &Self) -> Ordering {
+        self.cmp(other)
+    }
+}
 
 /// Сумма целых, логических (число истинных) и дробных.
 pub fn sum_int(xs: &[i64]) -> i64 {

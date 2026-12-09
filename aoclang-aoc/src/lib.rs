@@ -13,6 +13,8 @@ pub mod sim;
 pub mod text;
 
 pub use aoclang_rt_std as show;
+pub use aoclang_rt_std::vis;
+pub use aoclang_rt_std::vis::VisScene;
 pub use aoclang_rt_std::{Show, dbg_concat, dbg_write, print, to_str};
 pub use geom::{AABox, Ball, Line, Ray, Segment};
 pub use grid::Grid;

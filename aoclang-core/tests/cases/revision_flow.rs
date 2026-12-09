@@ -4,6 +4,22 @@ use crate::support::{Broken, Program};
 
 pub const PROGRAMS: &[Program] = &[
     Program::new(
+        "stateful_closure_copied_with_common",
+        r#"common:
+    c = 5
+    f = x => do { c += x; c }
+    outer = x => f(x)
+part1:
+    print(f(1), f(2), c)
+    copy = f
+    print(copy(10), f(1), outer(1))
+part2:
+    print(c, f(10), c)
+    print(outer(1))
+"#,
+        "6 8 5\n18 9 6\n5 15 5\n6\n",
+    ),
+    Program::new(
         "review_snapshot_effects",
         r#"common:
     xs = [20, 42]

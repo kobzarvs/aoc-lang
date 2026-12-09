@@ -1171,6 +1171,7 @@ fn has_method_for_type(ty: &Type, name: &str, extra_args: usize) -> bool {
                 | "regions"
         ),
         Type::RectIndex => matches!(name, "any" | "count"),
+        Type::VisScene => super::vis::is_vis_scene_method(name),
         Type::AABox(_) => matches!(
             name,
             "resize" | "shift" | "contains" | "overlaps" | "intersects" | "intersect" | "corners"
@@ -1201,6 +1202,7 @@ fn has_method_for_type(ty: &Type, name: &str, extra_args: usize) -> bool {
 }
 
 /// Единственный шаг постфиксной цепочки (от корня кнаружи).
+#[derive(Clone)]
 enum PostfixStep {
     Unwrap {
         id: usize,
@@ -1437,7 +1439,19 @@ impl<'a> Infer<'a> {
     /// (например, `split(",")`, `parse("{int},{int}")`, `parse("{int}")!`, `take(3)`), а не
     /// готовым вызовом, возвращающим функцию (вроде `with_offset(3)`).
     fn is_partial_ufcs_call(&self, scope: &Scope, expr: &Expr) -> bool {
-        let (root, _) = peel_postfix(expr);
+        let (root, steps) = peel_postfix(expr);
+        if let ExprKind::Name(head) = &root.kind
+            && matches!(steps.last(), Some(PostfixStep::Method { .. }))
+        {
+            if self.is_std_vis_namespace(scope, head) {
+                return true;
+            }
+            if let Some((_, _, vty)) = self.find_var(scope, head)
+                && self.table.resolve_default(&vty) == Type::VisScene
+            {
+                return true;
+            }
+        }
         let ExprKind::Call { func, args } = &root.kind else {
             return false;
         };
@@ -1472,9 +1486,20 @@ impl<'a> Infer<'a> {
         recv_kind: Option<&Type>,
     ) -> Option<BoundMethodStep> {
         let (root, steps) = peel_postfix(rhs);
-        let bound_idx = steps.iter().rposition(
-            |step| matches!(step, PostfixStep::Attr { name, .. } if !is_known_attr_name(name)),
-        )?;
+        let root_has_no_attrs = matches!(
+            &root.kind,
+            ExprKind::Name(head)
+                if self.is_std_vis_namespace(scope, head)
+                    || self
+                        .find_var(scope, head)
+                        .is_some_and(|(_, _, vty)| self.table.resolve_default(&vty) == Type::VisScene)
+        );
+        let bound_idx = steps.iter().rposition(|step| {
+            matches!(
+                step,
+                PostfixStep::Attr { name, .. } if root_has_no_attrs || !is_known_attr_name(name)
+            )
+        })?;
         let PostfixStep::Attr {
             line: attr_line,
             col: attr_col,
@@ -1493,6 +1518,7 @@ impl<'a> Infer<'a> {
         if let ExprKind::Name(head) = &root.kind {
             let is_value_root = self.find_var(scope, head).is_some()
                 || is_builtin_constant(head)
+                || self.is_std_vis_namespace(scope, head)
                 || (bound_idx + 1 == steps.len()
                     && head == "Ray"
                     && method_name == "through"
@@ -1585,6 +1611,29 @@ impl<'a> Infer<'a> {
         //    вычисляем левую часть строго до `<target>` (если `<target>` не чистый литерал и значение
         //    ещё не связано во временной переменной конвейера).
         if let Some(bound) = self.try_extract_bound_method(scope, rhs, Some(&recv_kind)) {
+            if let ExprKind::Name(ns_name) = &bound.target.kind
+                && self.is_std_vis_namespace(scope, ns_name)
+            {
+                let path_func = Expr {
+                    id: self.synth_id(owner_id, slot_base + 1),
+                    line: bound.target.line,
+                    col: bound.target.col,
+                    kind: ExprKind::Path(vec![ns_name.clone(), bound.method_name]),
+                };
+                let call = Expr {
+                    id: self.synth_id(owner_id, slot_base),
+                    line: bound.attr_line,
+                    col: bound.attr_col,
+                    kind: ExprKind::Call {
+                        func: Box::new(path_func),
+                        args: vec![Arg {
+                            name: None,
+                            value: recv_expr,
+                        }],
+                    },
+                };
+                return rewrap_postfix(call, bound.outer_steps);
+            }
             let already_bound = matches!(
                 &recv_expr.kind,
                 ExprKind::Name(vname)
@@ -1668,10 +1717,73 @@ impl<'a> Infer<'a> {
         }
 
         // 5. Постфиксная цепочка от имени или вызова (`blocks`, `sorted(reverse=true)[:3]`, `parse("…")!`).
-        let (root, steps) = peel_postfix(rhs);
+        let (root, mut steps) = peel_postfix(rhs);
 
         match &root.kind {
             ExprKind::Name(head) => {
+                if self.is_std_vis_namespace(scope, head)
+                    && let Some(PostfixStep::Method {
+                        line: mline,
+                        col: mcol,
+                        name: mname,
+                        args: margs,
+                        ..
+                    }) = steps.last().cloned()
+                {
+                    steps.pop();
+                    let path_func = Expr {
+                        id: self.synth_id(owner_id, slot_base + 1),
+                        line: root.line,
+                        col: root.col,
+                        kind: ExprKind::Path(vec![head.clone(), mname]),
+                    };
+                    let mut new_args = Vec::with_capacity(margs.len() + 1);
+                    new_args.push(Arg {
+                        name: None,
+                        value: recv_expr,
+                    });
+                    new_args.extend(margs);
+                    let call = Expr {
+                        id: self.synth_id(owner_id, slot_base),
+                        line: mline,
+                        col: mcol,
+                        kind: ExprKind::Call {
+                            func: Box::new(path_func),
+                            args: new_args,
+                        },
+                    };
+                    return rewrap_postfix(call, steps);
+                }
+                if self
+                    .find_var(scope, head)
+                    .is_some_and(|(_, _, vty)| self.table.resolve_default(&vty) == Type::VisScene)
+                    && let Some(PostfixStep::Method {
+                        line: mline,
+                        col: mcol,
+                        name: mname,
+                        args: margs,
+                        ..
+                    }) = steps.last().cloned()
+                {
+                    steps.pop();
+                    let mut new_args = Vec::with_capacity(margs.len() + 1);
+                    new_args.push(Arg {
+                        name: None,
+                        value: recv_expr,
+                    });
+                    new_args.extend(margs);
+                    let method = Expr {
+                        id: self.synth_id(owner_id, slot_base),
+                        line: mline,
+                        col: mcol,
+                        kind: ExprKind::Method {
+                            recv: Box::new(root.clone()),
+                            name: mname,
+                            args: new_args,
+                        },
+                    };
+                    return rewrap_postfix(method, steps);
+                }
                 // Если есть постфикс (`ops["+"]`, `fs[0]`, `maybe_fn!`) и корень — переменная в области,
                 // вся цепочка является выражением-функцией: `(ops["+"])(recv)`.
                 if !steps.is_empty() && self.find_var(scope, head).is_some() {

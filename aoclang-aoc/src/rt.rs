@@ -14,6 +14,7 @@ static PROGRAM: OnceLock<&'static str> = OnceLock::new();
 /// Имя программы для сообщений во время выполнения.
 pub fn set_program(name: &'static str) {
     let _ = PROGRAM.set(name);
+    aoclang_rt_std::vis::set_section("common");
 }
 
 fn program() -> &'static str {
@@ -353,9 +354,15 @@ where
         Ok(false) => return false,
         Err(message) => {
             eprintln!("aoc! {}: {message}", program());
+            aoclang_rt_std::vis::flush();
             std::process::exit(101)
         }
     }
+    aoclang_rt_std::vis::set_section(match number {
+        1 => "part1",
+        2 => "part2",
+        _ => "main",
+    });
     let start = Instant::now();
     let mut own = common.clone();
     part(&mut own);
@@ -420,6 +427,24 @@ macro_rules! define_func_types {
             impl<$($T: 'static,)* R: 'static> Clone for $Struct<$($T,)* R> {
                 fn clone(&self) -> Self {
                     Self(std::cell::RefCell::new(self.0.borrow().clone_box()))
+                }
+            }
+
+            impl<$($T: 'static,)* R: 'static> core::fmt::Debug for $Struct<$($T,)* R> {
+                fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                    f.write_str("<fn>")
+                }
+            }
+
+            impl<$($T: 'static,)* R: 'static> aoclang_rt_core::ShowCore for $Struct<$($T,)* R> {
+                fn show_core(&self, out: &mut dyn core::fmt::Write) -> core::fmt::Result {
+                    out.write_str("<fn>")
+                }
+            }
+
+            impl<$($T: 'static,)* R: 'static> aoclang_rt_alloc::Show for $Struct<$($T,)* R> {
+                fn show(&self, out: &mut String) {
+                    out.push_str("<fn>");
                 }
             }
         )*

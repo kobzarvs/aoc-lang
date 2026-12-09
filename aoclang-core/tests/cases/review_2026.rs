@@ -4,6 +4,43 @@
 use crate::support::{Broken, Program};
 
 pub const PROGRAMS: &[Program] = &[
+    Program::new(
+        "imported_vis_type_in_declarations",
+        r#"use vis as v
+use vis::{VisScene as Handle}
+type Scene = Handle
+struct Views:
+    a: Scene
+    b: v::VisScene
+part1:
+    sc = v.scene("view")
+    views = Views { a: sc, b: sc }
+    print(views.a == views.b)
+"#,
+        "true\n",
+    ),
+    Program::new(
+        "section_generic_bounds_and_builtin_fields",
+        r#"common:
+    struct Patch:
+        idx: RectIndex
+        region: AABox
+        grid: Grid
+    fn same<T: PartialEq>(a: T, b: T) -> bool:
+        return a == b
+    fn first<T: Ord>(a: T, b: T) -> bool:
+        return a < b
+part1:
+    i = RectIndex([(0, 0)])
+    j = RectIndex([(1, 0)])
+    g = Grid("ab")
+    p = Patch { idx: i, region: Rectangle((0, 0), (1, 1)), grid: g }
+    q = Patch { idx: j, region: Rectangle((0, 0), (1, 1)), grid: g }
+    print(same(1, 2), same("a", "a"), same(i, i), first(p, q))
+    print(sorted([j, i])[0] == i)
+"#,
+        "false true true true\ntrue\n",
+    ),
     // Б2: опциональный параметр в обоих порядках вызовов, проброс от неопционального параметра,
     // рекурсия, сохранённая лямбда и изменяемый опциональный контейнер.
     Program::new(
@@ -477,9 +514,46 @@ part1:
         "",
     )
     .stops_with("живой стоп"),
+    // К-01: литеральные составные типы в ограничениях обобщённых функций.
+    Program::new(
+        "r26_k01_literal_compound_bounds",
+        "common:\n    fn same<T: PartialEq>(a: T, b: T) -> bool:\n        return a == b\npart1:\n    print(same((1, 2), (1, 2)), same([\"a\"], [\"a\"]), same({1, 2}, {1, 2}), same({\"a\": 1}, {\"a\": 1}))\n",
+        "true true true true\n",
+    ),
+    // К-08: `impl < a > b` и `type as float` как обычные операторы в AoC.
+    Program::new(
+        "r26_k08_impl_cmp_stmt",
+        "common:\n    impl = 5\n    a = 3\n    b = 7\npart1:\n    impl < a > b\n    print(impl)\n",
+        "5\n",
+    ),
 ];
 
 pub const BROKEN: &[Broken] = &[
+    Broken {
+        name: "packed_owned_field",
+        source: "@repr(C, packed)\nstruct Packet:\n    body: str\npart1:\n    pass\n",
+        messages: &["поля упакованного типа «Packet» должны поддерживать Copy"],
+    },
+    Broken {
+        name: "rectindex_has_no_hash",
+        source: "part1:\n    fn needs_hash<T: Hash>(a: T) -> bool:\n        return true\n    print(needs_hash(RectIndex([(0, 0)])))\n",
+        messages: &["не удовлетворяет ограничению «Hash»"],
+    },
+    Broken {
+        name: "duplicate_type_across_sections",
+        source: "common:\n    struct S:\n        a: int\npart1:\n    type S = int\n",
+        messages: &["имя типа «S» уже объявлено"],
+    },
+    Broken {
+        name: "nested_section_type",
+        source: "part1:\n    if true:\n        struct S:\n            a: int\n",
+        messages: &["объявления типов допустимы только на верхнем уровне"],
+    },
+    Broken {
+        name: "public_impl_in_section",
+        source: "part1:\n    pub impl P:\n        pass\n",
+        messages: &["блок «impl» не может иметь модификатор «pub»"],
+    },
     // Б4 + NEW-B7
     Broken {
         name: "r26_b4_null_in_chain",
@@ -598,5 +672,35 @@ pub const BROKEN: &[Broken] = &[
         name: "r26_h07_return_unit_and_null",
         source: "part1:\n    fn p():\n        print(\"x\")\n    fn f(c):\n        if c:\n            return null\n        return p()\n    print(f(true))\n",
         messages: &["вызов не возвращает значения: используйте отдельный вызов и пустой return"],
+    },
+    // К-09: однострочная ветвь с контекстным объявлением типа.
+    Broken {
+        name: "r26_k09_one_line_struct_decl",
+        source: "part1:\n    if true: struct S:\n        x: int\n    print(1)\n",
+        messages: &["объявления типов допустимы только на верхнем уровне"],
+    },
+    // К-20: дубликат структуры называет строку первого объявления.
+    Broken {
+        name: "r26_k20_dup_struct_first_line",
+        source: "struct S:\n    x: int\nstruct S:\n    y: str\npart1:\n    s = S { x: 1 }\n    print(s)\n",
+        messages: &["имя типа «S» уже объявлено в этом модуле (строка 1)"],
+    },
+    // С-04: некорректное значение выравнивания в @repr.
+    Broken {
+        name: "r26_s04_packed3_invalid",
+        source: "@repr(C, packed(3))\nstruct P3:\n    a: u8\npart1:\n    pass\n",
+        messages: &["некорректное значение выравнивания в @repr(packed(3))"],
+    },
+    // С-06: рекурсивный тип бесконечного размера.
+    Broken {
+        name: "r26_s06_recursive_value_type",
+        source: "struct N:\n    v: N?\npart1:\n    pass\n",
+        messages: &["рекурсивный тип «N» имеет бесконечный размер"],
+    },
+    // С-06а: лямбда с захватом/состоянием в слоте указателя на функцию fn(...).
+    Broken {
+        name: "r26_s06a_stateful_lambda_fnptr",
+        source: "common:\n    fn apply(g: fn(int) -> int, x: int) -> int:\n        return g(x)\npart1:\n    c = 5\n    print(apply(x => do { c += x; c }, 2))\n",
+        messages: &["нельзя привести к указателю на функцию"],
     },
 ];

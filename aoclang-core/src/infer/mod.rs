@@ -7,6 +7,7 @@ use crate::module_graph::{LoadedModule, ModuleGraph};
 use crate::types::{Flex, Type, TypeTable, name};
 use crate::{CompileOptions, CompileProfile};
 
+mod bounds;
 mod collections;
 mod dataset;
 pub mod driver;
@@ -14,6 +15,7 @@ mod geom;
 mod pipe;
 #[cfg(test)]
 mod tests_collections;
+pub mod vis;
 pub mod web_taint;
 
 pub const ROOT_MODULE_ID: usize = usize::MAX;
@@ -112,6 +114,1113 @@ pub struct EnumDefInfo {
     pub derives: Vec<String>,
 }
 
+pub(crate) fn struct_is_packed(s: &StructDefInfo) -> bool {
+    crate::meta::ReprAlignment::from_repr(s.repr.as_deref())
+        .packed
+        .is_some()
+}
+
+pub(crate) fn struct_all_fields_copy(
+    s: &StructDefInfo,
+    structs: &HashMap<crate::types::TypeId, StructDefInfo>,
+    enums: &HashMap<crate::types::TypeId, EnumDefInfo>,
+) -> bool {
+    let mut visited = HashSet::new();
+    visited.insert(s.id);
+    s.fields.iter().all(|(_, _, t)| {
+        is_copy_rec(
+            t,
+            &s.generics,
+            structs,
+            enums,
+            &mut visited,
+            PredicateMode::AutoDerive,
+        )
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PredicateMode {
+    AutoDerive,
+    BoundCheck,
+}
+
+fn is_copy_rec(
+    ty: &Type,
+    generics: &[GenericParam],
+    structs: &HashMap<crate::types::TypeId, StructDefInfo>,
+    enums: &HashMap<crate::types::TypeId, EnumDefInfo>,
+    visited: &mut HashSet<crate::types::TypeId>,
+    mode: PredicateMode,
+) -> bool {
+    match ty {
+        t if t.is_int() => true,
+        Type::Float
+        | Type::F32
+        | Type::Bool
+        | Type::Char
+        | Type::StrSlice
+        | Type::CStr
+        | Type::Unit
+        | Type::Never
+        | Type::Null
+        | Type::Error
+        | Type::Ptr { .. }
+        | Type::NonNull(_)
+        | Type::Slice { mutable: false, .. }
+        | Type::AABox(_)
+        | Type::Segment(_)
+        | Type::Ray(_)
+        | Type::Line(_)
+        | Type::Ball(_)
+        | Type::VisScene
+        | Type::Func {
+            tier: crate::types::FuncTier::FnPtr | crate::types::FuncTier::ExternC,
+            ..
+        } => true,
+        Type::Var(_) => mode == PredicateMode::BoundCheck,
+        Type::Generic(name) => generics
+            .iter()
+            .any(|g| g.name == *name && g.bounds.iter().any(|b| b == "Copy")),
+        Type::ForeignRust { copy, .. } => *copy,
+        Type::Array { elem, .. } | Type::Opt(elem) => {
+            is_copy_rec(elem, generics, structs, enums, visited, mode)
+        }
+        Type::Tuple(ts) => ts
+            .iter()
+            .all(|t| is_copy_rec(t, generics, structs, enums, visited, mode)),
+        Type::Result(ok, err) => {
+            is_copy_rec(ok, generics, structs, enums, visited, mode)
+                && is_copy_rec(err, generics, structs, enums, visited, mode)
+        }
+        Type::Struct { id, args } => {
+            if !args
+                .iter()
+                .all(|arg| is_copy_rec(arg, generics, structs, enums, visited, mode))
+            {
+                return false;
+            }
+            if !visited.insert(*id) {
+                return false;
+            }
+            let ok = structs.get(id).is_some_and(|s| {
+                s.is_bitfield
+                    || ((s.is_union || (struct_is_packed(s) && !s.attrs_pinned))
+                        && s.fields.iter().all(|(_, _, t)| {
+                            is_copy_rec(t, &s.generics, structs, enums, visited, mode)
+                        }))
+                    || s.derives.iter().any(|d| d == "Copy")
+            });
+            visited.remove(id);
+            ok
+        }
+        Type::Enum { id, args } => {
+            enums
+                .get(id)
+                .is_some_and(|e| e.derives.iter().any(|d| d == "Copy"))
+                && args
+                    .iter()
+                    .all(|arg| is_copy_rec(arg, generics, structs, enums, visited, mode))
+        }
+        _ => false,
+    }
+}
+
+fn enum_variant_types(v: &EnumVariantInfo) -> Vec<&Type> {
+    match v {
+        EnumVariantInfo::Unit => Vec::new(),
+        EnumVariantInfo::Tuple(ts) => ts.iter().collect(),
+        EnumVariantInfo::Struct(fs) => fs.iter().map(|(_, _, t)| t).collect(),
+    }
+}
+
+pub(crate) fn type_can_clone(
+    ty: &Type,
+    structs: &HashMap<crate::types::TypeId, StructDefInfo>,
+    enums: &HashMap<crate::types::TypeId, EnumDefInfo>,
+) -> bool {
+    type_can_clone_with_mode(ty, structs, enums, PredicateMode::AutoDerive)
+}
+
+fn type_can_clone_with_mode(
+    ty: &Type,
+    structs: &HashMap<crate::types::TypeId, StructDefInfo>,
+    enums: &HashMap<crate::types::TypeId, EnumDefInfo>,
+    mode: PredicateMode,
+) -> bool {
+    let mut visited = HashSet::new();
+    type_can_clone_rec(ty, structs, enums, &mut visited, mode)
+}
+
+fn type_can_clone_rec(
+    ty: &Type,
+    structs: &HashMap<crate::types::TypeId, StructDefInfo>,
+    enums: &HashMap<crate::types::TypeId, EnumDefInfo>,
+    visited: &mut HashSet<crate::types::TypeId>,
+    mode: PredicateMode,
+) -> bool {
+    match ty {
+        t if t.is_int() => true,
+        Type::Float
+        | Type::F32
+        | Type::Bool
+        | Type::Char
+        | Type::Str
+        | Type::StrSlice
+        | Type::Bytes
+        | Type::Grid
+        | Type::RectIndex
+        | Type::VisScene
+        | Type::AABox(_)
+        | Type::Segment(_)
+        | Type::Ray(_)
+        | Type::Line(_)
+        | Type::Ball(_)
+        | Type::Unit
+        | Type::Never
+        | Type::Null
+        | Type::Error
+        | Type::Ptr { .. }
+        | Type::NonNull(_)
+        | Type::CStr
+        | Type::CString
+        | Type::Func { .. }
+        | Type::Generic(_) => true,
+        Type::ForeignRust { copy, .. } => *copy || mode == PredicateMode::BoundCheck,
+        Type::Var(_) => mode == PredicateMode::BoundCheck,
+        Type::Opaque(_) | Type::Future(_) => false,
+        Type::Slice { mutable, .. } => !*mutable,
+        Type::List(t) | Type::Set(t) | Type::Opt(t) | Type::Array { elem: t, .. } => {
+            type_can_clone_rec(t, structs, enums, visited, mode)
+        }
+        Type::Dict(k, v) | Type::Result(k, v) => {
+            type_can_clone_rec(k, structs, enums, visited, mode)
+                && type_can_clone_rec(v, structs, enums, visited, mode)
+        }
+        Type::Tuple(ts) => ts
+            .iter()
+            .all(|t| type_can_clone_rec(t, structs, enums, visited, mode)),
+        Type::Struct { id, args } => {
+            if !args
+                .iter()
+                .all(|a| type_can_clone_rec(a, structs, enums, visited, mode))
+            {
+                return false;
+            }
+            if !visited.insert(*id) {
+                return true;
+            }
+            let ok = structs.get(id).is_some_and(|s| {
+                if s.attrs_pinned {
+                    return false;
+                }
+                if s.is_bitfield {
+                    return true;
+                }
+                if mode == PredicateMode::BoundCheck
+                    && s.derives.iter().any(|d| d == "Clone" || d == "Copy")
+                {
+                    return true;
+                }
+                if s.is_union || struct_is_packed(s) {
+                    return struct_all_fields_copy(s, structs, enums);
+                }
+                s.fields
+                    .iter()
+                    .all(|(_, _, t)| type_can_clone_rec(t, structs, enums, visited, mode))
+            });
+            visited.remove(id);
+            ok
+        }
+        Type::Enum { id, args } => {
+            if !args
+                .iter()
+                .all(|a| type_can_clone_rec(a, structs, enums, visited, mode))
+            {
+                return false;
+            }
+            if !visited.insert(*id) {
+                return true;
+            }
+            let ok = enums.get(id).is_some_and(|e| {
+                if mode == PredicateMode::BoundCheck
+                    && e.derives.iter().any(|d| d == "Clone" || d == "Copy")
+                {
+                    return true;
+                }
+                e.variants.iter().all(|(_, v)| {
+                    enum_variant_types(v)
+                        .into_iter()
+                        .all(|t| type_can_clone_rec(t, structs, enums, visited, mode))
+                })
+            });
+            visited.remove(id);
+            ok
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn type_can_debug(
+    ty: &Type,
+    structs: &HashMap<crate::types::TypeId, StructDefInfo>,
+    enums: &HashMap<crate::types::TypeId, EnumDefInfo>,
+) -> bool {
+    type_can_debug_with_mode(ty, structs, enums, PredicateMode::AutoDerive)
+}
+
+fn type_can_debug_with_mode(
+    ty: &Type,
+    structs: &HashMap<crate::types::TypeId, StructDefInfo>,
+    enums: &HashMap<crate::types::TypeId, EnumDefInfo>,
+    mode: PredicateMode,
+) -> bool {
+    let mut visited = HashSet::new();
+    type_can_debug_rec(ty, structs, enums, &mut visited, mode)
+}
+
+fn type_can_debug_rec(
+    ty: &Type,
+    structs: &HashMap<crate::types::TypeId, StructDefInfo>,
+    enums: &HashMap<crate::types::TypeId, EnumDefInfo>,
+    visited: &mut HashSet<crate::types::TypeId>,
+    mode: PredicateMode,
+) -> bool {
+    match ty {
+        t if t.is_int() => true,
+        Type::Float
+        | Type::F32
+        | Type::Bool
+        | Type::Char
+        | Type::Str
+        | Type::StrSlice
+        | Type::Bytes
+        | Type::Grid
+        | Type::RectIndex
+        | Type::VisScene
+        | Type::AABox(_)
+        | Type::Segment(_)
+        | Type::Ray(_)
+        | Type::Line(_)
+        | Type::Ball(_)
+        | Type::Unit
+        | Type::Never
+        | Type::Null
+        | Type::Error
+        | Type::Ptr { .. }
+        | Type::NonNull(_)
+        | Type::CStr
+        | Type::CString
+        | Type::Func { .. }
+        | Type::Generic(_) => true,
+        Type::ForeignRust { copy, .. } => *copy || mode == PredicateMode::BoundCheck,
+        Type::Var(_) => mode == PredicateMode::BoundCheck,
+        Type::Opaque(_) | Type::Future(_) => false,
+        Type::List(t)
+        | Type::Set(t)
+        | Type::Opt(t)
+        | Type::Array { elem: t, .. }
+        | Type::Slice { elem: t, .. } => type_can_debug_rec(t, structs, enums, visited, mode),
+        Type::Dict(k, v) | Type::Result(k, v) => {
+            type_can_debug_rec(k, structs, enums, visited, mode)
+                && type_can_debug_rec(v, structs, enums, visited, mode)
+        }
+        Type::Tuple(ts) => ts
+            .iter()
+            .all(|t| type_can_debug_rec(t, structs, enums, visited, mode)),
+        Type::Struct { id, args } => {
+            if !args
+                .iter()
+                .all(|a| type_can_debug_rec(a, structs, enums, visited, mode))
+            {
+                return false;
+            }
+            if !visited.insert(*id) {
+                return true;
+            }
+            let ok = structs.get(id).is_some_and(|s| {
+                if s.is_union {
+                    return false;
+                }
+                if s.is_bitfield {
+                    return true;
+                }
+                if mode == PredicateMode::BoundCheck && s.derives.iter().any(|d| d == "Debug") {
+                    return true;
+                }
+                if struct_is_packed(s) && !struct_all_fields_copy(s, structs, enums) {
+                    return false;
+                }
+                s.fields
+                    .iter()
+                    .all(|(_, _, t)| type_can_debug_rec(t, structs, enums, visited, mode))
+            });
+            visited.remove(id);
+            ok
+        }
+        Type::Enum { id, args } => {
+            if !args
+                .iter()
+                .all(|a| type_can_debug_rec(a, structs, enums, visited, mode))
+            {
+                return false;
+            }
+            if !visited.insert(*id) {
+                return true;
+            }
+            let ok = enums.get(id).is_some_and(|e| {
+                if mode == PredicateMode::BoundCheck && e.derives.iter().any(|d| d == "Debug") {
+                    return true;
+                }
+                e.variants.iter().all(|(_, v)| {
+                    enum_variant_types(v)
+                        .into_iter()
+                        .all(|t| type_can_debug_rec(t, structs, enums, visited, mode))
+                })
+            });
+            visited.remove(id);
+            ok
+        }
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ComparisonTrait {
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+}
+
+fn derives_satisfy_comparison(derives: &[String], required: ComparisonTrait) -> bool {
+    match required {
+        ComparisonTrait::PartialEq => derives.iter().any(|d| d == "PartialEq" || d == "Eq"),
+        ComparisonTrait::Eq => derives.iter().any(|d| d == "Eq"),
+        ComparisonTrait::PartialOrd => derives.iter().any(|d| d == "PartialOrd" || d == "Ord"),
+        ComparisonTrait::Ord => derives.iter().any(|d| d == "Ord"),
+        ComparisonTrait::Hash => derives.iter().any(|d| d == "Hash"),
+    }
+}
+
+pub(crate) fn type_can_derive_comparison(
+    ty: &Type,
+    required: ComparisonTrait,
+    structs: &HashMap<crate::types::TypeId, StructDefInfo>,
+    enums: &HashMap<crate::types::TypeId, EnumDefInfo>,
+) -> bool {
+    can_derive_comparison_with_mode(ty, required, structs, enums, PredicateMode::AutoDerive)
+}
+
+fn can_derive_comparison_with_mode(
+    ty: &Type,
+    required: ComparisonTrait,
+    structs: &HashMap<crate::types::TypeId, StructDefInfo>,
+    enums: &HashMap<crate::types::TypeId, EnumDefInfo>,
+    mode: PredicateMode,
+) -> bool {
+    let mut visited = HashSet::new();
+    can_derive_comparison_rec(ty, required, structs, enums, &mut visited, mode)
+}
+
+fn can_derive_comparison_rec(
+    ty: &Type,
+    required: ComparisonTrait,
+    structs: &HashMap<crate::types::TypeId, StructDefInfo>,
+    enums: &HashMap<crate::types::TypeId, EnumDefInfo>,
+    visited: &mut HashSet<crate::types::TypeId>,
+    mode: PredicateMode,
+) -> bool {
+    match ty {
+        t if t.is_int() => true,
+        Type::Float | Type::F32 => {
+            matches!(
+                required,
+                ComparisonTrait::PartialEq | ComparisonTrait::PartialOrd
+            )
+        }
+        Type::RectIndex | Type::Segment(_) | Type::Ray(_) | Type::Line(_) | Type::Ball(_) => {
+            required != ComparisonTrait::Hash
+        }
+        Type::Bool
+        | Type::Char
+        | Type::Str
+        | Type::StrSlice
+        | Type::Bytes
+        | Type::Grid
+        | Type::VisScene
+        | Type::AABox(_)
+        | Type::Unit
+        | Type::Never
+        | Type::Null
+        | Type::Error
+        | Type::Ptr { .. }
+        | Type::NonNull(_)
+        | Type::CStr
+        | Type::CString
+        | Type::Generic(_) => true,
+        Type::Var(_) | Type::ForeignRust { .. } => mode == PredicateMode::BoundCheck,
+        Type::List(t)
+        | Type::Set(t)
+        | Type::Opt(t)
+        | Type::Array { elem: t, .. }
+        | Type::Slice { elem: t, .. } => {
+            can_derive_comparison_rec(t, required, structs, enums, visited, mode)
+        }
+        Type::Dict(k, v) | Type::Result(k, v) => {
+            can_derive_comparison_rec(k, required, structs, enums, visited, mode)
+                && can_derive_comparison_rec(v, required, structs, enums, visited, mode)
+        }
+        Type::Tuple(ts) => ts
+            .iter()
+            .all(|t| can_derive_comparison_rec(t, required, structs, enums, visited, mode)),
+        Type::Struct { id, args } => {
+            if !args
+                .iter()
+                .all(|a| can_derive_comparison_rec(a, required, structs, enums, visited, mode))
+            {
+                return false;
+            }
+            if !visited.insert(*id) {
+                return true;
+            }
+            let ok = structs.get(id).is_some_and(|s| {
+                if s.is_union {
+                    return false;
+                }
+                if s.is_bitfield {
+                    return true;
+                }
+                if mode == PredicateMode::BoundCheck
+                    && derives_satisfy_comparison(&s.derives, required)
+                {
+                    return true;
+                }
+                if struct_is_packed(s) && !struct_all_fields_copy(s, structs, enums) {
+                    return false;
+                }
+                s.fields.iter().all(|(_, _, t)| {
+                    can_derive_comparison_rec(t, required, structs, enums, visited, mode)
+                })
+            });
+            visited.remove(id);
+            ok
+        }
+        Type::Enum { id, args } => {
+            if !args
+                .iter()
+                .all(|a| can_derive_comparison_rec(a, required, structs, enums, visited, mode))
+            {
+                return false;
+            }
+            if !visited.insert(*id) {
+                return true;
+            }
+            let ok = enums.get(id).is_some_and(|e| {
+                if mode == PredicateMode::BoundCheck
+                    && derives_satisfy_comparison(&e.derives, required)
+                {
+                    return true;
+                }
+                e.variants.iter().all(|(_, v)| {
+                    enum_variant_types(v).into_iter().all(|t| {
+                        can_derive_comparison_rec(t, required, structs, enums, visited, mode)
+                    })
+                })
+            });
+            visited.remove(id);
+            ok
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn type_can_aoc_cmp(
+    ty: &Type,
+    structs: &HashMap<crate::types::TypeId, StructDefInfo>,
+    enums: &HashMap<crate::types::TypeId, EnumDefInfo>,
+) -> bool {
+    type_can_aoc_cmp_with_mode(ty, structs, enums, PredicateMode::AutoDerive)
+}
+
+fn type_can_aoc_cmp_with_mode(
+    ty: &Type,
+    structs: &HashMap<crate::types::TypeId, StructDefInfo>,
+    enums: &HashMap<crate::types::TypeId, EnumDefInfo>,
+    mode: PredicateMode,
+) -> bool {
+    let mut visited = HashSet::new();
+    type_can_aoc_cmp_rec(ty, structs, enums, &mut visited, mode)
+}
+
+fn type_can_aoc_cmp_rec(
+    ty: &Type,
+    structs: &HashMap<crate::types::TypeId, StructDefInfo>,
+    enums: &HashMap<crate::types::TypeId, EnumDefInfo>,
+    visited: &mut HashSet<crate::types::TypeId>,
+    mode: PredicateMode,
+) -> bool {
+    match ty {
+        t if t.is_int() => true,
+        Type::Float
+        | Type::F32
+        | Type::Bool
+        | Type::Char
+        | Type::Str
+        | Type::StrSlice
+        | Type::Bytes
+        | Type::Grid
+        | Type::RectIndex
+        | Type::Segment(_)
+        | Type::Ray(_)
+        | Type::Line(_)
+        | Type::Ball(_)
+        | Type::VisScene
+        | Type::AABox(_)
+        | Type::Unit
+        | Type::Never
+        | Type::Null
+        | Type::Error
+        | Type::Ptr { .. }
+        | Type::NonNull(_)
+        | Type::CStr
+        | Type::CString
+        | Type::Generic(_) => true,
+        Type::Var(_) => mode == PredicateMode::BoundCheck,
+        Type::List(t)
+        | Type::Set(t)
+        | Type::Opt(t)
+        | Type::Array { elem: t, .. }
+        | Type::Slice { elem: t, .. } => type_can_aoc_cmp_rec(t, structs, enums, visited, mode),
+        Type::Dict(k, v) | Type::Result(k, v) => {
+            type_can_aoc_cmp_rec(k, structs, enums, visited, mode)
+                && type_can_aoc_cmp_rec(v, structs, enums, visited, mode)
+        }
+        Type::Tuple(ts) => ts
+            .iter()
+            .all(|t| type_can_aoc_cmp_rec(t, structs, enums, visited, mode)),
+        Type::Struct { id, args } => {
+            if !args
+                .iter()
+                .all(|a| type_can_aoc_cmp_rec(a, structs, enums, visited, mode))
+            {
+                return false;
+            }
+            if !visited.insert(*id) {
+                return true;
+            }
+            let ok = structs.get(id).is_some_and(|s| {
+                if s.is_union || (struct_is_packed(s) && !struct_all_fields_copy(s, structs, enums))
+                {
+                    return false;
+                }
+                if s.is_bitfield {
+                    return true;
+                }
+                s.fields
+                    .iter()
+                    .all(|(_, _, t)| type_can_aoc_cmp_rec(t, structs, enums, visited, mode))
+            });
+            visited.remove(id);
+            ok
+        }
+        Type::Enum { id, args } => {
+            if !args
+                .iter()
+                .all(|a| type_can_aoc_cmp_rec(a, structs, enums, visited, mode))
+            {
+                return false;
+            }
+            if !visited.insert(*id) {
+                return true;
+            }
+            let ok = enums.get(id).is_some_and(|e| {
+                e.variants.iter().all(|(_, v)| {
+                    enum_variant_types(v)
+                        .into_iter()
+                        .all(|t| type_can_aoc_cmp_rec(t, structs, enums, visited, mode))
+                })
+            });
+            visited.remove(id);
+            ok
+        }
+        _ => false,
+    }
+}
+
+fn type_is_send_sync_rec(
+    ty: &Type,
+    structs: &HashMap<crate::types::TypeId, StructDefInfo>,
+    enums: &HashMap<crate::types::TypeId, EnumDefInfo>,
+    visited: &mut HashSet<crate::types::TypeId>,
+) -> bool {
+    match ty {
+        Type::Func { tier, .. } => *tier != crate::types::FuncTier::Local,
+        Type::Ptr { .. } | Type::NonNull(_) => false,
+        Type::ForeignRust { send_sync, .. } => *send_sync,
+        Type::List(t)
+        | Type::Set(t)
+        | Type::Opt(t)
+        | Type::Future(t)
+        | Type::Slice { elem: t, .. }
+        | Type::Array { elem: t, .. } => type_is_send_sync_rec(t, structs, enums, visited),
+        Type::Tuple(ts) => ts
+            .iter()
+            .all(|t| type_is_send_sync_rec(t, structs, enums, visited)),
+        Type::Dict(k, v) | Type::Result(k, v) => {
+            type_is_send_sync_rec(k, structs, enums, visited)
+                && type_is_send_sync_rec(v, structs, enums, visited)
+        }
+        Type::Struct { id, args } => {
+            if !args
+                .iter()
+                .all(|a| type_is_send_sync_rec(a, structs, enums, visited))
+            {
+                return false;
+            }
+            if !visited.insert(*id) {
+                return true;
+            }
+            let ok = structs.get(id).is_some_and(|s| {
+                if s.is_bitfield {
+                    return true;
+                }
+                s.fields
+                    .iter()
+                    .all(|(_, _, t)| type_is_send_sync_rec(t, structs, enums, visited))
+            });
+            visited.remove(id);
+            ok
+        }
+        Type::Enum { id, args } => {
+            if !args
+                .iter()
+                .all(|a| type_is_send_sync_rec(a, structs, enums, visited))
+            {
+                return false;
+            }
+            if !visited.insert(*id) {
+                return true;
+            }
+            let ok = enums.get(id).is_some_and(|e| {
+                e.variants.iter().all(|(_, v)| {
+                    enum_variant_types(v)
+                        .into_iter()
+                        .all(|t| type_is_send_sync_rec(t, structs, enums, visited))
+                })
+            });
+            visited.remove(id);
+            ok
+        }
+        _ => true,
+    }
+}
+
+pub fn find_custom_show_method(
+    type_id: crate::types::TypeId,
+    alloc: bool,
+    functions: &HashMap<(Scope, String), FnInfo>,
+    impl_methods: &HashMap<(crate::types::TypeId, String), (Scope, String)>,
+    fn_sigs: &HashMap<(Scope, String), ResolvedFnSig>,
+    mut resolve: impl FnMut(&Type) -> Type,
+) -> Option<(String, (Scope, String), Type)> {
+    for mname in ["to_str", "show"] {
+        let Some(fn_key) = impl_methods.get(&(type_id, mname.to_string())) else {
+            continue;
+        };
+        let Some(info) = functions.get(fn_key) else {
+            continue;
+        };
+        if info.params.len() != 1 || info.may_return_null {
+            continue;
+        }
+        if let Some(sig) = fn_sigs.get(fn_key)
+            && (sig.sig.is_async
+                || sig.sig.is_unsafe
+                || sig.sig.extern_abi.is_some()
+                || !sig.sig.generics.is_empty())
+        {
+            continue;
+        }
+        let p0 = resolve(&info.params[0]);
+        let (pid, args) = match &p0 {
+            Type::Struct { id, args } | Type::Enum { id, args } => (*id, args),
+            _ => continue,
+        };
+        if pid != type_id {
+            continue;
+        }
+        let mut seen_gens = HashSet::new();
+        let all_distinct_generics = args
+            .iter()
+            .all(|a| matches!(a, Type::Generic(name) if seen_gens.insert(name.as_str())));
+        if !all_distinct_generics {
+            continue;
+        }
+        let ret = resolve(&info.ret);
+        let ret_ok = match ret {
+            Type::StrSlice => true,
+            Type::Str => alloc,
+            _ => false,
+        };
+        if ret_ok {
+            return Some((mname.to_string(), fn_key.clone(), ret));
+        }
+    }
+    None
+}
+
+pub(crate) fn type_can_show_with_custom(
+    ty: &Type,
+    core_only: bool,
+    structs: &HashMap<crate::types::TypeId, StructDefInfo>,
+    enums: &HashMap<crate::types::TypeId, EnumDefInfo>,
+    custom_show: &HashSet<crate::types::TypeId>,
+) -> bool {
+    type_can_show_with_mode(
+        ty,
+        core_only,
+        structs,
+        enums,
+        custom_show,
+        PredicateMode::AutoDerive,
+        false,
+    )
+}
+
+fn type_can_show_with_mode(
+    ty: &Type,
+    core_only: bool,
+    structs: &HashMap<crate::types::TypeId, StructDefInfo>,
+    enums: &HashMap<crate::types::TypeId, EnumDefInfo>,
+    custom_show: &HashSet<crate::types::TypeId>,
+    mode: PredicateMode,
+    is_display: bool,
+) -> bool {
+    let mut visited = HashSet::new();
+    type_can_show_rec(
+        ty,
+        core_only,
+        structs,
+        enums,
+        custom_show,
+        &mut visited,
+        mode,
+        is_display,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn type_can_show_rec(
+    ty: &Type,
+    core_only: bool,
+    structs: &HashMap<crate::types::TypeId, StructDefInfo>,
+    enums: &HashMap<crate::types::TypeId, EnumDefInfo>,
+    custom_show: &HashSet<crate::types::TypeId>,
+    visited: &mut HashSet<crate::types::TypeId>,
+    mode: PredicateMode,
+    is_display: bool,
+) -> bool {
+    match ty {
+        t if t.is_int() => true,
+        Type::Float
+        | Type::F32
+        | Type::Bool
+        | Type::Char
+        | Type::StrSlice
+        | Type::Unit
+        | Type::Never
+        | Type::Null
+        | Type::Error
+        | Type::Ptr { .. }
+        | Type::NonNull(_)
+        | Type::Generic(_) => true,
+        Type::Var(_) => mode == PredicateMode::BoundCheck,
+        Type::ForeignRust { .. } => mode == PredicateMode::BoundCheck && is_display,
+        Type::Str
+        | Type::Bytes
+        | Type::Grid
+        | Type::RectIndex
+        | Type::VisScene
+        | Type::AABox(_)
+        | Type::Segment(_)
+        | Type::Ray(_)
+        | Type::Line(_)
+        | Type::Ball(_) => !core_only,
+        Type::Func {
+            tier: crate::types::FuncTier::FnPtr | crate::types::FuncTier::ExternC,
+            ..
+        } => true,
+        Type::Func {
+            tier: crate::types::FuncTier::Local | crate::types::FuncTier::Sync,
+            ..
+        } => !core_only,
+        Type::Array { elem: t, .. } | Type::Slice { elem: t, .. } | Type::Opt(t) => {
+            type_can_show_rec(
+                t,
+                core_only,
+                structs,
+                enums,
+                custom_show,
+                visited,
+                mode,
+                is_display,
+            )
+        }
+        Type::List(t) | Type::Set(t) => {
+            !core_only
+                && type_can_show_rec(
+                    t,
+                    core_only,
+                    structs,
+                    enums,
+                    custom_show,
+                    visited,
+                    mode,
+                    is_display,
+                )
+        }
+        Type::Dict(k, v) => {
+            !core_only
+                && type_can_show_rec(
+                    k,
+                    core_only,
+                    structs,
+                    enums,
+                    custom_show,
+                    visited,
+                    mode,
+                    is_display,
+                )
+                && type_can_show_rec(
+                    v,
+                    core_only,
+                    structs,
+                    enums,
+                    custom_show,
+                    visited,
+                    mode,
+                    is_display,
+                )
+        }
+        Type::Result(ok, err) => {
+            type_can_show_rec(
+                ok,
+                core_only,
+                structs,
+                enums,
+                custom_show,
+                visited,
+                mode,
+                is_display,
+            ) && type_can_show_rec(
+                err,
+                core_only,
+                structs,
+                enums,
+                custom_show,
+                visited,
+                mode,
+                is_display,
+            )
+        }
+        Type::Tuple(ts) => ts.iter().all(|t| {
+            type_can_show_rec(
+                t,
+                core_only,
+                structs,
+                enums,
+                custom_show,
+                visited,
+                mode,
+                is_display,
+            )
+        }),
+        Type::Struct { id, args } => {
+            if !args.iter().all(|a| {
+                type_can_show_rec(
+                    a,
+                    core_only,
+                    structs,
+                    enums,
+                    custom_show,
+                    visited,
+                    mode,
+                    is_display,
+                )
+            }) {
+                return false;
+            }
+            if custom_show.contains(id) {
+                return true;
+            }
+            if !visited.insert(*id) {
+                return true;
+            }
+            let ok = structs.get(id).is_some_and(|s| {
+                if s.is_union {
+                    return false;
+                }
+                if s.is_bitfield {
+                    return true;
+                }
+                if struct_is_packed(s) && !struct_all_fields_copy(s, structs, enums) {
+                    return false;
+                }
+                s.fields.iter().all(|(_, _, t)| {
+                    type_can_show_rec(
+                        t,
+                        core_only,
+                        structs,
+                        enums,
+                        custom_show,
+                        visited,
+                        mode,
+                        is_display,
+                    )
+                })
+            });
+            visited.remove(id);
+            ok
+        }
+        Type::Enum { id, args } => {
+            if !args.iter().all(|a| {
+                type_can_show_rec(
+                    a,
+                    core_only,
+                    structs,
+                    enums,
+                    custom_show,
+                    visited,
+                    mode,
+                    is_display,
+                )
+            }) {
+                return false;
+            }
+            if custom_show.contains(id) {
+                return true;
+            }
+            if !visited.insert(*id) {
+                return true;
+            }
+            let ok = enums.get(id).is_some_and(|e| {
+                e.variants.iter().all(|(_, v)| {
+                    enum_variant_types(v).into_iter().all(|t| {
+                        type_can_show_rec(
+                            t,
+                            core_only,
+                            structs,
+                            enums,
+                            custom_show,
+                            visited,
+                            mode,
+                            is_display,
+                        )
+                    })
+                })
+            });
+            visited.remove(id);
+            ok
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn is_key_type_with_defs(
+    ty: &Type,
+    structs: &HashMap<crate::types::TypeId, StructDefInfo>,
+    enums: &HashMap<crate::types::TypeId, EnumDefInfo>,
+) -> bool {
+    let mut visited = HashSet::new();
+    is_key_type_with_defs_rec(ty, structs, enums, &mut visited)
+}
+
+fn is_key_type_with_defs_rec(
+    ty: &Type,
+    structs: &HashMap<crate::types::TypeId, StructDefInfo>,
+    enums: &HashMap<crate::types::TypeId, EnumDefInfo>,
+    visited: &mut HashSet<crate::types::TypeId>,
+) -> bool {
+    match ty {
+        t if t.is_int() => true,
+        Type::Bool
+        | Type::Str
+        | Type::StrSlice
+        | Type::Char
+        | Type::Bytes
+        | Type::CStr
+        | Type::CString
+        | Type::Ptr { .. }
+        | Type::NonNull(_)
+        | Type::AABox(_)
+        | Type::VisScene
+        | Type::Never
+        | Type::Generic(_) => true,
+        Type::Tuple(items) => items
+            .iter()
+            .all(|t| is_key_type_with_defs_rec(t, structs, enums, visited)),
+        Type::Slice {
+            elem,
+            mutable: false,
+        }
+        | Type::Array { elem, .. } => is_key_type_with_defs_rec(elem, structs, enums, visited),
+        Type::Result(ok, err) => {
+            is_key_type_with_defs_rec(ok, structs, enums, visited)
+                && is_key_type_with_defs_rec(err, structs, enums, visited)
+        }
+        Type::Struct { id, args } => {
+            if !args
+                .iter()
+                .all(|a| is_key_type_with_defs_rec(a, structs, enums, visited))
+            {
+                return false;
+            }
+            if !visited.insert(*id) {
+                return true;
+            }
+            let ok = structs.get(id).is_some_and(|s| {
+                if s.is_union {
+                    return false;
+                }
+                if s.is_bitfield {
+                    return true;
+                }
+                if struct_is_packed(s) && !struct_all_fields_copy(s, structs, enums) {
+                    return false;
+                }
+                s.fields
+                    .iter()
+                    .all(|(_, _, t)| is_key_type_with_defs_rec(t, structs, enums, visited))
+            });
+            visited.remove(id);
+            ok
+        }
+        Type::Enum { id, args } => {
+            if !args
+                .iter()
+                .all(|a| is_key_type_with_defs_rec(a, structs, enums, visited))
+            {
+                return false;
+            }
+            if !visited.insert(*id) {
+                return true;
+            }
+            let ok = enums.get(id).is_some_and(|e| {
+                e.variants.iter().all(|(_, v)| {
+                    enum_variant_types(v)
+                        .into_iter()
+                        .all(|t| is_key_type_with_defs_rec(t, structs, enums, visited))
+                })
+            });
+            visited.remove(id);
+            ok
+        }
+        _ => false,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ResolvedFnSig {
     pub is_pub: bool,
@@ -161,6 +1270,9 @@ pub struct FnInfo {
 /// Результат анализа программы; все типы в нём уже решены.
 #[derive(Debug)]
 pub struct Analysis {
+    pub(crate) needs_aoc_runtime: bool,
+    /// Локальные имена пространства vis и типа VisScene, нужные в аннотациях Rust.
+    pub(crate) vis_type_imports: HashMap<usize, Vec<(String, &'static str)>>,
     pub table: TypeTable,
     /// Тип выражения по номеру `Expr::id`.
     pub expr_types: HashMap<usize, Type>,
@@ -206,6 +1318,8 @@ pub struct Analysis {
     pub mutated_where: HashMap<Scope, BTreeSet<String>>,
     /// Общие переменные, изменяемые на месте внутри какой-либо пользовательской функции.
     pub common_modified_by_fns: HashSet<String>,
+    /// Общие переменные, переприсваиваемые (`+=` и т. п.) внутри какой-либо пользовательской функции.
+    pub common_rebound_by_fns: HashSet<String>,
     /// Область, в которой записана стрелочная функция (без других стрелочных функций между ними).
     pub lambda_roots: HashMap<Scope, Scope>,
     /// Сохранённые стрелочные функции — по номеру выражения.
@@ -256,6 +1370,8 @@ pub struct Analysis {
     pub unsafe_fns: HashSet<(Scope, String)>,
     /// Внешние блоки `extern "C": ...` корневого модуля.
     pub extern_blocks: Vec<ExternBlock>,
+    /// Выведенные ограничения обобщённых параметров для функций и методов (`Scope -> param_name -> bounds`).
+    pub inferred_fn_bounds: HashMap<Scope, HashMap<String, Vec<String>>>,
 }
 
 /// Как функция пользователя получает параметр.
@@ -317,6 +1433,7 @@ fn run(
     let mut table = TypeTable::new();
     table.pointer_width_64 = false;
     Infer {
+        needs_aoc_runtime: false,
         program,
         opts,
         modules: &module_graph.modules,
@@ -372,6 +1489,7 @@ fn run(
         mutated: HashSet::new(),
         mutated_exprs: HashMap::new(),
         mutated_where: HashMap::new(),
+        common_rebound_by_fns: HashSet::new(),
         lambda_roots: HashMap::new(),
         shadow_counter: 0,
         element_uses: Vec::new(),
@@ -401,6 +1519,17 @@ fn run(
         mutated_lambda_params: HashSet::new(),
         int_lit_vars: HashSet::new(),
         div_var_uses: Vec::new(),
+        vis_constraints: Vec::new(),
+        skipped_dup_type_item_ids: HashSet::new(),
+        skipped_dup_fn_stmt_ids: HashSet::new(),
+        deferred_generic_bounds: Vec::new(),
+        eq_sites: Vec::new(),
+        ord_sites: Vec::new(),
+        fn_tier_checks: Vec::new(),
+        explicit_var_types: HashMap::new(),
+        inferred_fn_bounds: HashMap::new(),
+        impl_method_generics: HashMap::new(),
+        generic_call_edges: Vec::new(),
     }
     .whole_program()
 }
@@ -564,6 +1693,7 @@ enum ImportedNamespace {
     StdRoot,
     StdAoc,
     StdAocAxes,
+    StdVis,
     StdFfi,
     CorePtr,
     CoreMmio,
@@ -575,15 +1705,23 @@ enum ImportedNamespace {
     CppFfi(Vec<String>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TypeOrigin {
+    Local(u32),
+    Imported(u32),
+}
+
 #[derive(Clone, Debug, Default)]
 struct ModuleEnv {
     active_builtins: HashSet<String>,
+    vis_glob: bool,
     imported_builtins: HashMap<String, String>,
     imported_axes: HashMap<String, i64>,
     imported_fns: HashMap<String, (Scope, String)>,
     imported_consts: HashMap<String, (usize, String)>,
     imported_modules: HashMap<String, ImportedNamespace>,
     imported_types: HashMap<String, TypeEntry>,
+    type_origins: HashMap<String, TypeOrigin>,
     exported_fns: HashMap<String, (Scope, String)>,
     exported_consts: HashMap<String, (usize, String)>,
     exported_types: HashMap<String, TypeEntry>,
@@ -591,6 +1729,7 @@ struct ModuleEnv {
 
 #[derive(Clone, Debug)]
 enum TypeEntry {
+    VisScene,
     Struct(crate::types::TypeId),
     Enum(crate::types::TypeId),
     Opaque(crate::types::TypeId),
@@ -601,7 +1740,16 @@ enum TypeEntry {
     },
 }
 
+struct DeferredGenericBound {
+    line: u32,
+    callee_scope: Option<Scope>,
+    param_name: String,
+    concrete: Type,
+    explicit_bounds: Vec<String>,
+}
+
 struct Infer<'a> {
+    needs_aoc_runtime: bool,
     program: &'a Program,
     opts: &'a CompileOptions,
     modules: &'a [LoadedModule],
@@ -663,6 +1811,7 @@ struct Infer<'a> {
     mutated: HashSet<(Scope, String)>,
     mutated_exprs: HashMap<usize, String>,
     mutated_where: HashMap<Scope, BTreeSet<String>>,
+    common_rebound_by_fns: HashSet<String>,
     lambda_roots: HashMap<Scope, Scope>,
     /// Счётчик затеняющих связываний.
     shadow_counter: usize,
@@ -719,6 +1868,25 @@ struct Infer<'a> {
     pub(super) do_local_names: HashMap<usize, Vec<String>>,
     pub(super) lambda_params: HashMap<Scope, HashSet<String>>,
     pub(super) mutated_lambda_params: HashSet<(Scope, String)>,
+    pub(super) vis_constraints: Vec<vis::VisConstraint>,
+    skipped_dup_type_item_ids: HashSet<usize>,
+    skipped_dup_fn_stmt_ids: HashSet<usize>,
+    /// Отложенные проверки ограничений обобщённых вызовов.
+    deferred_generic_bounds: Vec<DeferredGenericBound>,
+    /// Места, где значения сравниваются на равенство (`==`, `!=`, `in list`, `index`, `find`, `remove`, `count`).
+    pub(super) eq_sites: Vec<(u32, Type)>,
+    /// Места, где значения сравниваются на порядок (`<`, `<=`, `>`, `>=`).
+    pub(super) ord_sites: Vec<(u32, Type)>,
+    /// Отложенные направленные проверки приведения уровней функций `(line, expected, actual, is_literal_lambda)`.
+    pub(super) fn_tier_checks: Vec<(u32, Type, Type, bool)>,
+    /// Явные аннотации типов переменных из `TypedAssign` (`x: T = ...`), чтобы не терять фиксированный `FuncTier`.
+    explicit_var_types: HashMap<(Scope, String), Type>,
+    /// Выведенные ограничения обобщённых параметров по телу функции/метода.
+    inferred_fn_bounds: HashMap<Scope, HashMap<String, Vec<String>>>,
+    /// Параметры дженериков блока `impl <...>` для каждого метода.
+    impl_method_generics: HashMap<(Scope, String), Vec<GenericParam>>,
+    /// Обобщённые рёбра вызовов `(caller_body_scope, callee_body_scope, callee_param, arg_ty)`.
+    generic_call_edges: Vec<(Scope, Scope, String, Type)>,
 }
 
 pub(super) struct DivVarUse {
@@ -825,6 +1993,7 @@ fn ty_hint_to_type(hint: &str) -> Option<Type> {
         "str" => Some(Type::Str),
         "Bytes" => Some(Type::Bytes),
         "&str" => Some(Type::StrSlice),
+        "VisScene" => Some(Type::VisScene),
         "()" => Some(Type::Unit),
         _ => None,
     }
@@ -892,8 +2061,19 @@ fn check_sections(program: &Program) -> Result<(), String> {
     Ok(())
 }
 
-/// Имена, которым присваивается внутри тела: для функции это её локальные переменные.
+/// Имена, которым присваивается внутри тела (включая `+=` и т. п.).
 pub(crate) fn assigned_names(stmts: &[Stmt]) -> HashSet<String> {
+    collect_assigned_names(stmts, true)
+}
+
+/// Имена, которым непосредственно присваивается (`=` или `x: T =`) внутри тела:
+/// для функции это её локальные переменные; составное присваивание (`c += 1`) само по себе
+/// не создаёт локальную переменную, чтобы можно было обновлять общие переменные `common`.
+pub(crate) fn direct_assigned_names(stmts: &[Stmt]) -> HashSet<String> {
+    collect_assigned_names(stmts, false)
+}
+
+fn collect_assigned_names(stmts: &[Stmt], include_aug: bool) -> HashSet<String> {
     fn pattern_names(pattern: &Pattern, out: &mut HashSet<String>) {
         match pattern {
             Pattern::Wild => {}
@@ -950,16 +2130,16 @@ pub(crate) fn assigned_names(stmts: &[Stmt]) -> HashSet<String> {
             _ => {}
         }
     }
-    fn walk(stmts: &[Stmt], out: &mut HashSet<String>) {
+    fn walk(stmts: &[Stmt], include_aug: bool, out: &mut HashSet<String>) {
         for stmt in stmts {
             match &stmt.kind {
-                StmtKind::Unsafe { body } => walk(body, out),
+                StmtKind::Unsafe { body } => walk(body, include_aug, out),
                 StmtKind::When {
                     body, otherwise, ..
                 } => {
-                    walk(body, out);
+                    walk(body, include_aug, out);
                     if let Some(alt) = otherwise {
-                        walk(alt, out);
+                        walk(alt, include_aug, out);
                     }
                 }
                 StmtKind::Assign { targets, .. } => {
@@ -968,35 +2148,37 @@ pub(crate) fn assigned_names(stmts: &[Stmt]) -> HashSet<String> {
                 StmtKind::TypedAssign { name, .. } if name != "_" => {
                     out.insert(name.clone());
                 }
-                StmtKind::AugAssign { target, .. } => target_names(target, out),
+                StmtKind::AugAssign { target, .. } if include_aug => target_names(target, out),
                 StmtKind::For { pattern, body, .. } => {
                     let mut bound = HashSet::new();
                     pattern_names(pattern, &mut bound);
                     let mut assigned = HashSet::new();
-                    walk(body, &mut assigned);
+                    walk(body, include_aug, &mut assigned);
                     out.extend(assigned.difference(&bound).cloned());
                 }
                 StmtKind::If { arms, otherwise } => {
                     for (cond, body) in arms {
                         match cond {
-                            Cond::Expr(_) => walk(body, out),
+                            Cond::Expr(_) => walk(body, include_aug, out),
                             Cond::Let { pattern, .. } => {
                                 let mut bound = HashSet::new();
                                 pattern_names(pattern, &mut bound);
                                 let mut assigned = HashSet::new();
-                                walk(body, &mut assigned);
+                                walk(body, include_aug, &mut assigned);
                                 out.extend(assigned.difference(&bound).cloned());
                             }
                         }
                     }
-                    otherwise.iter().for_each(|body| walk(body, out));
+                    otherwise
+                        .iter()
+                        .for_each(|body| walk(body, include_aug, out));
                 }
                 StmtKind::Match { arms, .. } => {
                     for arm in arms {
                         let mut pat_bound = HashSet::new();
                         match_pat_names(&arm.pat, &mut pat_bound);
                         let mut arm_assigned = HashSet::new();
-                        walk(&arm.body, &mut arm_assigned);
+                        walk(&arm.body, include_aug, &mut arm_assigned);
                         for name in arm_assigned {
                             if !pat_bound.contains(&name) {
                                 out.insert(name);
@@ -1005,22 +2187,22 @@ pub(crate) fn assigned_names(stmts: &[Stmt]) -> HashSet<String> {
                     }
                 }
                 StmtKind::While { cond, body } => match cond {
-                    Cond::Expr(_) => walk(body, out),
+                    Cond::Expr(_) => walk(body, include_aug, out),
                     Cond::Let { pattern, .. } => {
                         let mut bound = HashSet::new();
                         pattern_names(pattern, &mut bound);
                         let mut assigned = HashSet::new();
-                        walk(body, &mut assigned);
+                        walk(body, include_aug, &mut assigned);
                         out.extend(assigned.difference(&bound).cloned());
                     }
                 },
-                StmtKind::FnDef { body, .. } => walk(body, out),
+                StmtKind::FnDef { body, .. } => walk(body, include_aug, out),
                 _ => {}
             }
         }
     }
     let mut names = HashSet::new();
-    walk(stmts, &mut names);
+    walk(stmts, include_aug, &mut names);
     names
 }
 
@@ -1196,6 +2378,12 @@ impl<'a> Infer<'a> {
         }
         self.resolve_module_type_bodies(ROOT_MODULE_ID, self.program);
 
+        // 2б. Проверка рекурсивных типов бесконечного размера (прямая и взаимная рекурсия по значению)
+        for m in self.modules {
+            self.check_recursive_value_types(m.id, &m.program);
+        }
+        self.check_recursive_value_types(ROOT_MODULE_ID, self.program);
+
         // 3. Регистрация функций и методов impl импортированных модулей
         for m in self.modules {
             self.register_module_functions(m.id, &m.program);
@@ -1226,6 +2414,20 @@ impl<'a> Infer<'a> {
                                 continue;
                             }
                             let key = (Scope::from_section(section.kind), name.clone());
+                            if self.functions.contains_key(&key) {
+                                let where_ = section_name(section.kind);
+                                let msg = match self.fn_lines.get(&key).copied() {
+                                    Some(first) => format!(
+                                        "функция «{name}» уже определена в секции {where_} (строка {first})"
+                                    ),
+                                    None => {
+                                        format!("функция «{name}» уже определена в секции {where_}")
+                                    }
+                                };
+                                self.errors.push(CompileError::new(stmt.line, msg));
+                                self.skipped_dup_fn_stmt_ids.insert(stmt.id);
+                                continue;
+                            }
                             let (types, ret, may_return_null) = self.init_fn_signature(
                                 ROOT_MODULE_ID,
                                 self.program,
@@ -1241,13 +2443,7 @@ impl<'a> Infer<'a> {
                                 ret,
                                 may_return_null,
                             };
-                            if self.functions.insert(key.clone(), info).is_some() {
-                                let where_ = section_name(section.kind);
-                                self.errors.push(CompileError::new(
-                                    stmt.line,
-                                    format!("функция «{name}» уже определена в секции {where_}"),
-                                ));
-                            }
+                            self.functions.insert(key.clone(), info);
                             self.fn_lines.insert(key, stmt.line);
                         }
                     }
@@ -1391,6 +2587,9 @@ impl<'a> Infer<'a> {
                             }
                             for (k, v) in &target_env.exported_types {
                                 env.imported_types.insert(k.clone(), v.clone());
+                                env.type_origins
+                                    .entry(k.clone())
+                                    .or_insert(TypeOrigin::Imported(decl.line));
                                 if decl.is_pub {
                                     env.exported_types.insert(k.clone(), v.clone());
                                 }
@@ -1414,6 +2613,9 @@ impl<'a> Infer<'a> {
                                     }
                                 } else if let Some(t_ref) = target_env.exported_types.get(orig) {
                                     env.imported_types.insert(bind_as.clone(), t_ref.clone());
+                                    env.type_origins
+                                        .entry(bind_as.clone())
+                                        .or_insert(TypeOrigin::Imported(decl.line));
                                     if decl.is_pub {
                                         env.exported_types.insert(bind_as, t_ref.clone());
                                     }
@@ -1429,14 +2631,25 @@ impl<'a> Infer<'a> {
                     }
                 }
                 ImportRoot::Package(pkg) => {
-                    self.resolve_package_import(decl, pkg, &mut env);
+                    self.resolve_package_import(decl, profile, pkg, &mut env);
                 }
             }
         }
         env
     }
 
-    fn resolve_package_import(&mut self, decl: &ImportDecl, pkg: &str, env: &mut ModuleEnv) {
+    fn resolve_package_import(
+        &mut self,
+        decl: &ImportDecl,
+        profile: CompileProfile,
+        pkg: &str,
+        env: &mut ModuleEnv,
+    ) {
+        if pkg == "vis" {
+            let segs: Vec<&str> = decl.sub_path.iter().map(String::as_str).collect();
+            self.resolve_vis_import(decl, profile, &segs, env);
+            return;
+        }
         if pkg == "rust" || pkg == "c" || pkg == "cpp" {
             let ns_for = |root: &str, path: Vec<String>| match pkg {
                 "rust" => ImportedNamespace::RustCrate {
@@ -1494,6 +2707,13 @@ impl<'a> Infer<'a> {
             return;
         }
         let segs: Vec<&str> = decl.sub_path.iter().map(String::as_str).collect();
+        if pkg == "std" && segs.first() == Some(&"aoc") {
+            if self.opts.profile == CompileProfile::NoStd {
+                self.error(decl.line, "модуль std::aoc недоступен в профиле no_std");
+                return;
+            }
+            self.needs_aoc_runtime = true;
+        }
         match (pkg, segs.as_slice(), &decl.spec) {
             ("std" | "core", ["ffi"], ImportSpec::Module { alias }) => {
                 let name = alias.clone().unwrap_or_else(|| "ffi".to_string());
@@ -1704,6 +2924,9 @@ impl<'a> Infer<'a> {
                 env.imported_modules
                     .insert(name, ImportedNamespace::StdRoot);
             }
+            ("std", ["vis", rest @ ..], _) => {
+                self.resolve_vis_import(decl, profile, rest, env);
+            }
             ("std", ["aoc"], ImportSpec::Glob) => {
                 for &b in AOC_PRELUDE {
                     if self.builtin_allowed_by_policy(b) {
@@ -1855,6 +3078,9 @@ impl<'a> Infer<'a> {
     }
 
     fn builtin_allowed_by_policy(&self, name: &str) -> bool {
+        if self.opts.profile == CompileProfile::NoStd && AOC_PRELUDE.contains(&name) {
+            return false;
+        }
         if self.opts.fpu_forbid && CORE_PRELUDE_FPU.contains(&name) {
             return false;
         }
@@ -1878,10 +3104,47 @@ impl<'a> Infer<'a> {
         (repr, derives)
     }
 
+    fn duplicate_type_error(&mut self, env: &ModuleEnv, name: &str, line: u32) {
+        let msg = match env.type_origins.get(name) {
+            Some(TypeOrigin::Imported(first)) => {
+                format!("имя типа «{name}» уже импортировано в этом модуле (строка {first})")
+            }
+            Some(TypeOrigin::Local(first)) => {
+                format!("имя типа «{name}» уже объявлено в этом модуле (строка {first})")
+            }
+            None => format!("имя типа «{name}» уже объявлено в этом модуле"),
+        };
+        self.error(line, msg);
+    }
+
+    fn validate_item_repr(&mut self, kind: crate::meta::ReprTargetKind, attrs: &[Attr]) {
+        if let Err(errs) = crate::meta::validate_repr(kind, attrs) {
+            for (line, msg) in errs {
+                self.error(line, msg);
+            }
+        }
+    }
+
     fn register_module_types(&mut self, module_id: usize, program: &Program, env: &mut ModuleEnv) {
         for item in &program.items {
+            let declared = match item {
+                TopItem::Struct(s) => Some((s.id, &s.name, s.line)),
+                TopItem::Union(u) => Some((u.id, &u.name, u.line)),
+                TopItem::Bitfield(b) => Some((b.id, &b.name, b.line)),
+                TopItem::Enum(e) => Some((e.id, &e.name, e.line)),
+                TopItem::TypeAlias(a) => Some((a.id, &a.name, a.line)),
+                _ => None,
+            };
+            if let Some((item_id, name, line)) = declared
+                && env.imported_types.contains_key(name)
+            {
+                self.duplicate_type_error(env, name, line);
+                self.skipped_dup_type_item_ids.insert(item_id);
+                continue;
+            }
             match item {
                 TopItem::Struct(s) => {
+                    self.validate_item_repr(crate::meta::ReprTargetKind::Struct, &s.attrs);
                     let id = self.next_type_id;
                     self.next_type_id += 1;
                     let (repr, derives) = Self::extract_repr_and_derives(&s.attrs);
@@ -1907,11 +3170,14 @@ impl<'a> Infer<'a> {
                     self.type_names.insert(id, s.name.clone());
                     let entry = TypeEntry::Struct(id);
                     env.imported_types.insert(s.name.clone(), entry.clone());
+                    env.type_origins
+                        .insert(s.name.clone(), TypeOrigin::Local(s.line));
                     if s.is_pub {
                         env.exported_types.insert(s.name.clone(), entry);
                     }
                 }
                 TopItem::Union(u) => {
+                    self.validate_item_repr(crate::meta::ReprTargetKind::Union, &u.attrs);
                     let id = self.next_type_id;
                     self.next_type_id += 1;
                     let (repr, derives) = Self::extract_repr_and_derives(&u.attrs);
@@ -1936,11 +3202,14 @@ impl<'a> Infer<'a> {
                     self.type_names.insert(id, u.name.clone());
                     let entry = TypeEntry::Struct(id);
                     env.imported_types.insert(u.name.clone(), entry.clone());
+                    env.type_origins
+                        .insert(u.name.clone(), TypeOrigin::Local(u.line));
                     if u.is_pub {
                         env.exported_types.insert(u.name.clone(), entry);
                     }
                 }
                 TopItem::Bitfield(bf) => {
+                    self.validate_item_repr(crate::meta::ReprTargetKind::Bitfield, &bf.attrs);
                     let id = self.next_type_id;
                     self.next_type_id += 1;
                     let (repr, derives) = Self::extract_repr_and_derives(&bf.attrs);
@@ -1965,23 +3234,32 @@ impl<'a> Infer<'a> {
                     self.type_names.insert(id, bf.name.clone());
                     let entry = TypeEntry::Struct(id);
                     env.imported_types.insert(bf.name.clone(), entry.clone());
+                    env.type_origins
+                        .insert(bf.name.clone(), TypeOrigin::Local(bf.line));
                     if bf.is_pub {
                         env.exported_types.insert(bf.name.clone(), entry);
                     }
                 }
                 TopItem::Extern(eb) => {
                     for ex in &eb.items {
-                        if let ExternItem::Type { name, .. } = ex {
+                        if let ExternItem::Type { name, line, .. } = ex {
+                            if env.imported_types.contains_key(name) {
+                                self.duplicate_type_error(env, name, *line);
+                                continue;
+                            }
                             let id = self.next_type_id;
                             self.next_type_id += 1;
                             self.type_names.insert(id, name.clone());
                             let entry = TypeEntry::Opaque(id);
                             env.imported_types.insert(name.clone(), entry.clone());
+                            env.type_origins
+                                .insert(name.clone(), TypeOrigin::Local(*line));
                             env.exported_types.insert(name.clone(), entry);
                         }
                     }
                 }
                 TopItem::Enum(e) => {
+                    self.validate_item_repr(crate::meta::ReprTargetKind::Enum, &e.attrs);
                     let id = self.next_type_id;
                     self.next_type_id += 1;
                     let (repr, derives) = Self::extract_repr_and_derives(&e.attrs);
@@ -2001,6 +3279,8 @@ impl<'a> Infer<'a> {
                     self.type_names.insert(id, e.name.clone());
                     let entry = TypeEntry::Enum(id);
                     env.imported_types.insert(e.name.clone(), entry.clone());
+                    env.type_origins
+                        .insert(e.name.clone(), TypeOrigin::Local(e.line));
                     if e.is_pub {
                         env.exported_types.insert(e.name.clone(), entry);
                     }
@@ -2014,6 +3294,8 @@ impl<'a> Infer<'a> {
                         generics,
                     };
                     env.imported_types.insert(ta.name.clone(), entry.clone());
+                    env.type_origins
+                        .insert(ta.name.clone(), TypeOrigin::Local(ta.line));
                     if ta.is_pub {
                         env.exported_types.insert(ta.name.clone(), entry);
                     }
@@ -2023,28 +3305,141 @@ impl<'a> Infer<'a> {
         }
     }
 
+    fn collect_type_expr_alias_refs(te: &TypeExpr, out: &mut Vec<String>) {
+        match te {
+            TypeExpr::Unit | TypeExpr::StrSlice => {}
+            TypeExpr::Ptr { inner, .. }
+            | TypeExpr::Opt(inner)
+            | TypeExpr::Slice { elem: inner, .. }
+            | TypeExpr::Array { elem: inner, .. } => {
+                Self::collect_type_expr_alias_refs(inner, out);
+            }
+            TypeExpr::Tuple(items) => {
+                for it in items {
+                    Self::collect_type_expr_alias_refs(it, out);
+                }
+            }
+            TypeExpr::FnPtr { params, ret, .. } => {
+                for p in params {
+                    Self::collect_type_expr_alias_refs(p, out);
+                }
+                if let Some(r) = ret {
+                    Self::collect_type_expr_alias_refs(r, out);
+                }
+            }
+            TypeExpr::Named { path, args } => {
+                if path.len() == 1 {
+                    out.push(path[0].clone());
+                }
+                for a in args {
+                    Self::collect_type_expr_alias_refs(a, out);
+                }
+            }
+        }
+    }
+
+    fn resolve_local_type_alias(
+        &mut self,
+        module_id: usize,
+        name: &str,
+        local_aliases: &HashMap<String, &TypeAliasDecl>,
+        visiting: &mut HashSet<String>,
+        cycle_reported: &mut HashSet<String>,
+    ) {
+        if self
+            .type_aliases
+            .contains_key(&(module_id, name.to_string()))
+        {
+            return;
+        }
+        let Some(&ta) = local_aliases.get(name) else {
+            return;
+        };
+        if !visiting.insert(name.to_string()) {
+            if cycle_reported.insert(name.to_string()) {
+                self.error(ta.line, format!("циклический псевдоним типа «{name}»"));
+            }
+            let gnames = ta.generics.iter().map(|g| g.name.clone()).collect();
+            self.type_aliases
+                .insert((module_id, ta.name.clone()), (gnames, Type::Error));
+            return;
+        }
+        let mut refs = Vec::new();
+        Self::collect_type_expr_alias_refs(&ta.target, &mut refs);
+        let generic_names: HashSet<&str> = ta.generics.iter().map(|g| g.name.as_str()).collect();
+        for dep in refs {
+            if !generic_names.contains(dep.as_str()) && local_aliases.contains_key(&dep) {
+                self.resolve_local_type_alias(
+                    module_id,
+                    &dep,
+                    local_aliases,
+                    visiting,
+                    cycle_reported,
+                );
+            }
+        }
+        visiting.remove(name);
+        if self
+            .type_aliases
+            .contains_key(&(module_id, ta.name.clone()))
+        {
+            return;
+        }
+        let mut gmap = HashMap::new();
+        for g in &ta.generics {
+            gmap.insert(g.name.clone(), Type::Generic(g.name.clone()));
+        }
+        let target = self.resolve_type_expr(module_id, &ta.target, &gmap, ta.line);
+        let gnames = ta.generics.iter().map(|g| g.name.clone()).collect();
+        self.type_aliases
+            .insert((module_id, ta.name.clone()), (gnames, target));
+    }
+
     fn resolve_module_type_bodies(&mut self, module_id: usize, program: &Program) {
         let env_types = self
             .module_envs
             .get(&module_id)
             .map(|e| e.imported_types.clone())
             .unwrap_or_default();
+
+        // Сначала разрешаем все недублированные псевдонимы типов с защитой от циклов.
+        let mut local_aliases: HashMap<String, &TypeAliasDecl> = HashMap::new();
+        let mut alias_order: Vec<String> = Vec::new();
+        for item in &program.items {
+            if let TopItem::TypeAlias(ta) = item
+                && !self.skipped_dup_type_item_ids.contains(&ta.id)
+            {
+                alias_order.push(ta.name.clone());
+                local_aliases.insert(ta.name.clone(), ta);
+            }
+        }
+        let mut visiting_aliases = HashSet::new();
+        let mut cycle_reported = HashSet::new();
+        for aname in alias_order {
+            self.resolve_local_type_alias(
+                module_id,
+                &aname,
+                &local_aliases,
+                &mut visiting_aliases,
+                &mut cycle_reported,
+            );
+        }
+
         for item in &program.items {
             match item {
-                TopItem::TypeAlias(ta) => {
-                    let mut gmap = HashMap::new();
-                    for g in &ta.generics {
-                        gmap.insert(g.name.clone(), Type::Generic(g.name.clone()));
-                    }
-                    let target = self.resolve_type_expr(module_id, &ta.target, &gmap, ta.line);
-                    let gnames = ta.generics.iter().map(|g| g.name.clone()).collect();
-                    self.type_aliases
-                        .insert((module_id, ta.name.clone()), (gnames, target));
-                }
+                TopItem::TypeAlias(_) => {}
                 TopItem::Struct(s) => {
+                    if self.skipped_dup_type_item_ids.contains(&s.id) {
+                        continue;
+                    }
                     let Some(TypeEntry::Struct(id)) = env_types.get(&s.name).cloned() else {
                         continue;
                     };
+                    if !self.struct_defs.get(&id).is_some_and(|info| {
+                        info.module_id == module_id && !info.is_union && !info.is_bitfield
+                    }) {
+                        continue;
+                    }
                     let mut gmap = HashMap::new();
                     for g in &s.generics {
                         gmap.insert(g.name.clone(), Type::Generic(g.name.clone()));
@@ -2059,9 +3454,19 @@ impl<'a> Infer<'a> {
                     }
                 }
                 TopItem::Union(u) => {
+                    if self.skipped_dup_type_item_ids.contains(&u.id) {
+                        continue;
+                    }
                     let Some(TypeEntry::Struct(id)) = env_types.get(&u.name).cloned() else {
                         continue;
                     };
+                    if !self
+                        .struct_defs
+                        .get(&id)
+                        .is_some_and(|info| info.module_id == module_id && info.is_union)
+                    {
+                        continue;
+                    }
                     let mut gmap = HashMap::new();
                     for g in &u.generics {
                         gmap.insert(g.name.clone(), Type::Generic(g.name.clone()));
@@ -2076,15 +3481,67 @@ impl<'a> Infer<'a> {
                     }
                 }
                 TopItem::Bitfield(bf) => {
+                    if self.skipped_dup_type_item_ids.contains(&bf.id) {
+                        continue;
+                    }
                     let Some(TypeEntry::Struct(id)) = env_types.get(&bf.name).cloned() else {
                         continue;
                     };
+                    if !self
+                        .struct_defs
+                        .get(&id)
+                        .is_some_and(|info| info.module_id == module_id && info.is_bitfield)
+                    {
+                        continue;
+                    }
                     let backing =
                         self.resolve_type_expr(module_id, &bf.backing, &HashMap::new(), bf.line);
+                    let pointer_bits = usize::from(self.opts.target.pointer_width);
+                    let width = |ty: &Type| match ty {
+                        Type::Usize | Type::Isize => Some(pointer_bits),
+                        _ if ty.is_int() => {
+                            crate::meta::estimated_primitive_layout(ty).map(|(bytes, _)| bytes * 8)
+                        }
+                        _ => None,
+                    };
+                    let backing_bits = width(&backing);
+                    if !backing.is_unsigned_int() {
+                        self.error(bf.line, "основа bitfield должна быть целым без знака");
+                    }
+                    let mut used_bits = 0;
                     let mut fields = Vec::new();
                     let mut bf_fields = Vec::new();
                     for f in &bf.fields {
                         let fty = self.resolve_type_expr(module_id, &f.ty, &HashMap::new(), f.line);
+                        let bits = usize::from(f.bits);
+                        let field_bits = if fty == Type::Bool {
+                            Some(1)
+                        } else {
+                            width(&fty)
+                        };
+                        match field_bits {
+                            None => {
+                                self.error(f.line, "поле bitfield должно иметь тип bool или целое");
+                            }
+                            Some(n) if bits == 0 || bits > n => {
+                                self.error(
+                                    f.line,
+                                    format!("ширина поля «{}» должна быть от 1 до {n} бит", f.name),
+                                );
+                            }
+                            _ => {}
+                        }
+                        used_bits += bits;
+                        if let Some(n) = backing_bits
+                            && used_bits > n
+                        {
+                            self.error(
+                                f.line,
+                                format!(
+                                    "поля bitfield занимают {used_bits} бит при ширине основы {n}"
+                                ),
+                            );
+                        }
                         fields.push((f.name.clone(), true, fty.clone()));
                         bf_fields.push((f.name.clone(), f.bits, fty));
                     }
@@ -2095,9 +3552,19 @@ impl<'a> Infer<'a> {
                     }
                 }
                 TopItem::Enum(e) => {
+                    if self.skipped_dup_type_item_ids.contains(&e.id) {
+                        continue;
+                    }
                     let Some(TypeEntry::Enum(id)) = env_types.get(&e.name).cloned() else {
                         continue;
                     };
+                    if !self
+                        .enum_defs
+                        .get(&id)
+                        .is_some_and(|info| info.module_id == module_id)
+                    {
+                        continue;
+                    }
                     let mut gmap = HashMap::new();
                     for g in &e.generics {
                         gmap.insert(g.name.clone(), Type::Generic(g.name.clone()));
@@ -2129,6 +3596,242 @@ impl<'a> Infer<'a> {
                     }
                     if let Some(info) = self.enum_defs.get_mut(&id) {
                         info.variants = variants;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Типы полей уже разрешены у всех объявлений этого модуля, включая объявленные ниже.
+        for item in &program.items {
+            let (item_id, name, line) = match item {
+                TopItem::Struct(s) => (s.id, &s.name, s.line),
+                TopItem::Union(u) => (u.id, &u.name, u.line),
+                _ => continue,
+            };
+            if self.skipped_dup_type_item_ids.contains(&item_id) {
+                continue;
+            }
+            if let Some(TypeEntry::Struct(id)) = env_types.get(name)
+                && let Some(s) = self.struct_defs.get(id)
+                && s.module_id == module_id
+                && struct_is_packed(s)
+                && !struct_all_fields_copy(s, &self.struct_defs, &self.enum_defs)
+            {
+                self.error(line, format!("поля упакованного типа «{name}» должны поддерживать Copy для невыровненного доступа"));
+            }
+        }
+    }
+
+    fn has_inline_cycle_to(
+        &self,
+        ty: &Type,
+        target_id: crate::types::TypeId,
+        visiting: &mut Vec<crate::types::TypeId>,
+        checked_nongeneric: &mut HashSet<crate::types::TypeId>,
+        depth: usize,
+    ) -> bool {
+        if depth > 64 {
+            return true;
+        }
+        match ty {
+            // Контейнеры на куче и указатели разрывают цикл бесконечного размера.
+            Type::List(_)
+            | Type::Dict(_, _)
+            | Type::Set(_)
+            | Type::Ptr { .. }
+            | Type::NonNull(_)
+            | Type::Slice { .. }
+            | Type::Func { .. }
+            | Type::Future(_)
+            | Type::ForeignRust { .. } => false,
+            Type::Opt(inner) | Type::Array { elem: inner, .. } => {
+                self.has_inline_cycle_to(inner, target_id, visiting, checked_nongeneric, depth + 1)
+            }
+            Type::Result(ok, err) => {
+                self.has_inline_cycle_to(ok, target_id, visiting, checked_nongeneric, depth + 1)
+                    || self.has_inline_cycle_to(
+                        err,
+                        target_id,
+                        visiting,
+                        checked_nongeneric,
+                        depth + 1,
+                    )
+            }
+            Type::Tuple(ts) => ts.iter().any(|t| {
+                self.has_inline_cycle_to(t, target_id, visiting, checked_nongeneric, depth + 1)
+            }),
+            Type::Struct { id, args } => {
+                if *id == target_id {
+                    return true;
+                }
+                if visiting.contains(id) {
+                    return false;
+                }
+                if args.is_empty() && checked_nongeneric.contains(id) {
+                    return false;
+                }
+                let Some(s) = self.struct_defs.get(id) else {
+                    return false;
+                };
+                if s.is_bitfield {
+                    return false;
+                }
+                let gmap: HashMap<String, Type> = s
+                    .generics
+                    .iter()
+                    .map(|g| g.name.clone())
+                    .zip(args.iter().cloned())
+                    .collect();
+                visiting.push(*id);
+                let found = s.fields.iter().any(|(_, _, fty)| {
+                    let sub = Self::substitute_type(fty, &gmap);
+                    self.has_inline_cycle_to(
+                        &sub,
+                        target_id,
+                        visiting,
+                        checked_nongeneric,
+                        depth + 1,
+                    )
+                });
+                visiting.pop();
+                if !found && args.is_empty() {
+                    checked_nongeneric.insert(*id);
+                }
+                found
+            }
+            Type::Enum { id, args } => {
+                if *id == target_id {
+                    return true;
+                }
+                if visiting.contains(id) {
+                    return false;
+                }
+                if args.is_empty() && checked_nongeneric.contains(id) {
+                    return false;
+                }
+                let Some(e) = self.enum_defs.get(id) else {
+                    return false;
+                };
+                let gmap: HashMap<String, Type> = e
+                    .generics
+                    .iter()
+                    .map(|g| g.name.clone())
+                    .zip(args.iter().cloned())
+                    .collect();
+                visiting.push(*id);
+                let found = e.variants.iter().any(|(_, v)| {
+                    enum_variant_types(v).into_iter().any(|fty| {
+                        let sub = Self::substitute_type(fty, &gmap);
+                        self.has_inline_cycle_to(
+                            &sub,
+                            target_id,
+                            visiting,
+                            checked_nongeneric,
+                            depth + 1,
+                        )
+                    })
+                });
+                visiting.pop();
+                if !found && args.is_empty() {
+                    checked_nongeneric.insert(*id);
+                }
+                found
+            }
+            _ => false,
+        }
+    }
+
+    fn check_recursive_value_types(&mut self, module_id: usize, program: &Program) {
+        let env_types = self
+            .module_envs
+            .get(&module_id)
+            .map(|e| e.imported_types.clone())
+            .unwrap_or_default();
+        for item in &program.items {
+            match item {
+                TopItem::Struct(s) => {
+                    if self.skipped_dup_type_item_ids.contains(&s.id) {
+                        continue;
+                    }
+                    let Some(TypeEntry::Struct(id)) = env_types.get(&s.name).cloned() else {
+                        continue;
+                    };
+                    let Some(def) = self.struct_defs.get(&id).cloned() else {
+                        continue;
+                    };
+                    if def.module_id != module_id || def.is_bitfield {
+                        continue;
+                    }
+                    let mut visiting = vec![id];
+                    let mut checked_ng = HashSet::new();
+                    if def.fields.iter().any(|(_, _, fty)| {
+                        self.has_inline_cycle_to(fty, id, &mut visiting, &mut checked_ng, 0)
+                    }) {
+                        self.error(
+                            s.line,
+                            format!(
+                                "рекурсивный тип «{}» имеет бесконечный размер (используйте List<…> или другой контейнер с косвенностью)",
+                                s.name
+                            ),
+                        );
+                    }
+                }
+                TopItem::Union(u) => {
+                    if self.skipped_dup_type_item_ids.contains(&u.id) {
+                        continue;
+                    }
+                    let Some(TypeEntry::Struct(id)) = env_types.get(&u.name).cloned() else {
+                        continue;
+                    };
+                    let Some(def) = self.struct_defs.get(&id).cloned() else {
+                        continue;
+                    };
+                    if def.module_id != module_id {
+                        continue;
+                    }
+                    let mut visiting = vec![id];
+                    let mut checked_ng = HashSet::new();
+                    if def.fields.iter().any(|(_, _, fty)| {
+                        self.has_inline_cycle_to(fty, id, &mut visiting, &mut checked_ng, 0)
+                    }) {
+                        self.error(
+                            u.line,
+                            format!(
+                                "рекурсивный тип «{}» имеет бесконечный размер (используйте List<…> или другой контейнер с косвенностью)",
+                                u.name
+                            ),
+                        );
+                    }
+                }
+                TopItem::Enum(e) => {
+                    if self.skipped_dup_type_item_ids.contains(&e.id) {
+                        continue;
+                    }
+                    let Some(TypeEntry::Enum(id)) = env_types.get(&e.name).cloned() else {
+                        continue;
+                    };
+                    let Some(def) = self.enum_defs.get(&id).cloned() else {
+                        continue;
+                    };
+                    if def.module_id != module_id {
+                        continue;
+                    }
+                    let mut visiting = vec![id];
+                    let mut checked_ng = HashSet::new();
+                    let cyclic = def.variants.iter().any(|(_, v)| {
+                        enum_variant_types(v).into_iter().any(|fty| {
+                            self.has_inline_cycle_to(fty, id, &mut visiting, &mut checked_ng, 0)
+                        })
+                    });
+                    if cyclic {
+                        self.error(
+                            e.line,
+                            format!(
+                                "рекурсивный тип «{}» имеет бесконечный размер (используйте List<…> или другой контейнер с косвенностью)",
+                                e.name
+                            ),
+                        );
                     }
                 }
                 _ => {}
@@ -2198,6 +3901,13 @@ impl<'a> Infer<'a> {
                         }
                         return g.clone();
                     }
+                    if matches!(name, "Grid" | "RectIndex" | "AABox") {
+                        if self.opts.profile == CompileProfile::NoStd {
+                            return self
+                                .error(line, format!("тип «{name}» недоступен в профиле no_std"));
+                        }
+                        self.needs_aoc_runtime = true;
+                    }
                     if matches!(name, "float" | "f64" | "f32") && self.opts.fpu_forbid {
                         return self.error(
                             line,
@@ -2263,6 +3973,13 @@ impl<'a> Infer<'a> {
                         }
                         "Grid" if resolved_args.is_empty() => return Type::Grid,
                         "RectIndex" if resolved_args.is_empty() => return Type::RectIndex,
+                        "VisScene" if resolved_args.is_empty() => {
+                            if self.opts.profile == CompileProfile::NoStd {
+                                return self
+                                    .error(line, "тип «VisScene» недоступен в профиле no_std");
+                            }
+                            return Type::VisScene;
+                        }
                         "List" => {
                             if !arity_ok(1, resolved_args.len(), self) {
                                 return Type::Error;
@@ -2486,6 +4203,16 @@ impl<'a> Infer<'a> {
                     let mod_alias = &path[0];
                     if path.len() == 2 {
                         let tname = &path[1];
+                        if tname == "VisScene"
+                            && resolved_args.is_empty()
+                            && self
+                                .module_envs
+                                .get(&module_id)
+                                .and_then(|env| env.imported_modules.get(mod_alias))
+                                .is_some_and(|ns| matches!(ns, ImportedNamespace::StdVis))
+                        {
+                            return Type::VisScene;
+                        }
                         let target_id = self
                             .module_envs
                             .get(&module_id)
@@ -2621,6 +4348,13 @@ impl<'a> Infer<'a> {
         display: &str,
     ) -> Type {
         match entry {
+            TypeEntry::VisScene => {
+                if !args.is_empty() {
+                    return self
+                        .error(line, format!("тип «{display}» не принимает аргументы типа"));
+                }
+                Type::VisScene
+            }
             TypeEntry::Struct(id) => {
                 let expected = self.struct_defs.get(&id).map_or(0, |s| s.generics.len());
                 if args.len() != expected {
@@ -2870,6 +4604,17 @@ impl<'a> Infer<'a> {
                 TopItem::Fn { is_pub, stmt } => {
                     if let StmtKind::FnDef { name, params, .. } = &stmt.kind {
                         let key = (Scope::Module(module_id), name.clone());
+                        if self.functions.contains_key(&key) {
+                            let msg = match self.fn_lines.get(&key).copied() {
+                                Some(first) => format!(
+                                    "функция «{name}» уже определена в модуле (строка {first})"
+                                ),
+                                None => format!("функция «{name}» уже определена в модуле"),
+                            };
+                            self.errors.push(CompileError::new(stmt.line, msg));
+                            self.skipped_dup_fn_stmt_ids.insert(stmt.id);
+                            continue;
+                        }
                         let (types, ret, may_return_null) = self.init_fn_signature(
                             module_id, program, *is_pub, name, stmt.id, stmt.line, params, None,
                         );
@@ -2878,12 +4623,7 @@ impl<'a> Infer<'a> {
                             ret,
                             may_return_null,
                         };
-                        if self.functions.insert(key.clone(), info).is_some() {
-                            self.errors.push(CompileError::new(
-                                stmt.line,
-                                format!("функция «{name}» уже определена в модуле"),
-                            ));
-                        }
+                        self.functions.insert(key.clone(), info);
                         self.fn_lines.insert(key, stmt.line);
                     }
                 }
@@ -2895,6 +4635,19 @@ impl<'a> Infer<'a> {
                         match ex {
                             ExternItem::Fn(ef) => {
                                 let key = (Scope::Module(module_id), ef.name.clone());
+                                if self.functions.contains_key(&key) {
+                                    let msg = match self.fn_lines.get(&key).copied() {
+                                        Some(first) => format!(
+                                            "функция «{}» уже определена в модуле (строка {first})",
+                                            ef.name
+                                        ),
+                                        None => {
+                                            format!("функция «{}» уже определена в модуле", ef.name)
+                                        }
+                                    };
+                                    self.errors.push(CompileError::new(ef.line, msg));
+                                    continue;
+                                }
                                 let ptypes: Vec<Type> = ef
                                     .sig
                                     .params
@@ -2967,17 +4720,18 @@ impl<'a> Infer<'a> {
                     for g in &imp.generics {
                         gmap.insert(g.name.clone(), Type::Generic(g.name.clone()));
                     }
+                    let target_gens: Vec<GenericParam> = if is_enum {
+                        self.enum_defs
+                            .get(&id)
+                            .map_or(vec![], |e| e.generics.clone())
+                    } else {
+                        self.struct_defs
+                            .get(&id)
+                            .map_or(vec![], |s| s.generics.clone())
+                    };
                     let type_args: Vec<Type> = if imp.type_args.is_empty() {
-                        let gens = if is_enum {
-                            self.enum_defs
-                                .get(&id)
-                                .map_or(vec![], |e| e.generics.clone())
-                        } else {
-                            self.struct_defs
-                                .get(&id)
-                                .map_or(vec![], |s| s.generics.clone())
-                        };
-                        gens.into_iter()
+                        target_gens
+                            .iter()
                             .map(|g| {
                                 gmap.entry(g.name.clone())
                                     .or_insert_with(|| Type::Generic(g.name.clone()))
@@ -2985,6 +4739,46 @@ impl<'a> Infer<'a> {
                             })
                             .collect()
                     } else {
+                        let target_gen_names: HashSet<&str> =
+                            target_gens.iter().map(|g| g.name.as_str()).collect();
+                        let mut undeclared_gens: Vec<String> = Vec::new();
+                        if imp.generics.is_empty() {
+                            for te in &imp.type_args {
+                                if let TypeExpr::Named { path, args } = te
+                                    && path.len() == 1
+                                    && args.is_empty()
+                                {
+                                    let tname = path[0].as_str();
+                                    if target_gen_names.contains(tname)
+                                        && !env_types.contains_key(tname)
+                                        && ty_hint_to_type(tname).is_none()
+                                        && !undeclared_gens.iter().any(|x| x == tname)
+                                    {
+                                        undeclared_gens.push(tname.to_string());
+                                    }
+                                }
+                            }
+                            if !undeclared_gens.is_empty() {
+                                let params_str = undeclared_gens.join(", ");
+                                let args_str: Vec<String> = imp
+                                    .type_args
+                                    .iter()
+                                    .map(crate::parser::format_type_expr)
+                                    .collect();
+                                let first = &undeclared_gens[0];
+                                self.errors.push(CompileError::new(
+                                    imp.line,
+                                    format!(
+                                        "параметр типа «{first}» не объявлен в заголовке impl: напишите «impl <{params_str}> {}<{}>:»",
+                                        imp.target,
+                                        args_str.join(", ")
+                                    ),
+                                ));
+                                for ug in &undeclared_gens {
+                                    gmap.insert(ug.clone(), Type::Generic(ug.clone()));
+                                }
+                            }
+                        }
                         imp.type_args
                             .iter()
                             .map(|te| self.resolve_type_expr(module_id, te, &gmap, imp.line))
@@ -3010,6 +4804,23 @@ impl<'a> Infer<'a> {
                         {
                             let internal = format!("__impl_{id}_{mname}");
                             let key = (Scope::Module(module_id), internal.clone());
+                            if let Some(prev_key) = self.impl_methods.get(&(id, mname.clone())) {
+                                let msg = match self.fn_lines.get(prev_key).copied() {
+                                    Some(first) => format!(
+                                        "метод «{mname}» уже определён для «{}» (строка {first})",
+                                        imp.target
+                                    ),
+                                    None => {
+                                        format!(
+                                            "метод «{mname}» уже определён для «{}»",
+                                            imp.target
+                                        )
+                                    }
+                                };
+                                self.errors.push(CompileError::new(m_stmt.line, msg));
+                                self.skipped_dup_fn_stmt_ids.insert(m_stmt.id);
+                                continue;
+                            }
                             let (types, ret, may_return_null) = self.init_fn_signature(
                                 module_id,
                                 program,
@@ -3020,15 +4831,10 @@ impl<'a> Infer<'a> {
                                 params,
                                 Some((id, &self_ty, &gmap, mname)),
                             );
-                            if self
-                                .impl_methods
-                                .insert((id, mname.clone()), key.clone())
-                                .is_some()
-                            {
-                                self.errors.push(CompileError::new(
-                                    m_stmt.line,
-                                    format!("метод «{mname}» уже определён для «{}»", imp.target),
-                                ));
+                            self.impl_methods.insert((id, mname.clone()), key.clone());
+                            if !imp.generics.is_empty() {
+                                self.impl_method_generics
+                                    .insert(key.clone(), imp.generics.clone());
                             }
                             self.functions.insert(
                                 key.clone(),
@@ -3061,11 +4867,13 @@ impl<'a> Infer<'a> {
                 self.table.pointer_width_64 = saved_ptr64;
                 let final_ty = if let Some(te) = &c.ty_expr {
                     let hint_ty = self.resolve_type_expr(module_id, te, &HashMap::new(), c.line);
+                    self.record_fn_tier_check(c.line, &hint_ty, &val_ty, &c.value);
                     self.unify(c.line, &hint_ty, &val_ty);
                     hint_ty
                 } else if let Some(hint) = &c.ty_hint
                     && let Some(hint_ty) = ty_hint_to_type(hint)
                 {
+                    self.record_fn_tier_check(c.line, &hint_ty, &val_ty, &c.value);
                     self.unify(c.line, &hint_ty, &val_ty);
                     hint_ty
                 } else {
@@ -3073,12 +4881,17 @@ impl<'a> Infer<'a> {
                 };
                 self.expr_types.insert(c.value.id, final_ty.clone());
                 let key = (mod_scope.clone(), c.name.clone());
-                if self.vars.insert(key.clone(), final_ty).is_some() {
-                    self.errors.push(CompileError::new(
-                        c.line,
-                        format!("константа «{}» уже определена", c.name),
-                    ));
+                if self.vars.contains_key(&key) {
+                    let msg = match self.var_lines.get(&key).copied() {
+                        Some(first) => {
+                            format!("константа «{}» уже определена (строка {first})", c.name)
+                        }
+                        None => format!("константа «{}» уже определена", c.name),
+                    };
+                    self.errors.push(CompileError::new(c.line, msg));
+                    continue;
                 }
+                self.vars.insert(key.clone(), final_ty);
                 self.var_lines.insert(key, c.line);
                 self.module_constants.insert((module_id, c.name.clone()));
                 const_state.defined.insert(c.name.clone());
@@ -3090,7 +4903,9 @@ impl<'a> Infer<'a> {
         for item in &program.items {
             match item {
                 TopItem::Fn { stmt, .. } => {
-                    if let StmtKind::FnDef { name, params, body } = &stmt.kind {
+                    if !self.skipped_dup_fn_stmt_ids.contains(&stmt.id)
+                        && let StmtKind::FnDef { name, params, body } = &stmt.kind
+                    {
                         self.analyze_mod_fn_body(module_id, name, params, body, stmt.line);
                     }
                 }
@@ -3105,11 +4920,12 @@ impl<'a> Infer<'a> {
                         _ => continue,
                     };
                     for (_, m_stmt) in &imp.methods {
-                        if let StmtKind::FnDef {
-                            name: mname,
-                            params,
-                            body,
-                        } = &m_stmt.kind
+                        if !self.skipped_dup_fn_stmt_ids.contains(&m_stmt.id)
+                            && let StmtKind::FnDef {
+                                name: mname,
+                                params,
+                                body,
+                            } = &m_stmt.kind
                         {
                             let internal = format!("__impl_{id}_{mname}");
                             self.analyze_mod_fn_body(
@@ -3158,7 +4974,7 @@ impl<'a> Infer<'a> {
         }
         let param_set: HashSet<String> = params.iter().cloned().collect();
         self.fn_params.insert(fn_scope.clone(), param_set.clone());
-        let mut locals = assigned_names(body);
+        let mut locals = direct_assigned_names(body);
         for (m_id, cname) in &self.module_constants {
             if *m_id == module_id && !param_set.contains(cname) {
                 locals.remove(cname);
@@ -3658,11 +5474,29 @@ impl<'a> Infer<'a> {
             gmap.insert(g.name.clone(), targ.clone());
         }
         let mut generic_bounds: Vec<(String, Vec<String>)> = Vec::new();
+        for g in &type_generics {
+            generic_bounds.push((g.name.clone(), g.bounds.clone()));
+        }
+        if let Some(imp_gens) = self.impl_method_generics.get(&key).cloned() {
+            for g in &imp_gens {
+                gmap.entry(g.name.clone())
+                    .or_insert_with(|| self.table.fresh());
+                if let Some((_, existing)) = generic_bounds.iter_mut().find(|(n, _)| *n == g.name) {
+                    existing.extend(g.bounds.iter().cloned());
+                } else {
+                    generic_bounds.push((g.name.clone(), g.bounds.clone()));
+                }
+            }
+        }
         if let Some(sig) = &sig_opt {
             for g in &sig.sig.generics {
                 gmap.entry(g.name.clone())
                     .or_insert_with(|| self.table.fresh());
-                generic_bounds.push((g.name.clone(), g.bounds.clone()));
+                if let Some((_, existing)) = generic_bounds.iter_mut().find(|(n, _)| *n == g.name) {
+                    existing.extend(g.bounds.iter().cloned());
+                } else {
+                    generic_bounds.push((g.name.clone(), g.bounds.clone()));
+                }
             }
         }
         let mut offset = 0usize;
@@ -3697,9 +5531,26 @@ impl<'a> Infer<'a> {
             let sub = Self::substitute_type(param_ty, &gmap);
             self.unify_arg_to_param(&arg.value, &sub, &ty);
         }
+        let callee_scope = Self::body_scope_for_fn_key(&key);
+        let caller_root = self.lambda_root(scope);
+        let caller_is_fn = matches!(caller_root, Scope::Fn { .. } | Scope::ModFn { .. });
         for (gname, bounds) in generic_bounds {
             if let Some(bound_ty) = gmap.get(&gname) {
-                self.check_generic_bounds(expr.line, bound_ty, &bounds);
+                if caller_is_fn {
+                    self.generic_call_edges.push((
+                        caller_root.clone(),
+                        callee_scope.clone(),
+                        gname.clone(),
+                        bound_ty.clone(),
+                    ));
+                }
+                self.deferred_generic_bounds.push(DeferredGenericBound {
+                    line: expr.line,
+                    callee_scope: Some(callee_scope.clone()),
+                    param_name: gname,
+                    concrete: bound_ty.clone(),
+                    explicit_bounds: bounds,
+                });
             }
         }
         let ret = match self.table.resolve(&info.ret) {
@@ -3720,6 +5571,24 @@ impl<'a> Infer<'a> {
             return Type::Opt(Box::new(sub_ret));
         }
         sub_ret
+    }
+
+    fn check_deferred_generic_bounds(&mut self) {
+        let checks = std::mem::take(&mut self.deferred_generic_bounds);
+        for check in checks {
+            let mut all_bounds: Vec<String> = check.explicit_bounds;
+            if let Some(cscope) = &check.callee_scope
+                && let Some(inf_map) = self.inferred_fn_bounds.get(cscope)
+                && let Some(inf_bounds) = inf_map.get(&check.param_name)
+            {
+                for b in inf_bounds {
+                    if !all_bounds.iter().any(|x| x == b) {
+                        all_bounds.push(b.clone());
+                    }
+                }
+            }
+            self.check_generic_bounds(check.line, &check.concrete, &all_bounds);
+        }
     }
 
     fn check_generic_bounds(&mut self, line: u32, concrete: &Type, bounds: &[String]) {
@@ -3746,89 +5615,116 @@ impl<'a> Infer<'a> {
 
     fn type_implements_bound(&self, ty: &Type, bound: &str) -> bool {
         match bound {
-            "Send" | "Sync" => match ty {
-                Type::Func { tier, .. } => *tier != crate::types::FuncTier::Local,
-                Type::Ptr { .. } | Type::NonNull(_) => false,
-                Type::ForeignRust { send_sync, .. } => *send_sync,
-                Type::List(t)
-                | Type::Set(t)
-                | Type::Opt(t)
-                | Type::Future(t)
-                | Type::Slice { elem: t, .. }
-                | Type::Array { elem: t, .. } => self.type_implements_bound(t, bound),
-                Type::Tuple(ts) => ts.iter().all(|t| self.type_implements_bound(t, bound)),
-                Type::Dict(k, v) | Type::Result(k, v) => {
-                    self.type_implements_bound(k, bound) && self.type_implements_bound(v, bound)
-                }
-                Type::Struct { args, .. } | Type::Enum { args, .. } => {
-                    args.iter().all(|a| self.type_implements_bound(a, bound))
-                }
-                _ => true,
-            },
-            "Clone" => match ty {
-                Type::Struct { id, .. } => self.struct_defs.get(id).is_some_and(|s| {
-                    !s.attrs_pinned && s.derives.iter().any(|d| d == "Clone" || d == "Copy")
-                }),
-                Type::Enum { id, .. } => self
-                    .enum_defs
-                    .get(id)
-                    .is_some_and(|e| e.derives.iter().any(|d| d == "Clone" || d == "Copy")),
-                Type::Func { tier, .. } => *tier != crate::types::FuncTier::Local,
-                Type::ForeignRust { copy, .. } => *copy,
-                _ => true,
-            },
-            "Copy" => Self::is_copy_type(ty, &self.struct_defs, &self.enum_defs),
-            "Eq" | "PartialEq" => match ty {
-                Type::Struct { id, .. } => self
-                    .struct_defs
-                    .get(id)
-                    .is_some_and(|s| s.derives.iter().any(|d| d == "Eq" || d == "PartialEq")),
-                Type::Enum { id, .. } => self
-                    .enum_defs
-                    .get(id)
-                    .is_some_and(|e| e.derives.iter().any(|d| d == "Eq" || d == "PartialEq")),
-                Type::Float | Type::F32 => bound == "PartialEq",
-                Type::Func { .. } => false,
-                _ => true,
-            },
-            "Ord" | "PartialOrd" => match ty {
-                Type::Struct { id, .. } => self
-                    .struct_defs
-                    .get(id)
-                    .is_some_and(|s| s.derives.iter().any(|d| d == "Ord" || d == "PartialOrd")),
-                Type::Enum { id, .. } => self
-                    .enum_defs
-                    .get(id)
-                    .is_some_and(|e| e.derives.iter().any(|d| d == "Ord" || d == "PartialOrd")),
-                Type::Float | Type::F32 => bound == "PartialOrd",
-                Type::Func { .. } => false,
-                _ => true,
-            },
-            "Hash" => match ty {
-                Type::Struct { id, .. } => self
-                    .struct_defs
-                    .get(id)
-                    .is_some_and(|s| s.derives.iter().any(|d| d == "Hash")),
-                Type::Enum { id, .. } => self
-                    .enum_defs
-                    .get(id)
-                    .is_some_and(|e| e.derives.iter().any(|d| d == "Hash")),
-                Type::Float | Type::F32 | Type::Func { .. } => false,
-                _ => true,
-            },
-            "Debug" | "Show" | "Display" => match ty {
-                Type::Struct { id, .. } => self
-                    .struct_defs
-                    .get(id)
-                    .is_some_and(|s| s.derives.iter().any(|d| d == "Debug")),
-                Type::Enum { id, .. } => self
-                    .enum_defs
-                    .get(id)
-                    .is_some_and(|e| e.derives.iter().any(|d| d == "Debug")),
-                _ => true,
-            },
+            "Send" | "Sync" => {
+                type_is_send_sync_rec(ty, &self.struct_defs, &self.enum_defs, &mut HashSet::new())
+            }
+            "Clone" => type_can_clone_with_mode(
+                ty,
+                &self.struct_defs,
+                &self.enum_defs,
+                PredicateMode::BoundCheck,
+            ),
+            "Copy" => is_copy_rec(
+                ty,
+                &[],
+                &self.struct_defs,
+                &self.enum_defs,
+                &mut HashSet::new(),
+                PredicateMode::BoundCheck,
+            ),
+            "PartialEq" => can_derive_comparison_with_mode(
+                ty,
+                ComparisonTrait::PartialEq,
+                &self.struct_defs,
+                &self.enum_defs,
+                PredicateMode::BoundCheck,
+            ),
+            "Eq" => can_derive_comparison_with_mode(
+                ty,
+                ComparisonTrait::Eq,
+                &self.struct_defs,
+                &self.enum_defs,
+                PredicateMode::BoundCheck,
+            ),
+            "PartialOrd" => can_derive_comparison_with_mode(
+                ty,
+                ComparisonTrait::PartialOrd,
+                &self.struct_defs,
+                &self.enum_defs,
+                PredicateMode::BoundCheck,
+            ),
+            "Ord" => can_derive_comparison_with_mode(
+                ty,
+                ComparisonTrait::Ord,
+                &self.struct_defs,
+                &self.enum_defs,
+                PredicateMode::BoundCheck,
+            ),
+            "Hash" => can_derive_comparison_with_mode(
+                ty,
+                ComparisonTrait::Hash,
+                &self.struct_defs,
+                &self.enum_defs,
+                PredicateMode::BoundCheck,
+            ),
+            "Debug" => type_can_debug_with_mode(
+                ty,
+                &self.struct_defs,
+                &self.enum_defs,
+                PredicateMode::BoundCheck,
+            ),
+            "Show" => {
+                let custom = self.custom_show_type_ids(!self.opts.alloc);
+                type_can_show_with_mode(
+                    ty,
+                    !self.opts.alloc,
+                    &self.struct_defs,
+                    &self.enum_defs,
+                    &custom,
+                    PredicateMode::BoundCheck,
+                    false,
+                )
+            }
+            "Display" => {
+                let custom = self.custom_show_type_ids(!self.opts.alloc);
+                type_can_show_with_mode(
+                    ty,
+                    !self.opts.alloc,
+                    &self.struct_defs,
+                    &self.enum_defs,
+                    &custom,
+                    PredicateMode::BoundCheck,
+                    true,
+                )
+            }
+            "AocCmp" => type_can_aoc_cmp_with_mode(
+                ty,
+                &self.struct_defs,
+                &self.enum_defs,
+                PredicateMode::BoundCheck,
+            ),
             _ => true,
         }
+    }
+
+    fn custom_show_type_ids(&self, core_only: bool) -> HashSet<crate::types::TypeId> {
+        let alloc = !core_only;
+        let mut out = HashSet::new();
+        for &id in self.struct_defs.keys().chain(self.enum_defs.keys()) {
+            if find_custom_show_method(
+                id,
+                alloc,
+                &self.functions,
+                &self.impl_methods,
+                &self.fn_sigs,
+                |t| self.table.resolve(t),
+            )
+            .is_some()
+            {
+                out.insert(id);
+            }
+        }
+        out
     }
 
     /// Определения функций в порядке следования: в какой секции и с каким номером оператора.
@@ -3839,7 +5735,9 @@ impl<'a> Infer<'a> {
                 continue;
             }
             for (index, stmt) in section.body.iter().enumerate() {
-                if matches!(stmt.kind, StmtKind::FnDef { .. }) {
+                if matches!(stmt.kind, StmtKind::FnDef { .. })
+                    && !self.skipped_dup_fn_stmt_ids.contains(&stmt.id)
+                {
                     defs.push((Scope::from_section(section.kind), index));
                 }
             }
@@ -3897,7 +5795,7 @@ impl<'a> Infer<'a> {
         }
         let param_set: HashSet<String> = params.iter().cloned().collect();
         self.fn_params.insert(scope.clone(), param_set.clone());
-        let mut locals = assigned_names(body);
+        let mut locals = direct_assigned_names(body);
         for c in &self.constants {
             if !param_set.contains(c) {
                 locals.remove(c);
@@ -4006,6 +5904,10 @@ impl<'a> Infer<'a> {
             }
         }
         self.table.realize_defaults();
+        self.resolve_vis_constraints();
+        self.infer_generic_fn_bounds();
+        self.check_deferred_generic_bounds();
+        self.check_fn_tier_coercions();
         let mut join_errors = Vec::new();
         for (line, item, strict) in std::mem::take(&mut self.join_sites) {
             if strict {
@@ -4128,18 +6030,97 @@ impl<'a> Infer<'a> {
         for (line, key) in &self.key_sites {
             let resolved = self.table.resolve(key);
             if !matches!(resolved, Type::Var(_) | Type::Error)
-                && !crate::infer::collections::is_key_type(&resolved)
+                && !is_key_type_with_defs(&resolved, &self.struct_defs, &self.enum_defs)
             {
                 key_errors.push(CompileError::new(*line, format!("ключом словаря и элементом множества может быть число, строка, символ, логическое значение или кортеж из них, а здесь {resolved}", resolved = name(&resolved))));
             }
         }
         let mut cmp_errors = Vec::new();
-        for (line, item) in &self.cmp_sites {
+        for (line, item) in &self.eq_sites {
             let resolved = self.table.resolve(item);
+            if matches!(
+                resolved,
+                Type::Var(_) | Type::Error | Type::Never | Type::Null | Type::Generic(_)
+            ) {
+                continue;
+            }
             if contains_func(&resolved) {
                 cmp_errors.push(CompileError::new(
                     *line,
                     "функцию-значение нельзя сравнивать",
+                ));
+            } else if !can_derive_comparison_with_mode(
+                &resolved,
+                ComparisonTrait::PartialEq,
+                &self.struct_defs,
+                &self.enum_defs,
+                PredicateMode::BoundCheck,
+            ) {
+                cmp_errors.push(CompileError::new(
+                    *line,
+                    format!(
+                        "значения типа {} нельзя сравнивать на равенство (==, !=, in)",
+                        self.type_name(&resolved)
+                    ),
+                ));
+            }
+        }
+        for (line, item) in &self.ord_sites {
+            let resolved = self.table.resolve(item);
+            if matches!(
+                resolved,
+                Type::Var(_) | Type::Error | Type::Never | Type::Null | Type::Generic(_)
+            ) {
+                continue;
+            }
+            if contains_func(&resolved) {
+                cmp_errors.push(CompileError::new(
+                    *line,
+                    "функцию-значение нельзя сравнивать",
+                ));
+            } else if !can_derive_comparison_with_mode(
+                &resolved,
+                ComparisonTrait::PartialOrd,
+                &self.struct_defs,
+                &self.enum_defs,
+                PredicateMode::BoundCheck,
+            ) {
+                cmp_errors.push(CompileError::new(
+                    *line,
+                    format!(
+                        "значения типа {} нельзя сравнивать на порядок (<, <=, >, >=)",
+                        self.type_name(&resolved)
+                    ),
+                ));
+            }
+        }
+        for (line, item) in &self.cmp_sites {
+            let resolved = self.table.resolve(item);
+            if matches!(
+                resolved,
+                Type::Var(_) | Type::Error | Type::Never | Type::Null | Type::Generic(_)
+            ) {
+                continue;
+            }
+            if contains_func(&resolved) {
+                cmp_errors.push(CompileError::new(
+                    *line,
+                    "функцию-значение нельзя сравнивать",
+                ));
+            } else if !matches!(resolved, Type::ForeignRust { .. })
+                && !type_can_aoc_cmp_with_mode(
+                    &resolved,
+                    &self.struct_defs,
+                    &self.enum_defs,
+                    PredicateMode::BoundCheck,
+                )
+            {
+                cmp_errors.push(CompileError::new(
+                    *line,
+                    format!(
+                        "значения типа {} нельзя упорядочивать и сортировать",
+                        self.type_name(&resolved)
+                    ),
                 ));
             }
         }
@@ -4167,7 +6148,7 @@ impl<'a> Infer<'a> {
                     "не удалось вывести типы аргументов функции «{name}»: она ни разу не вызвана"
                 );
                 unresolved.push(CompileError::new(line, message));
-            } else if matches!(ret, Type::Var(_)) && !has_explicit_sig {
+            } else if matches!(ret, Type::Var(_)) {
                 if self.value_returns.contains(key) {
                     // что именно не удалось вывести — аргументы или результат — решающий должен понять из текста
                     let message = if info.may_return_null {
@@ -4387,7 +6368,29 @@ impl<'a> Infer<'a> {
             };
             lambda_tiers.insert(scope.clone(), tier);
         }
+        let vis_type_imports = self
+            .module_envs
+            .iter()
+            .map(|(id, env)| {
+                let modules = env.imported_modules.iter().filter_map(|(name, ns)| {
+                    (name != "vis" && matches!(ns, ImportedNamespace::StdVis))
+                        .then_some((name.clone(), "vis"))
+                });
+                let types = env.imported_types.iter().filter_map(|(name, entry)| {
+                    matches!(entry, TypeEntry::VisScene).then_some((name.clone(), "vis::VisScene"))
+                });
+                let mut imports = modules.chain(types).collect::<Vec<_>>();
+                imports.sort();
+                (*id, imports)
+            })
+            .collect();
+        let needs_aoc_runtime = self.needs_aoc_runtime
+            || self.resolved_refs.values().any(
+                |r| matches!(r, ResolvedRef::Builtin(name) if AOC_PRELUDE.contains(&name.as_str())),
+            );
         let analysis = Analysis {
+            needs_aoc_runtime,
+            vis_type_imports,
             table: self.table,
             expr_types,
             vars,
@@ -4409,6 +6412,7 @@ impl<'a> Infer<'a> {
             mutated_exprs: self.mutated_exprs,
             mutated_where: self.mutated_where,
             common_modified_by_fns,
+            common_rebound_by_fns: self.common_rebound_by_fns,
             lambda_roots: self.lambda_roots,
             stored_lambdas: self.stored_lambdas,
             param_modes,
@@ -4434,55 +6438,9 @@ impl<'a> Infer<'a> {
             unsafe_calls: self.unsafe_calls,
             unsafe_fns: self.unsafe_fns,
             extern_blocks: self.extern_blocks,
+            inferred_fn_bounds: self.inferred_fn_bounds,
         };
         (analysis, errors)
-    }
-
-    fn is_copy_type(
-        ty: &Type,
-        structs: &HashMap<crate::types::TypeId, StructDefInfo>,
-        enums: &HashMap<crate::types::TypeId, EnumDefInfo>,
-    ) -> bool {
-        if ty.is_int() || ty.is_float() {
-            return true;
-        }
-        match ty {
-            Type::Bool
-            | Type::Char
-            | Type::Unit
-            | Type::StrSlice
-            | Type::CStr
-            | Type::Never
-            | Type::Null
-            | Type::Error
-            | Type::Ptr { .. }
-            | Type::NonNull(_)
-            | Type::Slice { mutable: false, .. }
-            | Type::Func {
-                tier: crate::types::FuncTier::FnPtr | crate::types::FuncTier::ExternC,
-                ..
-            } => true,
-            Type::ForeignRust { copy, .. } => *copy,
-            Type::Opaque(_) => false,
-            Type::Array { elem, .. } => Self::is_copy_type(elem, structs, enums),
-            Type::Tuple(ts) => ts.iter().all(|t| Self::is_copy_type(t, structs, enums)),
-            Type::Opt(t) => Self::is_copy_type(t, structs, enums),
-            Type::Result(ok, err) => {
-                Self::is_copy_type(ok, structs, enums) && Self::is_copy_type(err, structs, enums)
-            }
-            Type::Struct { id, .. } => structs.get(id).is_some_and(|s| {
-                s.is_bitfield
-                    || (s.is_union
-                        && s.fields
-                            .iter()
-                            .all(|(_, _, t)| Self::is_copy_type(t, structs, enums)))
-                    || s.derives.iter().any(|d| d == "Copy")
-            }),
-            Type::Enum { id, .. } => enums
-                .get(id)
-                .is_some_and(|e| e.derives.iter().any(|d| d == "Copy")),
-            _ => false,
-        }
     }
 
     fn build_aocmeta(
@@ -4568,41 +6526,20 @@ impl<'a> Infer<'a> {
             if sdef.module_id != ROOT_MODULE_ID || !sdef.is_pub {
                 continue;
             }
-            let mut pack_align: Option<usize> = None;
-            let mut explicit_align: Option<usize> = None;
-            if let Some(repr_raw) = sdef.repr.as_deref() {
-                for part in repr_raw.split(',').map(str::trim) {
-                    if part == "packed" {
-                        pack_align = Some(1);
-                    } else if let Some(n) = part
-                        .strip_prefix("packed(")
-                        .and_then(|r| r.strip_suffix(')'))
-                        && let Ok(val) = n.trim().parse::<usize>()
-                        && val > 0
-                    {
-                        pack_align = Some(val);
-                    } else if let Some(n) = part
-                        .strip_prefix("align(")
-                        .and_then(|r| r.strip_suffix(')'))
-                        && let Ok(val) = n.trim().parse::<usize>()
-                        && val > 0
-                    {
-                        explicit_align = Some(explicit_align.map_or(val, |prev| prev.max(val)));
-                    }
-                }
-            }
+            let layout = crate::meta::ReprAlignment::from_repr(sdef.repr.as_deref());
+            let pack_align = layout.packed;
+            let explicit_align = layout.aligned;
             let (final_size, final_align) = if sdef.is_bitfield {
-                match sdef
-                    .bitfield_backing
-                    .as_ref()
-                    .and_then(estimated_primitive_layout)
-                {
-                    Some((sz, al)) => {
-                        let al = explicit_align.map_or(al, |a| al.max(a));
-                        (Some(sz.div_ceil(al) * al), Some(al))
+                // A bitfield has repr(transparent) over its unsigned backing.
+                let layout = sdef.bitfield_backing.as_ref().and_then(|ty| {
+                    if *ty == Type::Usize {
+                        let bytes = usize::from(self.opts.target.pointer_width) / 8;
+                        Some((bytes, bytes))
+                    } else {
+                        estimated_primitive_layout(ty)
                     }
-                    None => (None, None),
-                }
+                });
+                layout.unzip()
             } else if sdef.is_union {
                 let mut max_size = Some(0usize);
                 let mut max_align = 1usize;
@@ -4672,6 +6609,11 @@ impl<'a> Infer<'a> {
                 derives: sdef.derives.clone(),
                 size: final_size,
                 align: final_align,
+                is_union: sdef.is_union,
+                bitfield_backing: sdef
+                    .bitfield_backing
+                    .as_ref()
+                    .map(|t| canonical_type_str(t, &self.type_names)),
             });
         }
         let mut enums = Vec::new();
@@ -4820,6 +6762,122 @@ impl<'a> Infer<'a> {
         if let Err(e) = self.table.unify(a, b) {
             let message = self.mismatch_message(line, a, b, e.0);
             self.error_at(line, col, friendly(&message));
+        }
+    }
+
+    /// Снимает внешнюю обёртку `Type::Var` с функционального типа уровня `FnPtr`,
+    /// чтобы восходящее приведение `FnPtr -> Local/Sync/ExternC` при унификации с целью
+    /// не перепривязывало переменную типа источника (например `f: fn(int) -> int`).
+    pub(super) fn unwrap_fnptr_source(&self, ty: &Type) -> Type {
+        match self.table.resolve(ty) {
+            r @ Type::Func {
+                tier: crate::types::FuncTier::FnPtr,
+                ..
+            } => r,
+            _ => ty.clone(),
+        }
+    }
+
+    pub(super) fn record_fn_tier_check(
+        &mut self,
+        line: u32,
+        expected: &Type,
+        actual: &Type,
+        value_expr: &Expr,
+    ) {
+        let is_lit_lambda = matches!(value_expr.kind, ExprKind::Lambda { .. });
+        self.fn_tier_checks
+            .push((line, expected.clone(), actual.clone(), is_lit_lambda));
+    }
+
+    fn check_fn_tier_coercions(&mut self) {
+        let checks = std::mem::take(&mut self.fn_tier_checks);
+        for (line, expected, actual, is_lit_lambda) in checks {
+            let exp = self.table.resolve(&expected);
+            let act = self.table.resolve(&actual);
+            self.check_fn_tier_pair(line, &exp, &act, is_lit_lambda);
+        }
+    }
+
+    fn check_fn_tier_pair(
+        &mut self,
+        line: u32,
+        expected: &Type,
+        actual: &Type,
+        is_lit_lambda: bool,
+    ) {
+        use crate::types::FuncTier;
+        match (expected, actual) {
+            (Type::Error | Type::Var(_) | Type::Never, _)
+            | (_, Type::Error | Type::Var(_) | Type::Never | Type::Null) => {}
+            (
+                Type::Func {
+                    tier: exp_t,
+                    params: ep,
+                    ret: er,
+                },
+                Type::Func {
+                    tier: act_t,
+                    params: ap,
+                    ret: ar,
+                },
+            ) if ep.len() == ap.len() => {
+                let ok = match (*exp_t, *act_t) {
+                    (a, b) if a == b => true,
+                    (FuncTier::Local | FuncTier::Sync, FuncTier::FnPtr) => true,
+                    (FuncTier::ExternC, FuncTier::FnPtr) => is_lit_lambda,
+                    _ => false,
+                };
+                if !ok {
+                    let msg = match (*exp_t, *act_t) {
+                        (FuncTier::FnPtr, FuncTier::Local | FuncTier::Sync) => {
+                            "замыкание с захватом переменных или состоянием нельзя привести к указателю на функцию «fn(…)»"
+                        }
+                        (FuncTier::ExternC, FuncTier::Local | FuncTier::Sync) => {
+                            "замыкание с захватом переменных или состоянием нельзя привести к «extern \"C\" fn(…)»"
+                        }
+                        (FuncTier::ExternC, FuncTier::FnPtr) => {
+                            "указатель «fn(…)» нельзя привести к «extern \"C\" fn(…)» (используйте лямбду без захвата напрямую)"
+                        }
+                        (FuncTier::Sync, FuncTier::Local) => {
+                            "локальное замыкание нельзя привести к потокобезопасному «@sync»"
+                        }
+                        _ => "несовместимые уровни функциональных типов",
+                    };
+                    self.error(line, msg);
+                }
+                for (e, a) in ep.iter().zip(ap.iter()) {
+                    self.check_fn_tier_pair(line, a, e, false);
+                }
+                self.check_fn_tier_pair(line, er, ar, false);
+            }
+            (Type::Opt(e), Type::Opt(a)) => self.check_fn_tier_pair(line, e, a, false),
+            (Type::Opt(e), a) => self.check_fn_tier_pair(line, e, a, is_lit_lambda),
+            (Type::List(e), Type::List(a))
+            | (Type::Set(e), Type::Set(a))
+            | (Type::Array { elem: e, .. }, Type::Array { elem: a, .. })
+            | (Type::Slice { elem: e, .. }, Type::Slice { elem: a, .. }) => {
+                self.check_fn_tier_pair(line, e, a, false);
+            }
+            (Type::Dict(ek, ev), Type::Dict(ak, av))
+            | (Type::Result(ek, ev), Type::Result(ak, av)) => {
+                self.check_fn_tier_pair(line, ek, ak, false);
+                self.check_fn_tier_pair(line, ev, av, false);
+            }
+            (Type::Tuple(es), Type::Tuple(as_)) if es.len() == as_.len() => {
+                for (e, a) in es.iter().zip(as_.iter()) {
+                    self.check_fn_tier_pair(line, e, a, false);
+                }
+            }
+            (Type::Struct { id: i1, args: a1 }, Type::Struct { id: i2, args: a2 })
+            | (Type::Enum { id: i1, args: a1 }, Type::Enum { id: i2, args: a2 })
+                if i1 == i2 && a1.len() == a2.len() =>
+            {
+                for (e, a) in a1.iter().zip(a2.iter()) {
+                    self.check_fn_tier_pair(line, e, a, false);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -5186,10 +7244,14 @@ impl<'a> Infer<'a> {
 
     pub(super) fn resolve_builtin_name(&self, scope: &Scope, name: &str) -> Option<String> {
         let env = self.module_envs.get(&Self::env_id_for_scope(scope))?;
+        if let Some(mapped) = env.imported_builtins.get(name) {
+            return Some(mapped.clone());
+        }
         if env.active_builtins.contains(name) {
             return Some(name.to_string());
         }
-        env.imported_builtins.get(name).cloned()
+        (env.vis_glob && vis::is_vis_module_op(name))
+            .then(|| format!("{}{name}", vis::VIS_BUILTIN_PREFIX))
     }
 
     pub(super) fn is_builtin_active(&self, scope: &Scope, name: &str) -> bool {
@@ -5218,7 +7280,27 @@ impl<'a> Infer<'a> {
                 {
                     return Some(PathTarget::Builtin(item.clone()));
                 }
+                ImportedNamespace::StdVis if vis::is_vis_module_op(item) => {
+                    return Some(PathTarget::Builtin(format!(
+                        "{}{item}",
+                        vis::VIS_BUILTIN_PREFIX
+                    )));
+                }
                 _ => {}
+            }
+        } else if segs.len() == 3
+            && env
+                .imported_modules
+                .get(&segs[0])
+                .is_some_and(|ns| matches!(ns, ImportedNamespace::StdRoot))
+            && segs[1] == "vis"
+        {
+            let item = &segs[2];
+            if vis::is_vis_module_op(item) {
+                return Some(PathTarget::Builtin(format!(
+                    "{}{item}",
+                    vis::VIS_BUILTIN_PREFIX
+                )));
             }
         } else if segs.len() == 3 && segs[0] == "std" && segs[1] == "aoc" {
             let item = &segs[2];
@@ -5256,6 +7338,9 @@ impl<'a> Infer<'a> {
                     .iter()
                     .map(|s| (s.clone(), true))
                     .collect();
+                if env.vis_glob {
+                    v.extend(vis::VIS_MODULE_OPS.iter().map(|&s| (s.to_string(), true)));
+                }
                 v.extend(env.imported_builtins.keys().map(|s| (s.clone(), true)));
                 v.extend(env.imported_fns.keys().map(|s| (s.clone(), false)));
                 v.extend(env.imported_consts.keys().map(|s| (s.clone(), false)));
@@ -5648,7 +7733,9 @@ impl<'a> Infer<'a> {
                                 return true;
                             }
                             if !self.try_unify_array_literal(stmt.line, &ret_resolved, expr, &ty) {
-                                self.unify_expr(expr, &ret, &ty);
+                                self.record_fn_tier_check(expr.line, &ret, &ty, expr);
+                                let val_src = self.unwrap_fnptr_source(&ty);
+                                self.unify_expr(expr, &ret, &val_src);
                             }
                             return true;
                         }
@@ -5664,11 +7751,13 @@ impl<'a> Infer<'a> {
                             true
                         } else if let Type::Opt(inner) = resolved {
                             let ret = self.functions[&key].ret.clone();
-                            self.unify(expr.line, &ret, &inner);
+                            let val_src = self.unwrap_fnptr_source(&inner);
+                            self.unify(expr.line, &ret, &val_src);
                             true
                         } else {
                             let ret = self.functions[&key].ret.clone();
-                            self.unify(expr.line, &ret, &ty);
+                            let val_src = self.unwrap_fnptr_source(&ty);
+                            self.unify(expr.line, &ret, &val_src);
                             false
                         };
                         if may_return_null {
@@ -5727,10 +7816,16 @@ impl<'a> Infer<'a> {
                 if let Some(te) = ty_ann {
                     let mod_id = Self::env_id_for_scope(scope);
                     let ann_ty = self.resolve_type_expr(mod_id, te, &HashMap::new(), stmt.line);
+                    if name != "_" {
+                        self.explicit_var_types
+                            .insert((scope.clone(), resolved_name.clone()), ann_ty.clone());
+                    }
+                    self.record_fn_tier_check(stmt.line, &ann_ty, &val_ty, value);
                     if !self.check_explicit_optional(value, Some(value), &ann_ty, &val_ty, false)
                         && !self.try_unify_array_literal(stmt.line, &ann_ty, value, &val_ty)
                     {
-                        self.unify_at_expr(stmt.line, value, &ann_ty, &val_ty);
+                        let val_src = self.unwrap_fnptr_source(&val_ty);
+                        self.unify_at_expr(stmt.line, value, &ann_ty, &val_src);
                     }
                     self.bind_target(scope, &target, &ann_ty, value, state);
                 } else {
@@ -5751,7 +7846,7 @@ impl<'a> Infer<'a> {
                     self.unify(target.line, &current, &ty);
                     self.mark_mutated(scope, recv);
                 } else {
-                    self.bind_target(scope, target, &ty, target, state);
+                    self.bind_target_mode(scope, target, &ty, target, state, true);
                 }
                 false
             }
@@ -6003,6 +8098,18 @@ impl<'a> Infer<'a> {
         value_expr: &Expr,
         state: &mut FlowState,
     ) {
+        self.bind_target_mode(scope, target, value, value_expr, state, false);
+    }
+
+    fn bind_target_mode(
+        &mut self,
+        scope: &Scope,
+        target: &Expr,
+        value: &Type,
+        value_expr: &Expr,
+        state: &mut FlowState,
+        is_aug: bool,
+    ) {
         match &target.kind {
             ExprKind::Name(name) if name == "_" => {
                 // пропуск значения: не создаём переменную «_» и не пишем её в FlowState
@@ -6020,7 +8127,15 @@ impl<'a> Infer<'a> {
                         .entry(name.clone())
                         .or_insert(target.id);
                     if *declaration != target.id {
-                        self.error(target.line, format!("константа «{name}» уже определена"));
+                        let msg = match self.var_lines.get(&(Scope::Common, name.clone())).copied()
+                        {
+                            Some(first) => {
+                                format!("константа «{name}» уже определена (строка {first})")
+                            }
+                            None => format!("константа «{name}» уже определена"),
+                        };
+                        self.error(target.line, msg);
+                        return;
                     } else {
                         self.constants.insert(name.to_string());
                     }
@@ -6043,12 +8158,20 @@ impl<'a> Infer<'a> {
                     );
                 }
                 // Внутри стрелочной функции присваивание уже существующей внешней переменной
-                // меняет именно её (а не создаёт скрытую локальную копию с тем же именем).
-                if is_lambda(scope)
+                // меняет именно её (а не создаёт скрытую локальную копию с тем же именем);
+                // внутри `fn` составное присваивание (`c += 1` без локального `c = ...`)
+                // также обновляет общую переменную из `common`.
+                let allow_outer_bind = if is_lambda(scope) {
+                    true
+                } else {
+                    is_aug && matches!(scope, Scope::Fn { .. })
+                };
+                if allow_outer_bind
                     && internal == *name
                     && !self.vars.contains_key(&(scope.clone(), internal.clone()))
                     && let Some((owner, owner_internal, _)) = self.find_var(scope, name)
                     && (owner != Scope::Common
+                        || is_aug
                         || !matches!(self.lambda_root(scope), Scope::Fn { .. }))
                 {
                     if owner == Scope::Common {
@@ -6057,6 +8180,9 @@ impl<'a> Infer<'a> {
                             .entry(scope.clone())
                             .or_default()
                             .insert(owner_internal.clone());
+                        if matches!(self.lambda_root(scope), Scope::Fn { .. }) {
+                            self.common_rebound_by_fns.insert(owner_internal.clone());
+                        }
                     }
                     self.names.insert(target.id, owner_internal.clone());
                     return self.define_internal(
@@ -6604,6 +8730,9 @@ impl<'a> Infer<'a> {
                 .extend(ids);
         }
         let key = (scope.clone(), internal.to_string());
+        if let Some(fixed_ty) = self.explicit_var_types.get(&key).cloned() {
+            self.record_fn_tier_check(value_expr.line, &fixed_ty, value, value_expr);
+        }
         let var = match self.vars.get(&key) {
             Some(ty) => ty.clone(),
             None => {
@@ -6641,9 +8770,11 @@ impl<'a> Infer<'a> {
             self.pending_strip
                 .push((Type::Var(index), value.clone(), value_expr.line));
         } else if from_name && let Some(inner) = self.table.optional_inner(&var) {
-            self.unify(value_expr.line, &inner, value);
+            let rhs = self.unwrap_fnptr_source(value);
+            self.unify(value_expr.line, &inner, &rhs);
         } else {
-            self.unify(value_expr.line, &var, value);
+            let rhs = self.unwrap_fnptr_source(value);
+            self.unify(value_expr.line, &var, &rhs);
         }
         state.defined.insert(name.to_string());
         if *scope == Scope::Common && name == internal {
@@ -6890,8 +9021,10 @@ impl<'a> Infer<'a> {
                     }
                     (false, false, false, false) => {
                         let result = self.table.fresh();
-                        self.unify(expr.line, &result, &left);
-                        self.unify(expr.line, &result, &right);
+                        let left_src = self.unwrap_fnptr_source(&left);
+                        let right_src = self.unwrap_fnptr_source(&right);
+                        self.unify(expr.line, &result, &left_src);
+                        self.unify(expr.line, &result, &right_src);
                         result
                     }
                 }
@@ -7476,7 +9609,9 @@ impl<'a> Infer<'a> {
                             &val_ty,
                             false,
                         ) {
-                            self.unify_expr(val_expr, &sub, &val_ty);
+                            self.record_fn_tier_check(val_expr.line, &sub, &val_ty, val_expr);
+                            let val_src = self.unwrap_fnptr_source(&val_ty);
+                            self.unify_expr(val_expr, &sub, &val_src);
                         }
                     } else {
                         self.error_expr(
@@ -7549,10 +9684,12 @@ impl<'a> Infer<'a> {
                     );
                 } else {
                     let sub = Self::substitute_type(fty, &gmap);
+                    self.record_fn_tier_check(val_expr.line, &sub, &val_ty, val_expr);
                     if !self.check_explicit_optional(val_expr, Some(val_expr), &sub, &val_ty, false)
                         && !self.try_unify_array_literal(val_expr.line, &sub, val_expr, &val_ty)
                     {
-                        self.unify_expr(val_expr, &sub, &val_ty);
+                        let val_src = self.unwrap_fnptr_source(&val_ty);
+                        self.unify_expr(val_expr, &sub, &val_src);
                     }
                 }
             } else {
@@ -8519,6 +10656,20 @@ impl<'a> Infer<'a> {
                             return ty;
                         }
                     }
+                    ImportedNamespace::StdVis => {
+                        if vis::is_vis_module_op(item) {
+                            return self.error_expr(
+                                expr,
+                                format!(
+                                    "«{}» — функция модуля vis: для вызова нужны скобки, {}(…)",
+                                    segs.join("::"),
+                                    segs.join("::")
+                                ),
+                            );
+                        }
+                        return self
+                            .error_expr(expr, format!("в модуле «vis» нет элемента «{item}»"));
+                    }
                     ImportedNamespace::StdRoot => {}
                     ImportedNamespace::RustCrate { root, path } => {
                         let mut full = vec![root.clone()];
@@ -9006,6 +11157,7 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn unify_arg_to_param(&mut self, arg_expr: &Expr, param: &Type, arg_ty: &Type) {
+        self.record_fn_tier_check(arg_expr.line, param, arg_ty, arg_expr);
         if !matches!(param, Type::Var(_))
             && self.check_explicit_optional(arg_expr, Some(arg_expr), param, arg_ty, false)
         {
@@ -9016,12 +11168,13 @@ impl<'a> Infer<'a> {
             self.unify_expr(arg_expr, param, &Type::Opt(Box::new(inner)));
             return;
         }
+        let arg_src = self.unwrap_fnptr_source(arg_ty);
         match self.table.resolve(param) {
-            Type::Opt(p_inner) => self.unify_expr(arg_expr, &p_inner, arg_ty),
+            Type::Opt(p_inner) => self.unify_expr(arg_expr, &p_inner, &arg_src),
             Type::Null => {
                 let idx = self.table.fresh_index();
                 self.table.rebind_optional(param, idx);
-                self.unify_expr(arg_expr, &Type::Var(idx), arg_ty);
+                self.unify_expr(arg_expr, &Type::Var(idx), &arg_src);
             }
             Type::Var(_)
                 if self.previous.is_none()
@@ -9035,7 +11188,7 @@ impl<'a> Infer<'a> {
                     self.table.pointer_width_64,
                 ));
             }
-            _ => self.unify_expr(arg_expr, param, arg_ty),
+            _ => self.unify_expr(arg_expr, param, &arg_src),
         }
     }
 
@@ -9228,6 +11381,10 @@ impl<'a> Infer<'a> {
                     return self.call_builtin(scope, expr, func, &canonical, args, state);
                 }
                 None => {
+                    if segs.len() == 2 && self.is_std_vis_namespace(scope, &segs[0]) {
+                        return self
+                            .error_expr(func, format!("в модуле «vis» нет функции «{}»", segs[1]));
+                    }
                     if let Some(ty) = self.call_type_path(scope, expr, func, segs, args, state) {
                         return ty;
                     }
@@ -9435,7 +11592,7 @@ impl<'a> Infer<'a> {
         };
         let type_id = match target_entry? {
             TypeEntry::Struct(id) | TypeEntry::Enum(id) => id,
-            TypeEntry::Opaque(_) | TypeEntry::Alias { .. } => return None,
+            TypeEntry::Opaque(_) | TypeEntry::VisScene | TypeEntry::Alias { .. } => return None,
         };
         // Проверяем ассоциированную функцию `Type::method(...)` из `impl`
         if let Some(mkey) = self.impl_methods.get(&(type_id, member.clone())).cloned() {
@@ -9500,7 +11657,9 @@ impl<'a> Infer<'a> {
                 let sub = Self::substitute_type(&pty, &gmap);
                 if !self.check_explicit_optional(&arg.value, Some(&arg.value), &sub, &val_ty, false)
                 {
-                    self.unify_expr(&arg.value, &sub, &val_ty);
+                    self.record_fn_tier_check(arg.value.line, &sub, &val_ty, &arg.value);
+                    let val_src = self.unwrap_fnptr_source(&val_ty);
+                    self.unify_expr(&arg.value, &sub, &val_src);
                 }
             }
             return Some(Type::Enum {
@@ -9605,9 +11764,26 @@ impl<'a> Infer<'a> {
                 let _ = self.expr(scope, &arg.value, state);
             }
         }
+        let callee_scope = Self::body_scope_for_fn_key(key);
+        let caller_root = self.lambda_root(scope);
+        let caller_is_fn = matches!(caller_root, Scope::Fn { .. } | Scope::ModFn { .. });
         for (gname, bounds) in generic_bounds {
             if let Some(bound_ty) = gmap.get(&gname) {
-                self.check_generic_bounds(expr.line, bound_ty, &bounds);
+                if caller_is_fn {
+                    self.generic_call_edges.push((
+                        caller_root.clone(),
+                        callee_scope.clone(),
+                        gname.clone(),
+                        bound_ty.clone(),
+                    ));
+                }
+                self.deferred_generic_bounds.push(DeferredGenericBound {
+                    line: expr.line,
+                    callee_scope: Some(callee_scope.clone()),
+                    param_name: gname,
+                    concrete: bound_ty.clone(),
+                    explicit_bounds: bounds,
+                });
             }
         }
         // тип результата мог стать известен только в первом проходе (функция определена позже);
@@ -9817,29 +11993,68 @@ impl<'a> Infer<'a> {
                     .insert(func.id, ResolvedRef::ExternalPath(full.clone()));
 
                 // Поиск в метаданных из compile_options.extern_crates
-                let mut found_fn: Option<(bool, bool, String, Vec<String>)> = None;
+                let mut exact_matches: Vec<&crate::meta::ExternFnMeta> = Vec::new();
+                let mut fallback_fn: Option<&crate::meta::ExternFnMeta> = None;
+                let mut cfg_out_hit = false;
                 for ec in &self.opts.extern_crates {
-                    if ec.crate_name == root
-                        && let Some(fm) = ec
+                    if ec.crate_name != root {
+                        continue;
+                    }
+                    for fm in &ec.fns {
+                        if fm.path == full {
+                            exact_matches.push(fm);
+                        }
+                    }
+                    if exact_matches.is_empty() && fallback_fn.is_none() {
+                        fallback_fn = ec
                             .fns
                             .iter()
-                            .find(|f| f.path == full)
-                            .or_else(|| {
-                                ec.fns
-                                    .iter()
-                                    .find(|f| f.path.ends_with(&format!("::{full}")))
-                            })
+                            .find(|f| f.path.ends_with(&format!("::{full}")))
                             .or_else(|| {
                                 ec.fns.iter().find(|f| {
                                     f.path.split("::").last() == parts.last().map(String::as_str)
                                 })
-                            })
-                    {
-                        found_fn =
-                            Some((fm.is_unsafe, fm.is_async, fm.ret.clone(), fm.params.clone()));
-                        break;
+                            });
+                    }
+                    if ec.cfg_out_fns.contains(&full) {
+                        cfg_out_hit = true;
                     }
                 }
+                if exact_matches.is_empty() && cfg_out_hit {
+                    return Some(self.error_expr(
+                        expr,
+                        format!(
+                            "функция «{full}» исключена атрибутом #[cfg(...)] для текущей целевой платформы или набора фич"
+                        ),
+                    ));
+                }
+                if exact_matches.len() == 1 {
+                    let fm = exact_matches[0];
+                    let is_variadic = fm
+                        .params
+                        .iter()
+                        .any(|p| p.trim() == "..." || p.contains("..."));
+                    if !is_variadic && args.len() != fm.params.len() {
+                        let word = match fm.params.len() {
+                            1 => "аргумент",
+                            2..=4 => "аргумента",
+                            _ => "аргументов",
+                        };
+                        self.error_expr(
+                            expr,
+                            format!(
+                                "функция «{full}» принимает {} {word}, а передано {}",
+                                fm.params.len(),
+                                args.len()
+                            ),
+                        );
+                    }
+                }
+                let found_fn: Option<(bool, bool, String, Vec<String>)> = exact_matches
+                    .first()
+                    .copied()
+                    .or(fallback_fn)
+                    .map(|fm| (fm.is_unsafe, fm.is_async, fm.ret.clone(), fm.params.clone()));
                 if let Some((is_unsafe, is_async, ret_hint, fn_params)) = found_fn {
                     for (arg, p_hint) in args.iter().zip(&fn_params) {
                         let trimmed = p_hint.trim();
@@ -10291,6 +12506,9 @@ impl<'a> Infer<'a> {
         args: &[Arg],
         state: &FlowState,
     ) -> Type {
+        if let Some(vis_op) = vis::strip_vis_builtin(fname) {
+            return self.check_vis_op(scope, expr, vis_op, false, args, state);
+        }
         if matches!(
             fname,
             "print" | "dbg" | "str" | "int" | "float" | "abs" | "fail" | "len" | "reversed"
@@ -11462,5 +13680,581 @@ test "pipe it and lexical shadowing in core":
         .unwrap();
         let p5 = crate::parser::parse_with_profile(&t5, CompileProfile::Core).unwrap();
         assert!(analyze_with_options(&p5, &no_panic_opts, &ModuleGraph::default()).is_err());
+    }
+
+    fn analyze_core(src: &str) -> Result<Analysis, Vec<CompileError>> {
+        let mut opts = CompileOptions::core_default();
+        opts.entry_mode = crate::EntryMode::Bin;
+        let tokens = crate::lexer::lex_with_profile(src, CompileProfile::Core).unwrap();
+        let prog = crate::parser::parse_with_profile(&tokens, CompileProfile::Core).unwrap();
+        analyze_with_options(&prog, &opts, &ModuleGraph::default())
+    }
+
+    #[test]
+    fn k01_deferred_generic_bounds_literals_foreign_and_send_sync() {
+        // Литеральные кортежи, списки, множества, словари, опции и пустой список проходят ограничения.
+        let ok_src = r#"
+common:
+    fn same<T: PartialEq>(a: T, b: T) -> bool:
+        return a == b
+    fn dup<T: Clone + Debug>(a: T) -> T:
+        return a
+part1:
+    print(same((1, 2), (1, 2)))
+    print(same(["a"], ["a"]))
+    print(same({1, 2}, {1, 2}))
+    print(same({"a": 1}, {"a": 1}))
+    print(same([], []))
+    print(dup((1, "a")))
+"#;
+        analyze_src(ok_src).expect("literal compound types must satisfy generic bounds");
+
+        // Отложенная проверка ловит несовместимый элемент, добавленный в пустой список позже.
+        let deferred_bad = r#"
+union U:
+    a: u32
+    b: u8
+
+fn same<T: PartialEq>(a: T, b: T) -> bool:
+    return a == b
+
+fn main():
+    xs = []
+    _ = same(xs, xs)
+    xs.append(U { a: 1 })
+"#;
+        let errs = analyze_core(deferred_bad).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e
+                .message
+                .contains("не удовлетворяет ограничению «PartialEq»")),
+            "{errs:?}"
+        );
+
+        // Send/Sync рекурсивно проверяет поля структуры (*const u8 не Send).
+        let non_send = r#"
+struct RawBox:
+    p: *const u8
+
+fn need_send<T: Send>(x: T) -> int:
+    return 1
+
+fn main():
+    r = RawBox { p: 0 as *const u8 }
+    print(need_send(r))
+"#;
+        let errs = analyze_core(non_send).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("не удовлетворяет ограничению «Send»")),
+            "{errs:?}"
+        );
+
+        // ForeignRust в ограничениях: Clone/Debug/PartialEq/Ord/Hash/Display проходят, Show — нет.
+        let mut opts = CompileOptions::core_default();
+        opts.extern_crates.push(crate::meta::ExternCrateMeta {
+            crate_name: "demo".to_string(),
+            fns: vec![crate::meta::ExternFnMeta {
+                path: "demo::make".to_string(),
+                params: vec![],
+                ret: "demo::Thing".to_string(),
+                is_unsafe: false,
+                is_async: false,
+            }],
+            structs: vec![crate::meta::ExternStructMeta {
+                path: "demo::Thing".to_string(),
+                is_copy: false,
+                is_send_sync: true,
+                fields: vec![],
+            }],
+            ..Default::default()
+        });
+        let foreign_ok = r#"
+import rust::demo
+fn check_bounds<T: Clone + Debug + PartialEq + Eq + Ord + Hash + Display + Send>(x: T) -> int:
+    return 1
+fn main():
+    t: demo::Thing = demo::make()
+    print(check_bounds(t))
+"#;
+        let toks = crate::lexer::lex_with_profile(foreign_ok, CompileProfile::Core).unwrap();
+        let prog = crate::parser::parse_with_profile(&toks, CompileProfile::Core).unwrap();
+        analyze_with_options(&prog, &opts, &ModuleGraph::default())
+            .expect("ForeignRust should satisfy Rust trait bounds");
+
+        let foreign_bad_show = r#"
+import rust::demo
+fn need_show<T: Show>(x: T) -> int:
+    return 1
+fn main():
+    t: demo::Thing = demo::make()
+    print(need_show(t))
+"#;
+        let toks = crate::lexer::lex_with_profile(foreign_bad_show, CompileProfile::Core).unwrap();
+        let prog = crate::parser::parse_with_profile(&toks, CompileProfile::Core).unwrap();
+        let errs = analyze_with_options(&prog, &opts, &ModuleGraph::default()).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("не удовлетворяет ограничению «Show»")),
+            "{errs:?}"
+        );
+
+        // Вложенная packed-структура с @derive(PartialEq) в списке проходит, а Box<Union> — нет.
+        let nested_derive = r#"
+@repr(C, packed)
+@derive(PartialEq)
+struct P:
+    a: u8
+    b: f64
+
+union U:
+    a: u32
+    b: u8
+
+@derive(PartialEq)
+struct Boxed<T>:
+    v: T
+
+fn same<T: PartialEq>(a: T, b: T) -> bool:
+    return a == b
+
+fn main():
+    p = P { a: 1, b: 2.0 }
+    print(same([p], [p]))
+    b = Boxed { v: U { a: 1 } }
+    print(same(b, b))
+"#;
+        let errs = analyze_core(nested_derive).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.line == 23 && e.message.contains("PartialEq")),
+            "Boxed<U> must fail PartialEq while [P] passes: {errs:?}"
+        );
+        assert!(
+            !errs.iter().any(|e| e.line == 21),
+            "[P] must pass PartialEq: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn k05_inferred_fn_bounds_propagation_and_impl_hint() {
+        let src = r#"
+struct Pair<T>:
+    a: T
+    b: T
+impl <T> Pair<T>:
+    fn fst(self) -> T:
+        return self.a
+common:
+    fn ident<T>(x: T) -> T:
+        return x
+    fn wrap<U>(x: U) -> U:
+        return ident(x)
+    fn total<T>(xs: List<T>) -> int:
+        return len(xs)
+    fn show_it<T: PartialEq>(a: T):
+        print(a)
+    fn key_it<T: Hash>(a: T) -> int:
+        d = {a: 1}
+        return d[a]
+    fn sort_it<T>(xs: List<T>) -> List<T>:
+        return sorted(xs)
+part1:
+    print(wrap(1), total([1, 2]), key_it(5), sort_it([2, 1]))
+    show_it(1)
+    p = Pair { a: 1, b: 2 }
+    print(p.fst())
+"#;
+        let analysis = analyze_src(src).expect("generic functions infer bounds cleanly");
+        let ident_bounds = &analysis.inferred_fn_bounds[&Scope::Fn {
+            section: SectionKind::Common,
+            name: "ident".to_string(),
+        }]["T"];
+        assert!(
+            ident_bounds.iter().any(|b| b == "Clone"),
+            "{ident_bounds:?}"
+        );
+
+        let wrap_bounds = &analysis.inferred_fn_bounds[&Scope::Fn {
+            section: SectionKind::Common,
+            name: "wrap".to_string(),
+        }]["U"];
+        assert!(wrap_bounds.iter().any(|b| b == "Clone"), "{wrap_bounds:?}");
+
+        assert!(
+            !analysis.inferred_fn_bounds.contains_key(&Scope::Fn {
+                section: SectionKind::Common,
+                name: "total".to_string(),
+            }),
+            "total(xs: List<T>) -> len(xs) should not infer Clone"
+        );
+
+        let show_bounds = &analysis.inferred_fn_bounds[&Scope::Fn {
+            section: SectionKind::Common,
+            name: "show_it".to_string(),
+        }]["T"];
+        assert!(show_bounds.iter().any(|b| b == "Show"), "{show_bounds:?}");
+
+        let key_bounds = &analysis.inferred_fn_bounds[&Scope::Fn {
+            section: SectionKind::Common,
+            name: "key_it".to_string(),
+        }]["T"];
+        assert!(
+            key_bounds.iter().any(|b| b == "Clone")
+                && key_bounds.iter().any(|b| b == "Ord")
+                && key_bounds.iter().any(|b| b == "Debug"),
+            "{key_bounds:?}"
+        );
+
+        let sort_bounds = &analysis.inferred_fn_bounds[&Scope::Fn {
+            section: SectionKind::Common,
+            name: "sort_it".to_string(),
+        }]["T"];
+        assert!(
+            sort_bounds.iter().any(|b| b == "AocCmp") && sort_bounds.iter().any(|b| b == "Clone"),
+            "{sort_bounds:?}"
+        );
+
+        let pair_fst_scope = Scope::ModFn {
+            module_id: ROOT_MODULE_ID,
+            name: "__impl_0_fst".to_string(),
+        };
+        assert!(
+            analysis.inferred_fn_bounds[&pair_fst_scope]["T"]
+                .iter()
+                .any(|b| b == "Clone")
+        );
+
+        // Вызов с типом, нарушающим выведенное ограничение (float не Ord для key_it).
+        let bad_call = r#"
+common:
+    fn key_it<T>(a: T) -> int:
+        d = {a: 1}
+        return d[a]
+part1:
+    print(key_it(1.5))
+"#;
+        let errs = analyze_src(bad_call).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("не удовлетворяет ограничению «Ord»")),
+            "{errs:?}"
+        );
+
+        // Подсказка для `impl W<T>:` вместо `impl <T> W<T>:`.
+        let bad_impl = r#"
+struct W<T>:
+    v: T
+impl W<T>:
+    fn get(self) -> T:
+        return self.v
+part1:
+    pass
+"#;
+        let errs = analyze_src(bad_impl).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.message.contains("impl <T> W<T>:")),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn k20_duplicate_decls_report_first_line_and_do_not_overwrite() {
+        // Дубликат структуры не затирает поля первой и не даёт ложных ошибок по полю `x`.
+        let dup_struct = r#"
+struct S:
+    x: int
+
+struct S:
+    y: str
+
+part1:
+    s = S { x: 1 }
+    print(s)
+"#;
+        let errs = analyze_src(dup_struct).unwrap_err();
+        assert_eq!(
+            errs.len(),
+            1,
+            "expected exactly 1 error without cascades: {errs:?}"
+        );
+        assert!(errs[0].message.contains("строка 2"), "{errs:?}");
+
+        // Коллизия с импортированным типом указывает «импортировано».
+        let imported_collision = r#"
+use vis::{VisScene as Scene}
+struct Scene:
+    x: int
+part1:
+    pass
+"#;
+        let errs = analyze_src(imported_collision).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("уже импортировано") && e.message.contains("строка 2")),
+            "{errs:?}"
+        );
+
+        // Дубликат функции в AoC не перезаписывает сигнатуру первой (вызов с 1 арг не даёт каскад).
+        let dup_fn = r#"
+common:
+    fn f(x):
+        return x + 1
+    fn f(x, y):
+        return x + y
+part1:
+    print(f(1))
+"#;
+        let errs = analyze_src(dup_fn).unwrap_err();
+        assert_eq!(errs.len(), 1, "expected only duplicate fn error: {errs:?}");
+        assert!(errs[0].message.contains("строка 3"), "{errs:?}");
+
+        // Дубликат метода и константы в Core не перезаписывает первые определения.
+        let dup_core = r#"
+const K = 1
+const K = "oops"
+struct A:
+    v: int
+impl A:
+    fn m(self) -> int:
+        return self.v
+    fn m(self, x: int) -> int:
+        return self.v + x
+fn main():
+    a = A { v: K }
+    print(a.m())
+"#;
+        let errs = analyze_core(dup_core).unwrap_err();
+        assert_eq!(
+            errs.len(),
+            2,
+            "expected only dup const + dup method: {errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("константа «K»") && e.message.contains("строка 2"))
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("метод «m»") && e.message.contains("строка 7"))
+        );
+    }
+
+    #[test]
+    fn k21_path_and_graph_arity_distinguish_prelude_and_vis() {
+        let prelude_path = "use vis::*\npart1:\n    path([(0, 0), (1, 1)])\n";
+        let errs = analyze_src(prelude_path).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("path (прелюдия AoC)")),
+            "{errs:?}"
+        );
+
+        let prelude_graph = "use vis::*\npart1:\n    graph({1: [2]}, directed=true)\n";
+        let errs = analyze_src(prelude_graph).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("graph (прелюдия AoC)")),
+            "{errs:?}"
+        );
+
+        let vis_path = "use vis\npart1:\n    vis.path(1, 2, 3)\n";
+        let errs = analyze_src(vis_path).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.message.contains("«vis.path»")),
+            "{errs:?}"
+        );
+
+        let scene_graph = "use vis\npart1:\n    sc = vis.scene(\"g\")\n    sc.graph(1, 2)\n";
+        let errs = analyze_src(scene_graph).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.message.contains("«VisScene.graph»")),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn s01_packed_structs_allowed_and_unions_rejected_in_comparisons() {
+        let packed_ok = r#"
+@repr(C, packed)
+struct P:
+    a: u8
+    b: u32
+
+fn main():
+    p = P { a: 1, b: 2 }
+    q = P { a: 1, b: 2 }
+    print(p == q, p < q, p in [q])
+    print(sorted([q, p]))
+    m = {p: 1}
+    print(m[q])
+"#;
+        analyze_core(packed_ok)
+            .expect("packed Copy struct should support ==, <, in, sorted, dict key");
+
+        for bad in [
+            "union U:\n    a: u32\n    b: u8\nfn main():\n    u = U { a: 1 }\n    v = U { a: 1 }\n    print(u == v)\n",
+            "union U:\n    a: u32\n    b: u8\nfn main():\n    u = U { a: 1 }\n    v = U { a: 1 }\n    print(u < v)\n",
+            "union U:\n    a: u32\n    b: u8\nfn main():\n    u = U { a: 1 }\n    print(u in [u])\n",
+            "union U:\n    a: u32\n    b: u8\nfn main():\n    u = U { a: 1 }\n    print(sorted([u]))\n",
+            "union U:\n    a: u32\n    b: u8\nstruct S:\n    u: U\n    n: int\nfn main():\n    s = S { u: U { a: 1 }, n: 1 }\n    print(s == s)\n",
+        ] {
+            assert!(analyze_core(bad).is_err(), "expected error for:\n{bad}");
+        }
+    }
+
+    #[test]
+    fn s04_invalid_repr_rejected_at_check() {
+        let bad = r#"
+@repr(C, packed(3))
+pub struct P3:
+    a: u8
+    b: u32
+
+@repr(C, align(3))
+pub struct A3:
+    a: u8
+
+fn main():
+    pass
+"#;
+        let errs = analyze_core(bad).unwrap_err();
+        assert!(errs.len() >= 2, "{errs:?}");
+        assert!(errs.iter().any(|e| e.message.contains("packed(3)")));
+        assert!(errs.iter().any(|e| e.message.contains("align(3)")));
+    }
+
+    #[test]
+    fn s06_recursive_value_types_and_cyclic_aliases() {
+        for bad in [
+            "struct N:\n    v: N?\npart1:\n    pass\n",
+            "struct A:\n    b: B\nstruct B:\n    a: A\npart1:\n    pass\n",
+            "enum E:\n    Cons(int, E)\n    Nil\npart1:\n    pass\n",
+            "struct Wrap<T>:\n    v: T\nstruct N:\n    w: Wrap<N>\npart1:\n    pass\n",
+            "type A = B\ntype B = A\npart1:\n    pass\n",
+        ] {
+            let errs = analyze_src(bad).expect_err(bad);
+            assert!(
+                errs.iter().any(|e| {
+                    e.message.contains("бесконечный размер")
+                        || e.message.contains("циклический псевдоним")
+                }),
+                "unexpected error for {bad}: {errs:?}"
+            );
+        }
+
+        // Косвенность через кучу/указатели и прямые ссылки на псевдонимы валидны.
+        let ok = r#"
+type A = B
+type B = int
+struct Boxed<T>:
+    xs: List<T>
+struct Tree:
+    val: A
+    kids: List<Tree>
+    boxed: Boxed<Tree>
+part1:
+    t = Tree { val: 1, kids: [], boxed: Boxed { xs: [] } }
+    print(t)
+"#;
+        analyze_src(ok).expect("heap-indirected recursive types must be allowed");
+    }
+
+    #[test]
+    fn s06a_fnptr_coercion_rejects_capturing_and_allows_captureless() {
+        // Захват и мутация состояния запрещены для fn(...) во всех позициях приведения.
+        for bad in [
+            "common:\n    fn apply(g: fn(int) -> int, x: int) -> int:\n        return g(x)\npart1:\n    c = 5\n    print(apply(x => do { c += x; c }, 2))\n",
+            "common:\n    fn apply(g: fn(int) -> int, x: int) -> int:\n        return g(x)\npart1:\n    c = 5\n    print(apply(x => x + c, 2))\n",
+            "struct H:\n    cb: fn(int) -> int\npart1:\n    c = 5\n    h = H { cb: x => x + c }\n    print(h)\n",
+            "part1:\n    c = 5\n    f: fn(int) -> int = x => x + c\n    print(f(1))\n",
+            "part1:\n    c = 5\n    f: fn(int) -> int = x => x + 1\n    f = x => x + c\n    print(f(1))\n",
+            "part1:\n    c = 5\n    xs: List<fn(int) -> int> = []\n    xs.append(x => x + c)\n",
+        ] {
+            let errs = analyze_src(bad).expect_err(bad);
+            assert!(
+                errs.iter()
+                    .any(|e| e.message.contains("нельзя привести к указателю на функцию")),
+                "expected fnptr coercion error for `{bad}`, got: {errs:?}"
+            );
+        }
+
+        // Лямбда без захвата (включая вызов статической функции и константы модуля Core) проходит,
+        // как и восходящее приведение FnPtr -> Local.
+        let ok_core = r#"
+const K = 10
+fn helper(x: int) -> int:
+    return x + K
+fn apply_ptr(g: fn(int) -> int, x: int) -> int:
+    return g(x)
+fn apply_any(g, x: int) -> int:
+    return g(x)
+fn main():
+    f: fn(int) -> int = x => helper(x)
+    print(apply_ptr(f, 1))
+    print(apply_ptr(x => x + 1, 1))
+    c = 5
+    print(apply_any(f, 1), apply_any(x => x + c, 1))
+    ys = [1, 2, 3].map(f)
+    fs = [f, x => x + c]
+    print(apply_ptr(f, 2), ys, len(fs))
+"#;
+        analyze_core(ok_core).expect("captureless lambdas and FnPtr -> Local must pass");
+    }
+
+    #[test]
+    fn k03_and_s05_extern_rust_crate_arity_and_cfg_out_diagnostics() {
+        let mut opts = CompileOptions::core_default();
+        let mut cfg_out = BTreeSet::new();
+        cfg_out.insert("probe::linux_only".to_string());
+        cfg_out.insert("probe::dual".to_string());
+        opts.extern_crates.push(crate::meta::ExternCrateMeta {
+            crate_name: "probe".to_string(),
+            fns: vec![
+                crate::meta::ExternFnMeta {
+                    path: "probe::measure".to_string(),
+                    params: vec!["i64".to_string()],
+                    ret: "i64".to_string(),
+                    is_unsafe: false,
+                    is_async: false,
+                },
+                crate::meta::ExternFnMeta {
+                    path: "probe::dual".to_string(),
+                    params: vec!["i64".to_string()],
+                    ret: "i64".to_string(),
+                    is_unsafe: false,
+                    is_async: false,
+                },
+            ],
+            cfg_out_fns: cfg_out,
+            ..Default::default()
+        });
+
+        let bad_arity = "import rust::probe\nfn main():\n    print(probe::measure(3, 4))\n";
+        let toks = crate::lexer::lex_with_profile(bad_arity, CompileProfile::Core).unwrap();
+        let prog = crate::parser::parse_with_profile(&toks, CompileProfile::Core).unwrap();
+        let errs = analyze_with_options(&prog, &opts, &ModuleGraph::default()).unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.message.contains("probe::measure") && e.message.contains("принимает 1 аргумент")
+            }),
+            "{errs:?}"
+        );
+
+        let cfg_excluded = "import rust::probe\nfn main():\n    probe::linux_only()\n";
+        let toks = crate::lexer::lex_with_profile(cfg_excluded, CompileProfile::Core).unwrap();
+        let prog = crate::parser::parse_with_profile(&toks, CompileProfile::Core).unwrap();
+        let errs = analyze_with_options(&prog, &opts, &ModuleGraph::default()).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.message.contains("#[cfg(...)]")),
+            "{errs:?}"
+        );
+
+        // Если для пути есть активная ветвь (dual), cfg_out не даёт ложной ошибки.
+        let active_dual = "import rust::probe\nfn main():\n    print(probe::dual(1))\n";
+        let toks = crate::lexer::lex_with_profile(active_dual, CompileProfile::Core).unwrap();
+        let prog = crate::parser::parse_with_profile(&toks, CompileProfile::Core).unwrap();
+        analyze_with_options(&prog, &opts, &ModuleGraph::default())
+            .expect("active exact sibling must override cfg_out_fns");
     }
 }

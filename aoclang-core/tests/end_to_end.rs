@@ -322,3 +322,201 @@ fn wide_elif_and_or_chains_compile_and_run_through_macro() {
     );
     assert_eq!(stdout, "255 true true\n");
 }
+
+const AOC_ENUM_AND_AUTO_SHOW: &str = r##"use aoclang::aoc;
+
+aoc! { aoc_enum_auto_show r#"
+common:
+    enum Dir:
+        Up
+        Down
+        Step(int)
+        Move { x: int, y: int }
+
+    start_dir = Dir::Up
+
+struct State:
+    pos: (int, int)
+    dir: Dir
+    note: str?
+
+part1:
+    impl State:
+        fn label(self) -> str:
+            return str(self.dir)
+
+    d1 = start_dir
+    d2 = Dir::Down
+    d3 = Dir::Step(5)
+    d4 = Dir::Move { y: 9, x: 3 }
+    st_a = State { pos: (1, 2), dir: d1, note: null }
+    st_b = State { note: null, dir: Dir::Up, pos: (1, 2) }
+    print(d1, d3, d4)
+    print(st_a)
+    print(st_a == st_b, st_a.label())
+    print(sorted([d2, d1]), {d2, d1}, {d2: 2, d1: 1})
+    dist = bfs(Dir::Up, cur => [Dir::Down] if cur == Dir::Up else [])
+    print(dist)
+
+part2:
+    type Pair = (int, int)
+    enum = 10
+    struct = 20
+    type = 30
+    impl = 4
+    if impl < 5:
+        p: Pair = (enum + struct, type + impl)
+        print(p)
+"# }
+"##;
+
+const CORE_AUTO_SHOW_SPECIAL_TYPES: &str = r##"use aoclang::program;
+
+program! { auto_show_special r#"
+@repr(C, packed)
+struct PackedHdr:
+    tag: u8
+    len: u32
+
+@repr(C)
+bitfield Flags(u16):
+    ready: bool : 1
+    mode: u8 : 3
+
+struct Metric:
+    name: str
+    ratio: float
+
+struct Handler:
+    label: str
+    cb: fn(int) -> int
+
+fn main():
+    hdr = PackedHdr { tag: 7, len: 512 }
+    fl = Flags { ready: true, mode: 5 }
+    m = Metric { name: "cpu", ratio: 0.5 }
+    m2 = Metric { name: "cpu", ratio: 1.5 }
+    h = Handler { label: "inc", cb: x => x + 1 }
+    f = h.cb
+    print(hdr)
+    print(fl)
+    print(m)
+    print(sorted([m2, m]))
+    print(h, f(41))
+"# }
+"##;
+
+#[test]
+fn aoc_enum_struct_anywhere_with_auto_show_ord_and_legacy_names() {
+    let (ok, stdout, stderr) = run_program("aoc-enum-auto-show", AOC_ENUM_AND_AUTO_SHOW);
+    assert!(
+        ok,
+        "enum/struct в секциях AoC с авто-Show/Debug/Ord должны собираться и выполняться:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        stdout,
+        concat!(
+            "Up Step(5) Move { x: 3, y: 9 }\n",
+            "State { pos: (1, 2), dir: Up, note: null }\n",
+            "true Up\n",
+            "[Up, Down] {Up, Down} {Up: 1, Down: 2}\n",
+            "{Up: 0, Down: 1}\n",
+            "(30, 34)\n",
+        )
+    );
+}
+
+#[test]
+fn core_auto_show_packed_bitfield_and_closure_struct() {
+    let (ok, stdout, stderr) = run_program("core-auto-show-special", CORE_AUTO_SHOW_SPECIAL_TYPES);
+    assert!(
+        ok,
+        "авто-Show/Debug на packed, bitfield, float и closure struct должны собираться и выполняться:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        stdout,
+        concat!(
+            "PackedHdr { tag: 7, len: 512 }\n",
+            "Flags { ready: true, mode: 5 }\n",
+            "Metric { name: \"cpu\", ratio: 0.5 }\n",
+            "[Metric { name: \"cpu\", ratio: 0.5 }, Metric { name: \"cpu\", ratio: 1.5 }]\n",
+            "Handler { label: \"inc\", cb: <fn> } 42\n",
+        )
+    );
+}
+
+const AOC_COMMON_AUG_ASSIGN_AND_CUSTOM_SHOW: &str = r###"use aoclang::aoc;
+
+aoc! { aoc_common_aug_custom_show r##"
+common:
+    enum Cmd:
+        Loc(int, int)
+        Offset(int, int, int)
+        Between(int, int)
+
+    struct Point:
+        name: str
+        x: int
+        y: int
+
+    impl Point:
+        fn to_str(self) -> str:
+            return "(" + str(self.x) + ", " + str(self.y) + ")"
+
+    enum Tag:
+        Named(str)
+        Empty
+
+    impl Tag:
+        fn show(self):
+            return match self:
+                Tag::Named(s) => "#" + s
+                Tag::Empty => "<empty>"
+
+    locs = {
+        1: Cmd::Loc(0, 0),
+        2: Cmd::Offset(10, 4, 1),
+        3: Cmd::Between(1, 2),
+    }
+    c = 0
+    fn get_loc(id):
+        c += 1
+        return match locs[id]:
+            Cmd::Loc(x, y) => (x, y)
+            Cmd::Offset(dx, dy, from_id) => get_loc(from_id) + (dx, dy)
+            Cmd::Between(from_id, to_id) => (get_loc(from_id) + get_loc(to_id)) / 2
+
+    warm = get_loc(2)
+
+part1:
+    res = get_loc(3)
+    p = Point { name: "center", x: res[0], y: res[1] }
+    t1 = Tag::Named("ok")
+    t2 = Tag::Empty
+    print(warm, res, c)
+    print(p, str(p), [p], (p, t1, t2))
+
+part2:
+    print(c, get_loc(1), c)
+"## }
+"###;
+
+#[test]
+fn aoc_common_fn_aug_assign_and_custom_to_str_show() {
+    let (ok, stdout, stderr) = run_program(
+        "aoc-common-aug-custom-show",
+        AOC_COMMON_AUG_ASSIGN_AND_CUSTOM_SHOW,
+    );
+    assert!(
+        ok,
+        "составное присваивание общей переменной из fn и оверрайд to_str/show должны собираться и выполняться:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        stdout,
+        concat!(
+            "(10, 4) (5, 2) 6\n",
+            "(5, 2) (5, 2) [(5, 2)] ((5, 2), #ok, <empty>)\n",
+            "2 (0, 0) 3\n",
+        )
+    );
+}

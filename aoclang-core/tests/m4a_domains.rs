@@ -120,7 +120,7 @@ fn desktop_windows_subsystem_and_reentrant_mvu_state_update() {
 struct AppState:
     count: i64
 
-fn dispatch(st: AppState, step: fn(i64) -> i64) -> AppState:
+fn dispatch(st: AppState, step) -> AppState:
     next_count = step(st.count)
     return AppState { count: next_count }
 

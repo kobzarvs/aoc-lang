@@ -11,6 +11,7 @@ extern crate alloc;
 pub mod rt;
 pub mod seq;
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::rc::Rc;
@@ -181,6 +182,15 @@ impl<T: Show + ?Sized> Show for &T {
     }
 }
 
+impl<T: Show + ?Sized> Show for &mut T {
+    fn show(&self, out: &mut String) {
+        (**self).show(out);
+    }
+    fn show_top(&self, out: &mut String) {
+        (**self).show_top(out);
+    }
+}
+
 impl<T: Show> Show for Option<T> {
     fn show(&self, out: &mut String) {
         match self {
@@ -229,6 +239,30 @@ impl<T: Show> Show for [T] {
 impl<T: Show> Show for Vec<T> {
     fn show(&self, out: &mut String) {
         self.as_slice().show(out);
+    }
+}
+
+impl<T: Show, const N: usize> Show for [T; N] {
+    fn show(&self, out: &mut String) {
+        self.as_slice().show(out);
+    }
+}
+
+impl<T: ?Sized> Show for *const T {
+    fn show(&self, out: &mut String) {
+        let _ = write!(out, "{self:p}");
+    }
+}
+
+impl<T: ?Sized> Show for *mut T {
+    fn show(&self, out: &mut String) {
+        let _ = write!(out, "{self:p}");
+    }
+}
+
+impl<T: ?Sized> Show for core::ptr::NonNull<T> {
+    fn show(&self, out: &mut String) {
+        let _ = write!(out, "{:p}", self.as_ptr());
     }
 }
 
@@ -301,19 +335,58 @@ impl_show_for_tuple!(A => 0, B => 1, C => 2, D => 3, E => 4, F => 5, G => 6, H =
 
 // ---------------------------------------------------------------- Замыкания Уровня 2 и Уровня 3
 
+enum LocalCallable<F: ?Sized, V: ?Sized> {
+    Shared(Rc<F>),
+    ByValue(Box<V>),
+}
+
 macro_rules! define_tiered_funcs {
-    ($(($Local:ident, $Sync:ident $(, ($arg:ident, $T:ident))*)),* $(,)?) => {
+    ($(($Local:ident, $Sync:ident, $ValueFn:ident $(, ($arg:ident, $T:ident))*)),* $(,)?) => {
         $(
-            /// Замыкание Уровня 2 (однопоточное): `Rc<dyn Fn(...) -> R + 'a>` без `RefCell`.
-            /// Реентерабельно и клонируется за O(1).
+            trait $ValueFn<'a $(, $T)*, R>: Fn($(&$T),*) -> R {
+                fn snapshot(&self) -> Box<dyn $ValueFn<'a $(, $T)*, R> + 'a>;
+            }
+
+            impl<'a, F $(, $T)*, R> $ValueFn<'a $(, $T)*, R> for F
+            where
+                F: Fn($(&$T),*) -> R + Clone + 'a,
+            {
+                fn snapshot(&self) -> Box<dyn $ValueFn<'a $(, $T)*, R> + 'a> {
+                    Box::new(self.clone())
+                }
+            }
+
+            /// Однопоточное замыкание. Неизменяемые функции разделяются, изменяемые захваты
+            /// копируются вместе со значением функции.
             pub struct $Local<'a $(, $T: 'a)*, R: 'a>(
-                Rc<dyn Fn($(&$T),*) -> R + 'a>,
+                LocalCallable<dyn Fn($(&$T),*) -> R + 'a, dyn $ValueFn<'a $(, $T)*, R> + 'a>,
             );
 
             impl<'a $(, $T: 'a)*, R: 'a> Clone for $Local<'a $(, $T)*, R> {
                 #[inline]
                 fn clone(&self) -> Self {
-                    Self(Rc::clone(&self.0))
+                    match &self.0 {
+                        LocalCallable::Shared(f) => Self(LocalCallable::Shared(Rc::clone(f))),
+                        LocalCallable::ByValue(f) => Self(LocalCallable::ByValue(f.as_ref().snapshot())),
+                    }
+                }
+            }
+
+            impl<'a $(, $T: 'a)*, R: 'a> core::fmt::Debug for $Local<'a $(, $T)*, R> {
+                fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                    f.write_str("<fn>")
+                }
+            }
+
+            impl<'a $(, $T: 'a)*, R: 'a> ShowCore for $Local<'a $(, $T)*, R> {
+                fn show_core(&self, out: &mut dyn core::fmt::Write) -> core::fmt::Result {
+                    out.write_str("<fn>")
+                }
+            }
+
+            impl<'a $(, $T: 'a)*, R: 'a> Show for $Local<'a $(, $T)*, R> {
+                fn show(&self, out: &mut String) {
+                    out.push_str("<fn>");
                 }
             }
 
@@ -323,7 +396,29 @@ macro_rules! define_tiered_funcs {
                 where
                     F: Fn($(&$T),*) -> R + 'a,
                 {
-                    Self(Rc::new(f))
+                    Self(LocalCallable::Shared(Rc::new(f)))
+                }
+
+                /// Копирует захваченные значения, в том числе другие функции с состоянием.
+                pub fn new_value<F>(f: F) -> Self
+                where
+                    F: Fn($(&$T),*) -> R + Clone + 'a,
+                {
+                    Self(LocalCallable::ByValue(Box::new(f)))
+                }
+
+                /// Копия функции начинает с текущего состояния захватов.
+                pub fn new_value_mut_with<F>(on_reentrant: fn(u32) -> !, line: u32, f: F) -> Self
+                where
+                    F: FnMut($(&$T),*) -> R + Clone + 'a,
+                {
+                    let cell = core::cell::RefCell::new(f);
+                    Self::new_value(move |$($arg: &$T),*| {
+                        match cell.try_borrow_mut() {
+                            Ok(mut guard) => (&mut *guard)($($arg),*),
+                            Err(_) => on_reentrant(line),
+                        }
+                    })
                 }
 
                 /// Однопоточное замыкание из `FnMut` (только при мутации захваченных переменных).
@@ -334,12 +429,12 @@ macro_rules! define_tiered_funcs {
                     F: FnMut($(&$T),*) -> R + 'a,
                 {
                     let cell = core::cell::RefCell::new(f);
-                    Self(Rc::new(move |$($arg: &$T),*| {
+                    Self::new(move |$($arg: &$T),*| {
                         match cell.try_borrow_mut() {
                             Ok(mut guard) => (&mut *guard)($($arg),*),
                             Err(_) => on_reentrant(line),
                         }
-                    }))
+                    })
                 }
 
                 /// Однопоточное `FnMut`-замыкание со стандартной политикой паники `no_std`.
@@ -360,15 +455,18 @@ macro_rules! define_tiered_funcs {
                 }
 
                 pub fn empty() -> Self {
-                    Self(Rc::new(|$(_: &$T),*| -> R {
+                    Self::new(|$(_: &$T),*| -> R {
                         unreachable!("вызов неинициализированной стрелочной функции")
-                    }))
+                    })
                 }
 
                 #[inline]
                 #[allow(clippy::too_many_arguments)]
                 pub fn call(&self $(, $arg: &$T)*) -> R {
-                    (self.0)($($arg),*)
+                    match &self.0 {
+                        LocalCallable::Shared(f) => f($($arg),*),
+                        LocalCallable::ByValue(f) => f($($arg),*),
+                    }
                 }
             }
 
@@ -381,6 +479,24 @@ macro_rules! define_tiered_funcs {
                 #[inline]
                 fn clone(&self) -> Self {
                     Self(Arc::clone(&self.0))
+                }
+            }
+
+            impl<'a $(, $T: 'a)*, R: 'a> core::fmt::Debug for $Sync<'a $(, $T)*, R> {
+                fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                    f.write_str("<fn>")
+                }
+            }
+
+            impl<'a $(, $T: 'a)*, R: 'a> ShowCore for $Sync<'a $(, $T)*, R> {
+                fn show_core(&self, out: &mut dyn core::fmt::Write) -> core::fmt::Result {
+                    out.write_str("<fn>")
+                }
+            }
+
+            impl<'a $(, $T: 'a)*, R: 'a> Show for $Sync<'a $(, $T)*, R> {
+                fn show(&self, out: &mut String) {
+                    out.push_str("<fn>");
                 }
             }
 
@@ -410,20 +526,53 @@ macro_rules! define_tiered_funcs {
 }
 
 define_tiered_funcs! {
-    (LocalFunc0, SyncFunc0),
-    (LocalFunc1, SyncFunc1, (a0, T0)),
-    (LocalFunc2, SyncFunc2, (a0, T0), (a1, T1)),
-    (LocalFunc3, SyncFunc3, (a0, T0), (a1, T1), (a2, T2)),
-    (LocalFunc4, SyncFunc4, (a0, T0), (a1, T1), (a2, T2), (a3, T3)),
-    (LocalFunc5, SyncFunc5, (a0, T0), (a1, T1), (a2, T2), (a3, T3), (a4, T4)),
-    (LocalFunc6, SyncFunc6, (a0, T0), (a1, T1), (a2, T2), (a3, T3), (a4, T4), (a5, T5)),
-    (LocalFunc7, SyncFunc7, (a0, T0), (a1, T1), (a2, T2), (a3, T3), (a4, T4), (a5, T5), (a6, T6)),
-    (LocalFunc8, SyncFunc8, (a0, T0), (a1, T1), (a2, T2), (a3, T3), (a4, T4), (a5, T5), (a6, T6), (a7, T7)),
-    (LocalFunc9, SyncFunc9, (a0, T0), (a1, T1), (a2, T2), (a3, T3), (a4, T4), (a5, T5), (a6, T6), (a7, T7), (a8, T8)),
-    (LocalFunc10, SyncFunc10, (a0, T0), (a1, T1), (a2, T2), (a3, T3), (a4, T4), (a5, T5), (a6, T6), (a7, T7), (a8, T8), (a9, T9)),
-    (LocalFunc11, SyncFunc11, (a0, T0), (a1, T1), (a2, T2), (a3, T3), (a4, T4), (a5, T5), (a6, T6), (a7, T7), (a8, T8), (a9, T9), (a10, T10)),
-    (LocalFunc12, SyncFunc12, (a0, T0), (a1, T1), (a2, T2), (a3, T3), (a4, T4), (a5, T5), (a6, T6), (a7, T7), (a8, T8), (a9, T9), (a10, T10), (a11, T11)),
+    (LocalFunc0, SyncFunc0, ValueFn0),
+    (LocalFunc1, SyncFunc1, ValueFn1, (a0, T0)),
+    (LocalFunc2, SyncFunc2, ValueFn2, (a0, T0), (a1, T1)),
+    (LocalFunc3, SyncFunc3, ValueFn3, (a0, T0), (a1, T1), (a2, T2)),
+    (LocalFunc4, SyncFunc4, ValueFn4, (a0, T0), (a1, T1), (a2, T2), (a3, T3)),
+    (LocalFunc5, SyncFunc5, ValueFn5, (a0, T0), (a1, T1), (a2, T2), (a3, T3), (a4, T4)),
+    (LocalFunc6, SyncFunc6, ValueFn6, (a0, T0), (a1, T1), (a2, T2), (a3, T3), (a4, T4), (a5, T5)),
+    (LocalFunc7, SyncFunc7, ValueFn7, (a0, T0), (a1, T1), (a2, T2), (a3, T3), (a4, T4), (a5, T5), (a6, T6)),
+    (LocalFunc8, SyncFunc8, ValueFn8, (a0, T0), (a1, T1), (a2, T2), (a3, T3), (a4, T4), (a5, T5), (a6, T6), (a7, T7)),
+    (LocalFunc9, SyncFunc9, ValueFn9, (a0, T0), (a1, T1), (a2, T2), (a3, T3), (a4, T4), (a5, T5), (a6, T6), (a7, T7), (a8, T8)),
+    (LocalFunc10, SyncFunc10, ValueFn10, (a0, T0), (a1, T1), (a2, T2), (a3, T3), (a4, T4), (a5, T5), (a6, T6), (a7, T7), (a8, T8), (a9, T9)),
+    (LocalFunc11, SyncFunc11, ValueFn11, (a0, T0), (a1, T1), (a2, T2), (a3, T3), (a4, T4), (a5, T5), (a6, T6), (a7, T7), (a8, T8), (a9, T9), (a10, T10)),
+    (LocalFunc12, SyncFunc12, ValueFn12, (a0, T0), (a1, T1), (a2, T2), (a3, T3), (a4, T4), (a5, T5), (a6, T6), (a7, T7), (a8, T8), (a9, T9), (a10, T10), (a11, T11)),
 }
+
+macro_rules! impl_show_for_fn {
+    ($(($($t:ident),*)),* $(,)?) => {
+        $(
+            impl<R, $($t),*> Show for fn($(&$t),*) -> R {
+                fn show(&self, out: &mut String) {
+                    out.push_str("<fn>");
+                }
+            }
+            impl<R, $($t),*> Show for extern "C" fn($($t),*) -> R {
+                fn show(&self, out: &mut String) {
+                    out.push_str("<fn>");
+                }
+            }
+        )*
+    };
+}
+
+impl_show_for_fn!(
+    (),
+    (T0),
+    (T0, T1),
+    (T0, T1, T2),
+    (T0, T1, T2, T3),
+    (T0, T1, T2, T3, T4),
+    (T0, T1, T2, T3, T4, T5),
+    (T0, T1, T2, T3, T4, T5, T6),
+    (T0, T1, T2, T3, T4, T5, T6, T7),
+    (T0, T1, T2, T3, T4, T5, T6, T7, T8),
+    (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9),
+    (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10),
+    (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11),
+);
 
 #[cfg(test)]
 mod tests {
@@ -472,5 +621,16 @@ mod tests {
         let mut m = BTreeMap::new();
         rt::dict_insert(&mut m, String::from("a"), 7i64);
         assert_eq!(*rt::dict_at(&m, &String::from("a"), 1), 7);
+
+        let mut arr = [10i64, 20];
+        let mut_slice: &mut [i64] = &mut arr;
+        assert_eq!(to_str(&mut_slice), "[10, 20]");
+
+        let c_b = alloc::ffi::CString::new("b").unwrap();
+        let c_a = alloc::ffi::CString::new("a").unwrap();
+        assert_eq!(
+            seq::sorted(&[c_b.clone(), c_a.clone()], false),
+            alloc::vec![c_a, c_b]
+        );
     }
 }

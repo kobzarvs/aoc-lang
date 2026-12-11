@@ -417,7 +417,7 @@
         },
         {
           "name": "support.class.builtin.aoclang entity.name.type.aoclang",
-          "match": "(?<!\\.)\\b(Ok|Err|Grid|RectIndex|Rectangle|Rect|Box|Segment|Ray|Line|Circle|Sphere|VisScene)\\b"
+          "match": "(?<!\\.)\\b(Ok|Err|Grid|RectIndex|Bits|Rectangle|Rect|Box|Segment|Ray|Line|Circle|Sphere|VisScene)\\b"
         },
         {
           "name": "entity.name.type.aoclang",

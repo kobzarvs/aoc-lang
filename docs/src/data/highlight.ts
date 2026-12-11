@@ -96,6 +96,7 @@ const AOC_TYPES = new Set([
   'Dict',
   'Set',
   'Opt',
+  'Bits',
   'VisScene',
 ]);
 

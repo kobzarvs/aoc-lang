@@ -55,7 +55,7 @@
   (#match? @constant.builtin "^(Ok|Err)$"))
 
 ((identifier) @type.builtin
-  (#match? @type.builtin "^(int|float|bool|char|str|i8|i16|i32|i64|i128|isize|u8|u16|u32|u64|u128|usize|f32|f64|Bytes|Result|List|Dict|Set|Opt|Grid|RectIndex|Rectangle|Rect|Box|Segment|Ray|Line|Circle|Sphere|VisScene)$"))
+  (#match? @type.builtin "^(int|float|bool|char|str|i8|i16|i32|i64|i128|isize|u8|u16|u32|u64|u128|usize|f32|f64|Bytes|Bits|Result|List|Dict|Set|Opt|Grid|RectIndex|Rectangle|Rect|Box|Segment|Ray|Line|Circle|Sphere|VisScene)$"))
 
 ; Functions, methods, fields, lambda parameters, pipe targets
 (field_access
@@ -85,11 +85,11 @@
 ; Keep builtin types and Result constructors highlighted as types/constants in calls and after `|>`
 (pipe_call
   function: ((identifier) @type.builtin
-    (#match? @type.builtin "^(Bytes|Result|List|Dict|Set|Opt|Grid|RectIndex|Rectangle|Rect|Box|Segment|Ray|Line|Circle|Sphere|VisScene)$")))
+    (#match? @type.builtin "^(Bytes|Bits|Result|List|Dict|Set|Opt|Grid|RectIndex|Rectangle|Rect|Box|Segment|Ray|Line|Circle|Sphere|VisScene)$")))
 
 (call_expression
   function: ((identifier) @type.builtin
-    (#match? @type.builtin "^(Bytes|Result|List|Dict|Set|Opt|Grid|RectIndex|Rectangle|Rect|Box|Segment|Ray|Line|Circle|Sphere|VisScene)$")))
+    (#match? @type.builtin "^(Bytes|Bits|Result|List|Dict|Set|Opt|Grid|RectIndex|Rectangle|Rect|Box|Segment|Ray|Line|Circle|Sphere|VisScene)$")))
 
 (call_expression
   function: ((identifier) @constant.builtin

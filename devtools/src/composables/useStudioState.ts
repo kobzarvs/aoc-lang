@@ -829,7 +829,7 @@ export function useStudioState() {
         for (const item of part.items) {
           if (item.kind !== 'block') continue;
           const blk = item.block;
-          const cacheKey = `brief:ru:v2:${activeCtx.year ?? 0}:${activeCtx.day ?? 0}:${part.part}:${blk.id}:${hashText(blk.html)}`;
+          const cacheKey = `brief:ru:v3:${activeCtx.year ?? 0}:${activeCtx.day ?? 0}:${part.part}:${blk.id}:${hashText(blk.html)}`;
           const translated = await translator.translateBlock(blk, cacheKey, {
             deferCacheWrite: true,
           });

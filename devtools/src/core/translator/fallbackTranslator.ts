@@ -56,7 +56,7 @@ function applyShieldedPhraseHintsHtml(sanitizedHtml: string): string {
     const el = node as Element;
     const tag = el.tagName.toLowerCase();
     // Shield inline code and preformatted text verbatim
-    if (tag === 'code' || tag === 'pre') {
+    if (tag === 'code' || tag === 'pre' || tag === 'kbd' || tag === 'var') {
       state.seenNonEmptyText = true;
       return;
     }

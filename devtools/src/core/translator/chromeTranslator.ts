@@ -7,8 +7,13 @@ import type {
 import { sanitizePuzzleHtml } from '../extractor/htmlSanitizer';
 import type { IStorageVault, ITranslator } from '../ports';
 import {
+  applyRuPostFixes,
+  escapeHtml,
   extractGlossaryHits,
+  hasLeakedPlaceholder,
+  type InlineSegment,
   shieldInlineCode,
+  splitSegmentBoundaries,
   unshieldTranslatedText,
 } from './codeShield';
 import { FallbackGlossaryTranslator } from './fallbackTranslator';
@@ -256,6 +261,102 @@ export class ChromeBuiltInTranslator implements ITranslator {
     return this.readyPromise;
   }
 
+  private async translateSegmentsIndividually(
+    segments: InlineSegment[],
+    deadlineMs: number,
+  ): Promise<{ html: string; text: string }> {
+    const htmlParts: string[] = [];
+    const textParts: string[] = [];
+
+    for (let segIdx = 0; segIdx < segments.length; segIdx += 1) {
+      const seg = segments[segIdx]!;
+      if (seg.kind === 'token') {
+        htmlParts.push(sanitizePuzzleHtml(seg.html));
+        textParts.push(seg.text);
+        continue;
+      }
+
+      const { prefix, core, suffix } = splitSegmentBoundaries(seg.text);
+      if (!/[a-zA-Z]/.test(core)) {
+        htmlParts.push(escapeHtml(seg.text));
+        textParts.push(seg.text);
+        continue;
+      }
+
+      const remaining = deadlineMs - Date.now();
+      if (remaining <= 0) {
+        throw new Error(`Translator timeout after ${TRANSLATE_TIMEOUT_MS}ms`);
+      }
+
+      const rawRu = await withTimeout(this.instance!.translate(core), remaining);
+      let polishedCore = applyRuPostFixes(rawRu.trim());
+      if (polishedCore.length === 0) {
+        polishedCore = core;
+      }
+
+      const startsLower = /^[a-z]/.test(core);
+      const endsSentenceBefore = /[.!?]\s*$/.test(prefix);
+      if (
+        startsLower &&
+        segIdx > 0 &&
+        !endsSentenceBefore &&
+        /^[А-ЯЁ](?:$|[а-яё]|\s+[а-яё])/.test(polishedCore)
+      ) {
+        polishedCore = polishedCore[0]!.toLowerCase() + polishedCore.slice(1);
+      }
+
+      const combined = `${prefix}${polishedCore}${suffix}`;
+      htmlParts.push(escapeHtml(combined));
+      textParts.push(combined);
+    }
+
+    return {
+      html: htmlParts.join(''),
+      text: textParts.join(''),
+    };
+  }
+
+  private async translateInlineHtml(
+    sanitizedHtml: string,
+  ): Promise<{ html: string; text: string }> {
+    const { maskedText, codeTokens, tokenTag, segments, hasTranslatableText } =
+      shieldInlineCode(sanitizedHtml);
+    if (maskedText.length === 0) {
+      return { html: '', text: '' };
+    }
+
+    // Pure-code or non-alphabetic inline block — preserve verbatim without invoking NMT.
+    if (!hasTranslatableText && segments) {
+      const htmlParts: string[] = [];
+      const textParts: string[] = [];
+      for (const seg of segments) {
+        if (seg.kind === 'token') {
+          htmlParts.push(sanitizePuzzleHtml(seg.html));
+          textParts.push(seg.text);
+        } else {
+          htmlParts.push(escapeHtml(seg.text));
+          textParts.push(seg.text);
+        }
+      }
+      return { html: htmlParts.join(''), text: textParts.join('') };
+    }
+
+    const deadlineMs = Date.now() + TRANSLATE_TIMEOUT_MS;
+    const rawRu = await withTimeout(
+      this.instance!.translate(maskedText),
+      TRANSLATE_TIMEOUT_MS,
+    );
+    const restored = unshieldTranslatedText(rawRu, codeTokens, tokenTag);
+
+    if (restored.intact || codeTokens.length === 0 || !segments) {
+      return { html: restored.html, text: restored.text };
+    }
+
+    // Automatic DOM-segment recovery: when NMT drops, duplicates, or corrupts a placeholder,
+    // translate only the prose spans between shielded DOM nodes so no placeholder can ever leak.
+    return this.translateSegmentsIndividually(segments, deadlineMs);
+  }
+
   private async translateListElement(
     listEl: Element,
     depth = 0,
@@ -293,16 +394,9 @@ export class ChromeBuiltInTranslator implements ITranslator {
       let restoredText = '';
       const inlineHtml = inlineClone.innerHTML.trim();
       if (inlineHtml.length > 0) {
-        const { maskedText, codeTokens, tokenTag } = shieldInlineCode(inlineHtml);
-        if (maskedText.length > 0) {
-          const rawRu = await withTimeout(
-            this.instance!.translate(maskedText),
-            TRANSLATE_TIMEOUT_MS,
-          );
-          const restored = unshieldTranslatedText(rawRu, codeTokens, tokenTag);
-          restoredHtml = restored.html;
-          restoredText = restored.text;
-        }
+        const restored = await this.translateInlineHtml(inlineHtml);
+        restoredHtml = restored.html;
+        restoredText = restored.text;
       }
 
       const nestedHtmlParts: string[] = [];
@@ -357,7 +451,12 @@ export class ChromeBuiltInTranslator implements ITranslator {
     }
 
     const pendingHit = this.pendingCacheWrites[cacheKey];
-    if (pendingHit && pendingHit.engine === 'chrome-builtin') {
+    if (
+      pendingHit &&
+      pendingHit.engine === 'chrome-builtin' &&
+      !hasLeakedPlaceholder(pendingHit.translatedHtml, safeOrigHtml) &&
+      !hasLeakedPlaceholder(pendingHit.translatedText, safeOrigHtml)
+    ) {
       return {
         blockId: block.id,
         originalHtml: safeOrigHtml,
@@ -377,7 +476,12 @@ export class ChromeBuiltInTranslator implements ITranslator {
       cached = undefined;
     }
 
-    if (cached && cached.engine === 'chrome-builtin') {
+    if (
+      cached &&
+      cached.engine === 'chrome-builtin' &&
+      !hasLeakedPlaceholder(cached.translatedHtml, safeOrigHtml) &&
+      !hasLeakedPlaceholder(cached.translatedText, safeOrigHtml)
+    ) {
       return {
         blockId: block.id,
         originalHtml: safeOrigHtml,
@@ -425,12 +529,7 @@ export class ChromeBuiltInTranslator implements ITranslator {
           glossaryHits,
         };
       } else {
-        const { maskedText, codeTokens, tokenTag } = shieldInlineCode(safeOrigHtml);
-        const rawRu = await withTimeout(
-          this.instance.translate(maskedText),
-          TRANSLATE_TIMEOUT_MS,
-        );
-        const restored = unshieldTranslatedText(rawRu, codeTokens, tokenTag);
+        const restored = await this.translateInlineHtml(safeOrigHtml);
         result = {
           blockId: block.id,
           originalHtml: safeOrigHtml,

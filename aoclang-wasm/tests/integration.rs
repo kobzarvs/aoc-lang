@@ -1580,7 +1580,7 @@ fn spec_md_code_blocks_compile() {
     }
 
     assert!(open.is_none(), "SPEC.md contains an unclosed code fence");
-    assert_eq!(blocks.len(), 7, "expected 7 fenced code blocks in SPEC.md");
+    assert_eq!(blocks.len(), 8, "expected 8 fenced code blocks in SPEC.md");
 
     // #1: directory tree snippet
     assert!(blocks[0].2.contains("Cargo.toml"));
@@ -1669,4 +1669,440 @@ fn spec_md_code_blocks_compile() {
         "SPEC.md block #7 (line {}) failed: {:?}",
         blocks[6].1, chk7.diagnostics
     );
+
+    // #8: standalone `part1:` Bits example
+    let chk8 = check_program_result("spec_bits", &blocks[7].2);
+    assert!(
+        chk8.ok,
+        "SPEC.md block #8 (line {}) failed: {:?}",
+        blocks[7].1, chk8.diagnostics
+    );
+    let run8 = run_program_result("spec_bits", &blocks[7].2, "", 500_000);
+    assert!(
+        run8.ok && run8.runtime_error.is_none(),
+        "SPEC.md block #8 runtime failed: {:?}",
+        run8.runtime_error
+    );
+    assert_eq!(
+        run8.part1.as_ref().map(|p| p.output.as_str()),
+        Some("false 3 true 6020 6070\n")
+    );
+}
+
+#[test]
+fn bits_and_u128_shifts_parity() {
+    let code = r#"
+part1:
+    a = Bits([0, 63, 64, 600])
+    b = Bits([63, 64, 200])
+    m = ((a & b) << 1) | (a -- b)
+    ws = [i * 2 for i in 0..700]
+    cost, _ = astar(
+        Bits([0, 600]),
+        Bits([3, 603]),
+        x => [(x << 1, 1), (x >> 1, 1)],
+        x => abs(3 - (x.first() ?? 0)),
+    )!
+    inv = Bits([1, 3]).invert(5)
+    u: u128 = 1
+    u = u << 100
+    print(len(a), a.overlaps(b), 600 in a, m.bits(), m.max_at(ws), m.sum_at(ws), inv.bits(), cost, u >> 100)
+"#;
+    let res = run_program_result("bits_parity", code, "", 5_000_000);
+    assert!(
+        res.ok,
+        "unexpected error: {:?} {:?}",
+        res.diagnostics, res.runtime_error
+    );
+    assert_eq!(
+        res.part1.unwrap().output,
+        "4 true true [0, 64, 65, 600] 1200 1458 [0, 2, 4] 3 1\n"
+    );
+}
+
+#[test]
+fn bits_empty_field_struct_and_pipe_parity() {
+    let code = r#"
+common:
+    struct State:
+        mask: Bits
+
+part1:
+    e = Bits()
+    b = Bits([5, 600])
+    s1 = State { mask: e }
+    s2 = State { mask: b }
+    print(e.empty, b.empty, s1.mask.empty, s2.mask.empty)
+    print(e |> empty, b |> empty, e |> it.empty, b |> it.empty)
+    print(b |> count(), b |> any(), b |> count, b |> any)
+"#;
+    let res = run_program_result("bits_empty_pipe", code, "", 500_000);
+    assert!(
+        res.ok && res.diagnostics.is_empty() && res.runtime_error.is_none(),
+        "unexpected error: {:?} {:?}",
+        res.diagnostics,
+        res.runtime_error
+    );
+    assert_eq!(
+        res.part1.unwrap().output,
+        concat!(
+            "true false true false\n",
+            "true false true false\n",
+            "2 true 2 true\n",
+        )
+    );
+}
+
+#[test]
+fn bits_32bit_boundary_and_verbatim_error_messages() {
+    let ok_code = r#"
+part1:
+    b = Bits([5])
+    big = 4294967296
+    print((big + 5) in b, b.get(big + 5), b.contains(big + 5))
+    print(b >> big, b >> (big + 1), Bits() << big)
+"#;
+    let ok_res = run_program_result("bits_32bit_ok", ok_code, "", 500_000);
+    assert!(
+        ok_res.ok && ok_res.runtime_error.is_none(),
+        "unexpected error: {:?} {:?}",
+        ok_res.diagnostics,
+        ok_res.runtime_error
+    );
+    assert_eq!(
+        ok_res.part1.unwrap().output,
+        "false false false\nBits([]) Bits([]) Bits([])\n"
+    );
+
+    let err_cases = [
+        (
+            "ctor_neg",
+            "part1:\n    b = Bits([-1])\n    print(b)\n",
+            "строка 2: индекс бита Bits должен быть в 0..=16777216, получено -1",
+        ),
+        (
+            "ctor_2pow32_plus_5",
+            "part1:\n    b = Bits([4294967301])\n    print(b)\n",
+            "строка 2: индекс бита Bits должен быть в 0..=16777216, получено 4294967301",
+        ),
+        (
+            "with_bit_2pow32_plus_5",
+            "part1:\n    b = Bits([5]).with_bit(4294967301)\n    print(b)\n",
+            "строка 2: индекс бита Bits должен быть в 0..=16777216, получено 4294967301",
+        ),
+        (
+            "without_bit_2pow32_plus_5",
+            "part1:\n    b = Bits([5]).without_bit(4294967301)\n    print(b)\n",
+            "строка 2: индекс бита Bits должен быть в 0..=16777216, получено 4294967301",
+        ),
+        (
+            "flip_bit_2pow32_plus_5",
+            "part1:\n    b = Bits([5]).flip_bit(4294967301)\n    print(b)\n",
+            "строка 2: индекс бита Bits должен быть в 0..=16777216, получено 4294967301",
+        ),
+        (
+            "invert_neg",
+            "part1:\n    b = Bits([5]).invert(-1)\n    print(b)\n",
+            "строка 2: ширина Bits.invert(n) должна быть в 0..=16777216, получено -1",
+        ),
+        (
+            "invert_2pow32",
+            "part1:\n    b = Bits([5]).invert(4294967296)\n    print(b)\n",
+            "строка 2: ширина Bits.invert(n) должна быть в 0..=16777216, получено 4294967296",
+        ),
+        (
+            "shl_neg",
+            "part1:\n    b = Bits([5]) << -3\n    print(b)\n",
+            "строка 2: сдвиг Bits влево не может быть отрицательным: -3",
+        ),
+        (
+            "shl_2pow32",
+            "part1:\n    b = Bits([5]) << 4294967296\n    print(b)\n",
+            "строка 2: результат сдвига Bits влево выходит за предел 16777216 бит (4294967301)",
+        ),
+        (
+            "shr_neg",
+            "part1:\n    b = Bits([5]) >> -4\n    print(b)\n",
+            "строка 2: сдвиг Bits вправо не может быть отрицательным: -4",
+        ),
+        (
+            "max_at_oob",
+            "part1:\n    print(Bits([5]).max_at([1, 2]))\n",
+            "строка 2: Bits.max_at: индекс бита 5 вне списка длины 2",
+        ),
+        (
+            "min_at_oob",
+            "part1:\n    print(Bits([5]).min_at([1, 2]))\n",
+            "строка 2: Bits.min_at: индекс бита 5 вне списка длины 2",
+        ),
+        (
+            "sum_at_oob",
+            "part1:\n    print(Bits([5]).sum_at([1, 2]))\n",
+            "строка 2: Bits.sum_at: индекс бита 5 вне списка длины 2",
+        ),
+    ];
+
+    for (name, src, expected) in err_cases {
+        let res = run_program_result(name, src, "", 500_000);
+        assert!(!res.ok, "{name} unexpectedly succeeded");
+        let expected_full = format!("aoc! {name}, {expected}");
+        assert_eq!(
+            res.runtime_error.as_deref(),
+            Some(expected_full.as_str()),
+            "{name}: error message mismatch"
+        );
+    }
+}
+
+#[test]
+fn bits_memory_and_output_guards() {
+    let cases = [
+        (
+            "str_huge_bits_hits_output_limit",
+            concat!(
+                "part1:\n",
+                "    b = Bits().invert(16777216)\n",
+                "    print(str(b))\n",
+            ),
+            "превышен лимит объёма вывода (8 МиБ)",
+        ),
+        (
+            "bits_invert_bulk_alloc_guard",
+            concat!(
+                "part1:\n",
+                "    s1 = \"a\" * 1000000000\n",
+                "    s2 = \"a\" * 1000000000\n",
+                "    s3 = \"a\" * 146000000\n",
+                "    b = Bits().invert(16777216)\n",
+                "    print(len(s1), len(s2), len(s3), b.count())\n",
+            ),
+            "превышен лимит памяти выполнения (2 ГиБ)",
+        ),
+        (
+            "bits_ctor_bulk_alloc_guard",
+            concat!(
+                "part1:\n",
+                "    s1 = \"a\" * 1000000000\n",
+                "    s2 = \"a\" * 1000000000\n",
+                "    s3 = \"a\" * 146000000\n",
+                "    b = Bits([16777216])\n",
+                "    print(len(s1), len(s2), len(s3), b.count())\n",
+            ),
+            "превышен лимит памяти выполнения (2 ГиБ)",
+        ),
+        (
+            "bits_shl_bulk_alloc_guard",
+            concat!(
+                "part1:\n",
+                "    s1 = \"a\" * 1000000000\n",
+                "    s2 = \"a\" * 1000000000\n",
+                "    s3 = \"a\" * 146000000\n",
+                "    b = Bits([0]) << 16777216\n",
+                "    print(len(s1), len(s2), len(s3), b.count())\n",
+            ),
+            "превышен лимит памяти выполнения (2 ГиБ)",
+        ),
+        (
+            "bits_method_bits_guard",
+            concat!(
+                "part1:\n",
+                "    s1 = \"a\" * 950000000\n",
+                "    s2 = \"a\" * 950000000\n",
+                "    b = Bits().invert(16777216)\n",
+                "    print(len(s1), len(s2), len(b.bits()))\n",
+            ),
+            "превышен лимит памяти выполнения (2 ГиБ)",
+        ),
+        (
+            "bits_for_loop_guard",
+            concat!(
+                "part1:\n",
+                "    s1 = \"a\" * 900000000\n",
+                "    s2 = \"a\" * 900000000\n",
+                "    b = Bits().invert(16777216)\n",
+                "    for i in b:\n",
+                "        print(len(s1), len(s2), i)\n",
+                "        break\n",
+            ),
+            "превышен лимит памяти выполнения (2 ГиБ)",
+        ),
+        (
+            "bits_comprehension_guard",
+            concat!(
+                "part1:\n",
+                "    s1 = \"a\" * 900000000\n",
+                "    s2 = \"a\" * 900000000\n",
+                "    b = Bits().invert(16777216)\n",
+                "    xs = [i for i in b]\n",
+                "    print(len(s1), len(s2), len(xs))\n",
+            ),
+            "превышен лимит памяти выполнения (2 ГиБ)",
+        ),
+        (
+            "bits_list_comp_bulk_alloc_guard",
+            concat!(
+                "part1:\n",
+                "    vals = [Bits([16777216]) for _ in 0..1200]\n",
+                "    print(len(vals))\n",
+            ),
+            "превышен лимит памяти выполнения (2 ГиБ)",
+        ),
+    ];
+
+    for (name, src, expected_sub) in cases {
+        let res = run_program_result(name, src, "", 5_000_000);
+        assert!(!res.ok, "{name} unexpectedly succeeded");
+        let err = res.runtime_error.unwrap_or_default();
+        assert!(
+            err.contains(expected_sub),
+            "{name}: expected {expected_sub:?}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn dijkstra_path_and_astar_tie_breaking_parity() {
+    let code = r#"
+part1:
+    for w in [1, 65535, 65536, 70000]:
+        g_fwd = {0: [(1, w), (2, w)], 1: [(3, w)], 2: [(3, w)], 3: []}
+        g_rev = {0: [(2, w), (1, w)], 1: [(3, w)], 2: [(3, w)], 3: []}
+        c1, p1 = dijkstra_path(0, 3, u => g_fwd[u])!
+        c2, p2 = dijkstra_path(0, 3, u => g_rev[u])!
+        ac1, ap1 = astar(0, 3, u => g_fwd[u], _ => 0)!
+        ac2, ap2 = astar(0, 3, u => g_rev[u], _ => 0)!
+        print(c1, p1, c2, p2, ac1, ap1, ac2, ap2)
+
+    // A* tied-f with different g: larger g must be expanded before smaller g
+    // Path A: 0 -> 1 (cost 2*w, h=w => f=3*w) -> 3 (cost w, h=0 => f=3*w, g=3*w)
+    // Path B: 0 -> 2 (cost w, h=2*w => f=3*w) -> 3 (cost 2*w, h=0 => f=3*w, g=3*w)
+    // Even if node 2 is listed first (smaller id), node 1 has higher g (2*w > w) at equal f=3*w.
+    for w in [1, 70000]:
+        g_tie = {
+            0: [(2, w), (1, 2 * w)],
+            1: [(3, w)],
+            2: [(3, 2 * w)],
+            3: [],
+        }
+        h = {0: 3 * w, 1: w, 2: 2 * w, 3: 0}
+        c, p = astar(0, 3, u => g_tie[u], u => h[u])!
+        print(c, p)
+"#;
+    let res = run_program_result("path_tie_breaking", code, "", 1_000_000);
+    assert!(
+        res.ok && res.diagnostics.is_empty() && res.runtime_error.is_none(),
+        "unexpected error: {:?} {:?}",
+        res.diagnostics,
+        res.runtime_error
+    );
+    assert_eq!(
+        res.part1.unwrap().output,
+        concat!(
+            "2 [0, 1, 3] 2 [0, 2, 3] 2 [0, 1, 3] 2 [0, 2, 3]\n",
+            "131070 [0, 1, 3] 131070 [0, 2, 3] 131070 [0, 1, 3] 131070 [0, 2, 3]\n",
+            "131072 [0, 1, 3] 131072 [0, 2, 3] 131072 [0, 1, 3] 131072 [0, 2, 3]\n",
+            "140000 [0, 1, 3] 140000 [0, 2, 3] 140000 [0, 1, 3] 140000 [0, 2, 3]\n",
+            "3 [0, 1, 3]\n",
+            "210000 [0, 1, 3]\n",
+        )
+    );
+}
+
+#[test]
+fn shift_parity_bits_and_sized_ints() {
+    let ok_code = r#"
+part1:
+    b = Bits([5, 70])
+    u64_msb: u64 = (1 as u64) << (63 as u8)
+    u128_big: u128 = (1 as u128) << (64 as u8)
+    print(b >> u64_msb, b >> u128_big, Bits() << u128_big)
+
+    u: u128 = 1
+    k_i8: i8 = 10
+    s: i128 = -16
+    k_u8: u8 = 2
+    x = 3
+    k_u32: u32 = 4
+    print(u << k_i8, (u << k_i8) >> k_i8, s << k_u8, s >> k_u8, x << k_u32, (x << k_u32) >> k_u32)
+"#;
+    let ok_res = run_program_result("shifts_ok", ok_code, "", 500_000);
+    assert!(
+        ok_res.ok && ok_res.diagnostics.is_empty() && ok_res.runtime_error.is_none(),
+        "unexpected error: {:?} {:?}",
+        ok_res.diagnostics,
+        ok_res.runtime_error
+    );
+    assert_eq!(
+        ok_res.part1.unwrap().output,
+        "Bits([]) Bits([]) Bits([])\n1024 1 -64 -4 48 3\n"
+    );
+
+    let err_cases = [
+        (
+            "bits_shr_neg_i128_under_i64_min",
+            concat!(
+                "part1:\n",
+                "    s: i128 = -((1 as i128) << (64 as u8)) - 1\n",
+                "    print(Bits([5]) >> s)\n",
+            ),
+            "сдвиг Bits вправо не может быть отрицательным: -9223372036854775808",
+        ),
+        (
+            "bits_shl_neg_i128_under_i64_min",
+            concat!(
+                "part1:\n",
+                "    s: i128 = -((1 as i128) << (64 as u8)) - 1\n",
+                "    print(Bits([5]) << s)\n",
+            ),
+            "сдвиг Bits влево не может быть отрицательным: -9223372036854775808",
+        ),
+        (
+            "empty_bits_shl_neg_i128_under_i64_min",
+            concat!(
+                "part1:\n",
+                "    s: i128 = -((1 as i128) << (64 as u8)) - 1\n",
+                "    print(Bits() << s)\n",
+            ),
+            "сдвиг Bits влево не может быть отрицательным: -9223372036854775808",
+        ),
+        (
+            "bits_shl_u128_2pow64",
+            concat!(
+                "part1:\n",
+                "    u: u128 = (1 as u128) << (64 as u8)\n",
+                "    print(Bits([5]) << u)\n",
+            ),
+            "результат сдвига Bits влево выходит за предел 16777216 бит",
+        ),
+        (
+            "u128_shl_neg_i8",
+            concat!(
+                "part1:\n",
+                "    u: u128 = 1\n",
+                "    k: i8 = -1\n",
+                "    print(u << k)\n",
+            ),
+            "сдвиг вне допустимого диапазона",
+        ),
+        (
+            "i128_shl_oob_u8",
+            concat!(
+                "part1:\n",
+                "    s: i128 = 1\n",
+                "    k: u8 = 128\n",
+                "    print(s << k)\n",
+            ),
+            "сдвиг вне допустимого диапазона",
+        ),
+    ];
+
+    for (name, src, expected_sub) in err_cases {
+        let res = run_program_result(name, src, "", 500_000);
+        assert!(!res.ok, "{name} unexpectedly succeeded");
+        let err = res.runtime_error.unwrap_or_default();
+        assert!(
+            err.contains(expected_sub),
+            "{name}: expected {expected_sub:?}, got {err:?}"
+        );
+    }
 }

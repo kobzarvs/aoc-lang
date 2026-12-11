@@ -10,6 +10,7 @@ use std::rc::Rc;
 
 use aoclang_core::ast::{Expr, SectionKind};
 
+use crate::bits::Bits;
 use crate::geom::GeomValue;
 use crate::rect::RectIndex;
 
@@ -613,6 +614,7 @@ pub enum Value {
     Set(Rc<BTreeSet<OrdValue>>),
     Grid(Rc<Grid>),
     RectIndex(Rc<RectIndex>),
+    Bits(Rc<Bits>),
     Geom(Rc<GeomValue>),
     Closure(Rc<Closure>),
     SizedInt(Rc<SizedIntVal>),
@@ -661,6 +663,10 @@ impl Value {
     #[inline]
     pub fn rect_index(r: RectIndex) -> Self {
         Self::RectIndex(Rc::new(r))
+    }
+
+    pub fn bits(b: Bits) -> Self {
+        Self::Bits(Rc::new(b))
     }
 
     #[inline]
@@ -870,6 +876,11 @@ impl Value {
                         total = total.saturating_add(rc.estimated_bytes());
                     }
                 }
+                Value::Bits(rc) => {
+                    if seen.insert(Rc::as_ptr(&rc) as usize) {
+                        total = total.saturating_add(rc.estimated_bytes());
+                    }
+                }
                 Value::Geom(rc) => {
                     if seen.insert(Rc::as_ptr(&rc) as usize) {
                         total = total.saturating_add(size_of::<GeomValue>());
@@ -982,6 +993,7 @@ impl Value {
             Value::Struct(_) => 19,
             Value::Enum(_) => 20,
             Value::VisScene(_) => 21,
+            Value::Bits(_) => 22,
         }
     }
 
@@ -1200,6 +1212,7 @@ impl Value {
             Value::Set(s) => !s.is_empty(),
             Value::Grid(g) => !g.is_empty(),
             Value::RectIndex(r) => !r.is_empty(),
+            Value::Bits(b) => !b.is_empty(),
             Value::Geom(g) => match g.as_ref() {
                 GeomValue::Box2(b) => !b.is_empty(),
                 GeomValue::Box3(b) => !b.is_empty(),
@@ -1514,6 +1527,33 @@ impl Value {
                         ensure(out, text.len())?;
                         out.push_str(&text);
                     }
+                    Value::Bits(b) => {
+                        ensure(out, 6)?;
+                        out.push_str("Bits([");
+                        let mut first = true;
+                        for (wi, &word_init) in b.words().iter().enumerate() {
+                            let mut word = word_init;
+                            let base = (wi << 6) as u64;
+                            while word != 0 {
+                                let bit = base + u64::from(word.trailing_zeros());
+                                word &= word - 1;
+                                let sep_len = if first { 0 } else { 2 };
+                                let digits = if bit == 0 {
+                                    1
+                                } else {
+                                    (bit.ilog10() as usize) + 1
+                                };
+                                ensure(out, sep_len + digits)?;
+                                if !first {
+                                    out.push_str(", ");
+                                }
+                                first = false;
+                                let _ = write!(out, "{bit}");
+                            }
+                        }
+                        ensure(out, 2)?;
+                        out.push_str("])");
+                    }
                     Value::Geom(g) => {
                         let text = g.show_string();
                         ensure(out, text.len())?;
@@ -1676,6 +1716,13 @@ fn aoc_cmp_leaf(lhs: &Value, rhs: &Value) -> Ordering {
             }
         }
         (Value::RectIndex(a), Value::RectIndex(b)) => {
+            if Rc::ptr_eq(a, b) {
+                Ordering::Equal
+            } else {
+                a.cmp(b)
+            }
+        }
+        (Value::Bits(a), Value::Bits(b)) => {
             if Rc::ptr_eq(a, b) {
                 Ordering::Equal
             } else {
@@ -1916,6 +1963,7 @@ fn aoc_eq_leaf(lhs: &Value, rhs: &Value) -> bool {
         (Value::Str(a), Value::Char(b)) => a.len() == b.len_utf8() && a.starts_with(*b),
         (Value::Grid(a), Value::Grid(b)) => Rc::ptr_eq(a, b) || a == b,
         (Value::RectIndex(a), Value::RectIndex(b)) => Rc::ptr_eq(a, b) || a == b,
+        (Value::Bits(a), Value::Bits(b)) => Rc::ptr_eq(a, b) || a == b,
         (Value::Geom(a), Value::Geom(b)) => a.geom_eq(b),
         (Value::VisScene(a), Value::VisScene(b)) => a == b,
         _ => false,
@@ -2098,6 +2146,7 @@ fn aoc_partial_cmp_leaf(lhs: &Value, rhs: &Value, depth: usize) -> Option<Orderi
         }
         (Value::Grid(a), Value::Grid(b)) => a.partial_cmp(b),
         (Value::RectIndex(a), Value::RectIndex(b)) => a.partial_cmp(b),
+        (Value::Bits(a), Value::Bits(b)) => a.partial_cmp(b),
         (Value::Geom(a), Value::Geom(b)) => a.partial_cmp(b),
         _ => Some(lhs.aoc_cmp_depth(rhs, depth)),
     }
@@ -2887,5 +2936,32 @@ mod tests {
         drop(l_nan);
         drop(l_one);
         drop(l_two);
+    }
+
+    #[test]
+    fn bits_try_show_streams_without_exceeding_limit() {
+        let huge = Value::bits(
+            Bits::empty()
+                .invert(crate::bits::MAX_BIT_INDEX as i64, 1)
+                .expect("valid MAX_BIT_INDEX width"),
+        );
+
+        let mut out = String::new();
+        let err = huge
+            .try_show(&mut out, MAX_OUTPUT_BYTES, 1)
+            .expect_err("16M-bit mask must hit 8 MiB output limit");
+        assert!(
+            err.format_with_name("bits", 0)
+                .contains("превышен лимит объёма вывода (8 МиБ)"),
+            "unexpected error: {}",
+            err.format_with_name("bits", 0)
+        );
+        assert!(out.len() <= MAX_OUTPUT_BYTES);
+        assert!(out.starts_with("Bits([0, 1, 2, "));
+
+        let key = huge.to_debug_key();
+        assert!(key.starts_with("Bits([0, 1, 2, "));
+        assert!(key.ends_with("..."));
+        assert!(key.len() <= MAX_DEBUG_KEY_BYTES + 3);
     }
 }

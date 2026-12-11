@@ -1533,3 +1533,90 @@ fn main():
         Some("A(2,3) B[2:3] [A(2,3)] [B[2:3]]\n")
     );
 }
+
+#[test]
+fn golden_bits_and_pathfinding_parity() {
+    let src = r#"
+common:
+    struct Board:
+        mask: Bits
+
+part1:
+    empty = Bits()
+    a = Bits([0, 63, 64, 600])
+    b = Bits({63, 64, 200})
+    from_gen = Bits(i for i in 0..10 if i % 3 == 0)
+    board = Board { mask: empty }
+
+    // Fields, methods, operators, pipes
+    m = ((a & b) << 1) | (a -- b)
+    c = (a ^ b).with_bit(10).without_bit(200).flip_bit(0)
+    ws = [i * 3 - 5 for i in 0..700]
+    print(empty.empty, a.empty, board.mask.empty, empty |> empty, a |> count(), a |> any())
+    print(len(a), a.count(), a.any(), a.overlaps(b), 600 in a, 601 not in a, a.get(64), a.contains(999))
+    print(a.first(), a.last(), empty.first(), empty.last())
+    print(m.bits(), c.bits(), from_gen.bits(), Bits([1, 3]).invert(5).bits())
+    print(m.max_at(ws), m.min_at(ws), m.sum_at(ws), empty.max_at(ws), empty.min_at(ws), empty.sum_at(ws))
+
+    // Iteration, comprehensions, sorting, Dict/Set keys
+    loop_sum = 0
+    for i in m:
+        loop_sum += i
+    comp_list = [i + 1 for i in from_gen]
+    comp_set = {i for i in from_gen}
+    comp_dict = {i: i * 2 for i in from_gen}
+    ordered = sorted([Bits([0, 600]), Bits([1, 5]), Bits(), Bits([64])])
+    keyed = {Bits([1, 5]): 10, Bits([0, 600]): 20}
+    print(loop_sum, comp_list, comp_set, comp_dict)
+    print(ordered, keyed[Bits([0, 600])])
+
+part2:
+    // Deterministic arena-ID tie-breaking across weight scales and neighbor orders
+    for w in [1, 70000]:
+        g_fwd = {0: [(1, w), (2, w)], 1: [(3, w)], 2: [(3, w)], 3: []}
+        g_rev = {0: [(2, w), (1, w)], 1: [(3, w)], 2: [(3, w)], 3: []}
+        dc1, dp1 = dijkstra_path(0, 3, u => g_fwd[u])!
+        dc2, dp2 = dijkstra_path(0, 3, u => g_rev[u])!
+        ac1, ap1 = astar(0, 3, u => g_fwd[u], _ => 0)!
+        ac2, ap2 = astar(0, 3, u => g_rev[u], _ => 0)!
+        print(dc1, dp1, dc2, dp2, ac1, ap1, ac2, ap2)
+
+    // Bits state in A* + mixed-sign shifts
+    cost, route = astar(
+        Bits([0, 600]),
+        Bits([2, 602]),
+        x => [(x << 1, 1), (x >> 1, 1)],
+        x => abs(2 - (x.first() ?? 0)),
+    )!
+    u: u128 = 1
+    k: i8 = 12
+    print(cost, len(route), u << k, Bits([5, 70]) >> ((1 as u64) << (63 as u8)))
+"#;
+    let res = aoclang_wasm::run_program_result("golden_bits_parity", src, "", 5_000_000);
+    assert!(
+        res.ok && res.diagnostics.is_empty() && res.runtime_error.is_none(),
+        "WASM failed: diags={:?} err={:?}",
+        res.diagnostics,
+        res.runtime_error
+    );
+    assert_eq!(
+        res.part1.as_ref().map(|p| p.output.as_str()),
+        Some(concat!(
+            "true false true true 4 true\n",
+            "4 4 true true true true true false\n",
+            "0 600 null null\n",
+            "[0, 64, 65, 600] [10, 600] [0, 3, 6, 9] [0, 2, 4]\n",
+            "1795 -5 2167 0 0 0\n",
+            "729 [1, 4, 7, 10] {0, 3, 6, 9} {0: 0, 3: 6, 6: 12, 9: 18}\n",
+            "[Bits([]), Bits([1, 5]), Bits([64]), Bits([0, 600])] 20\n",
+        ))
+    );
+    assert_eq!(
+        res.part2.as_ref().map(|p| p.output.as_str()),
+        Some(concat!(
+            "2 [0, 1, 3] 2 [0, 2, 3] 2 [0, 1, 3] 2 [0, 2, 3]\n",
+            "140000 [0, 1, 3] 140000 [0, 2, 3] 140000 [0, 1, 3] 140000 [0, 2, 3]\n",
+            "2 3 4096 Bits([])\n",
+        ))
+    );
+}

@@ -492,6 +492,24 @@ export const AOCLANG_MEMBERS: readonly MemberDoc[] = [
   { name: 'any', receiver: 'RectIndex', kind: 'method', params: '(rect | a, b, [border=true])', returnType: 'Bool', takesArgs: 'required', boost: 20, summaryRu: 'Есть ли хотя бы одна точка индекса внутри прямоугольника rect или углов a, b (border=false — без границ).' },
   { name: 'count', receiver: 'RectIndex', kind: 'method', params: '(rect | a, b, [border=true])', returnType: 'Int', takesArgs: 'required', boost: 19, summaryRu: 'Число точек индекса внутри прямоугольника rect или углов a, b по 2D префиксным суммам (border=false — без границ).' },
 
+  // ---- Bits (hybrid SIMD bitmask / bitboard of arbitrary width)
+  { name: 'empty', receiver: 'Bits', kind: 'property', params: '', returnType: 'Bool', takesArgs: 'none', boost: 18, summaryRu: 'Истина, если в маске нет ни одного установленного бита.' },
+  { name: 'with_bit', receiver: 'Bits', kind: 'method', params: '(idx)', returnType: 'Bits', takesArgs: 'required', boost: 20, summaryRu: 'Возвращает копию маски с установленным битом idx.' },
+  { name: 'without_bit', receiver: 'Bits', kind: 'method', params: '(idx)', returnType: 'Bits', takesArgs: 'required', boost: 17, summaryRu: 'Возвращает копию маски со сброшенным битом idx.' },
+  { name: 'flip_bit', receiver: 'Bits', kind: 'method', params: '(idx)', returnType: 'Bits', takesArgs: 'required', boost: 16, summaryRu: 'Возвращает копию маски с инвертированным битом idx.' },
+  { name: 'get', receiver: 'Bits', kind: 'method', params: '(idx)', returnType: 'Bool', takesArgs: 'required', boost: 18, summaryRu: 'Проверяет, установлен ли бит idx.' },
+  { name: 'contains', receiver: 'Bits', kind: 'method', params: '(idx)', returnType: 'Bool', takesArgs: 'required', boost: 17, summaryRu: 'Проверяет, установлен ли бит idx (эквивалентно idx in b).' },
+  { name: 'count', receiver: 'Bits', kind: 'method', params: '()', returnType: 'Int', takesArgs: 'none', boost: 20, summaryRu: 'Число установленных битов (popcount).' },
+  { name: 'any', receiver: 'Bits', kind: 'method', params: '()', returnType: 'Bool', takesArgs: 'none', boost: 19, summaryRu: 'Истина, если установлен хотя бы один бит.' },
+  { name: 'overlaps', receiver: 'Bits', kind: 'method', params: '(other)', returnType: 'Bool', takesArgs: 'required', boost: 20, summaryRu: 'Истина, если (self & other) не пуста (SIMD-проверка пересечения).' },
+  { name: 'invert', receiver: 'Bits', kind: 'method', params: '(width)', returnType: 'Bits', takesArgs: 'required', boost: 15, summaryRu: 'Дополнение битовой маски в диапазоне 0..width.' },
+  { name: 'first', receiver: 'Bits', kind: 'method', params: '()', returnType: 'Int?', takesArgs: 'none', boost: 18, summaryRu: 'Минимальный индекс установленного бита или null.' },
+  { name: 'last', receiver: 'Bits', kind: 'method', params: '()', returnType: 'Int?', takesArgs: 'none', boost: 17, summaryRu: 'Максимальный индекс установленного бита или null.' },
+  { name: 'bits', receiver: 'Bits', kind: 'method', params: '()', returnType: 'List<Int>', takesArgs: 'none', boost: 18, summaryRu: 'Список всех установленных индексов битов по возрастанию.' },
+  { name: 'max_at', receiver: 'Bits', kind: 'method', params: '(weights)', returnType: 'Int', takesArgs: 'required', boost: 20, summaryRu: 'Максимум weights[i] по всем установленным битам i без аллокаций.' },
+  { name: 'min_at', receiver: 'Bits', kind: 'method', params: '(weights)', returnType: 'Int', takesArgs: 'required', boost: 18, summaryRu: 'Минимум weights[i] по всем установленным битам i без аллокаций.' },
+  { name: 'sum_at', receiver: 'Bits', kind: 'method', params: '(weights)', returnType: 'Int', takesArgs: 'required', boost: 18, summaryRu: 'Сумма weights[i] по всем установленным битам i (0 для пустой маски).' },
+
   // ---- Rectangle (AABox<2>)
   { name: 'resize', receiver: 'Rectangle', kind: 'method', params: '(offset)', returnType: 'Rectangle', takesArgs: 'required', boost: 20, summaryRu: 'Расширяет или сжимает прямоугольник на скаляр d, вектор (dx, dy) или углы [d_lo, d_hi].' },
   { name: 'contains', receiver: 'Rectangle', kind: 'method', params: '(p, [border=true])', returnType: 'Bool', takesArgs: 'required', boost: 19, summaryRu: 'Проверяет попадание точки p в прямоугольник (border=false — строго внутри).' },
@@ -776,6 +794,7 @@ export const AOCLANG_BUILTINS: BuiltinDoc[] = [
   { name: 'in_rect', kind: 'fn', signature: 'in_rect(target, rect | a, b, [border=true]) -> Bool', summaryRu: 'Проверяет попадание точки (x, y), списка/множества точек или RectIndex в прямоугольник rect или (a, b) (border=false — без границ).' },
   { name: 'count_in_rect', kind: 'fn', signature: 'count_in_rect(target, rect | a, b, [border=true]) -> Int', summaryRu: 'Считает число точек из target (точка, List, Set или RectIndex) в прямоугольнике rect или (a, b) (border=false — без границ).' },
   { name: 'RectIndex', kind: 'fn', signature: 'RectIndex(pts) -> RectIndex', summaryRu: 'Строит предвычисленный 2D-индекс префиксных сумм со сжатием координат для быстрых запросов по прямоугольникам.' },
+  { name: 'Bits', kind: 'fn', signature: 'Bits([indices]) -> Bits', summaryRu: 'Создаёт гибридный SIMD-битборд произвольной ширины (512-бит NEON/SSE2, sparse inline или dense) с операциями &, |, ^, --, <<, >>.' },
   { name: 'extrapolate', kind: 'fn', signature: 'extrapolate(seq, idx) -> Float', summaryRu: 'Полиномиальная экстраполяция последовательности в точку idx.' },
   { name: 'solve', kind: 'fn', signature: 'solve(matrix, rhs) -> List<Float>?', summaryRu: 'Решение системы линейных уравнений A·x = b (float64; проверяйте при >= 10¹³).' },
 

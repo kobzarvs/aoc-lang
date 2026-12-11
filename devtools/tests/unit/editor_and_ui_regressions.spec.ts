@@ -29,6 +29,7 @@ import {
   getMembersForType,
   isInsideCommentOrString,
   parseAocType,
+  resolveReceiverType,
 } from '@/editor/typeResolver';
 
 function completeAt(codeWithCaret: string, explicit = false) {
@@ -44,11 +45,11 @@ function labelsOf(res: ReturnType<typeof completeAt>): string[] {
 }
 
 describe('TypeResolver & CodeMirror Language Regressions (Dedup, Match, Parity, Strings, Floats)', () => {
-  it('deduplicates unknown-receiver dot completion to exactly 148 unique names and merges findMemberDocForType', () => {
+  it('deduplicates unknown-receiver dot completion to exactly 158 unique names and merges findMemberDocForType', () => {
     const unknown = getMembersForType({ kind: 'Unknown' });
     const names = unknown.members.map((m) => m.doc.name);
-    expect(names).toHaveLength(148);
-    expect(new Set(names).size).toBe(148);
+    expect(names).toHaveLength(158);
+    expect(new Set(names).size).toBe(158);
 
     // Multi-receiver methods preserve overload details and are found via findMemberDocForType
     const findDoc = findMemberDocForType({ kind: 'Unknown' }, 'find');
@@ -57,10 +58,10 @@ describe('TypeResolver & CodeMirror Language Regressions (Dedup, Match, Parity, 
     expect(findDoc!.doc.summaryRu).toContain('Str');
     expect(findDoc!.doc.summaryRu).toContain('Grid');
 
-    // Uncalled fn param `fn foo(x): x.` produces 148 unique completion items
+    // Uncalled fn param `fn foo(x): x.` produces 158 unique completion items
     const res = completeAt('common:\n    fn foo(x):\n        x.¦');
-    expect(res?.options).toHaveLength(148);
-    expect(new Set(labelsOf(res)).size).toBe(148);
+    expect(res?.options).toHaveLength(158);
+    expect(new Set(labelsOf(res)).size).toBe(158);
   });
 
   it('infers pattern bindings in indented match, assigned match, piped match, parse(), list rest, and brace match', () => {
@@ -128,6 +129,80 @@ describe('TypeResolver & CodeMirror Language Regressions (Dedup, Match, Parity, 
     expect(parseAocType('Never')).toEqual({ kind: 'Never' });
     expect(getMembersForType({ kind: 'Never' }).members).toEqual([]);
     expect(resolveHoverInfo('part1:\n    x = None\n', 16, [])).toBeNull();
+  });
+
+  it('infers Bits property .empty (not method), Bits shifts, compound bitmask ops, and Bits iteration/comprehensions', () => {
+    const scope = { section: 'part1' as const, fnName: null };
+    const baseSrc = [
+      'part1:',
+      '    a = Bits([1, 2])',
+      '    b = Bits([2, 3])',
+      '    m = Bits([0, 4])',
+      '    s = u128(1)',
+      '    x = 1',
+      '',
+    ].join('\n');
+    const pos = baseSrc.length;
+
+    // `empty` is a field (`Bool`), NOT a method (`m.empty()` -> `Unknown`)
+    expect(resolveReceiverType(baseSrc, pos, 'm.empty', [], scope)).toEqual({ kind: 'Bool' });
+    expect(resolveReceiverType(baseSrc, pos, 'm.empty()', [], scope)).toEqual({ kind: 'Unknown' });
+    expect(resolveReceiverType(baseSrc, pos, 'm |> empty', [], scope)).toEqual({ kind: 'Bool' });
+    expect(resolveReceiverType(baseSrc, pos, 'm |> empty()', [], scope)).toEqual({ kind: 'Unknown' });
+
+    // `Bits` shifts (`<<` and `>>`) preserve `Bits` even with `Int` or sized-int RHS (`u128`)
+    expect(resolveReceiverType(baseSrc, pos, '(m << 1)', [], scope)).toEqual({ kind: 'Bits' });
+    expect(resolveReceiverType(baseSrc, pos, '(m >> 1)', [], scope)).toEqual({ kind: 'Bits' });
+    expect(resolveReceiverType(baseSrc, pos, '(m << s)', [], scope)).toEqual({ kind: 'Bits' });
+    expect(resolveReceiverType(baseSrc, pos, '(m << u128(2))', [], scope)).toEqual({ kind: 'Bits' });
+    expect(resolveReceiverType(baseSrc, pos, '((a & b) << 1) | (a -- b)', [], scope)).toEqual({
+      kind: 'Bits',
+    });
+
+    // Sibling integer shifts preserve LHS integer type
+    expect(resolveReceiverType(baseSrc, pos, '1 << u8(2)', [], scope)).toEqual({ kind: 'Int' });
+    expect(resolveReceiverType(baseSrc, pos, 'u32(1) << 2', [], scope)).toEqual({ kind: 'u32' });
+
+    // Dot completion on shifted compound bitmask offers `Bits` members
+    const shiftedCompletion = completeAt(
+      'part1:\n    a = Bits([1])\n    b = Bits([2])\n    next = ((a & b) << 1) | (a -- b)\n    next.¦',
+    );
+    expect(labelsOf(shiftedCompletion)).toEqual(
+      expect.arrayContaining(['empty', 'overlaps', 'with_bit', 'count', 'first', 'bits']),
+    );
+
+    // `for` loops over `Bits` bind element `i: Int` (and `(idx, bit): (Int, Int)`)
+    const forSrc = 'part1:\n    m = Bits([1, 3, 5])\n    for i in m:\n        i';
+    expect(resolveReceiverType(forSrc, forSrc.length, 'i', [], scope)).toEqual({ kind: 'Int' });
+    const forEnumSrc = 'part1:\n    m = Bits([1, 3, 5])\n    for idx, bit in m:\n        bit';
+    expect(resolveReceiverType(forEnumSrc, forEnumSrc.length, 'idx', [], scope)).toEqual({
+      kind: 'Int',
+    });
+    expect(resolveReceiverType(forEnumSrc, forEnumSrc.length, 'bit', [], scope)).toEqual({
+      kind: 'Int',
+    });
+    expect(labelsOf(completeAt('part1:\n    m = Bits([1, 3])\n    for i in m:\n        i.¦'))).toContain(
+      'chr',
+    );
+
+    // List, Set, Dict, and multi-clause comprehensions over `Bits` bind `i: Int`
+    expect(resolveReceiverType(baseSrc, pos, '[i for i in m]', [], scope)).toEqual({
+      kind: 'List',
+      item: { kind: 'Int' },
+    });
+    expect(resolveReceiverType(baseSrc, pos, '{i for i in m}', [], scope)).toEqual({
+      kind: 'Set',
+      item: { kind: 'Int' },
+    });
+    expect(resolveReceiverType(baseSrc, pos, '{i: 1 for i in m}', [], scope)).toEqual({
+      kind: 'Dict',
+      key: { kind: 'Int' },
+      value: { kind: 'Int' },
+    });
+    expect(resolveReceiverType(baseSrc, pos, '[(i, j) for i in a for j in b]', [], scope)).toEqual({
+      kind: 'List',
+      item: { kind: 'Tuple', items: [{ kind: 'Int' }, { kind: 'Int' }] },
+    });
   });
 
   it('tokenizes single-quoted strings, resets unclosed string at EOL, handles 2e9, restricts `use`, and drops block comments', () => {

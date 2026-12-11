@@ -237,9 +237,17 @@ pub fn sized_int_binop_with_policy(
     overflow: OverflowPolicy,
     line: u32,
 ) -> EvalResult<Value> {
+    if matches!(op, BinOp::Shl | BinOp::Shr) {
+        let shift = match b {
+            SizedIntVal::Signed(_, s) => i64::try_from(*s).ok(),
+            SizedIntVal::Unsigned(_, s) => i64::try_from(*s).ok(),
+        }
+        .ok_or_else(|| EvalError::runtime(line, "сдвиг вне допустимого диапазона"))?;
+        return sized_int_shift_by_i64(op, a, shift, line);
+    }
     match (a, b) {
         (SizedIntVal::Signed(kind, x), SizedIntVal::Signed(_, y)) => {
-            let (min, max, bits) = signed_bounds(*kind);
+            let (min, max, _) = signed_bounds(*kind);
             let res = match op {
                 BinOp::Add | BinOp::Sub | BinOp::Mul => match overflow {
                     OverflowPolicy::Checked => checked_signed_op(op, *kind, *x, *y)
@@ -311,18 +319,6 @@ pub fn sized_int_binop_with_policy(
                 BinOp::Intersect => *x & *y,
                 BinOp::Union => *x | *y,
                 BinOp::SymDiff => *x ^ *y,
-                BinOp::Shl => {
-                    if *y < 0 || *y >= i128::from(bits) {
-                        return Err(EvalError::runtime(line, "сдвиг вне допустимого диапазона"));
-                    }
-                    x.wrapping_shl(*y as u32)
-                }
-                BinOp::Shr => {
-                    if *y < 0 || *y >= i128::from(bits) {
-                        return Err(EvalError::runtime(line, "сдвиг вне допустимого диапазона"));
-                    }
-                    x.wrapping_shr(*y as u32)
-                }
                 _ => {
                     return Err(EvalError::runtime(line, "недопустимая бинарная операция"));
                 }
@@ -330,7 +326,6 @@ pub fn sized_int_binop_with_policy(
             Ok(Value::sized_int(SizedIntVal::wrap_signed(*kind, res)))
         }
         (SizedIntVal::Unsigned(kind, x), SizedIntVal::Unsigned(_, y)) => {
-            let bits = unsigned_bits(*kind);
             let max = unsigned_max(*kind);
             let res = match op {
                 BinOp::Add | BinOp::Sub | BinOp::Mul => match overflow {
@@ -382,18 +377,6 @@ pub fn sized_int_binop_with_policy(
                 BinOp::Intersect => *x & *y,
                 BinOp::Union => *x | *y,
                 BinOp::SymDiff => *x ^ *y,
-                BinOp::Shl => {
-                    if *y >= u128::from(bits) {
-                        return Err(EvalError::runtime(line, "сдвиг вне допустимого диапазона"));
-                    }
-                    x.wrapping_shl(*y as u32)
-                }
-                BinOp::Shr => {
-                    if *y >= u128::from(bits) {
-                        return Err(EvalError::runtime(line, "сдвиг вне допустимого диапазона"));
-                    }
-                    x.wrapping_shr(*y as u32)
-                }
                 _ => {
                     return Err(EvalError::runtime(line, "недопустимая бинарная операция"));
                 }
@@ -401,6 +384,40 @@ pub fn sized_int_binop_with_policy(
             Ok(Value::sized_int(SizedIntVal::wrap_unsigned(*kind, res)))
         }
         _ => Err(EvalError::runtime(line, "несовместимые типы в операции")),
+    }
+}
+
+pub fn sized_int_shift_by_i64(
+    op: BinOp,
+    a: &SizedIntVal,
+    shift: i64,
+    line: u32,
+) -> EvalResult<Value> {
+    match a {
+        SizedIntVal::Signed(kind, x) => {
+            let (_, _, bits) = signed_bounds(*kind);
+            if shift < 0 || shift >= i64::from(bits) {
+                return Err(EvalError::runtime(line, "сдвиг вне допустимого диапазона"));
+            }
+            let res = match op {
+                BinOp::Shl => x.wrapping_shl(shift as u32),
+                BinOp::Shr => x.wrapping_shr(shift as u32),
+                _ => return Err(EvalError::runtime(line, "недопустимая бинарная операция")),
+            };
+            Ok(Value::sized_int(SizedIntVal::wrap_signed(*kind, res)))
+        }
+        SizedIntVal::Unsigned(kind, x) => {
+            let bits = unsigned_bits(*kind);
+            if shift < 0 || shift >= i64::from(bits) {
+                return Err(EvalError::runtime(line, "сдвиг вне допустимого диапазона"));
+            }
+            let res = match op {
+                BinOp::Shl => x.wrapping_shl(shift as u32),
+                BinOp::Shr => x.wrapping_shr(shift as u32),
+                _ => return Err(EvalError::runtime(line, "недопустимая бинарная операция")),
+            };
+            Ok(Value::sized_int(SizedIntVal::wrap_unsigned(*kind, res)))
+        }
     }
 }
 

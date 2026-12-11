@@ -38,6 +38,7 @@ export type AocType =
   | { kind: 'Bytes' }
   | { kind: 'Grid' }
   | { kind: 'RectIndex' }
+  | { kind: 'Bits' }
   | { kind: 'Rectangle' }
   | { kind: 'Box3' }
   | { kind: 'Segment' }
@@ -119,6 +120,7 @@ const T_STR_SLICE: AocType = { kind: 'str' };
 const T_BYTES: AocType = { kind: 'Bytes' };
 const T_GRID: AocType = { kind: 'Grid' };
 const T_RECT_INDEX: AocType = { kind: 'RectIndex' };
+const T_BITS: AocType = { kind: 'Bits' };
 const T_RECTANGLE: AocType = { kind: 'Rectangle' };
 const T_BOX3: AocType = { kind: 'Box3' };
 const T_SEGMENT: AocType = { kind: 'Segment' };
@@ -530,6 +532,8 @@ export function parseAocType(raw: string): AocType {
       return T_GRID;
     case 'RectIndex':
       return T_RECT_INDEX;
+    case 'Bits':
+      return T_BITS;
     case 'Rectangle':
     case 'Rect':
     case 'AABox<2>':
@@ -664,6 +668,7 @@ export function formatAocType(ty: AocType): string {
     case 'Bytes':
     case 'Grid':
     case 'RectIndex':
+    case 'Bits':
     case 'Rectangle':
     case 'Box3':
     case 'Segment':
@@ -1472,6 +1477,32 @@ function inferMethodReturnType(
           return T_UNKNOWN;
       }
 
+    case 'Bits':
+      switch (methodName) {
+        case 'with_bit':
+        case 'without_bit':
+        case 'flip_bit':
+        case 'invert':
+          return T_BITS;
+        case 'get':
+        case 'contains':
+        case 'any':
+        case 'overlaps':
+          return T_BOOL;
+        case 'count':
+        case 'max_at':
+        case 'min_at':
+        case 'sum_at':
+          return T_INT;
+        case 'first':
+        case 'last':
+          return { kind: 'Opt', inner: T_INT };
+        case 'bits':
+          return { kind: 'List', item: T_INT };
+        default:
+          return T_UNKNOWN;
+      }
+
     case 'Rectangle':
       switch (methodName) {
         case 'resize':
@@ -1686,6 +1717,9 @@ function inferAttrType(recv: AocType, attrName: string): AocType {
       if (attrName === 'w' || attrName === 'h') return T_INT;
       if (attrName === 'rows' || attrName === 'cols') return tList(T_STR);
       return T_UNKNOWN;
+    case 'Bits':
+      if (attrName === 'empty') return T_BOOL;
+      return T_UNKNOWN;
     case 'Rectangle':
       if (attrName === 'lo' || attrName === 'hi' || attrName === 'size') return T_POINT;
       if (
@@ -1812,6 +1846,8 @@ function inferBuiltinCallReturnType(
       return T_GRID;
     case 'RectIndex':
       return T_RECT_INDEX;
+    case 'Bits':
+      return T_BITS;
     case 'len':
     case 'int':
     case 'gcd':
@@ -2673,6 +2709,11 @@ function inferExprTypeInternal(
       depth + 1,
     );
     if (arithOp.op === '++' || arithOp.op === '--') return moreSpecificType(lhs, rhs);
+    if (arithOp.op === '<<' || arithOp.op === '>>') {
+      const lu = unwrapOpt(lhs).type;
+      if (lu.kind === 'Bits') return T_BITS;
+      if (isAnyIntType(lu)) return lu;
+    }
     if (arithOp.op === '&') {
       const lu = unwrapOpt(lhs).type;
       const ru = unwrapOpt(rhs).type;
@@ -2753,9 +2794,7 @@ function inferExprTypeInternal(
     const compMatch = inner.match(/^([\s\S]+?)\s+for\s+([A-Za-z0-9_,\s()]+?)\s+in\s+([\s\S]+)$/);
     if (compMatch) {
       const compEnv = new Map(env);
-      const iterPart = compMatch[3]!.split(/\s+(?:if|for)\s+/)[0]!;
-      const iterTy = inferIterableType(iterPart, env, fnEnv, depth + 1);
-      bindLoopPattern(compEnv, compMatch[2]!, iterTy);
+      bindComprehensionClauses(compEnv, compMatch[2]!, compMatch[3]!, fnEnv, depth);
       const bodyTy = inferExprTypeInternal(compMatch[1]!, compEnv, fnEnv, depth + 1);
       return tList(bodyTy);
     }
@@ -2780,8 +2819,7 @@ function inferExprTypeInternal(
       const compMatch = vRaw.match(/^([\s\S]+?)\s+for\s+([A-Za-z0-9_,\s()]+?)\s+in\s+([\s\S]+)$/);
       if (compMatch) {
         const compEnv = new Map(env);
-        const iterPart = compMatch[3]!.split(/\s+(?:if|for)\s+/)[0]!;
-        bindLoopPattern(compEnv, compMatch[2]!, inferIterableType(iterPart, env, fnEnv, depth + 1));
+        bindComprehensionClauses(compEnv, compMatch[2]!, compMatch[3]!, fnEnv, depth);
         return tDict(
           inferExprTypeInternal(kRaw, compEnv, fnEnv, depth + 1),
           inferExprTypeInternal(compMatch[1]!, compEnv, fnEnv, depth + 1),
@@ -2796,8 +2834,7 @@ function inferExprTypeInternal(
     const compMatch = inner.match(/^([\s\S]+?)\s+for\s+([A-Za-z0-9_,\s()]+?)\s+in\s+([\s\S]+)$/);
     if (compMatch) {
       const compEnv = new Map(env);
-      const iterPart = compMatch[3]!.split(/\s+(?:if|for)\s+/)[0]!;
-      bindLoopPattern(compEnv, compMatch[2]!, inferIterableType(iterPart, env, fnEnv, depth + 1));
+      bindComprehensionClauses(compEnv, compMatch[2]!, compMatch[3]!, fnEnv, depth);
       return tSet(inferExprTypeInternal(compMatch[1]!, compEnv, fnEnv, depth + 1));
     }
     return tSet(inferExprTypeInternal(first, env, fnEnv, depth + 1));
@@ -3138,6 +3175,7 @@ function bindLoopPattern(
   else if (iterTy.kind === 'Str') elementTy = T_CHAR;
   else if (iterTy.kind === 'Dict') elementTy = tTuple([iterTy.key, iterTy.value]);
   else if (iterTy.kind === 'Grid' || iterTy.kind === 'Rectangle') elementTy = T_POINT;
+  else if (iterTy.kind === 'Bits') elementTy = T_INT;
 
   // Single name over Dict iterates keys (collections.rs:1106)
   if (parts.length === 1 && !hasOuterParen) {
@@ -3158,6 +3196,23 @@ function bindLoopPattern(
   }
   if (!hasOuterParen && elementTy.kind === 'List') {
     parts.forEach((p) => bindUnpackNames(env, p, elementTy.item));
+  }
+}
+
+function bindComprehensionClauses(
+  compEnv: Map<string, AocType>,
+  firstPat: string,
+  rest: string,
+  fnEnv: ReadonlyMap<string, AocType>,
+  depth: number,
+): void {
+  const clauseRe =
+    /(?:^|\s+for\s+)([A-Za-z0-9_,\s()]+?)\s+in\s+([\s\S]+?)(?=\s+(?:for|if)\s+|$)/g;
+  const synthetic = `${firstPat.trim()} in ${rest}`;
+  let m: RegExpExecArray | null;
+  while ((m = clauseRe.exec(synthetic)) !== null) {
+    const iterTy = inferIterableType(m[2]!, compEnv, fnEnv, depth + 1);
+    bindLoopPattern(compEnv, m[1]!, iterTy);
   }
 }
 
@@ -4086,6 +4141,7 @@ export function isReceiverKindWithMembers(ty: AocType): ty is Extract<
     ty.kind === 'Set' ||
     ty.kind === 'Grid' ||
     ty.kind === 'RectIndex' ||
+    ty.kind === 'Bits' ||
     ty.kind === 'Rectangle' ||
     ty.kind === 'Box3' ||
     ty.kind === 'Segment' ||
@@ -4462,6 +4518,8 @@ export function receiverSectionLabel(receiverType: AocType): string {
       return 'Сетка · Grid';
     case 'RectIndex':
       return 'Индекс точек · RectIndex';
+    case 'Bits':
+      return 'Битборд · Bits';
     case 'Rectangle':
       return 'Прямоугольник · Rectangle';
     case 'Box3':

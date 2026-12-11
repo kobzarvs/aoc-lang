@@ -260,6 +260,7 @@ export const ReceiverKindSchema = z.enum([
   'Set',
   'Grid',
   'RectIndex',
+  'Bits',
   'Rectangle',
   'Box3',
   'Segment',

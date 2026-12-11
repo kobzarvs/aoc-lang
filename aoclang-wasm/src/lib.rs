@@ -1,5 +1,6 @@
 //! WebAssembly compiler + in-browser AST evaluator for `aoclang`.
 
+mod bits;
 mod eval;
 mod geom;
 mod rect;
@@ -492,6 +493,7 @@ fn short_type_with(
         Type::Grid => "Grid".to_string(),
         Type::VisScene => "VisScene".to_string(),
         Type::RectIndex => "RectIndex".to_string(),
+        Type::Bits => "Bits".to_string(),
         Type::AABox(2) => "Rectangle".to_string(),
         Type::AABox(d) => format!("Box{d}"),
         Type::Segment(2) => "Segment".to_string(),

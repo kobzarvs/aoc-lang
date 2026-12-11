@@ -157,6 +157,57 @@ struct RectLoopFrame {
     caches: HashMap<String, WasmRectCache>,
 }
 
+#[inline]
+fn in_flight_value_bytes(v: &Value) -> usize {
+    match v {
+        Value::Unit
+        | Value::Null
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Float(_)
+        | Value::Char(_) => 0,
+        Value::Bits(rc) => {
+            if Rc::strong_count(rc) == 1 {
+                rc.estimated_bytes()
+            } else {
+                0
+            }
+        }
+        Value::Str(rc) => {
+            if Rc::strong_count(rc) == 1 {
+                rc.len()
+            } else {
+                0
+            }
+        }
+        Value::Grid(rc) => {
+            if Rc::strong_count(rc) == 1 {
+                rc.cells.capacity().saturating_mul(size_of::<char>())
+            } else {
+                0
+            }
+        }
+        Value::RectIndex(rc) => {
+            if Rc::strong_count(rc) == 1 {
+                rc.estimated_bytes()
+            } else {
+                0
+            }
+        }
+        Value::SizedInt(rc) => {
+            if Rc::strong_count(rc) == 1 {
+                size_of::<SizedIntVal>()
+            } else {
+                0
+            }
+        }
+        _ => {
+            let mut seen = HashSet::new();
+            v.live_bytes(&mut seen)
+        }
+    }
+}
+
 pub struct PartRun {
     pub output: String,
     pub ms: f64,
@@ -182,6 +233,7 @@ pub struct Evaluator<'a> {
     max_steps: u32,
     steps: u32,
     alloc_bytes: usize,
+    in_flight_comp_bytes: usize,
     call_depth: u32,
     const_vars: HashMap<String, Value>,
     module_consts: HashMap<(usize, String), Value>,
@@ -284,6 +336,7 @@ impl<'a> Evaluator<'a> {
             },
             steps: 0,
             alloc_bytes: 0,
+            in_flight_comp_bytes: 0,
             call_depth: 0,
             const_vars: HashMap::new(),
             module_consts: HashMap::new(),
@@ -491,6 +544,7 @@ impl<'a> Evaluator<'a> {
             ev.current_vis_section = "main";
             ev.steps = 0;
             ev.alloc_bytes = 0;
+            ev.in_flight_comp_bytes = 0;
             ev.call_depth = 0;
             ev.stdout.clear();
             ev.frames.clear();
@@ -656,6 +710,7 @@ impl<'a> Evaluator<'a> {
             };
             ev.steps = 0;
             ev.alloc_bytes = 0;
+            ev.in_flight_comp_bytes = 0;
             ev.call_depth = 0;
             ev.stdout = std::mem::take(&mut common_stdout);
             ev.frames.clear();
@@ -805,6 +860,7 @@ impl<'a> Evaluator<'a> {
         if let Some(vis) = &self.vis {
             total = total.saturating_add(vis.used_bytes());
         }
+        total = total.saturating_add(self.in_flight_comp_bytes);
         total
     }
 
@@ -1695,6 +1751,17 @@ impl<'a> Evaluator<'a> {
                             "h" => Value::Int(g.h as i64),
                             "rows" => Value::list(g.rows().into_iter().map(Value::str).collect()),
                             "cols" => Value::list(g.cols().into_iter().map(Value::str).collect()),
+                            _ => {
+                                return Err(EvalError::runtime(
+                                    *line,
+                                    format!("неизвестное поле «{field}»"),
+                                ));
+                            }
+                        };
+                    }
+                    Value::Bits(b) => {
+                        cur = match field.as_str() {
+                            "empty" => Value::Bool(b.is_empty()),
                             _ => {
                                 return Err(EvalError::runtime(
                                     *line,
@@ -2641,9 +2708,9 @@ impl<'a> Evaluator<'a> {
             return result;
         }
 
-        // Standard evaluated iterable (List, Str, Dict, Set, Grid)
+        // Standard evaluated iterable (List, Str, Dict, Set, Grid, Bits)
         let iter_val = self.eval_expr(iter)?;
-        let items = collect_iter_items(iter_val, stmt.line)?;
+        let items = self.collect_iter_items(iter_val, stmt.line)?;
         for (idx, item) in items.into_iter().enumerate() {
             self.tick()?;
             let mut scope = HashMap::new();
@@ -2937,6 +3004,7 @@ impl<'a> Evaluator<'a> {
                     (Value::Grid(g), "cols") => {
                         Ok(Value::list(g.cols().into_iter().map(Value::str).collect()))
                     }
+                    (Value::Bits(b), "empty") => Ok(Value::Bool(b.is_empty())),
                     (Value::Geom(g), field) => crate::geom::eval_geom_attr(g, field, line),
                     (Value::Struct(s), field) => s
                         .fields
@@ -3527,16 +3595,22 @@ impl<'a> Evaluator<'a> {
             .flat_map(|(names, _)| names.iter().cloned())
             .collect();
         let mut out = Vec::new();
-        self.with_rect_loop(expr_id, &[], &extra_exprs, iter_names, |ev| {
+        let mut added_comp_bytes = 0usize;
+        let comp_res = self.with_rect_loop(expr_id, &[], &extra_exprs, iter_names, |ev| {
             ev.eval_comp_clauses(clauses, meta, 0, &mut |ev| {
                 let v = ev.eval_expr(item)?;
                 let next_bytes = (out.len().saturating_add(1)).saturating_mul(size_of::<Value>());
                 check_single_alloc(next_bytes, "comprehension", line)?;
+                let elem_bytes = size_of::<Value>().saturating_add(in_flight_value_bytes(&v));
+                ev.in_flight_comp_bytes = ev.in_flight_comp_bytes.saturating_add(elem_bytes);
+                added_comp_bytes = added_comp_bytes.saturating_add(elem_bytes);
                 ev.reserve_bytes(size_of::<Value>(), "comprehension", line)?;
                 out.push(v.fork_if_shared());
                 Ok(())
             })
-        })?;
+        });
+        self.in_flight_comp_bytes = self.in_flight_comp_bytes.saturating_sub(added_comp_bytes);
+        comp_res?;
         Ok(Value::list(out))
     }
 
@@ -3566,19 +3640,26 @@ impl<'a> Evaluator<'a> {
             .flat_map(|(names, _)| names.iter().cloned())
             .collect();
         let mut out = BTreeSet::new();
-        self.with_rect_loop(expr_id, &[], &extra_exprs, iter_names, |ev| {
+        let mut added_comp_bytes = 0usize;
+        let comp_res = self.with_rect_loop(expr_id, &[], &extra_exprs, iter_names, |ev| {
             ev.eval_comp_clauses(clauses, meta, 0, &mut |ev| {
                 let v = OrdValue(ev.eval_expr(item)?);
                 if !out.contains(&v) {
                     let next_bytes =
                         (out.len().saturating_add(1)).saturating_mul(BTREE_SET_ENTRY_BYTES);
                     check_single_alloc(next_bytes, "set", line)?;
+                    let elem_bytes =
+                        BTREE_SET_ENTRY_BYTES.saturating_add(in_flight_value_bytes(&v.0));
+                    ev.in_flight_comp_bytes = ev.in_flight_comp_bytes.saturating_add(elem_bytes);
+                    added_comp_bytes = added_comp_bytes.saturating_add(elem_bytes);
                     ev.reserve_bytes(BTREE_SET_ENTRY_BYTES, "set", line)?;
                     out.insert(v);
                 }
                 Ok(())
             })
-        })?;
+        });
+        self.in_flight_comp_bytes = self.in_flight_comp_bytes.saturating_sub(added_comp_bytes);
+        comp_res?;
         Ok(Value::set(out))
     }
 
@@ -3609,20 +3690,36 @@ impl<'a> Evaluator<'a> {
             .flat_map(|(names, _)| names.iter().cloned())
             .collect();
         let mut out = BTreeMap::new();
-        self.with_rect_loop(expr_id, &[], &extra_exprs, iter_names, |ev| {
+        let mut added_comp_bytes = 0usize;
+        let comp_res = self.with_rect_loop(expr_id, &[], &extra_exprs, iter_names, |ev| {
             ev.eval_comp_clauses(clauses, meta, 0, &mut |ev| {
                 let k = OrdValue(ev.eval_expr(key)?);
                 let v = ev.eval_expr(value)?;
+                let val_bytes = in_flight_value_bytes(&v);
                 if !out.contains_key(&k) {
                     let next_bytes =
                         (out.len().saturating_add(1)).saturating_mul(BTREE_MAP_ENTRY_BYTES);
                     check_single_alloc(next_bytes, "dict", line)?;
+                    let entry_bytes = BTREE_MAP_ENTRY_BYTES
+                        .saturating_add(in_flight_value_bytes(&k.0))
+                        .saturating_add(val_bytes);
+                    ev.in_flight_comp_bytes = ev.in_flight_comp_bytes.saturating_add(entry_bytes);
+                    added_comp_bytes = added_comp_bytes.saturating_add(entry_bytes);
                     ev.reserve_bytes(BTREE_MAP_ENTRY_BYTES, "dict", line)?;
+                } else {
+                    ev.in_flight_comp_bytes = ev.in_flight_comp_bytes.saturating_add(val_bytes);
+                    added_comp_bytes = added_comp_bytes.saturating_add(val_bytes);
                 }
-                out.insert(k, v.fork_if_shared());
+                if let Some(prev) = out.insert(k, v.fork_if_shared()) {
+                    let prev_bytes = in_flight_value_bytes(&prev);
+                    ev.in_flight_comp_bytes = ev.in_flight_comp_bytes.saturating_sub(prev_bytes);
+                    added_comp_bytes = added_comp_bytes.saturating_sub(prev_bytes);
+                }
                 Ok(())
             })
-        })?;
+        });
+        self.in_flight_comp_bytes = self.in_flight_comp_bytes.saturating_sub(added_comp_bytes);
+        comp_res?;
         Ok(Value::dict(out))
     }
 
@@ -3818,7 +3915,7 @@ impl<'a> Evaluator<'a> {
             return Ok(());
         }
 
-        let items = collect_iter_items(iter_val, clause.iter.line)?;
+        let items = self.collect_iter_items(iter_val, clause.iter.line)?;
         for (idx, item) in items.into_iter().enumerate() {
             self.tick()?;
             let mut scope = HashMap::new();
@@ -4046,6 +4143,114 @@ impl<'a> Evaluator<'a> {
             _ => {}
         }
 
+        // Bits operations (&, |, ^, --, <<, >>)
+        if matches!(&left, Value::Bits(_)) || matches!(&right, Value::Bits(_)) {
+            let shift_from_sized = |s: &SizedIntVal| -> i64 {
+                match s {
+                    SizedIntVal::Signed(_, v) => {
+                        (*v).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+                    }
+                    SizedIntVal::Unsigned(_, v) => i64::try_from(*v).unwrap_or(i64::MAX),
+                }
+            };
+            return match (op, left, right) {
+                (BinOp::Intersect, Value::Bits(a), Value::Bits(b)) => {
+                    let words = a.words().len().min(b.words().len());
+                    if words > 0 {
+                        self.reserve_bytes(
+                            crate::bits::Bits::estimated_bytes_for_words(words),
+                            "Bits.&",
+                            line,
+                        )?;
+                    }
+                    Ok(Value::bits(a.and(&b)))
+                }
+                (BinOp::Union, Value::Bits(a), Value::Bits(b)) => {
+                    let words = a.words().len().max(b.words().len());
+                    if words > 0 {
+                        self.reserve_bytes(
+                            crate::bits::Bits::estimated_bytes_for_words(words),
+                            "Bits.|",
+                            line,
+                        )?;
+                    }
+                    Ok(Value::bits(a.or(&b)))
+                }
+                (BinOp::SymDiff, Value::Bits(a), Value::Bits(b)) => {
+                    let words = a.words().len().max(b.words().len());
+                    if words > 0 {
+                        self.reserve_bytes(
+                            crate::bits::Bits::estimated_bytes_for_words(words),
+                            "Bits.^",
+                            line,
+                        )?;
+                    }
+                    Ok(Value::bits(a.xor(&b)))
+                }
+                (BinOp::Exclude, Value::Bits(a), Value::Bits(b)) => {
+                    let words = a.words().len();
+                    if words > 0 {
+                        self.reserve_bytes(
+                            crate::bits::Bits::estimated_bytes_for_words(words),
+                            "Bits.--",
+                            line,
+                        )?;
+                    }
+                    Ok(Value::bits(a.and_not(&b)))
+                }
+                (BinOp::Shl, Value::Bits(a), Value::Int(s)) => {
+                    let out_words = a.estimate_shl_words(s, line)?;
+                    if out_words > 0 {
+                        self.reserve_bytes(
+                            crate::bits::Bits::estimated_bytes_for_words(out_words),
+                            "Bits.<<",
+                            line,
+                        )?;
+                    }
+                    Ok(Value::bits(a.shl(s, line)?))
+                }
+                (BinOp::Shr, Value::Bits(a), Value::Int(s)) => {
+                    let out_words = a.estimate_shr_words(s, line)?;
+                    if out_words > 0 {
+                        self.reserve_bytes(
+                            crate::bits::Bits::estimated_bytes_for_words(out_words),
+                            "Bits.>>",
+                            line,
+                        )?;
+                    }
+                    Ok(Value::bits(a.shr(s, line)?))
+                }
+                (BinOp::Shl, Value::Bits(a), Value::SizedInt(s)) => {
+                    let sh = shift_from_sized(s.as_ref());
+                    let out_words = a.estimate_shl_words(sh, line)?;
+                    if out_words > 0 {
+                        self.reserve_bytes(
+                            crate::bits::Bits::estimated_bytes_for_words(out_words),
+                            "Bits.<<",
+                            line,
+                        )?;
+                    }
+                    Ok(Value::bits(a.shl(sh, line)?))
+                }
+                (BinOp::Shr, Value::Bits(a), Value::SizedInt(s)) => {
+                    let sh = shift_from_sized(s.as_ref());
+                    let out_words = a.estimate_shr_words(sh, line)?;
+                    if out_words > 0 {
+                        self.reserve_bytes(
+                            crate::bits::Bits::estimated_bytes_for_words(out_words),
+                            "Bits.>>",
+                            line,
+                        )?;
+                    }
+                    Ok(Value::bits(a.shr(sh, line)?))
+                }
+                _ => Err(EvalError::runtime(
+                    line,
+                    "для Bits определены операции &, |, ^, --, << и >>",
+                )),
+            };
+        }
+
         // Geometry box operations (+, -, &)
         if matches!(&left, Value::Geom(_)) || matches!(&right, Value::Geom(_)) {
             return crate::geom::eval_geom_binop(op, &left, &right, line);
@@ -4197,6 +4402,22 @@ impl<'a> Evaluator<'a> {
             }
             (Value::SizedInt(a), Value::SizedInt(b)) => {
                 stdlib::sized_int_binop_with_policy(op, &a, &b, self.overflow, line)
+            }
+            (Value::SizedInt(a), Value::Int(b)) if matches!(op, BinOp::Shl | BinOp::Shr) => {
+                stdlib::sized_int_shift_by_i64(op, &a, b, line)
+            }
+            (Value::Int(a), Value::SizedInt(b)) if matches!(op, BinOp::Shl | BinOp::Shr) => {
+                let shift = match b.as_ref() {
+                    SizedIntVal::Signed(_, v) => i64::try_from(*v).ok(),
+                    SizedIntVal::Unsigned(_, v) => i64::try_from(*v).ok(),
+                }
+                .ok_or_else(|| EvalError::runtime(line, "сдвиг вне допустимого диапазона"))?;
+                let v = match op {
+                    BinOp::Shl => stdlib::ishl(a, shift, line)?,
+                    BinOp::Shr => stdlib::ishr(a, shift, line)?,
+                    _ => unreachable!(),
+                };
+                Ok(Value::Int(v))
             }
             (Value::Float(a), Value::Float(b)) => self.apply_float_binop(op, a, b, line),
             (Value::F32(a), Value::F32(b)) => self.apply_f32_binop(op, a, b, line),
@@ -4405,6 +4626,7 @@ impl<'a> Evaluator<'a> {
                 let p = item.as_pair_i64(line)?;
                 Ok(idx.contains(p))
             }
+            Value::Bits(b) => Ok(b.contains(item.as_int(line)?)),
             Value::Geom(g) => crate::geom::eval_geom_contains(item, g, line),
             _ => Err(EvalError::runtime(line, "оператор in не поддерживается")),
         }
@@ -5629,6 +5851,7 @@ impl<'a> Evaluator<'a> {
                 Value::Set(s) => Ok(Value::Int(s.len() as i64)),
                 Value::Grid(g) => Ok(Value::Int((g.w * g.h) as i64)),
                 Value::RectIndex(idx) => Ok(Value::Int(idx.len() as i64)),
+                Value::Bits(b) => Ok(Value::Int(b.count())),
                 Value::Geom(g) => match g.as_ref() {
                     GeomValue::Box2(r) => Ok(Value::Int(r.cells(line)?)),
                     GeomValue::Box3(b) => Ok(Value::Int(b.cells(line)?)),
@@ -7076,6 +7299,70 @@ impl<'a> Evaluator<'a> {
                     "Grid принимает текст или список строк",
                 )),
             },
+            "Bits" => {
+                if pos.is_empty() {
+                    Ok(Value::bits(crate::bits::Bits::empty()))
+                } else {
+                    match &pos[0] {
+                        Value::List(xs) => {
+                            let mut max_bi = 0usize;
+                            let mut any = false;
+                            for x in xs.iter() {
+                                let bi = crate::bits::Bits::check_idx(x.as_int(line)?, line)?;
+                                max_bi = max_bi.max(bi);
+                                any = true;
+                            }
+                            if !any {
+                                return Ok(Value::bits(crate::bits::Bits::empty()));
+                            }
+                            let words_len = (max_bi >> 6) + 1;
+                            self.reserve_bytes(
+                                crate::bits::Bits::estimated_bytes_for_words(words_len),
+                                "Bits",
+                                line,
+                            )?;
+                            let b = crate::bits::Bits::from_validated_indices(
+                                words_len,
+                                xs.iter().map(|x| {
+                                    usize::try_from(x.as_int(line).expect("validated int"))
+                                        .expect("validated bit index")
+                                }),
+                            );
+                            Ok(Value::bits(b))
+                        }
+                        Value::Set(set) => {
+                            let mut max_bi = 0usize;
+                            let mut any = false;
+                            for x in set.iter() {
+                                let bi = crate::bits::Bits::check_idx(x.0.as_int(line)?, line)?;
+                                max_bi = max_bi.max(bi);
+                                any = true;
+                            }
+                            if !any {
+                                return Ok(Value::bits(crate::bits::Bits::empty()));
+                            }
+                            let words_len = (max_bi >> 6) + 1;
+                            self.reserve_bytes(
+                                crate::bits::Bits::estimated_bytes_for_words(words_len),
+                                "Bits",
+                                line,
+                            )?;
+                            let b = crate::bits::Bits::from_validated_indices(
+                                words_len,
+                                set.iter().map(|x| {
+                                    usize::try_from(x.0.as_int(line).expect("validated int"))
+                                        .expect("validated bit index")
+                                }),
+                            );
+                            Ok(Value::bits(b))
+                        }
+                        _ => Err(EvalError::runtime(
+                            line,
+                            "Bits принимает список или множество целых индексов",
+                        )),
+                    }
+                }
+            }
             "RectIndex" => self.eval_rect_index_ctor(&pos[0], line),
             "in_rect" | "count_in_rect" => self.eval_rect_query(name, &pos, &named, expr),
             "dot" | "cross" | "ccw" | "perp" | "is_parallel" | "is_perp" | "unit_step" | "dist"
@@ -7287,33 +7574,39 @@ impl<'a> Evaluator<'a> {
                 let start = OrdValue(pos[0].clone());
                 let goal = pos[1].clone();
                 let nb_cl = expect_closure(pos[2].clone(), line)?;
-                let mut dist: BTreeMap<OrdValue, i128> = BTreeMap::from([(start.clone(), 0)]);
-                let mut prev: BTreeMap<OrdValue, OrdValue> = BTreeMap::new();
-                let mut queue = BinaryHeap::from([Reverse((0i128, start))]);
-                while let Some(Reverse((d, v))) = queue.pop() {
+                let mut ids: BTreeMap<OrdValue, u32> = BTreeMap::from([(start.clone(), 0u32)]);
+                let mut nodes: Vec<OrdValue> = vec![start];
+                let mut dist: Vec<i128> = vec![0];
+                let mut parent: Vec<u32> = vec![u32::MAX];
+                let mut queue: BinaryHeap<(Reverse<i128>, i128, Reverse<u32>)> =
+                    BinaryHeap::from([(Reverse(0i128), 0i128, Reverse(0u32))]);
+                while let Some((Reverse(d), _, Reverse(vid))) = queue.pop() {
                     self.tick()?;
-                    if dist.get(&v).is_some_and(|&cur| d > cur) {
+                    if d > dist[vid as usize] {
                         continue;
                     }
+                    let v = nodes[vid as usize].0.clone();
                     let reached = match &goal {
                         Value::Closure(cl) => self
-                            .call_closure(cl, std::slice::from_ref(&v.0), line)?
+                            .call_closure(cl, std::slice::from_ref(&v), line)?
                             .as_bool(line)?,
-                        val => v.0.aoc_eq(val),
+                        val => v.aoc_eq(val),
                     };
                     if reached {
-                        let mut route = vec![v];
-                        while let Some(before) = prev.get(route.last().expect("non-empty")) {
-                            route.push(before.clone());
+                        let mut route = Vec::new();
+                        let mut cur = vid;
+                        while cur != u32::MAX {
+                            route.push(nodes[cur as usize].0.clone());
+                            cur = parent[cur as usize];
                         }
                         route.reverse();
                         return Ok(Value::tuple(vec![
                             Value::Int(stdlib::result_cost(d, "dijkstra_path", line)?),
-                            Value::list(route.into_iter().map(|o| o.0).collect()),
+                            Value::list(route),
                         ]));
                     }
                     let raw = expect_list_rc(
-                        self.call_closure(&nb_cl, std::slice::from_ref(&v.0), line)?,
+                        self.call_closure(&nb_cl, std::slice::from_ref(&v), line)?,
                         line,
                     )?;
                     for edge in raw.iter() {
@@ -7326,10 +7619,30 @@ impl<'a> Evaluator<'a> {
                         }
                         let wk = OrdValue(w);
                         let cand = d + i128::from(weight);
-                        if dist.get(&wk).is_none_or(|&cur| cand < cur) {
-                            dist.insert(wk.clone(), cand);
-                            prev.insert(wk.clone(), v.clone());
-                            queue.push(Reverse((cand, wk)));
+                        if let Some(&wid) = ids.get(&wk) {
+                            if cand < dist[wid as usize] {
+                                dist[wid as usize] = cand;
+                                parent[wid as usize] = vid;
+                                queue.push((Reverse(cand), cand, Reverse(wid)));
+                            }
+                        } else {
+                            let Ok(wid) = u32::try_from(nodes.len()) else {
+                                return Err(EvalError::runtime(
+                                    line,
+                                    "dijkstra_path: превышено максимальное число состояний",
+                                ));
+                            };
+                            if wid == u32::MAX {
+                                return Err(EvalError::runtime(
+                                    line,
+                                    "dijkstra_path: превышено максимальное число состояний",
+                                ));
+                            }
+                            ids.insert(wk.clone(), wid);
+                            nodes.push(wk);
+                            dist.push(cand);
+                            parent.push(vid);
+                            queue.push((Reverse(cand), cand, Reverse(wid)));
                         }
                     }
                 }
@@ -7425,37 +7738,43 @@ impl<'a> Evaluator<'a> {
                 let goal = pos[1].clone();
                 let nb_cl = expect_closure(pos[2].clone(), line)?;
                 let h_cl = expect_closure(pos[3].clone(), line)?;
-                let mut g_score: BTreeMap<OrdValue, i128> = BTreeMap::from([(start.clone(), 0)]);
-                let mut prev: BTreeMap<OrdValue, OrdValue> = BTreeMap::new();
                 let h0 = self
                     .call_closure(&h_cl, std::slice::from_ref(&start.0), line)?
                     .as_int(line)?;
                 let f0 = i128::from(h0.max(0));
-                let mut open = BinaryHeap::from([Reverse((f0, 0i128, start))]);
-                while let Some(Reverse((_, g, v))) = open.pop() {
+                let mut ids: BTreeMap<OrdValue, u32> = BTreeMap::from([(start.clone(), 0u32)]);
+                let mut nodes: Vec<OrdValue> = vec![start];
+                let mut g_score: Vec<i128> = vec![0];
+                let mut parent: Vec<u32> = vec![u32::MAX];
+                let mut open: BinaryHeap<(Reverse<i128>, i128, Reverse<u32>)> =
+                    BinaryHeap::from([(Reverse(f0), 0i128, Reverse(0u32))]);
+                while let Some((_, g, Reverse(vid))) = open.pop() {
                     self.tick()?;
-                    if g_score.get(&v).is_some_and(|&best| g > best) {
+                    if g > g_score[vid as usize] {
                         continue;
                     }
+                    let v = nodes[vid as usize].0.clone();
                     let reached = match &goal {
                         Value::Closure(cl) => self
-                            .call_closure(cl, std::slice::from_ref(&v.0), line)?
+                            .call_closure(cl, std::slice::from_ref(&v), line)?
                             .as_bool(line)?,
-                        val => v.0.aoc_eq(val),
+                        val => v.aoc_eq(val),
                     };
                     if reached {
-                        let mut route = vec![v];
-                        while let Some(before) = prev.get(route.last().expect("non-empty")) {
-                            route.push(before.clone());
+                        let mut route = Vec::new();
+                        let mut cur = vid;
+                        while cur != u32::MAX {
+                            route.push(nodes[cur as usize].0.clone());
+                            cur = parent[cur as usize];
                         }
                         route.reverse();
                         return Ok(Value::tuple(vec![
                             Value::Int(stdlib::result_cost(g, "astar", line)?),
-                            Value::list(route.into_iter().map(|o| o.0).collect()),
+                            Value::list(route),
                         ]));
                     }
                     let raw = expect_list_rc(
-                        self.call_closure(&nb_cl, std::slice::from_ref(&v.0), line)?,
+                        self.call_closure(&nb_cl, std::slice::from_ref(&v), line)?,
                         line,
                     )?;
                     for edge in raw.iter() {
@@ -7468,14 +7787,42 @@ impl<'a> Evaluator<'a> {
                         }
                         let tentative_g = g + i128::from(weight);
                         let wk = OrdValue(w);
-                        if g_score.get(&wk).is_none_or(|&best| tentative_g < best) {
+                        if let Some(&wid) = ids.get(&wk) {
+                            if tentative_g < g_score[wid as usize] {
+                                let hv = self
+                                    .call_closure(
+                                        &h_cl,
+                                        std::slice::from_ref(&nodes[wid as usize].0),
+                                        line,
+                                    )?
+                                    .as_int(line)?;
+                                let f = tentative_g + i128::from(hv.max(0));
+                                g_score[wid as usize] = tentative_g;
+                                parent[wid as usize] = vid;
+                                open.push((Reverse(f), tentative_g, Reverse(wid)));
+                            }
+                        } else {
+                            let Ok(wid) = u32::try_from(nodes.len()) else {
+                                return Err(EvalError::runtime(
+                                    line,
+                                    "astar: превышено максимальное число состояний",
+                                ));
+                            };
+                            if wid == u32::MAX {
+                                return Err(EvalError::runtime(
+                                    line,
+                                    "astar: превышено максимальное число состояний",
+                                ));
+                            }
                             let hv = self
                                 .call_closure(&h_cl, std::slice::from_ref(&wk.0), line)?
                                 .as_int(line)?;
                             let f = tentative_g + i128::from(hv.max(0));
-                            g_score.insert(wk.clone(), tentative_g);
-                            prev.insert(wk.clone(), v.clone());
-                            open.push(Reverse((f, tentative_g, wk)));
+                            ids.insert(wk.clone(), wid);
+                            nodes.push(wk);
+                            g_score.push(tentative_g);
+                            parent.push(vid);
+                            open.push((Reverse(f), tentative_g, Reverse(wid)));
                         }
                     }
                 }
@@ -8894,6 +9241,104 @@ impl<'a> Evaluator<'a> {
                     .transpose()?
                     .unwrap_or(false);
                 self.grid_dijkstra(&g, start, &cost_cl, diag, line)
+            }
+            (Value::Bits(b), "with_bit") => {
+                let idx = pos[0].as_int(line)?;
+                let bi = crate::bits::Bits::check_idx(idx, line)?;
+                let words = b.words().len().max((bi >> 6) + 1);
+                self.reserve_bytes(
+                    crate::bits::Bits::estimated_bytes_for_words(words),
+                    "Bits.with_bit",
+                    line,
+                )?;
+                Ok(Value::bits(b.with_bit(idx, line)?))
+            }
+            (Value::Bits(b), "without_bit") => {
+                let idx = pos[0].as_int(line)?;
+                let bi = crate::bits::Bits::check_idx(idx, line)?;
+                if (bi >> 6) >= b.words().len() {
+                    return Ok(Value::Bits(b));
+                }
+                self.reserve_bytes(
+                    crate::bits::Bits::estimated_bytes_for_words(b.words().len()),
+                    "Bits.without_bit",
+                    line,
+                )?;
+                Ok(Value::bits(b.without_bit(idx, line)?))
+            }
+            (Value::Bits(b), "flip_bit") => {
+                let idx = pos[0].as_int(line)?;
+                let bi = crate::bits::Bits::check_idx(idx, line)?;
+                let words = b.words().len().max((bi >> 6) + 1);
+                self.reserve_bytes(
+                    crate::bits::Bits::estimated_bytes_for_words(words),
+                    "Bits.flip_bit",
+                    line,
+                )?;
+                Ok(Value::bits(b.flip_bit(idx, line)?))
+            }
+            (Value::Bits(b), "get" | "contains") => {
+                Ok(Value::Bool(b.contains(pos[0].as_int(line)?)))
+            }
+            (Value::Bits(b), "count") => Ok(Value::Int(b.count())),
+            (Value::Bits(b), "any") => Ok(Value::Bool(b.any())),
+            (Value::Bits(b), "overlaps") => {
+                let Value::Bits(other) = &pos[0] else {
+                    return Err(EvalError::runtime(line, "ожидалась битовая маска Bits"));
+                };
+                Ok(Value::Bool(b.overlaps(other)))
+            }
+            (Value::Bits(b), "invert") => {
+                let width = pos[0].as_int(line)?;
+                let n = crate::bits::Bits::check_invert_width(width, line)?;
+                if n == 0 {
+                    return Ok(Value::bits(crate::bits::Bits::empty()));
+                }
+                let total = (n >> 6) + usize::from((n & 63) != 0);
+                self.reserve_bytes(
+                    crate::bits::Bits::estimated_bytes_for_words(total),
+                    "Bits.invert",
+                    line,
+                )?;
+                Ok(Value::bits(b.invert(width, line)?))
+            }
+            (Value::Bits(b), "first") => Ok(b.first().map_or(Value::Null, Value::Int)),
+            (Value::Bits(b), "last") => Ok(b.last().map_or(Value::Null, Value::Int)),
+            (Value::Bits(b), "bits") => {
+                let n = b.count_usize();
+                self.reserve_bytes(
+                    n.saturating_mul(size_of::<i64>() + size_of::<Value>()),
+                    "Bits.bits",
+                    line,
+                )?;
+                let mut out = Vec::with_capacity(n);
+                for (wi, &word_init) in b.words().iter().enumerate() {
+                    let mut word = word_init;
+                    let base = (wi << 6) as i64;
+                    while word != 0 {
+                        out.push(Value::Int(base + i64::from(word.trailing_zeros())));
+                        word &= word - 1;
+                    }
+                }
+                Ok(Value::list(out))
+            }
+            (Value::Bits(b), "max_at") => {
+                let Value::List(xs) = &pos[0] else {
+                    return Err(EvalError::runtime(line, "ожидался список целых весов"));
+                };
+                Ok(Value::Int(b.max_at(xs, line)?))
+            }
+            (Value::Bits(b), "min_at") => {
+                let Value::List(xs) = &pos[0] else {
+                    return Err(EvalError::runtime(line, "ожидался список целых весов"));
+                };
+                Ok(Value::Int(b.min_at(xs, line)?))
+            }
+            (Value::Bits(b), "sum_at") => {
+                let Value::List(xs) = &pos[0] else {
+                    return Err(EvalError::runtime(line, "ожидался список целых весов"));
+                };
+                Ok(Value::Int(b.sum_at(xs, line)?))
             }
             (Value::RectIndex(idx), "any" | "count") => {
                 let border = named
@@ -11360,56 +11805,78 @@ enum IterItem {
     DictEntry { key: Value, value: Option<Value> },
 }
 
-fn collect_iter_items(iter_val: Value, line: u32) -> EvalResult<Vec<IterItem>> {
-    match iter_val {
-        Value::List(rc) => {
-            if Rc::strong_count(&rc) == 1 {
-                Ok(Rc::unwrap_or_clone(rc)
-                    .into_iter()
-                    .map(IterItem::Elem)
-                    .collect())
-            } else {
-                Ok(rc.iter().cloned().map(IterItem::Elem).collect())
+impl Evaluator<'_> {
+    fn collect_iter_items(&mut self, iter_val: Value, line: u32) -> EvalResult<Vec<IterItem>> {
+        match iter_val {
+            Value::List(rc) => {
+                if Rc::strong_count(&rc) == 1 {
+                    Ok(Rc::unwrap_or_clone(rc)
+                        .into_iter()
+                        .map(IterItem::Elem)
+                        .collect())
+                } else {
+                    Ok(rc.iter().cloned().map(IterItem::Elem).collect())
+                }
             }
-        }
-        Value::Str(s) => Ok(s.chars().map(|c| IterItem::Elem(Value::Char(c))).collect()),
-        Value::Bytes(bs) => Ok(bs
-            .iter()
-            .map(|b| {
-                IterItem::Elem(Value::sized_int(SizedIntVal::Unsigned(
-                    SizedIntKind::U8,
-                    u128::from(*b),
-                )))
-            })
-            .collect()),
-        Value::Set(rc) => Ok(rc.iter().map(|o| IterItem::Elem(o.0.clone())).collect()),
-        Value::Dict(rc) => Ok(rc
-            .iter()
-            .map(|(k, v)| IterItem::DictEntry {
-                key: k.0.clone(),
-                value: Some(v.clone()),
-            })
-            .collect()),
-        Value::Grid(g) => Ok(g
-            .positions()
-            .into_iter()
-            .map(|(x, y)| IterItem::Elem(pair_val(x, y)))
-            .collect()),
-        Value::Geom(g) => match g.as_ref() {
-            GeomValue::Box2(r) => Ok(r
-                .positions_checked(line)?
+            Value::Str(s) => Ok(s.chars().map(|c| IterItem::Elem(Value::Char(c))).collect()),
+            Value::Bytes(bs) => Ok(bs
+                .iter()
+                .map(|b| {
+                    IterItem::Elem(Value::sized_int(SizedIntVal::Unsigned(
+                        SizedIntKind::U8,
+                        u128::from(*b),
+                    )))
+                })
+                .collect()),
+            Value::Set(rc) => Ok(rc.iter().map(|o| IterItem::Elem(o.0.clone())).collect()),
+            Value::Dict(rc) => Ok(rc
+                .iter()
+                .map(|(k, v)| IterItem::DictEntry {
+                    key: k.0.clone(),
+                    value: Some(v.clone()),
+                })
+                .collect()),
+            Value::Grid(g) => Ok(g
+                .positions()
                 .into_iter()
                 .map(|(x, y)| IterItem::Elem(pair_val(x, y)))
                 .collect()),
+            Value::Bits(b) => {
+                let n = b.count_usize();
+                self.reserve_bytes(
+                    n.saturating_mul(size_of::<i64>() + size_of::<IterItem>()),
+                    "for Bits",
+                    line,
+                )?;
+                let mut out = Vec::with_capacity(n);
+                for (wi, &word_init) in b.words().iter().enumerate() {
+                    let mut word = word_init;
+                    let base = (wi << 6) as i64;
+                    while word != 0 {
+                        out.push(IterItem::Elem(Value::Int(
+                            base + i64::from(word.trailing_zeros()),
+                        )));
+                        word &= word - 1;
+                    }
+                }
+                Ok(out)
+            }
+            Value::Geom(g) => match g.as_ref() {
+                GeomValue::Box2(r) => Ok(r
+                    .positions_checked(line)?
+                    .into_iter()
+                    .map(|(x, y)| IterItem::Elem(pair_val(x, y)))
+                    .collect()),
+                _ => Err(EvalError::runtime(
+                    line,
+                    "значение нельзя перебирать в цикле",
+                )),
+            },
             _ => Err(EvalError::runtime(
                 line,
                 "значение нельзя перебирать в цикле",
             )),
-        },
-        _ => Err(EvalError::runtime(
-            line,
-            "значение нельзя перебирать в цикле",
-        )),
+        }
     }
 }
 

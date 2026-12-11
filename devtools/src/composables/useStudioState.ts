@@ -1926,6 +1926,18 @@ export function useStudioState() {
     });
   }
 
+  function notifyBriefCopied(payload: { mode: BriefViewMode; ok: boolean }): void {
+    if (payload.ok) {
+      showToast(
+        payload.mode === 'ru'
+          ? 'Выжимка условия (RU) скопирована для LLM'
+          : 'Выжимка условия (EN) скопирована для LLM',
+      );
+    } else {
+      showToast('Не удалось скопировать условие в буфер обмена');
+    }
+  }
+
   async function copyRustDayFile(): Promise<string> {
     const content = formatRustDayFile(blockName.value, code.value);
     try {
@@ -2163,6 +2175,7 @@ export function useStudioState() {
     fillAnswerOnPage,
     submitAnswerOnPage,
     copyRustDayFile,
+    notifyBriefCopied,
     downloadRustDayFile,
     showToast,
   };

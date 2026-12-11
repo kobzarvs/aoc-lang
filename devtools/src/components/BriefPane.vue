@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import type {
   PurifiedBrief,
   RawPuzzleSnapshot,
   TranslatedBlock,
   TranslationProgress,
 } from '@/core/domain/schemas';
+import { copyTextToClipboard, formatBriefForLlm } from '@/core/extractor/briefMarkdown';
 import type { BriefViewMode } from '@/composables/useStudioState';
 
 const props = withDefaults(
@@ -28,18 +29,63 @@ const emit = defineEmits<{
   activateTranslator: [];
   hoverBlock: [blockId: string | null];
   toggleCollapse: [];
+  briefCopied: [payload: { mode: BriefViewMode; ok: boolean }];
 }>();
 
 const expandedLore = ref<Record<string, boolean>>({});
 const hoveredBlockId = ref<string | null>(null);
+const copied = ref(false);
+let copyResetTimer: number | undefined;
+
+const hasCopyableBrief = computed(
+  () =>
+    Boolean(
+      props.snapshot?.isPuzzlePage &&
+        props.brief &&
+        props.brief.parts.some((part) => part.items.some((item) => item.kind === 'block')),
+    ),
+);
 
 watch(
   () => [props.brief?.year, props.brief?.day, props.snapshot?.url],
   () => {
     expandedLore.value = {};
     hoveredBlockId.value = null;
+    copied.value = false;
+    window.clearTimeout(copyResetTimer);
   },
 );
+
+watch(
+  () => props.viewMode,
+  () => {
+    copied.value = false;
+    window.clearTimeout(copyResetTimer);
+  },
+);
+
+async function onCopyBrief(): Promise<void> {
+  if (!hasCopyableBrief.value || !props.brief) return;
+  const markdown = formatBriefForLlm(props.brief, {
+    viewMode: props.viewMode,
+    translatedBlocks: props.translatedBlocks,
+  });
+  if (!markdown) return;
+
+  const ok = await copyTextToClipboard(markdown);
+  if (ok) {
+    copied.value = true;
+    window.clearTimeout(copyResetTimer);
+    copyResetTimer = window.setTimeout(() => {
+      copied.value = false;
+    }, 1800);
+  }
+  emit('briefCopied', { mode: props.viewMode, ok });
+}
+
+onBeforeUnmount(() => {
+  window.clearTimeout(copyResetTimer);
+});
 
 function onModeTabKeyDown(event: KeyboardEvent): void {
   const modes: BriefViewMode[] = ['ru', 'en'];
@@ -169,15 +215,72 @@ function loreLabel(role: string, count: number): string {
     <template v-if="!collapsed">
       <div class="translator-strip">
         <span class="engine-label">{{ translationProgress.engineLabel }}</span>
-        <button
-          v-if="translationProgress.availability === 'downloadable'"
-          type="button"
-          class="btn-mini"
-          @click="emit('activateTranslator')"
-        >
-          Скачать пакет EN → RU
-        </button>
-        <span v-else-if="translating" class="engine-meta">Перевод…</span>
+        <div class="strip-actions">
+          <button
+            v-if="translationProgress.availability === 'downloadable'"
+            type="button"
+            class="btn-mini"
+            @click="emit('activateTranslator')"
+          >
+            Скачать пакет EN → RU
+          </button>
+          <span v-else-if="translating" class="engine-meta">Перевод…</span>
+          <button
+            v-if="hasCopyableBrief"
+            type="button"
+            class="btn-mini btn-copy-brief"
+            :class="{ copied }"
+            data-testid="copy-brief-btn"
+            :title="
+              viewMode === 'ru'
+                ? 'Скопировать выжимку условия с примерами (RU, без эльфийского лора) в Markdown для чата с LLM'
+                : 'Скопировать выжимку условия с примерами (EN, без эльфийского лора) в Markdown для чата с LLM'
+            "
+            @click="onCopyBrief"
+          >
+            <svg
+              v-if="!copied"
+              width="13"
+              height="13"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+            >
+              <rect
+                x="5.25"
+                y="2.25"
+                width="8.5"
+                height="10.5"
+                rx="1.5"
+                stroke="currentColor"
+                stroke-width="1.4"
+              />
+              <path
+                d="M3.75 5.25H3.5C2.81 5.25 2.25 5.81 2.25 6.5V12.5C2.25 13.19 2.81 13.75 3.5 13.75H9.5C10.19 13.75 10.75 13.19 10.75 12.5V12.25"
+                stroke="currentColor"
+                stroke-width="1.4"
+                stroke-linecap="round"
+              />
+            </svg>
+            <svg
+              v-else
+              width="13"
+              height="13"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path
+                d="M3.25 8.5L6.5 11.75L12.75 4.75"
+                stroke="currentColor"
+                stroke-width="1.7"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+            <span>{{ copied ? 'Скопировано' : 'Копировать для LLM' }}</span>
+          </button>
+        </div>
       </div>
 
       <div v-if="!snapshot?.isPuzzlePage || !brief" class="empty-state">
@@ -411,20 +514,40 @@ function loreLabel(role: string, count: number): string {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 0.5rem;
-  padding: 0.35rem 0.85rem;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  padding: 0.35rem 0.75rem;
   background: var(--bg-elevated);
   border-bottom: 1px solid var(--border-subtle);
   font-size: var(--fs-meta);
   color: var(--text-muted);
 }
 
-.engine-label,
+.engine-label {
+  font-size: var(--fs-meta);
+  flex: 1 1 120px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .engine-meta {
   font-size: var(--fs-meta);
+  white-space: nowrap;
+}
+
+.strip-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-shrink: 0;
 }
 
 .btn-mini {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.32rem;
   padding: 0.2rem 0.55rem;
   border-radius: var(--radius-sm);
   border: 1px solid var(--accent-emerald);
@@ -432,6 +555,8 @@ function loreLabel(role: string, count: number): string {
   color: var(--accent-emerald);
   font-size: var(--fs-meta);
   font-weight: 600;
+  line-height: 1.25;
+  white-space: nowrap;
   cursor: pointer;
   transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
@@ -440,6 +565,24 @@ function loreLabel(role: string, count: number): string {
   background: var(--btn-emerald-bg);
   border-color: var(--btn-emerald-bg);
   color: var(--btn-on-accent);
+}
+
+.btn-copy-brief {
+  border-color: var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+
+.btn-copy-brief:hover {
+  border-color: var(--accent-sky);
+  background: var(--accent-sky-soft);
+  color: var(--accent-sky);
+}
+
+.btn-copy-brief.copied {
+  border-color: var(--accent-emerald);
+  background: var(--accent-emerald-soft);
+  color: var(--accent-emerald);
 }
 
 .brief-scroll {

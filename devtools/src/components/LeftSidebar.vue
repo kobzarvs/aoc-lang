@@ -35,6 +35,7 @@ const emit = defineEmits<{
   setViewMode: [mode: BriefViewMode];
   activateTranslator: [];
   hoverBlock: [blockId: string | null];
+  briefCopied: [payload: { mode: BriefViewMode; ok: boolean }];
   insertTemplate: [templateId: string];
   toggleSection: [section: 'brief' | 'advisor'];
   updateSplitPct: [pct: number, persist: boolean];
@@ -183,6 +184,7 @@ onBeforeUnmount(() => {
         @set-view-mode="emit('setViewMode', $event)"
         @activate-translator="emit('activateTranslator')"
         @hover-block="emit('hoverBlock', $event)"
+        @brief-copied="emit('briefCopied', $event)"
         @toggle-collapse="emit('toggleSection', 'brief')"
       />
     </div>

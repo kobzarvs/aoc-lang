@@ -1,5 +1,5 @@
 //! Операции над наборами для профиля AoC: делегирует общую логику в `aoclang_rt_alloc::seq`,
-//! добавляет `AocCmp` для `Grid`, геометрические `shoelace*` и обёртки отказов через `Exit101`.
+//! добавляет `AocCmp` для `Grid`, `RectIndex`, `Bits` и геометрии, `shoelace*` и обёртки отказов через `Exit101`.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -32,6 +32,12 @@ impl AocCmp for crate::Grid {
 }
 
 impl AocCmp for crate::RectIndex {
+    fn aoc_cmp(&self, other: &Self) -> Ordering {
+        self.cmp(other)
+    }
+}
+
+impl AocCmp for crate::Bits {
     fn aoc_cmp(&self, other: &Self) -> Ordering {
         self.cmp(other)
     }
@@ -1175,5 +1181,64 @@ mod tests {
             Vec::<Vec<i64>>::new()
         );
         assert_eq!(chunks(&[10, 20, 30], 1i64 << 32, 1), vec![vec![10, 20, 30]]);
+    }
+
+    #[test]
+    fn aoc_cmp_and_sorting_for_bits_across_representations() {
+        let zero = crate::Bits::ZERO;
+        let inline_lo = crate::Bits::from_slice(&[0, 3], 1);
+        let inline_hi = crate::Bits::from_slice(&[511], 1);
+        let sparse_lo = crate::Bits::from_slice(&[512], 1);
+        let sparse_mid = crate::Bits::from_slice(&[0, 512], 1);
+        let dense_780 = crate::Bits::from_slice(&(0..40).map(|i| i * 20).collect::<Vec<_>>(), 1);
+        let sparse_1000 = crate::Bits::from_slice(&[1000], 1);
+        let sparse_max = crate::Bits::from_slice(&[65_535], 1);
+        let dense_big = crate::Bits::from_slice(&[70_000], 1);
+
+        let expected = vec![
+            zero.clone(),
+            inline_lo.clone(),
+            inline_hi.clone(),
+            sparse_lo.clone(),
+            sparse_mid.clone(),
+            dense_780.clone(),
+            sparse_1000.clone(),
+            sparse_max.clone(),
+            dense_big.clone(),
+        ];
+        let scrambled = vec![
+            sparse_1000.clone(),
+            inline_hi.clone(),
+            dense_big.clone(),
+            zero.clone(),
+            dense_780.clone(),
+            sparse_lo.clone(),
+            sparse_max.clone(),
+            inline_lo.clone(),
+            sparse_mid.clone(),
+        ];
+
+        assert_eq!(sorted(&scrambled, false), expected);
+        let expected_rev: Vec<_> = expected.iter().rev().cloned().collect();
+        assert_eq!(sorted(&scrambled, true), expected_rev);
+
+        let mut in_place = scrambled.clone();
+        sort(&mut in_place, false);
+        assert_eq!(in_place, expected);
+
+        assert_eq!(
+            sorted_first(&scrambled, 3, false, 1),
+            vec![zero.clone(), inline_lo.clone(), inline_hi.clone()]
+        );
+        assert_eq!(median(&scrambled, 1), sparse_mid);
+        assert_eq!(min_by(&scrambled, 1, |b| b.clone()), zero);
+        assert_eq!(max_by(&scrambled, 1, |b| b.clone()), dense_big);
+
+        // Проверка согласованности AocCmp и Ord для всех пар представлений.
+        for a in &expected {
+            for b in &expected {
+                assert_eq!(a.aoc_cmp(b), a.cmp(b));
+            }
+        }
     }
 }

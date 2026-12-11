@@ -914,8 +914,15 @@ impl<'a> Infer<'a> {
                     Self::add_bound_for_type(&elem, "AocCmp", gen_params, out);
                 }
             }
-            "bfs" | "dfs" | "path" | "dijkstra" | "dijkstra_path" | "dijkstra_best" | "astar"
-            | "count_paths" | "fixpoint" | "cycle" => {
+            "path" | "dijkstra_path" | "astar" => {
+                if let Some(a0) = pos_args.first() {
+                    let node_ty = self.resolved_expr_ty(a0);
+                    Self::add_bound_for_type(&node_ty, "Eq", gen_params, out);
+                    Self::add_bound_for_type(&node_ty, "Hash", gen_params, out);
+                    Self::add_bound_for_type(&node_ty, "Clone", gen_params, out);
+                }
+            }
+            "bfs" | "dfs" | "dijkstra" | "dijkstra_best" | "count_paths" | "fixpoint" | "cycle" => {
                 if let Some(a0) = pos_args.first() {
                     let node_ty = self.resolved_expr_ty(a0);
                     Self::add_bound_for_type(&node_ty, "Ord", gen_params, out);

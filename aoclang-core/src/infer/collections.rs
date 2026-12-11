@@ -20,6 +20,7 @@ enum Iterable {
     Range,
     Grid,
     Box2,
+    Bits,
 }
 
 /// Методы по типам получателя — для подсказки при опечатке.
@@ -180,6 +181,26 @@ const METHODS: &[(&str, &[&str])] = &[
     ),
     ("индекса точек", &["any", "count"]),
     (
+        "Bits",
+        &[
+            "with_bit",
+            "without_bit",
+            "flip_bit",
+            "get",
+            "contains",
+            "count",
+            "any",
+            "overlaps",
+            "invert",
+            "first",
+            "last",
+            "bits",
+            "max_at",
+            "min_at",
+            "sum_at",
+        ],
+    ),
+    (
         "прямоугольника",
         &[
             "resize",
@@ -307,6 +328,7 @@ pub(super) fn owner_name(ty: &Type) -> &'static str {
         Type::Enum { .. } => "перечисления",
         Type::Grid => "сетки",
         Type::RectIndex => "индекса точек",
+        Type::Bits => "Bits",
         Type::VisScene => "сцены VisScene",
         Type::AABox(2) => "прямоугольника",
         Type::AABox(_) => "параллелепипеда",
@@ -371,6 +393,7 @@ impl<'a> Infer<'a> {
             }
             Type::Grid => "Grid".to_string(),
             Type::RectIndex => "RectIndex".to_string(),
+            Type::Bits => "Bits".to_string(),
             Type::VisScene => "VisScene".to_string(),
             Type::AABox(2) => "Rectangle".to_string(),
             Type::AABox(3) => "Box".to_string(),
@@ -653,6 +676,7 @@ impl<'a> Infer<'a> {
             | Type::Char
             | Type::Grid
             | Type::RectIndex
+            | Type::Bits
             | Type::VisScene
             | Type::AABox(_)
             | Type::Segment(_)
@@ -1573,6 +1597,7 @@ impl<'a> Infer<'a> {
                 self.mark_mutated(scope, recv);
             }
             Type::Grid
+            | Type::Bits
             | Type::AABox(_)
             | Type::Segment(_)
             | Type::Ray(_)
@@ -1685,6 +1710,11 @@ impl<'a> Infer<'a> {
             Type::Grid | Type::RectIndex => {
                 if !self.unchecked(item, &item_ty) {
                     self.expect_point(item.line, item, &item_ty);
+                }
+            }
+            Type::Bits => {
+                if !self.unchecked(item, &item_ty) && self.numeric(item, &item_ty) {
+                    self.unify(item.line, &Type::Int, &item_ty);
                 }
             }
             Type::AABox(d) | Type::Segment(d) | Type::Ray(d) | Type::Line(d) | Type::Ball(d) => {
@@ -1844,6 +1874,7 @@ impl<'a> Infer<'a> {
             Type::Set(item) => Some(Iterable::Set(*item)),
             Type::Grid => Some(Iterable::Grid),
             Type::AABox(2) => Some(Iterable::Box2),
+            Type::Bits => Some(Iterable::Bits),
             Type::Never => Some(Iterable::List(Type::Never)),
             Type::Var(_) | Type::Error => None,
             other => {
@@ -1859,7 +1890,7 @@ impl<'a> Infer<'a> {
             Iterable::List(t) | Iterable::Set(t) => t.clone(),
             Iterable::Str => Type::Char,
             Iterable::Dict(k, v) => Type::Tuple(vec![k.clone(), v.clone()]),
-            Iterable::Range => Type::Int,
+            Iterable::Range | Iterable::Bits => Type::Int,
             Iterable::Grid | Iterable::Box2 => Type::Tuple(vec![Type::Int, Type::Int]),
         }
     }
@@ -2921,6 +2952,10 @@ impl<'a> Infer<'a> {
                     format!("у сетки нет поля «{other}»: есть w, h, rows, cols"),
                 ),
             },
+            Type::Bits => match name {
+                "empty" => Type::Bool,
+                other => self.error(expr.line, format!("у Bits нет поля «{other}»: есть empty")),
+            },
             other @ (Type::AABox(_)
             | Type::Segment(_)
             | Type::Ray(_)
@@ -3840,6 +3875,68 @@ impl<'a> Infer<'a> {
             {
                 self.check_vis_op(scope, expr, name, true, args, state)
             }
+            // ---- гибридный SIMD-битборд Bits
+            (Type::Bits, "with_bit" | "without_bit" | "flip_bit") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    if !self.unchecked(&arg_expr, &ty) && self.numeric(&arg_expr, &ty) {
+                        self.unify(arg_expr.line, &Type::Int, &ty);
+                    }
+                }
+                Type::Bits
+            }
+            (Type::Bits, "get" | "contains") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    if !self.unchecked(&arg_expr, &ty) && self.numeric(&arg_expr, &ty) {
+                        self.unify(arg_expr.line, &Type::Int, &ty);
+                    }
+                }
+                Type::Bool
+            }
+            (Type::Bits, "count") => {
+                self.arity(line, name, args, 0..=0, &[]);
+                Type::Int
+            }
+            (Type::Bits, "any") => {
+                self.arity(line, name, args, 0..=0, &[]);
+                Type::Bool
+            }
+            (Type::Bits, "overlaps") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    if !self.unchecked(&arg_expr, &ty) {
+                        self.unify_at_expr(arg_expr.line, &arg_expr, &Type::Bits, &ty);
+                    }
+                }
+                Type::Bool
+            }
+            (Type::Bits, "invert") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    if !self.unchecked(&arg_expr, &ty) && self.numeric(&arg_expr, &ty) {
+                        self.unify(arg_expr.line, &Type::Int, &ty);
+                    }
+                }
+                Type::Bits
+            }
+            (Type::Bits, "first" | "last") => {
+                self.arity(line, name, args, 0..=0, &[]);
+                Type::Opt(Box::new(Type::Int))
+            }
+            (Type::Bits, "bits") => {
+                self.arity(line, name, args, 0..=0, &[]);
+                list(Type::Int)
+            }
+            (Type::Bits, "max_at" | "min_at" | "sum_at") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    if !self.unchecked(&arg_expr, &ty) {
+                        self.unify_at_expr(arg_expr.line, &arg_expr, &list(Type::Int), &ty);
+                    }
+                }
+                Type::Int
+            }
             // ---- индекс точек
             (Type::RectIndex, "any" | "count") => {
                 if self.arity(line, name, args, 1..=2, &["border"]) {
@@ -4267,6 +4364,7 @@ impl<'a> Infer<'a> {
                         | Type::Set(_)
                         | Type::Grid
                         | Type::RectIndex
+                        | Type::Bits
                         | Type::AABox(_) => Type::Int,
                         Type::Var(_) => self.silent(),
                         Type::Never => Type::Never,
@@ -4788,6 +4886,35 @@ impl<'a> Infer<'a> {
                                 line,
                                 format!(
                                     "Grid(…) строится из списка строк или из целого текста, а это {}",
+                                    self.type_name(&other)
+                                ),
+                            ),
+                        }
+                    }
+                }
+            }
+            "Bits" => {
+                if !self.arity(line, name, args, 0..=1, &[]) {
+                    Type::Error
+                } else if args.is_empty() {
+                    Type::Bits
+                } else {
+                    let (arg_expr, ty) = self.arg(scope, args, 0, state);
+                    if self.unchecked(&arg_expr, &ty) {
+                        Type::Error
+                    } else {
+                        match self.resolved_fresh(line, &ty, Some(&arg_expr)) {
+                            Type::List(item) | Type::Set(item) => {
+                                self.unify(arg_expr.line, &Type::Int, &item);
+                                Type::Bits
+                            }
+                            Type::Var(_) => Type::Bits,
+                            Type::Never => Type::Never,
+                            Type::Error => Type::Error,
+                            other => self.error(
+                                line,
+                                format!(
+                                    "Bits(…) строится без аргументов или из списка/множества целых индексов, а это {}",
                                     self.type_name(&other)
                                 ),
                             ),

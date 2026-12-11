@@ -2,8 +2,525 @@
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
+use std::hash::{Hash, Hasher};
 
 use crate::rt::fail;
+
+// =========================================================================
+// Быстрый хэшер, SIMD-арена состояний и адаптивная bucket-очередь для поиска
+// =========================================================================
+
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+struct FxHasher(u64);
+
+impl FxHasher {
+    #[inline(always)]
+    fn new() -> Self {
+        Self(0)
+    }
+
+    #[inline(always)]
+    fn add_u64(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(FX_K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        // Финализатор MurmurHash3 fmix64: обеспечивает лавинный эффект и в младших битах (индекс бакета),
+        // и в старших 7 битах (SIMD-тег контрольного байта).
+        let mut h = self.0;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        h
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let (head, rest) = bytes.split_at(8);
+            self.add_u64(u64::from_ne_bytes(head.try_into().expect("8 байт")));
+            bytes = rest;
+        }
+        if bytes.len() >= 4 {
+            let (head, rest) = bytes.split_at(4);
+            self.add_u64(u64::from(u32::from_ne_bytes(
+                head.try_into().expect("4 байта"),
+            )));
+            bytes = rest;
+        }
+        if !bytes.is_empty() {
+            let mut tail = 0u64;
+            for &b in bytes {
+                tail = (tail << 8) | u64::from(b);
+            }
+            self.add_u64(tail);
+        }
+    }
+
+    #[inline(always)]
+    fn write_u8(&mut self, i: u8) {
+        self.add_u64(u64::from(i));
+    }
+
+    #[inline(always)]
+    fn write_u16(&mut self, i: u16) {
+        self.add_u64(u64::from(i));
+    }
+
+    #[inline(always)]
+    fn write_u32(&mut self, i: u32) {
+        self.add_u64(u64::from(i));
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.add_u64(i);
+    }
+
+    #[inline(always)]
+    fn write_u128(&mut self, i: u128) {
+        self.add_u64(i as u64);
+        self.add_u64((i >> 64) as u64);
+    }
+
+    #[inline(always)]
+    fn write_usize(&mut self, i: usize) {
+        self.add_u64(i as u64);
+    }
+
+    #[inline(always)]
+    fn write_i64(&mut self, i: i64) {
+        self.add_u64(i as u64);
+    }
+
+    #[inline(always)]
+    fn write_i128(&mut self, i: i128) {
+        self.write_u128(i as u128);
+    }
+}
+
+#[inline(always)]
+fn fx_hash<T: Hash>(value: &T) -> u64 {
+    let mut h = FxHasher::new();
+    value.hash(&mut h);
+    h.finish()
+}
+
+const CTRL_EMPTY: u8 = 0x80;
+const GROUP_WIDTH: usize = 16;
+
+/// Сравнивает 16 контрольных байт с `needle` за одну SIMD-операцию (NEON на Apple Silicon/ARM64,
+/// SSE2 на x86_64) и возвращает 16-битную маску совпадений.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn match_group_16(group: &[u8], needle: u8) -> u16 {
+    debug_assert!(group.len() >= GROUP_WIDTH);
+    use std::arch::aarch64::{
+        vaddv_u8, vandq_u8, vceqq_u8, vdupq_n_u8, vget_high_u8, vget_low_u8, vld1q_u8,
+    };
+    const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    // SAFETY: `group` имеет длину не менее 16 (проверяется debug_assert и инвариантом ctrl.len() == cap + 16);
+    // `WEIGHTS` — статический массив из 16 байт. NEON обязателен на aarch64.
+    unsafe {
+        let ctrl = vld1q_u8(group.as_ptr());
+        let cmp = vceqq_u8(ctrl, vdupq_n_u8(needle));
+        let masked = vandq_u8(cmp, vld1q_u8(WEIGHTS.as_ptr()));
+        let lo = u16::from(vaddv_u8(vget_low_u8(masked)));
+        let hi = u16::from(vaddv_u8(vget_high_u8(masked)));
+        lo | (hi << 8)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn match_group_16(group: &[u8], needle: u8) -> u16 {
+    debug_assert!(group.len() >= GROUP_WIDTH);
+    use std::arch::x86_64::{_mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8};
+    // SAFETY: `group` имеет длину не менее 16; SSE2 обязателен на x86_64.
+    unsafe {
+        let ctrl = _mm_loadu_si128(group.as_ptr().cast());
+        let cmp = _mm_cmpeq_epi8(ctrl, _mm_set1_epi8(needle as i8));
+        _mm_movemask_epi8(cmp) as u16
+    }
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[inline(always)]
+fn match_group_16(group: &[u8], needle: u8) -> u16 {
+    let mut mask = 0u16;
+    for (i, &b) in group[..GROUP_WIDTH].iter().enumerate() {
+        if b == needle {
+            mask |= 1u16 << i;
+        }
+    }
+    mask
+}
+
+/// Арена уникальных вершин с SwissTable-подобным SIMD-пробированием (без дублирования `T`).
+/// Каждая вершина хранится ровно один раз в `states` и адресуется компактным `id: u32`.
+struct StateArena<T> {
+    states: Vec<T>,
+    ctrl: Vec<u8>,
+    slots: Vec<u32>,
+    cap: usize,
+}
+
+impl<T: Eq + Hash> StateArena<T> {
+    fn new() -> Self {
+        let cap = GROUP_WIDTH;
+        Self {
+            states: Vec::with_capacity(cap),
+            ctrl: vec![CTRL_EMPTY; cap + GROUP_WIDTH],
+            slots: vec![0; cap],
+            cap,
+        }
+    }
+
+    #[inline(always)]
+    fn set_ctrl(&mut self, slot: usize, tag: u8) {
+        self.ctrl[slot] = tag;
+        if slot < GROUP_WIDTH {
+            self.ctrl[self.cap + slot] = tag;
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let new_cap = self.cap * 2;
+        let new_mask = new_cap - 1;
+        let mut new_ctrl = vec![CTRL_EMPTY; new_cap + GROUP_WIDTH];
+        let mut new_slots = vec![0u32; new_cap];
+
+        for (id, state) in self.states.iter().enumerate() {
+            let hash = fx_hash(state);
+            let tag = (hash >> 57) as u8;
+            let mut pos = (hash as usize) & new_mask;
+            let mut step = GROUP_WIDTH;
+            loop {
+                let empty_mask = match_group_16(&new_ctrl[pos..pos + GROUP_WIDTH], CTRL_EMPTY);
+                if empty_mask != 0 {
+                    let slot = (pos + empty_mask.trailing_zeros() as usize) & new_mask;
+                    new_ctrl[slot] = tag;
+                    if slot < GROUP_WIDTH {
+                        new_ctrl[new_cap + slot] = tag;
+                    }
+                    new_slots[slot] = id as u32;
+                    break;
+                }
+                pos = (pos + step) & new_mask;
+                step += GROUP_WIDTH;
+            }
+        }
+
+        self.ctrl = new_ctrl;
+        self.slots = new_slots;
+        self.cap = new_cap;
+    }
+
+    /// Возвращает `(id, inserted)`: если `state` уже есть в арене, `inserted == false`.
+    #[inline]
+    fn get_or_insert(&mut self, state: T) -> (u32, bool) {
+        if self.states.len() * 8 >= self.cap * 7 {
+            self.grow();
+        }
+        let hash = fx_hash(&state);
+        let tag = (hash >> 57) as u8;
+        let mask = self.cap - 1;
+        let mut pos = (hash as usize) & mask;
+        let mut step = GROUP_WIDTH;
+        loop {
+            let group = &self.ctrl[pos..pos + GROUP_WIDTH];
+            let mut eq_mask = match_group_16(group, tag);
+            while eq_mask != 0 {
+                let off = eq_mask.trailing_zeros() as usize;
+                let slot = (pos + off) & mask;
+                let id = self.slots[slot];
+                if self.states[id as usize] == state {
+                    return (id, false);
+                }
+                eq_mask &= eq_mask - 1;
+            }
+            let empty_mask = match_group_16(group, CTRL_EMPTY);
+            if empty_mask != 0 {
+                let slot = (pos + empty_mask.trailing_zeros() as usize) & mask;
+                let id = u32::try_from(self.states.len())
+                    .ok()
+                    .filter(|&id| id < u32::MAX)
+                    .expect("превышено максимальное число состояний (2^32 - 1)");
+                self.states.push(state);
+                self.set_ctrl(slot, tag);
+                self.slots[slot] = id;
+                return (id, true);
+            }
+            pos = (pos + step) & mask;
+            step += GROUP_WIDTH;
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self, id: u32) -> &T {
+        &self.states[id as usize]
+    }
+
+    fn reconstruct_path(&self, parent: &[u32], mut cur: u32) -> Vec<T>
+    where
+        T: Clone,
+    {
+        let mut route = Vec::new();
+        while cur != u32::MAX {
+            route.push(self.states[cur as usize].clone());
+            cur = parent[cur as usize];
+        }
+        route.reverse();
+        route
+    }
+}
+
+const BUCKET_LIMIT: usize = 65_536;
+
+/// Быстрая адаптивная приоритетная очередь для cost-only поиска (`*_cost_each`, `astar_unit_each`),
+/// где порядок раскрытия вершин с равным `f` не влияет на итоговую минимальную стоимость:
+/// - При небольших целых оценках `0 <= f < 65_536` и `0 <= g <= u32::MAX` работает как
+///   bucket-очередь (O(1) push/pop с 64-битной битовой маской непустых корзин и LIFO-выборкой).
+/// - При больших оценках (`f >= 65_536` и т. п.) автоматически переключается на `BinaryHeap`
+///   с порядком `(min f, max g, min id)`.
+enum AdaptiveOpenQueue {
+    Buckets {
+        buckets: Vec<Vec<(u32, u32)>>,
+        non_empty: Vec<u64>,
+        min_f: usize,
+    },
+    Heap(BinaryHeap<(Reverse<i128>, i128, Reverse<u32>)>),
+}
+
+impl AdaptiveOpenQueue {
+    fn new() -> Self {
+        Self::Buckets {
+            buckets: Vec::new(),
+            non_empty: Vec::new(),
+            min_f: usize::MAX,
+        }
+    }
+
+    #[cold]
+    fn switch_to_heap(&mut self, extra: (i128, i128, u32)) {
+        let mut heap = BinaryHeap::new();
+        if let Self::Buckets {
+            buckets, non_empty, ..
+        } = self
+        {
+            for (w, &bits_init) in non_empty.iter().enumerate() {
+                let mut bits = bits_init;
+                while bits != 0 {
+                    let b = bits.trailing_zeros() as usize;
+                    let fi = (w << 6) + b;
+                    let f = fi as i128;
+                    for (g, id) in buckets[fi].drain(..) {
+                        heap.push((Reverse(f), i128::from(g), Reverse(id)));
+                    }
+                    bits &= bits - 1;
+                }
+            }
+        }
+        heap.push((Reverse(extra.0), extra.1, Reverse(extra.2)));
+        *self = Self::Heap(heap);
+    }
+
+    #[inline]
+    fn push(&mut self, f: i128, g: i128, id: u32) {
+        match self {
+            Self::Buckets {
+                buckets,
+                non_empty,
+                min_f,
+            } => {
+                if f >= 0
+                    && g >= 0
+                    && (f as u128) < BUCKET_LIMIT as u128
+                    && (g as u128) <= u128::from(u32::MAX)
+                {
+                    let fi = f as usize;
+                    if fi >= buckets.len() {
+                        let new_len = (fi + 1).next_power_of_two().min(BUCKET_LIMIT);
+                        buckets.resize_with(new_len, Vec::new);
+                        let words = new_len.div_ceil(64);
+                        if non_empty.len() < words {
+                            non_empty.resize(words, 0);
+                        }
+                    }
+                    buckets[fi].push((g as u32, id));
+                    non_empty[fi >> 6] |= 1u64 << (fi & 63);
+                    if fi < *min_f {
+                        *min_f = fi;
+                    }
+                } else {
+                    self.switch_to_heap((f, g, id));
+                }
+            }
+            Self::Heap(heap) => {
+                heap.push((Reverse(f), g, Reverse(id)));
+            }
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<(i128, u32)> {
+        match self {
+            Self::Buckets {
+                buckets,
+                non_empty,
+                min_f,
+            } => {
+                if *min_f == usize::MAX {
+                    return None;
+                }
+                let mut w = *min_f >> 6;
+                let mut bit_off = *min_f & 63;
+                while w < non_empty.len() {
+                    let word = non_empty[w] >> bit_off;
+                    if word != 0 {
+                        let fi = (w << 6) + bit_off + word.trailing_zeros() as usize;
+                        *min_f = fi;
+                        let (g, id) = buckets[fi].pop().expect("корзина непуста");
+                        if buckets[fi].is_empty() {
+                            non_empty[w] &= !(1u64 << (fi & 63));
+                        }
+                        return Some((i128::from(g), id));
+                    }
+                    w += 1;
+                    bit_off = 0;
+                }
+                *min_f = usize::MAX;
+                None
+            }
+            Self::Heap(heap) => heap.pop().map(|(_, g, Reverse(id))| (g, id)),
+        }
+    }
+}
+
+/// Детерминированная адаптивная приоритетная очередь для path-returning поиска
+/// (`dijkstra_path`, `dijkstra_path_each`, `astar`, `astar_each`):
+/// - При `0 <= f < 65_536` и `0 <= g <= u32::MAX` использует корзины с `BinaryHeap<(u32, Reverse<u32>)>`,
+///   извлекая элементы строго в порядке `(min f, max g, min id)`.
+/// - При выходе за диапазон корзин переключается на общий `BinaryHeap<(Reverse<i128>, i128, Reverse<u32>)>`
+///   с абсолютно тем же порядком `(min f, max g, min id)` до, во время и после перехода.
+enum OrderedOpenQueue {
+    Buckets {
+        buckets: Vec<BinaryHeap<(u32, Reverse<u32>)>>,
+        non_empty: Vec<u64>,
+        min_f: usize,
+    },
+    Heap(BinaryHeap<(Reverse<i128>, i128, Reverse<u32>)>),
+}
+
+impl OrderedOpenQueue {
+    fn new() -> Self {
+        Self::Buckets {
+            buckets: Vec::new(),
+            non_empty: Vec::new(),
+            min_f: usize::MAX,
+        }
+    }
+
+    #[cold]
+    fn switch_to_heap(&mut self, extra: (i128, i128, u32)) {
+        let mut heap = BinaryHeap::new();
+        if let Self::Buckets {
+            buckets, non_empty, ..
+        } = self
+        {
+            for (w, &bits_init) in non_empty.iter().enumerate() {
+                let mut bits = bits_init;
+                while bits != 0 {
+                    let b = bits.trailing_zeros() as usize;
+                    let fi = (w << 6) + b;
+                    let f = fi as i128;
+                    for (g, Reverse(id)) in buckets[fi].drain() {
+                        heap.push((Reverse(f), i128::from(g), Reverse(id)));
+                    }
+                    bits &= bits - 1;
+                }
+            }
+        }
+        heap.push((Reverse(extra.0), extra.1, Reverse(extra.2)));
+        *self = Self::Heap(heap);
+    }
+
+    #[inline]
+    fn push(&mut self, f: i128, g: i128, id: u32) {
+        match self {
+            Self::Buckets {
+                buckets,
+                non_empty,
+                min_f,
+            } => {
+                if f >= 0
+                    && g >= 0
+                    && (f as u128) < BUCKET_LIMIT as u128
+                    && (g as u128) <= u128::from(u32::MAX)
+                {
+                    let fi = f as usize;
+                    if fi >= buckets.len() {
+                        let new_len = (fi + 1).next_power_of_two().min(BUCKET_LIMIT);
+                        buckets.resize_with(new_len, BinaryHeap::new);
+                        let words = new_len.div_ceil(64);
+                        if non_empty.len() < words {
+                            non_empty.resize(words, 0);
+                        }
+                    }
+                    buckets[fi].push((g as u32, Reverse(id)));
+                    non_empty[fi >> 6] |= 1u64 << (fi & 63);
+                    if fi < *min_f {
+                        *min_f = fi;
+                    }
+                } else {
+                    self.switch_to_heap((f, g, id));
+                }
+            }
+            Self::Heap(heap) => {
+                heap.push((Reverse(f), g, Reverse(id)));
+            }
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<(i128, u32)> {
+        match self {
+            Self::Buckets {
+                buckets,
+                non_empty,
+                min_f,
+            } => {
+                if *min_f == usize::MAX {
+                    return None;
+                }
+                let mut w = *min_f >> 6;
+                let mut bit_off = *min_f & 63;
+                while w < non_empty.len() {
+                    let word = non_empty[w] >> bit_off;
+                    if word != 0 {
+                        let fi = (w << 6) + bit_off + word.trailing_zeros() as usize;
+                        *min_f = fi;
+                        let (g, Reverse(id)) = buckets[fi].pop().expect("корзина непуста");
+                        if buckets[fi].is_empty() {
+                            non_empty[w] &= !(1u64 << (fi & 63));
+                        }
+                        return Some((i128::from(g), id));
+                    }
+                    w += 1;
+                    bit_off = 0;
+                }
+                *min_f = usize::MAX;
+                None
+            }
+            Self::Heap(heap) => heap.pop().map(|(_, g, Reverse(id))| (g, id)),
+        }
+    }
+}
 
 /// Расстояния от старта (в шагах) до каждой достижимой вершины.
 pub fn bfs<T: Ord + Clone>(start: T, mut neighbors: impl FnMut(&T) -> Vec<T>) -> BTreeMap<T, i64> {
@@ -41,36 +558,12 @@ pub fn dfs<T: Ord + Clone>(start: T, mut neighbors: impl FnMut(&T) -> Vec<T>) ->
 }
 
 /// Кратчайший путь (в шагах) или `None`, если цель недостижима.
-pub fn path<T: Ord + Clone>(
+pub fn path<T: Eq + Hash + Clone>(
     start: T,
     goal: T,
     mut neighbors: impl FnMut(&T) -> Vec<T>,
 ) -> Option<Vec<T>> {
-    if start == goal {
-        return Some(vec![start]);
-    }
-    let mut prev: BTreeMap<T, T> = BTreeMap::new();
-    let mut seen = BTreeSet::from([start.clone()]);
-    let mut queue = VecDeque::from([start]);
-    while let Some(v) = queue.pop_front() {
-        for w in neighbors(&v) {
-            if !seen.insert(w.clone()) {
-                continue;
-            }
-            prev.insert(w.clone(), v.clone());
-            if w == goal {
-                let mut route = vec![w];
-                while let Some(before) = prev.get(route.last().expect("есть последний"))
-                {
-                    route.push(before.clone());
-                }
-                route.reverse();
-                return Some(route);
-            }
-            queue.push_back(w);
-        }
-    }
-    None
+    path_by(start, |v| *v == goal, |v| neighbors(v))
 }
 
 fn result_cost(distance: i128, algorithm: &str) -> Result<i64, String> {
@@ -217,7 +710,7 @@ pub fn bfs_multi<T: Ord + Clone>(
 }
 
 /// Кратчайший путь (в шагах) до первой вершины, удовлетворяющей `is_goal`, или `None`.
-pub fn path_by<T: Ord + Clone>(
+pub fn path_by<T: Eq + Hash + Clone>(
     start: T,
     mut is_goal: impl FnMut(&T) -> bool,
     mut neighbors: impl FnMut(&T) -> Vec<T>,
@@ -225,32 +718,29 @@ pub fn path_by<T: Ord + Clone>(
     if is_goal(&start) {
         return Some(vec![start]);
     }
-    let mut prev: BTreeMap<T, T> = BTreeMap::new();
-    let mut seen = BTreeSet::from([start.clone()]);
-    let mut queue = VecDeque::from([start]);
-    while let Some(v) = queue.pop_front() {
-        for w in neighbors(&v) {
-            if !seen.insert(w.clone()) {
+    let mut arena = StateArena::new();
+    let (start_id, _) = arena.get_or_insert(start);
+    let mut parent = vec![u32::MAX];
+    let mut queue = VecDeque::from([start_id]);
+    while let Some(vid) = queue.pop_front() {
+        let nexts = neighbors(arena.get(vid));
+        for w in nexts {
+            let (wid, inserted) = arena.get_or_insert(w);
+            if !inserted {
                 continue;
             }
-            prev.insert(w.clone(), v.clone());
-            if is_goal(&w) {
-                let mut route = vec![w];
-                while let Some(before) = prev.get(route.last().expect("есть последний"))
-                {
-                    route.push(before.clone());
-                }
-                route.reverse();
-                return Some(route);
+            parent.push(vid);
+            if is_goal(arena.get(wid)) {
+                return Some(arena.reconstruct_path(&parent, wid));
             }
-            queue.push_back(w);
+            queue.push_back(wid);
         }
     }
     None
 }
 
 /// Кратчайший взвешенный путь до первой достигнутой цели: `(стоимость, путь)` или `None`.
-pub fn dijkstra_path<T: Ord + Clone>(
+pub fn dijkstra_path<T: Eq + Hash + Clone>(
     start: T,
     is_goal: impl FnMut(&T) -> bool,
     neighbors: impl FnMut(&T) -> Vec<(T, i64)>,
@@ -259,35 +749,42 @@ pub fn dijkstra_path<T: Ord + Clone>(
     try_dijkstra_path(start, is_goal, neighbors).unwrap_or_else(|message| fail(line, message))
 }
 
-fn try_dijkstra_path<T: Ord + Clone>(
+fn try_dijkstra_path<T: Eq + Hash + Clone>(
     start: T,
     mut is_goal: impl FnMut(&T) -> bool,
     mut neighbors: impl FnMut(&T) -> Vec<(T, i64)>,
 ) -> Result<Option<(i64, Vec<T>)>, String> {
-    let mut dist: BTreeMap<T, i128> = BTreeMap::from([(start.clone(), 0)]);
-    let mut prev: BTreeMap<T, T> = BTreeMap::new();
-    let mut queue = BinaryHeap::from([Reverse((0i128, start))]);
-    while let Some(Reverse((d, v))) = queue.pop() {
-        if dist.get(&v).is_some_and(|&cur| d > cur) {
+    let mut arena = StateArena::new();
+    let (start_id, _) = arena.get_or_insert(start);
+    let mut dist = vec![0i128];
+    let mut parent = vec![u32::MAX];
+    let mut queue = OrderedOpenQueue::new();
+    queue.push(0, 0, start_id);
+    while let Some((d, vid)) = queue.pop() {
+        if d > dist[vid as usize] {
             continue;
         }
-        if is_goal(&v) {
-            let mut route = vec![v];
-            while let Some(before) = prev.get(route.last().expect("есть последний")) {
-                route.push(before.clone());
-            }
-            route.reverse();
-            return Ok(Some((result_cost(d, "dijkstra_path")?, route)));
+        if is_goal(arena.get(vid)) {
+            return Ok(Some((
+                result_cost(d, "dijkstra_path")?,
+                arena.reconstruct_path(&parent, vid),
+            )));
         }
-        for (w, weight) in neighbors(&v) {
+        let nexts = neighbors(arena.get(vid));
+        for (w, weight) in nexts {
             if weight < 0 {
                 return Err(format!("dijkstra_path: отрицательный вес ребра {weight}"));
             }
             let candidate = d + i128::from(weight);
-            if dist.get(&w).is_none_or(|&cur| candidate < cur) {
-                dist.insert(w.clone(), candidate);
-                prev.insert(w.clone(), v.clone());
-                queue.push(Reverse((candidate, w)));
+            let (wid, inserted) = arena.get_or_insert(w);
+            if inserted {
+                dist.push(candidate);
+                parent.push(vid);
+                queue.push(candidate, candidate, wid);
+            } else if candidate < dist[wid as usize] {
+                dist[wid as usize] = candidate;
+                parent[wid as usize] = vid;
+                queue.push(candidate, candidate, wid);
             }
         }
     }
@@ -372,53 +869,258 @@ fn try_dijkstra_best<T: Ord + Clone>(
     Ok(Some((result_cost(cost, "dijkstra_best")?, on_best)))
 }
 
-/// Поиск A* с допустимой эвристикой `heuristic`: `(стоимость, путь)` или `None`.
-pub fn astar<T: Ord + Clone>(
+/// Кратчайший взвешенный путь до первой достигнутой цели с заполнением переиспользуемого буфера `out`
+/// без аллокации `Vec` на каждую раскрытую вершину.
+pub fn dijkstra_path_each<T: Eq + Hash + Clone>(
     start: T,
     is_goal: impl FnMut(&T) -> bool,
-    neighbors: impl FnMut(&T) -> Vec<(T, i64)>,
+    neighbors: impl FnMut(&T, &mut Vec<(T, i64)>),
+    line: u32,
+) -> Option<(i64, Vec<T>)> {
+    try_astar_each(start, is_goal, neighbors, |_| 0, "dijkstra_path")
+        .unwrap_or_else(|message| fail(line, message))
+}
+
+/// Минимальная взвешенная стоимость до первой цели (без хранения `parent` и аллокаций `Vec` на шаг).
+pub fn dijkstra_cost_each<T: Eq + Hash>(
+    start: T,
+    is_goal: impl FnMut(&T) -> bool,
+    neighbors: impl FnMut(&T, &mut Vec<(T, i64)>),
+    line: u32,
+) -> Option<i64> {
+    try_astar_cost_each(start, is_goal, neighbors, |_| 0, "dijkstra_path")
+        .unwrap_or_else(|message| fail(line, message))
+}
+
+/// Поиск A* с допустимой эвристикой `heuristic`: `(стоимость, путь)` или `None`.
+/// Использует SIMD-арену состояний (`StateArena`) и детерминированную адаптивную bucket-очередь.
+pub fn astar<T: Eq + Hash + Clone>(
+    start: T,
+    is_goal: impl FnMut(&T) -> bool,
+    mut neighbors: impl FnMut(&T) -> Vec<(T, i64)>,
     heuristic: impl FnMut(&T) -> i64,
     line: u32,
 ) -> Option<(i64, Vec<T>)> {
-    try_astar(start, is_goal, neighbors, heuristic).unwrap_or_else(|message| fail(line, message))
+    try_astar_each(
+        start,
+        is_goal,
+        |v, out| out.extend(neighbors(v)),
+        heuristic,
+        "astar",
+    )
+    .unwrap_or_else(|message| fail(line, message))
 }
 
-fn try_astar<T: Ord + Clone>(
+/// Поиск A* с переиспользуемым буфером `out` (нулевые аллокации `Vec` в горячем цикле, возвращает `(стоимость, путь)`).
+pub fn astar_each<T: Eq + Hash + Clone>(
+    start: T,
+    is_goal: impl FnMut(&T) -> bool,
+    neighbors: impl FnMut(&T, &mut Vec<(T, i64)>),
+    heuristic: impl FnMut(&T) -> i64,
+    line: u32,
+) -> Option<(i64, Vec<T>)> {
+    try_astar_each(start, is_goal, neighbors, heuristic, "astar")
+        .unwrap_or_else(|message| fail(line, message))
+}
+
+#[cfg(test)]
+fn try_astar<T: Eq + Hash + Clone>(
+    start: T,
+    is_goal: impl FnMut(&T) -> bool,
+    mut neighbors: impl FnMut(&T) -> Vec<(T, i64)>,
+    heuristic: impl FnMut(&T) -> i64,
+) -> Result<Option<(i64, Vec<T>)>, String> {
+    try_astar_each(
+        start,
+        is_goal,
+        |v, out| out.extend(neighbors(v)),
+        heuristic,
+        "astar",
+    )
+}
+
+fn try_astar_each<T: Eq + Hash + Clone>(
     start: T,
     mut is_goal: impl FnMut(&T) -> bool,
-    mut neighbors: impl FnMut(&T) -> Vec<(T, i64)>,
+    mut neighbors: impl FnMut(&T, &mut Vec<(T, i64)>),
     mut heuristic: impl FnMut(&T) -> i64,
+    algorithm: &str,
 ) -> Result<Option<(i64, Vec<T>)>, String> {
-    let mut g_score: BTreeMap<T, i128> = BTreeMap::from([(start.clone(), 0)]);
-    let mut prev: BTreeMap<T, T> = BTreeMap::new();
+    let mut arena = StateArena::new();
     let f0 = i128::from(heuristic(&start).max(0));
-    let mut open = BinaryHeap::from([Reverse((f0, 0i128, start))]);
-    while let Some(Reverse((_, g, v))) = open.pop() {
-        if g_score.get(&v).is_some_and(|&best| g > best) {
+    let (start_id, _) = arena.get_or_insert(start);
+    let mut g_score = vec![0i128];
+    let mut parent = vec![u32::MAX];
+    let mut open = OrderedOpenQueue::new();
+    open.push(f0, 0, start_id);
+    let mut buf: Vec<(T, i64)> = Vec::with_capacity(8);
+
+    while let Some((g, vid)) = open.pop() {
+        if g > g_score[vid as usize] {
             continue;
         }
-        if is_goal(&v) {
-            let mut route = vec![v];
-            while let Some(before) = prev.get(route.last().expect("есть последний")) {
-                route.push(before.clone());
-            }
-            route.reverse();
-            return Ok(Some((result_cost(g, "astar")?, route)));
+        if is_goal(arena.get(vid)) {
+            return Ok(Some((
+                result_cost(g, algorithm)?,
+                arena.reconstruct_path(&parent, vid),
+            )));
         }
-        for (w, weight) in neighbors(&v) {
+        buf.clear();
+        neighbors(arena.get(vid), &mut buf);
+        for (w, weight) in buf.drain(..) {
             if weight < 0 {
-                return Err(format!("astar: отрицательный вес ребра {weight}"));
+                return Err(format!("{algorithm}: отрицательный вес ребра {weight}"));
             }
             let tentative_g = g + i128::from(weight);
-            if g_score.get(&w).is_none_or(|&best| tentative_g < best) {
-                let f = tentative_g + i128::from(heuristic(&w).max(0));
-                g_score.insert(w.clone(), tentative_g);
-                prev.insert(w.clone(), v.clone());
-                open.push(Reverse((f, tentative_g, w)));
+            let (wid, inserted) = arena.get_or_insert(w);
+            if inserted {
+                let f = tentative_g + i128::from(heuristic(arena.get(wid)).max(0));
+                g_score.push(tentative_g);
+                parent.push(vid);
+                open.push(f, tentative_g, wid);
+            } else if tentative_g < g_score[wid as usize] {
+                let f = tentative_g + i128::from(heuristic(arena.get(wid)).max(0));
+                g_score[wid as usize] = tentative_g;
+                parent[wid as usize] = vid;
+                open.push(f, tentative_g, wid);
             }
         }
     }
     Ok(None)
+}
+
+/// Ускоренный A*, возвращающий только минимальную стоимость (без хранения `parent` и восстановления пути).
+pub fn astar_cost<T: Eq + Hash + Clone, I: IntoIterator<Item = (T, i64)>>(
+    start: T,
+    is_goal: impl FnMut(&T) -> bool,
+    mut neighbors: impl FnMut(&T) -> I,
+    heuristic: impl FnMut(&T) -> i64,
+    line: u32,
+) -> Option<i64> {
+    try_astar_cost_each(
+        start,
+        is_goal,
+        |v, out| out.extend(neighbors(v)),
+        heuristic,
+        "astar",
+    )
+    .unwrap_or_else(|message| fail(line, message))
+}
+
+/// Максимально быстрый A* с заполнением переиспользуемого буфера `out` (без аллокаций `Vec` в горячем цикле,
+/// без `dyn`-диспетчеризации и без сохранения дерева предков).
+pub fn astar_cost_each<T: Eq + Hash>(
+    start: T,
+    is_goal: impl FnMut(&T) -> bool,
+    neighbors: impl FnMut(&T, &mut Vec<(T, i64)>),
+    heuristic: impl FnMut(&T) -> i64,
+    line: u32,
+) -> Option<i64> {
+    try_astar_cost_each(start, is_goal, neighbors, heuristic, "astar")
+        .unwrap_or_else(|message| fail(line, message))
+}
+
+fn try_astar_cost_each<T: Eq + Hash>(
+    start: T,
+    mut is_goal: impl FnMut(&T) -> bool,
+    mut neighbors: impl FnMut(&T, &mut Vec<(T, i64)>),
+    mut heuristic: impl FnMut(&T) -> i64,
+    algorithm: &str,
+) -> Result<Option<i64>, String> {
+    let mut arena = StateArena::new();
+    let f0 = i128::from(heuristic(&start).max(0));
+    let (start_id, _) = arena.get_or_insert(start);
+    let mut g_score = vec![0i128];
+    let mut open = AdaptiveOpenQueue::new();
+    open.push(f0, 0, start_id);
+    let mut buf: Vec<(T, i64)> = Vec::with_capacity(8);
+
+    while let Some((g, vid)) = open.pop() {
+        if g > g_score[vid as usize] {
+            continue;
+        }
+        if is_goal(arena.get(vid)) {
+            return Ok(Some(result_cost(g, algorithm)?));
+        }
+        buf.clear();
+        neighbors(arena.get(vid), &mut buf);
+        for (w, weight) in buf.drain(..) {
+            if weight < 0 {
+                return Err(format!("{algorithm}: отрицательный вес ребра {weight}"));
+            }
+            let tentative_g = g + i128::from(weight);
+            let (wid, inserted) = arena.get_or_insert(w);
+            if inserted {
+                let f = tentative_g + i128::from(heuristic(arena.get(wid)).max(0));
+                g_score.push(tentative_g);
+                open.push(f, tentative_g, wid);
+            } else if tentative_g < g_score[wid as usize] {
+                let f = tentative_g + i128::from(heuristic(arena.get(wid)).max(0));
+                g_score[wid as usize] = tentative_g;
+                open.push(f, tentative_g, wid);
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Специализированный A* для произвольных `Eq + Hash`-состояний (`i64`, `u128`, `Bits`, `String`, кортежи)
+/// с единичными весами рёбер (`cost = 1`):
+/// - прямой переиспользуемый буфер `&mut Vec<T>` без `dyn`-диспетчеризации и без аллокаций в горячем цикле,
+/// - без клонирования текущего состояния `v` и соседей `w` (соседи перемещаются прямо в арену),
+/// - мгновенный пропуск петель `w == v` до хэширования,
+/// - компактный 4-байтный `g_score: Vec<u32>` без таблицы предков.
+pub fn astar_unit_each<T: Eq + Hash>(
+    start: T,
+    mut is_goal: impl FnMut(&T) -> bool,
+    mut neighbors: impl FnMut(&T, &mut Vec<T>),
+    mut heuristic: impl FnMut(&T) -> i64,
+) -> Option<i64> {
+    let mut arena = StateArena::new();
+    let f0 = i128::from(heuristic(&start).max(0));
+    let (start_id, _) = arena.get_or_insert(start);
+    let mut g_score = vec![0u32];
+    let mut open = AdaptiveOpenQueue::new();
+    open.push(f0, 0, start_id);
+    let mut buf: Vec<T> = Vec::with_capacity(8);
+
+    while let Some((g_i128, vid)) = open.pop() {
+        // Инвариант: старт имеет g = 0, каждый шаг увеличивает g через `checked_add(1)` в `u32`,
+        // поэтому любое значение g в очереди лежит в `0..=u32::MAX`.
+        debug_assert!(g_i128 >= 0 && g_i128 <= u32::MAX as i128);
+        let g = g_i128 as u32;
+        if g > g_score[vid as usize] {
+            continue;
+        }
+        {
+            let v = arena.get(vid);
+            if is_goal(v) {
+                return Some(i64::from(g));
+            }
+            buf.clear();
+            neighbors(v, &mut buf);
+        }
+        let Some(next_g) = g.checked_add(1) else {
+            continue;
+        };
+        let next_g_i128 = i128::from(next_g);
+        for w in buf.drain(..) {
+            if w == *arena.get(vid) {
+                continue;
+            }
+            let (wid, inserted) = arena.get_or_insert(w);
+            if inserted {
+                let f = next_g_i128 + i128::from(heuristic(arena.get(wid)).max(0));
+                g_score.push(next_g);
+                open.push(f, next_g_i128, wid);
+            } else if next_g < g_score[wid as usize] {
+                let f = next_g_i128 + i128::from(heuristic(arena.get(wid)).max(0));
+                g_score[wid as usize] = next_g;
+                open.push(f, next_g_i128, wid);
+            }
+        }
+    }
+    None
 }
 
 /// Неориентированный список смежности по рёбрам; соседи без повторов в порядке появления.
@@ -1154,5 +1856,228 @@ mod tests {
         );
         assert!(try_covered_len(&[(i64::MIN, i64::MAX)]).is_err());
         assert!(try_covered_len(&[(0, i64::MAX), (-10, 0)]).is_err());
+    }
+
+    #[test]
+    fn state_arena_simd_probe_and_growth() {
+        let mut arena: StateArena<(u128, u128, u128, u128)> = StateArena::new();
+        for i in 0u128..2000 {
+            let key = (i, i.wrapping_mul(37), i << 64, !i);
+            let (id, inserted) = arena.get_or_insert(key);
+            assert!(inserted);
+            assert_eq!(id as u128, i);
+        }
+        // Повторные вставки возвращают те же id без дублей.
+        for i in 0u128..2000 {
+            let key = (i, i.wrapping_mul(37), i << 64, !i);
+            let (id, inserted) = arena.get_or_insert(key);
+            assert!(!inserted);
+            assert_eq!(id as u128, i);
+            assert_eq!(*arena.get(id), key);
+        }
+        assert_eq!(arena.states.len(), 2000);
+    }
+
+    #[test]
+    fn adaptive_open_queue_buckets_non_monotone_and_heap_switch() {
+        let mut q = AdaptiveOpenQueue::new();
+        q.push(128, 100, 1);
+        q.push(64, 50, 2);
+        q.push(63, 40, 3);
+        q.push(0, 0, 4);
+        // Немонотонная вставка меньшего f после частичного извлечения
+        assert_eq!(q.pop(), Some((0, 4)));
+        q.push(1, 1, 5);
+        assert_eq!(q.pop(), Some((1, 5)));
+        assert_eq!(q.pop(), Some((40, 3)));
+        // Переключение в режим кучи при f >= BUCKET_LIMIT сохраняет оставшиеся элементы в корзинах
+        q.push(BUCKET_LIMIT as i128 + 10, 1000, 6);
+        assert_eq!(q.pop(), Some((50, 2)));
+        assert_eq!(q.pop(), Some((100, 1)));
+        assert_eq!(q.pop(), Some((1000, 6)));
+        assert_eq!(q.pop(), None);
+    }
+
+    #[test]
+    fn astar_fast_variants_match_astar() {
+        // Немонотонная допустимая эвристика
+        let edges = |v: &char| match v {
+            's' => vec![('a', 4), ('b', 1)],
+            'b' => vec![('a', 1)],
+            'a' => vec![('g', 4)],
+            _ => vec![],
+        };
+        let h = |v: &char| if *v == 'b' { 4 } else { 0 };
+        assert_eq!(astar_cost('s', |&v| v == 'g', edges, h, 1), Some(6));
+        assert_eq!(
+            astar_cost_each('s', |&v| v == 'g', |&v, out| out.extend(edges(&v)), h, 1,),
+            Some(6)
+        );
+        assert!(
+            try_astar_cost_each(
+                0i64,
+                |&v| v == 1,
+                |_, out| out.push((1, -2)),
+                |_| 0,
+                "astar",
+            )
+            .is_err()
+        );
+
+        // astar_unit_each с гибридным ключом Bits (и Inline, и Sparse > 512) без лишних клонов
+        let start = crate::Bits::from_slice(&[0, 600], 1);
+        let goal = crate::Bits::from_slice(&[5, 605], 1);
+        let steps = astar_unit_each(
+            start,
+            |b| b == &goal,
+            |b, out| {
+                out.push(b.shl(1, 1));
+                out.push(b.shr(1, 1));
+            },
+            |b| (5 - b.first().unwrap_or(0)).abs(),
+        );
+        assert_eq!(steps, Some(5));
+    }
+
+    #[test]
+    fn ordered_open_queue_matches_heap_order_before_and_after_switch() {
+        let mut q = OrderedOpenQueue::new();
+        // В одной корзине f=10: разный g и одинаковый g с разными id.
+        q.push(10, 4, 3);
+        q.push(10, 6, 2);
+        q.push(10, 6, 1);
+        q.push(10, 4, 0);
+        // В корзине f=20: будут перенесены в Heap при переключении.
+        q.push(20, 5, 8);
+        q.push(20, 9, 7);
+        q.push(20, 9, 4);
+        q.push(20, 5, 5);
+
+        // В режиме Buckets: (min f, max g, min id)
+        assert_eq!(q.pop(), Some((6, 1)));
+        assert_eq!(q.pop(), Some((6, 2)));
+        assert_eq!(q.pop(), Some((4, 0)));
+        // Переключаемся в Heap посередине извлечения корзины f=10
+        q.push(BUCKET_LIMIT as i128 + 5, 100, 9);
+        assert_eq!(q.pop(), Some((4, 3)));
+        assert_eq!(q.pop(), Some((9, 4)));
+        assert_eq!(q.pop(), Some((9, 7)));
+        assert_eq!(q.pop(), Some((5, 5)));
+        assert_eq!(q.pop(), Some((5, 8)));
+        assert_eq!(q.pop(), Some((100, 9)));
+        assert_eq!(q.pop(), None);
+    }
+
+    #[test]
+    fn dijkstra_path_and_astar_tie_breaking_is_weight_scale_invariant() {
+        for w in [1i64, 65_535, 65_536, 70_000] {
+            let diamond = |v: &i64| match *v {
+                0 => vec![(1, w), (2, w)],
+                1 => vec![(3, w)],
+                2 => vec![(3, w)],
+                _ => vec![],
+            };
+            let expected = Some((2 * w, vec![0, 1, 3]));
+            assert_eq!(
+                dijkstra_path(0, |&v| v == 3, diamond, 1),
+                expected,
+                "dijkstra_path w={w}"
+            );
+            assert_eq!(
+                dijkstra_path_each(0, |&v| v == 3, |v, out| out.extend(diamond(v)), 1),
+                expected,
+                "dijkstra_path_each w={w}"
+            );
+            assert_eq!(
+                astar(0, |&v| v == 3, diamond, |_| 0, 1),
+                expected,
+                "astar h=0 w={w}"
+            );
+            assert_eq!(
+                astar_each(0, |&v| v == 3, |v, out| out.extend(diamond(v)), |_| 0, 1),
+                expected,
+                "astar_each h=0 w={w}"
+            );
+
+            // Обратный порядок соседей даёт первый обнаруженный путь [0, 2, 3] для всех масштабов.
+            let rev_diamond = |v: &i64| match *v {
+                0 => vec![(2, w), (1, w)],
+                1 => vec![(3, w)],
+                2 => vec![(3, w)],
+                _ => vec![],
+            };
+            let rev_expected = Some((2 * w, vec![0, 2, 3]));
+            assert_eq!(
+                dijkstra_path(0, |&v| v == 3, rev_diamond, 1),
+                rev_expected,
+                "rev dijkstra_path w={w}"
+            );
+            assert_eq!(
+                astar(0, |&v| v == 3, rev_diamond, |_| 0, 1),
+                rev_expected,
+                "rev astar w={w}"
+            );
+        }
+
+        // A* с равным f и разным g: узел 1 (больший g = 2*w) вставляется раньше узла 2 (g = 1*w),
+        // поэтому max-g tie-breaking должен выбирать [0, 1, 3] независимо от масштаба веса и перехода
+        // из Buckets в Heap в середине поиска.
+        for (w, decoy_edge) in [(1i64, false), (1, true), (16_384, false), (70_000, false)] {
+            let edges = |v: &i64| match *v {
+                0 => {
+                    let mut next = vec![(1, 2 * w), (2, w)];
+                    if decoy_edge {
+                        // Принудительный переход Buckets -> Heap, пока узлы 1 и 2 лежат в корзине f=4*w.
+                        next.push((9, 70_000));
+                    }
+                    next
+                }
+                1 => vec![(3, 2 * w)],
+                2 => vec![(3, 3 * w)],
+                _ => vec![],
+            };
+            let h = |v: &i64| match *v {
+                1 => 2 * w,
+                2 => 3 * w,
+                _ => 0,
+            };
+            let expected = Some((4 * w, vec![0, 1, 3]));
+            assert_eq!(
+                astar(0, |&v| v == 3, edges, h, 1),
+                expected,
+                "astar max-g w={w} decoy={decoy_edge}"
+            );
+            assert_eq!(
+                astar_each(0, |&v| v == 3, |v, out| out.extend(edges(v)), h, 1),
+                expected,
+                "astar_each max-g w={w} decoy={decoy_edge}"
+            );
+        }
+
+        // Двухэтапный переход Buckets -> Heap: первый узел 1 раскрывается ещё в Buckets
+        // (выигрывая у 2 по max g), и уже при его раскрытии добавляется ребро с f >= 65_536,
+        // переводя очередь в Heap до разрешения второй пары с равным f (4 и 5).
+        for w in [1i64, 10_000, 70_000] {
+            let edges = |v: &i64| match *v {
+                0 => vec![(1, 2 * w), (2, w)],
+                1 => vec![(4, 2 * w), (5, w), (99, 70_000)],
+                2 => vec![(4, 3 * w)],
+                4 => vec![(6, 2 * w)],
+                5 => vec![(6, 3 * w)],
+                _ => vec![],
+            };
+            let h = |v: &i64| match *v {
+                1 => 4 * w,
+                2 => 5 * w,
+                4 => 2 * w,
+                5 => 3 * w,
+                _ => 0,
+            };
+            assert_eq!(
+                astar(0, |&v| v == 6, edges, h, 1),
+                Some((6 * w, vec![0, 1, 4, 6])),
+                "two-stage mid-search transition w={w}"
+            );
+        }
     }
 }

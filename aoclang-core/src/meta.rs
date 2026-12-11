@@ -402,6 +402,7 @@ pub fn canonical_type_str(ty: &Type, type_names: &HashMap<TypeId, String>) -> St
         }
         Type::Grid => "Grid".to_string(),
         Type::RectIndex => "RectIndex".to_string(),
+        Type::Bits => "Bits".to_string(),
         Type::VisScene => "VisScene".to_string(),
         Type::AABox(d) => format!("AABox<{d}>"),
         Type::Segment(d) => format!("Segment<{d}>"),

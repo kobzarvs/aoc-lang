@@ -929,6 +929,7 @@ fn replace_pipe_it_stmt(stmt: &Stmt, var_name: &str) -> Stmt {
 fn has_attr_for_type(ty: &Type, name: &str) -> bool {
     match ty {
         Type::Grid => matches!(name, "w" | "h" | "rows" | "cols"),
+        Type::Bits => matches!(name, "empty"),
         Type::AABox(2) => matches!(
             name,
             "lo" | "hi"
@@ -1018,8 +1019,12 @@ struct BoundMethodStep {
 
 /// Есть ли у типа метод с указанным именем (с учётом числа дополнительных аргументов).
 fn has_method_for_type(ty: &Type, name: &str, extra_args: usize) -> bool {
-    // `find`, `any`, `all`, `count` без доп. аргументов — всегда свободные функции масок.
-    if extra_args == 0 && matches!(name, "find" | "any" | "all" | "count") {
+    // `find`, `any`, `all`, `count` без доп. аргументов — свободные функции масок,
+    // кроме нульарных методов `Bits.count()` и `Bits.any()`.
+    if extra_args == 0
+        && matches!(name, "find" | "any" | "all" | "count")
+        && !matches!(ty, Type::Bits)
+    {
         return false;
     }
     match ty {
@@ -1171,6 +1176,24 @@ fn has_method_for_type(ty: &Type, name: &str, extra_args: usize) -> bool {
                 | "regions"
         ),
         Type::RectIndex => matches!(name, "any" | "count"),
+        Type::Bits => matches!(
+            name,
+            "with_bit"
+                | "without_bit"
+                | "flip_bit"
+                | "get"
+                | "contains"
+                | "count"
+                | "any"
+                | "overlaps"
+                | "invert"
+                | "first"
+                | "last"
+                | "bits"
+                | "max_at"
+                | "min_at"
+                | "sum_at"
+        ),
         Type::VisScene => super::vis::is_vis_scene_method(name),
         Type::AABox(_) => matches!(
             name,

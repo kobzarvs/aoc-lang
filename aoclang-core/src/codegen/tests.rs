@@ -1339,3 +1339,133 @@ fn annotated_void_functions_do_not_emit_no_return() {
         "процедуры не должны генерировать лишний -> ():\n{code}"
     );
 }
+
+#[test]
+fn bits_and_zero_alloc_astar_lowering() {
+    let code = generated(concat!(
+        "part1:\n",
+        "    start = Bits([0, 600])\n",
+        "    goal = Bits([2, 602])\n",
+        "    mask = Bits(0..700)\n",
+        "    ws = [10 - (i % 10) for i in 0..700]\n",
+        "    cost, _ = astar(\n",
+        "        start,\n",
+        "        goal,\n",
+        "        b => [(((b & mask) << 1) | (b -- mask), 1), (((b & mask) >> 1) | (b -- mask), 1)],\n",
+        "        b => b.max_at(ws),\n",
+        "    )!\n",
+        "    c2 = astar(0, 4, v => [(v + d, 1) for d in [-1, 1]], v => abs(4 - v))![0]\n",
+        "    res = astar(0, 3, v => [(v + 1, 2)], v => 3 - v)!\n",
+        "    dc, _ = dijkstra_path(0, 3, v => [(v + 1, 2)])!\n",
+        "    inv = start.invert(8)\n",
+        "    print(cost, c2, res[0], dc, len(start), 600 in start, start.overlaps(mask), inv)\n",
+    ));
+    assert!(
+        code.contains("aoclang::Bits::from_slice")
+            && code.contains(".shift_masked_left(")
+            && code.contains(".shift_masked_right(")
+            && code.contains(".max_at("),
+        "должны генерироваться вызовы Bits и слитые сдвиги:\n{code}"
+    );
+    assert_eq!(
+        code.matches("aoclang::algo::astar_unit_each(").count(),
+        2,
+        "cost, _ = astar(...)! и astar(...)![0] с весом 1 должны понижаться в astar_unit_each ровно по одному разу:\n{code}"
+    );
+    assert_eq!(
+        code.matches("aoclang::algo::astar_each(").count(),
+        1,
+        "astar с сохранением пути и литералом соседей должен понижаться в astar_each ровно один раз:\n{code}"
+    );
+    assert_eq!(
+        code.matches("aoclang::algo::dijkstra_cost_each(").count(),
+        1,
+        "dc, _ = dijkstra_path(...)! должен понижаться в dijkstra_cost_each ровно один раз:\n{code}"
+    );
+}
+
+#[test]
+fn bits_masked_shift_purity_and_sized_int_shift_lowering() {
+    let pure_and_impure = generated(concat!(
+        "common:\n",
+        "    log = [0]\n",
+        "    fn bump():\n",
+        "        log.append(1)\n",
+        "        return 1\n",
+        "part1:\n",
+        "    b = Bits([0, 4, 600])\n",
+        "    m = Bits([4, 600])\n",
+        "    w = 2\n",
+        "    k = 1\n",
+        "    p1 = ((b & m) >> w) | (b -- m)\n",
+        "    p2 = ((b & m) << (k + 1)) | (b -- m)\n",
+        "    i1 = ((b & m) << do { b = b.with_bit(60); 1 }) | (b -- m)\n",
+        "    i2 = ((b & m) << bump()) | (b -- m)\n",
+        "    print(p1, p2, i1, i2, len(log))\n",
+    ));
+    assert_eq!(
+        pure_and_impure.matches(".shift_masked_right(").count(),
+        1,
+        "чистый ((b & m) >> w) | (b -- m) должен сливаться ровно один раз:\n{pure_and_impure}"
+    );
+    assert_eq!(
+        pure_and_impure.matches(".shift_masked_left(").count(),
+        1,
+        "сливаться должен только чистый ((b & m) << (k + 1)) | (b -- m), но не do/call:\n{pure_and_impure}"
+    );
+
+    let shifts = generated(concat!(
+        "part1:\n",
+        "    b = Bits([5])\n",
+        "    m = Bits([5])\n",
+        "    u32v: u32 = 2\n",
+        "    u64v: u64 = 2\n",
+        "    u128v: u128 = 2\n",
+        "    i128v: i128 = 2\n",
+        "    x = 1\n",
+        "    print(b << u32v, b >> u64v, b << u128v, b >> i128v)\n",
+        "    print(((b & m) << u128v) | (b -- m))\n",
+        "    print(x << u32v, x << u128v, x >> i128v)\n",
+        "    print(u128v << x, u128v >> u32v)\n",
+    ));
+    assert!(
+        shifts.contains("i64::from(v_u32v)")
+            && shifts.contains("i64::try_from(v_u64v).unwrap_or(i64::MAX)")
+            && shifts.contains("i64::try_from(v_u128v).unwrap_or(i64::MAX)")
+            && shifts.contains(
+                "i128::clamp(v_i128v, i128::from(i64::MIN), i128::from(i64::MAX)) as i64"
+            )
+            && shifts.contains("i64::try_from(v_u128v).unwrap_or(64i64)")
+            && shifts.contains("i64::try_from(v_i128v).unwrap_or(-1i64)")
+            && shifts.contains(".checked_shl(")
+            && shifts.contains(".checked_shr(")
+            && shifts.contains("сдвиг вне допустимого диапазона"),
+        "ожидались безопасные приведения сдвигов Bits/Int/SizedInt:\n{shifts}"
+    );
+
+    let nostd_opts = crate::CompileOptions::nostd_default();
+    let nostd_art = crate::compile_with_options_and_entry(
+        "nostd_shift",
+        "fn main():\n    u: u32 = 1\n    k: u8 = 3\n    _ = u << k\n",
+        &nostd_opts,
+        None,
+    )
+    .expect("NoStd wrapping shift compiles");
+    assert!(
+        nostd_art.rust_code.contains(".wrapping_shl(u32::from("),
+        "в NoStd (Wrapping) ожидался wrapping_shl:\n{}",
+        nostd_art.rust_code
+    );
+
+    let generic_astar = generated(concat!(
+        "common:\n",
+        "    fn solve<T>(s: T, g: T) -> Opt<(int, List<T>)>:\n",
+        "        return astar(s, g, v => [(g, 1)] if v == s else [], _ => 0)\n",
+        "part1:\n",
+        "    print(solve(0, 1)!)\n",
+    ));
+    assert!(
+        generic_astar.contains("core::hash::Hash"),
+        "обобщённый astar должен генерировать ограничение core::hash::Hash:\n{generic_astar}"
+    );
+}

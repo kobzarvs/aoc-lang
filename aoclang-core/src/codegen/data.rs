@@ -54,6 +54,8 @@ enum CompTarget<'e> {
     List(&'e Expr),
     Set(&'e Expr),
     Dict(&'e Expr, &'e Expr),
+    EmitWeighted(&'e Expr, &'e Expr, &'e str, Type),
+    EmitUnit(&'e Expr, &'e str, Type),
 }
 
 /// Методы, меняющие контейнер на месте.
@@ -344,6 +346,12 @@ impl<'a> Gen<'a> {
     pub(super) fn index(&mut self, expr: &Expr, recv: &Expr, index: &Expr) -> Code {
         let line = expr.line;
         let ty = self.ty(expr);
+        // `astar(...)![0]` / `dijkstra_path(...)![0]` — отбрасываем путь и сразу вызываем cost-only поиск.
+        if matches!(index.kind, ExprKind::Int { neg: false, mag: 0 })
+            && let Some(cost_code) = self.try_weighted_search_unwrap_cost(recv)
+        {
+            return cost_code;
+        }
         let recv_ty = self.ty(recv);
         let packed_attr = if let Type::Array { len, .. } = &recv_ty
             && let ExprKind::Attr {
@@ -675,6 +683,7 @@ impl<'a> Gen<'a> {
                 c.place()
             ),
             Type::RectIndex => format!("{}.contains({})", c.place(), it.value()),
+            Type::Bits => format!("{}.contains({})", c.place(), it.value()),
             Type::AABox(_) | Type::Segment(_) | Type::Ray(_) | Type::Line(_) | Type::Ball(_) => {
                 geom::geom_membership_text(it, c)
             }
@@ -888,8 +897,17 @@ impl<'a> Gen<'a> {
                 )));
                 (positions, None)
             }
+            Type::Bits => {
+                let indices = self.fresh();
+                pre.push(stmt_line(format!(
+                    "let {indices}: Vec<i64> = {source}.bits();"
+                )));
+                (indices, None)
+            }
             _ => {
-                unreachable!("перебор списка, строки, словаря, множества, сетки или прямоугольника")
+                unreachable!(
+                    "перебор списка, строки, словаря, множества, сетки, прямоугольника или битборда (Bits)"
+                )
             }
         }
     }
@@ -1297,8 +1315,10 @@ impl<'a> Gen<'a> {
         let meta = self.analysis.comp_clauses[&expr.id].clone();
         let mut extra_exprs: Vec<&Expr> = Vec::new();
         match target {
-            CompTarget::List(e) | CompTarget::Set(e) => extra_exprs.push(e),
-            CompTarget::Dict(k, v) => {
+            CompTarget::List(e) | CompTarget::Set(e) | CompTarget::EmitUnit(e, ..) => {
+                extra_exprs.push(e);
+            }
+            CompTarget::Dict(k, v) | CompTarget::EmitWeighted(k, v, ..) => {
                 extra_exprs.push(k);
                 extra_exprs.push(v);
             }
@@ -1326,15 +1346,21 @@ impl<'a> Gen<'a> {
         });
         let mut pre = Vec::new();
         let acc = self.fresh();
-        let init = match target {
-            CompTarget::List(_) => "Vec::new()",
-            CompTarget::Set(_) => "std::collections::BTreeSet::new()",
-            CompTarget::Dict(..) => "std::collections::BTreeMap::new()",
-        };
-        pre.push(stmt_line(format!(
-            "let mut {acc}: {} = {init};",
-            self.rust_type(&ty)
-        )));
+        match target {
+            CompTarget::List(_) | CompTarget::Set(_) | CompTarget::Dict(..) => {
+                let init = match target {
+                    CompTarget::List(_) => "Vec::new()",
+                    CompTarget::Set(_) => "std::collections::BTreeSet::new()",
+                    CompTarget::Dict(..) => "std::collections::BTreeMap::new()",
+                    _ => unreachable!(),
+                };
+                pre.push(stmt_line(format!(
+                    "let mut {acc}: {} = {init};",
+                    self.rust_type(&ty)
+                )));
+            }
+            CompTarget::EmitWeighted(..) | CompTarget::EmitUnit(..) => {}
+        }
 
         let mut level = 0usize;
         let mut open_braces: Vec<usize> = Vec::new();
@@ -1431,6 +1457,25 @@ impl<'a> Gen<'a> {
                 };
                 pre.push(deep(level, format!("{acc}.insert({kv}, {vv});")));
             }
+            CompTarget::EmitWeighted(w_expr, cost_expr, emit_fn, ref state_ty) => {
+                let wc = self.expr_as(w_expr, Some(state_ty));
+                let cc = self.expr_as(cost_expr, Some(&Type::Int));
+                let (wc_pre, [wc, cc]) = self.materialize_pair(wc, cc);
+                pre.extend(shift(wc_pre, level));
+                if wc.ty != Type::Never && cc.ty != Type::Never {
+                    let wv = self.stored(state_ty, &wc);
+                    let cv = self.stored(&Type::Int, &cc);
+                    pre.push(deep(level, format!("{emit_fn}.push(({wv}, {cv}));")));
+                }
+            }
+            CompTarget::EmitUnit(w_expr, emit_fn, ref state_ty) => {
+                let wc = self.expr_as(w_expr, Some(state_ty));
+                pre.extend(shift(wc.pre.clone(), level));
+                if wc.ty != Type::Never {
+                    let wv = self.stored(state_ty, &wc);
+                    pre.push(deep(level, format!("{emit_fn}.push({wv});")));
+                }
+            }
         }
 
         for close_level in open_braces.into_iter().rev() {
@@ -1444,10 +1489,16 @@ impl<'a> Gen<'a> {
             .declarations()
             .map(stmt_line);
         pre.splice(0..0, decls);
+        let (val, out_ty) = match target {
+            CompTarget::EmitWeighted(..) | CompTarget::EmitUnit(..) => {
+                (Val::Owned("()".to_string()), Type::Unit)
+            }
+            _ => (Val::Owned(acc), ty),
+        };
         Code {
             pre,
-            val: Val::Owned(acc),
-            ty,
+            val,
+            ty: out_ty,
             deferred_effect: false,
         }
     }
@@ -2595,6 +2646,10 @@ impl<'a> Gen<'a> {
                 "rows" | "cols" => format!("({place}).{name}()"),
                 _ => unreachable!("у сетки есть поля w, h, rows, cols"),
             },
+            Type::Bits => match name {
+                "empty" => format!("({place}).is_empty()"),
+                _ => unreachable!("у Bits есть поле empty"),
+            },
             Type::AABox(_) | Type::Segment(_) | Type::Ray(_) | Type::Line(_) | Type::Ball(_) => {
                 geom::geom_attr_text(&place, &recv_ty, name, expr.line)
             }
@@ -3502,6 +3557,17 @@ impl<'a> Gen<'a> {
                 let diag = named_text("diag", "false");
                 format!("{place}.regions({diag})")
             }
+            (Type::Bits, "with_bit" | "without_bit" | "flip_bit" | "invert") => {
+                format!("{place}.{name}({}, {line})", arg(0))
+            }
+            (Type::Bits, "get" | "contains") => format!("{place}.contains({})", arg(0)),
+            (Type::Bits, "count" | "any" | "first" | "last" | "bits") => {
+                format!("{place}.{name}()")
+            }
+            (Type::Bits, "overlaps") => format!("{place}.overlaps({})", arg_ref(0)),
+            (Type::Bits, "max_at" | "min_at" | "sum_at") => {
+                format!("{place}.{name}({}, {line})", arg_ref(0))
+            }
             (Type::RectIndex, "any" | "count") => {
                 let border = named_text("border", "true");
                 if positional.len() == 1 {
@@ -3640,6 +3706,9 @@ impl<'a> Gen<'a> {
     ) -> Option<Code> {
         let line = expr.line;
         let ty = self.ty(expr);
+        if matches!(name, "astar" | "dijkstra_path") {
+            return Some(self.emit_weighted_search(expr, name, args, false));
+        }
         let mutating = matches!(
             name,
             "rotate!" | "roll!" | "rotate_to!" | "roll_to!" | "sorted!"
@@ -3733,6 +3802,7 @@ impl<'a> Gen<'a> {
         let text = match name {
             "len" => match &codes[0].ty {
                 Type::Grid => format!("(({}.w * {}.h) as i64)", codes[0].place(), codes[0].place()),
+                Type::Bits => format!("{}.count()", codes[0].place()),
                 Type::AABox(_) => format!("{}.cells({line})", codes[0].place()),
                 Type::Str => format!("({}.chars().count() as i64)", codes[0].place()),
                 _ => format!("({}.len() as i64)", codes[0].place()),
@@ -4400,6 +4470,16 @@ impl<'a> Gen<'a> {
                 Type::Str => format!("aoclang::Grid::from_text({}, {line})", refer(0)),
                 _ => format!("aoclang::Grid::from_lines({}, {line})", refer(0)),
             },
+            "Bits" => {
+                if codes.is_empty() {
+                    "aoclang::Bits::ZERO".to_string()
+                } else {
+                    match &codes[0].ty {
+                        Type::Set(_) => format!("aoclang::Bits::from_set({}, {line})", refer(0)),
+                        _ => format!("aoclang::Bits::from_slice({}, {line})", refer(0)),
+                    }
+                }
+            }
             "RectIndex" => match &codes[0].ty {
                 Type::Set(_) => format!("aoclang::RectIndex::from_set({})", refer(0)),
                 _ => format!("aoclang::RectIndex::from_slice({})", refer(0)),
@@ -4573,7 +4653,7 @@ impl<'a> Gen<'a> {
                     )
                 }
             }
-            "dijkstra_path" | "dijkstra_best" => {
+            "dijkstra_best" => {
                 let goal_fn = if matches!(codes[1].ty, Type::Func { .. }) {
                     self.callback(&codes[1])
                 } else {
@@ -4582,24 +4662,9 @@ impl<'a> Gen<'a> {
                     format!("|__v| *__v == {g}")
                 };
                 format!(
-                    "aoclang::algo::{name}({}, {goal_fn}, {}, {line})",
+                    "aoclang::algo::dijkstra_best({}, {goal_fn}, {}, {line})",
                     value(0),
                     self.callback(&codes[2])
-                )
-            }
-            "astar" => {
-                let goal_fn = if matches!(codes[1].ty, Type::Func { .. }) {
-                    self.callback(&codes[1])
-                } else {
-                    let g = self.fresh();
-                    pre.push(stmt_line(format!("let {g} = {};", value(1))));
-                    format!("|__v| *__v == {g}")
-                };
-                format!(
-                    "aoclang::algo::astar({}, {goal_fn}, {}, {}, {line})",
-                    value(0),
-                    self.callback(&codes[2]),
-                    self.callback(&codes[3])
                 )
             }
             "graph" | "digraph" | "wgraph" | "wdigraph" => {
@@ -4775,6 +4840,407 @@ impl<'a> Gen<'a> {
             }
             _ => scalar(&code.value(), &code.ty, true),
         }
+    }
+
+    /// Проверяет, является ли выражение `astar(...)!` или `dijkstra_path(...)!`, и понижает его
+    /// в cost-only вариант (`astar_unit_each` / `astar_cost_each` / `astar_cost` / `dijkstra_cost_each`).
+    pub(super) fn try_weighted_search_unwrap_cost(&mut self, value: &Expr) -> Option<Code> {
+        let value = self.analysis.lowered.get(&value.id).unwrap_or(value);
+        let ExprKind::Unwrap(inner) = &value.kind else {
+            return None;
+        };
+        let inner = self.analysis.lowered.get(&inner.id).unwrap_or(inner);
+        let ExprKind::Call { func, args } = &inner.kind else {
+            return None;
+        };
+        if self.analysis.resolved_call_targets.contains_key(&func.id) {
+            return None;
+        }
+        let bname = match self.analysis.resolved_refs.get(&func.id) {
+            Some(crate::infer::ResolvedRef::Builtin(b)) => b.as_str(),
+            Some(_) => return None,
+            None => match &func.kind {
+                ExprKind::Name(n) => {
+                    if self.analysis.names.contains_key(&func.id)
+                        && matches!(self.ty(func), Type::Func { .. })
+                    {
+                        return None;
+                    }
+                    if self.function_key(n).is_some() {
+                        return None;
+                    }
+                    n.as_str()
+                }
+                _ => return None,
+            },
+        };
+        let expected_args = match bname {
+            "astar" => 4,
+            "dijkstra_path" => 3,
+            _ => return None,
+        };
+        if args.len() != expected_args || args.iter().any(|a| a.name.is_some()) {
+            return None;
+        }
+        let opt_code = self.emit_weighted_search(inner, bname, args, true);
+        let pre = opt_code.pre.clone();
+        if opt_code.ty == Type::Never {
+            return Some(self.never_code_from(pre, &[opt_code], Type::Int));
+        }
+        let text = self.unwrap_opt_call(&opt_code.value(), value.line);
+        Some(self.result(text, Type::Int, pre))
+    }
+
+    /// Генерирует вызов `astar` / `dijkstra_path` с автоматическим понижением:
+    /// - безаллокационный колбэк `emit` для литеральных списков `[(w, c), ...]` и включений `[(w, c) for ...]`;
+    /// - `astar_cost_each` / `astar_unit_each` / `dijkstra_cost_each` при `cost_only = true`.
+    fn emit_weighted_search(
+        &mut self,
+        expr: &Expr,
+        name: &str,
+        args: &[Arg],
+        cost_only: bool,
+    ) -> Code {
+        let line = expr.line;
+        let out_ty = if cost_only {
+            Type::Opt(Box::new(Type::Int))
+        } else {
+            self.ty(expr)
+        };
+        let cb_mut_ctx = self.inline_args_need_mut_ctx(args);
+        let state_ty = self.ty(&args[0].value);
+        let is_astar = name == "astar";
+        let allow_unit = cost_only && is_astar;
+
+        let eval_arg = |g: &mut Self, idx: usize| -> Code {
+            let arg_expr = &args[idx].value;
+            let code = g.expr(arg_expr);
+            let should_snapshot = !matches!(code.ty, Type::Func { .. })
+                && ((cb_mut_ctx && g.touches_common_place(&code))
+                    || g.inline_args_mutate_var(args, arg_expr));
+            if should_snapshot {
+                g.snapshot(code)
+            } else {
+                code
+            }
+        };
+
+        let start_code = eval_arg(self, 0);
+        let goal_code = eval_arg(self, 1);
+        let heur_code = if is_astar {
+            Some(eval_arg(self, 3))
+        } else {
+            None
+        };
+
+        let emit_neighbors =
+            self.try_emit_weighted_neighbors_lambda(&args[2].value, &state_ty, allow_unit);
+        let fallback_neighbors = if emit_neighbors.is_none() {
+            Some(eval_arg(self, 2))
+        } else {
+            None
+        };
+
+        let mut raw = vec![start_code, goal_code];
+        if let Some(nb) = fallback_neighbors {
+            raw.push(nb);
+        }
+        if let Some(h) = heur_code {
+            raw.push(h);
+        }
+        let (mut pre, codes) = self.materialize(raw);
+        if codes.iter().any(|c| c.ty == Type::Never) {
+            return self.never_code_from(pre, &codes, out_ty);
+        }
+
+        let start_val = codes[0].value();
+        let goal_fn = if matches!(codes[1].ty, Type::Func { .. }) {
+            self.callback(&codes[1])
+        } else {
+            let g = self.fresh();
+            pre.push(stmt_line(format!("let {g} = {};", codes[1].value())));
+            format!("|__v| __v == &{g}")
+        };
+        let (nb_code_opt, heur_code_opt) = match (emit_neighbors.is_none(), is_astar) {
+            (true, true) => (Some(&codes[2]), Some(&codes[3])),
+            (true, false) => (Some(&codes[2]), None),
+            (false, true) => (None, Some(&codes[2])),
+            (false, false) => (None, None),
+        };
+        let heur_fn = heur_code_opt.map(|h| self.callback(h));
+
+        let text = match (is_astar, cost_only, emit_neighbors) {
+            (true, true, Some((nb_cb, true))) => format!(
+                "aoclang::algo::astar_unit_each({start_val}, {goal_fn}, {nb_cb}, {})",
+                heur_fn.expect("эвристика astar"),
+            ),
+            (true, true, Some((nb_cb, false))) => format!(
+                "aoclang::algo::astar_cost_each({start_val}, {goal_fn}, {nb_cb}, {}, {line})",
+                heur_fn.expect("эвристика astar"),
+            ),
+            (true, true, None) => format!(
+                "aoclang::algo::astar_cost({start_val}, {goal_fn}, {}, {}, {line})",
+                self.callback(nb_code_opt.expect("соседи astar")),
+                heur_fn.expect("эвристика astar"),
+            ),
+            (true, false, Some((nb_cb, _))) => format!(
+                "aoclang::algo::astar_each({start_val}, {goal_fn}, {nb_cb}, {}, {line})",
+                heur_fn.expect("эвристика astar"),
+            ),
+            (true, false, None) => format!(
+                "aoclang::algo::astar({start_val}, {goal_fn}, {}, {}, {line})",
+                self.callback(nb_code_opt.expect("соседи astar")),
+                heur_fn.expect("эвристика astar"),
+            ),
+            (false, true, Some((nb_cb, _))) => format!(
+                "aoclang::algo::dijkstra_cost_each({start_val}, {goal_fn}, {nb_cb}, {line})",
+            ),
+            (false, true, None) => {
+                let nb_cb = self.callback(nb_code_opt.expect("соседи dijkstra_path"));
+                format!(
+                    "aoclang::algo::dijkstra_cost_each({start_val}, {goal_fn}, |__v, __out| {{ __out.extend(({nb_cb})(__v)); }}, {line})",
+                )
+            }
+            (false, false, Some((nb_cb, _))) => format!(
+                "aoclang::algo::dijkstra_path_each({start_val}, {goal_fn}, {nb_cb}, {line})",
+            ),
+            (false, false, None) => format!(
+                "aoclang::algo::dijkstra_path({start_val}, {goal_fn}, {}, {line})",
+                self.callback(nb_code_opt.expect("соседи dijkstra_path")),
+            ),
+        };
+        self.result(text, out_ty, pre)
+    }
+
+    /// Если `expr` — встроенная стрелочная функция `v => [(w1, c1), ...]` или `v => [(w, c) for ...]`,
+    /// генерирует безаллокационный колбэк `|v, emit| { ... }` и возвращает `(rust_code, is_unit_only)`.
+    fn try_emit_weighted_neighbors_lambda(
+        &mut self,
+        expr: &Expr,
+        state_ty: &Type,
+        allow_unit: bool,
+    ) -> Option<(String, bool)> {
+        let expr = self.analysis.lowered.get(&expr.id).unwrap_or(expr);
+        let ExprKind::Lambda { params, body } = &expr.kind else {
+            return None;
+        };
+        if self.analysis.stored_lambdas.contains(&expr.id) {
+            return None;
+        }
+        let Type::Func {
+            tier,
+            params: param_types,
+            ..
+        } = self.ty(expr)
+        else {
+            return None;
+        };
+        if matches!(tier, crate::types::FuncTier::ExternC) {
+            return None;
+        }
+        let body = self.analysis.lowered.get(&body.id).unwrap_or(body);
+        let is_one = |e: &Expr| matches!(e.kind, ExprKind::Int { neg: false, mag: 1 });
+        enum BodyPlan<'a> {
+            List(&'a [Expr], bool),
+            Comp(&'a Expr, &'a Expr, &'a [CompClause], bool),
+        }
+        let plan = match &body.kind {
+            ExprKind::List(items) => {
+                let mut all_pairs = true;
+                let mut all_unit = allow_unit;
+                for item in items {
+                    let item = self.analysis.lowered.get(&item.id).unwrap_or(item);
+                    if let ExprKind::Tuple(ps) = &item.kind
+                        && ps.len() == 2
+                    {
+                        if !is_one(&ps[1]) {
+                            all_unit = false;
+                        }
+                    } else {
+                        all_pairs = false;
+                        break;
+                    }
+                }
+                if !all_pairs {
+                    return None;
+                }
+                BodyPlan::List(items.as_slice(), all_unit)
+            }
+            ExprKind::Comprehension {
+                expr: item,
+                clauses,
+            } => {
+                let item = self.analysis.lowered.get(&item.id).unwrap_or(item);
+                let ExprKind::Tuple(ps) = &item.kind else {
+                    return None;
+                };
+                if ps.len() != 2 {
+                    return None;
+                }
+                let unit_only = allow_unit && is_one(&ps[1]);
+                BodyPlan::Comp(&ps[0], &ps[1], clauses.as_slice(), unit_only)
+            }
+            _ => return None,
+        };
+        let unit_only = match plan {
+            BodyPlan::List(_, u) | BodyPlan::Comp(_, _, _, u) => u,
+        };
+
+        let emit_fn = self.fresh();
+        let saved_by_ref = self.by_ref.clone();
+        let saved_by_mut = self.by_mut.clone();
+        let saved_captured_common = self.captured_common.clone();
+        let saved_ctx_owned = self.ctx_owned;
+        let lambda_scope = match crate::codegen::module_of(&self.scope()) {
+            Some(module_id) => Scope::ModFn {
+                module_id,
+                name: format!("λ{}", expr.id),
+            },
+            None => Scope::Fn {
+                section: scope_section(&self.scope()),
+                name: format!("λ{}", expr.id),
+            },
+        };
+        self.scopes.push(lambda_scope.clone());
+
+        let tuple_unpack = self.analysis.tuple_lambdas.contains(&expr.id);
+        let state_rty = self.rust_type(state_ty);
+        let param_sig = if tuple_unpack {
+            for param in params {
+                if param != "_" {
+                    self.by_ref.insert(param.clone());
+                    self.by_mut.remove(param);
+                    self.captured_common.remove(param);
+                }
+            }
+            format!("__tup: &{state_rty}")
+        } else {
+            let p = &params[0];
+            if p == "_" {
+                format!("_: &{state_rty}")
+            } else {
+                self.by_ref.insert(p.clone());
+                self.by_mut.remove(p);
+                self.captured_common.remove(p);
+                format!("v_{p}: &{state_rty}")
+            }
+        };
+        let emit_sig = if unit_only {
+            format!("{emit_fn}: &mut Vec<{state_rty}>")
+        } else {
+            format!("{emit_fn}: &mut Vec<({state_rty}, i64)>")
+        };
+
+        let saved_out = std::mem::take(&mut self.out);
+        let saved_indent = self.indent;
+        let saved_rs_line = self.rs_line;
+        self.in_temp_buf += 1;
+        self.indent += 1;
+
+        if tuple_unpack {
+            let pats: Vec<String> = params
+                .iter()
+                .map(|p| {
+                    if p == "_" {
+                        "_".to_string()
+                    } else {
+                        format!("ref v_{p}")
+                    }
+                })
+                .collect();
+            self.line(&format!("let ({}) = *__tup;", pats.join(", ")));
+        }
+        for (param, ty) in params.iter().zip(&param_types) {
+            if param != "_"
+                && self
+                    .analysis
+                    .mutated_lambda_params
+                    .contains(&(lambda_scope.clone(), param.clone()))
+            {
+                self.line(&format!(
+                    "let mut v_{param}: {} = (*v_{param}).clone();",
+                    self.rust_type(ty)
+                ));
+                self.by_ref.remove(param);
+            }
+        }
+        let locals = self.locals(&lambda_scope);
+        for (key, ty) in locals {
+            if params.contains(&key) {
+                continue;
+            }
+            let declaration = if self.needs_generic_default(&ty) {
+                format!(
+                    "let mut {}: {};",
+                    rust_ident(&key),
+                    self.rust_var_type(&lambda_scope, &key, &ty),
+                )
+            } else {
+                format!(
+                    "let mut {}: {} = {};",
+                    rust_ident(&key),
+                    self.rust_var_type(&lambda_scope, &key, &ty),
+                    self.default_value(&ty)
+                )
+            };
+            self.line(&declaration);
+        }
+
+        match plan {
+            BodyPlan::List(items, is_unit) => {
+                for item in items {
+                    let item = self.analysis.lowered.get(&item.id).unwrap_or(item);
+                    let ExprKind::Tuple(ps) = &item.kind else {
+                        unreachable!();
+                    };
+                    if is_unit {
+                        let wc = self.expr_as(&ps[0], Some(state_ty));
+                        self.emit(&wc);
+                        if wc.ty != Type::Never {
+                            let wv = self.stored(state_ty, &wc);
+                            self.line(&format!("{emit_fn}.push({wv});"));
+                        }
+                    } else {
+                        let wc = self.expr_as(&ps[0], Some(state_ty));
+                        let cc = self.expr_as(&ps[1], Some(&Type::Int));
+                        let (wc_pre, [wc, cc]) = self.materialize_pair(wc, cc);
+                        for Line(rel, s) in wc_pre {
+                            self.line_at(self.indent + rel, &s);
+                        }
+                        if wc.ty != Type::Never && cc.ty != Type::Never {
+                            let wv = self.stored(state_ty, &wc);
+                            let cv = self.stored(&Type::Int, &cc);
+                            self.line(&format!("{emit_fn}.push(({wv}, {cv}));"));
+                        }
+                    }
+                }
+            }
+            BodyPlan::Comp(w_expr, cost_expr, clauses, is_unit) => {
+                let target = if is_unit {
+                    CompTarget::EmitUnit(w_expr, &emit_fn, state_ty.clone())
+                } else {
+                    CompTarget::EmitWeighted(w_expr, cost_expr, &emit_fn, state_ty.clone())
+                };
+                let comp_code = self.comp_common(body, target, clauses);
+                self.emit(&comp_code);
+            }
+        }
+
+        self.indent = saved_indent;
+        self.rs_line = saved_rs_line;
+        self.in_temp_buf -= 1;
+        let buffer = std::mem::replace(&mut self.out, saved_out);
+        self.scopes.pop();
+        self.by_ref = saved_by_ref;
+        self.by_mut = saved_by_mut;
+        self.captured_common = saved_captured_common;
+        self.ctx_owned = saved_ctx_owned;
+
+        let closing = INDENT.repeat(self.indent);
+        Some((
+            format!("|{param_sig}, {emit_sig}| {{\n{buffer}{closing}}}"),
+            unit_only,
+        ))
     }
 }
 

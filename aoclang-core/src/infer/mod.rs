@@ -270,6 +270,7 @@ fn type_can_clone_rec(
         | Type::Bytes
         | Type::Grid
         | Type::RectIndex
+        | Type::Bits
         | Type::VisScene
         | Type::AABox(_)
         | Type::Segment(_)
@@ -397,6 +398,7 @@ fn type_can_debug_rec(
         | Type::Bytes
         | Type::Grid
         | Type::RectIndex
+        | Type::Bits
         | Type::VisScene
         | Type::AABox(_)
         | Type::Segment(_)
@@ -549,6 +551,7 @@ fn can_derive_comparison_rec(
         | Type::StrSlice
         | Type::Bytes
         | Type::Grid
+        | Type::Bits
         | Type::VisScene
         | Type::AABox(_)
         | Type::Unit
@@ -672,6 +675,7 @@ fn type_can_aoc_cmp_rec(
         | Type::Bytes
         | Type::Grid
         | Type::RectIndex
+        | Type::Bits
         | Type::Segment(_)
         | Type::Ray(_)
         | Type::Line(_)
@@ -942,6 +946,7 @@ fn type_can_show_rec(
         | Type::Bytes
         | Type::Grid
         | Type::RectIndex
+        | Type::Bits
         | Type::VisScene
         | Type::AABox(_)
         | Type::Segment(_)
@@ -1155,6 +1160,7 @@ fn is_key_type_with_defs_rec(
         | Type::Ptr { .. }
         | Type::NonNull(_)
         | Type::AABox(_)
+        | Type::Bits
         | Type::VisScene
         | Type::Never
         | Type::Generic(_) => true,
@@ -1584,6 +1590,7 @@ pub const AOC_PRELUDE: &[&str] = &[
     "input",
     "Grid",
     "RectIndex",
+    "Bits",
     "in_rect",
     "count_in_rect",
     "dot",
@@ -3907,7 +3914,7 @@ impl<'a> Infer<'a> {
                         }
                         return g.clone();
                     }
-                    if matches!(name, "Grid" | "RectIndex" | "AABox") {
+                    if matches!(name, "Grid" | "RectIndex" | "Bits" | "AABox") {
                         if self.opts.profile == CompileProfile::NoStd {
                             return self
                                 .error(line, format!("тип «{name}» недоступен в профиле no_std"));
@@ -3979,6 +3986,7 @@ impl<'a> Infer<'a> {
                         }
                         "Grid" if resolved_args.is_empty() => return Type::Grid,
                         "RectIndex" if resolved_args.is_empty() => return Type::RectIndex,
+                        "Bits" if resolved_args.is_empty() => return Type::Bits,
                         "VisScene" if resolved_args.is_empty() => {
                             if self.opts.profile == CompileProfile::NoStd {
                                 return self
@@ -7266,6 +7274,7 @@ impl<'a> Infer<'a> {
             | Type::Set(_)
             | Type::Grid
             | Type::RectIndex
+            | Type::Bits
             | Type::AABox(_)
             | Type::Opt(_)
             | Type::Null
@@ -10129,8 +10138,20 @@ impl<'a> Infer<'a> {
         if left_kind == Type::Never || right_kind == Type::Never {
             return Type::Never;
         }
-        // битовые сдвиги: только целые числа
+        // битовые сдвиги: целые числа и Bits
         if matches!(op, BinOp::Shl | BinOp::Shr) {
+            if matches!(left_kind, Type::Bits) {
+                if !right_kind.is_int()
+                    && !matches!(right_kind, Type::Var(_) | Type::Never | Type::Error)
+                {
+                    self.unify_expr(rhs, &Type::Int, right);
+                    return Type::Error;
+                }
+                if matches!(right_kind, Type::Var(_)) {
+                    self.unify_expr(rhs, &Type::Int, right);
+                }
+                return Type::Bits;
+            }
             if !left_kind.is_int() && !matches!(left_kind, Type::Var(_) | Type::Never | Type::Error)
             {
                 self.unify_expr(lhs, &Type::Int, left);
@@ -10157,6 +10178,18 @@ impl<'a> Infer<'a> {
                 self.unify_expr(rhs, &Type::Int, right);
             }
             return self.table.resolve(left);
+        }
+        // битовые операции над битбордом Bits (&, |, ^, --)
+        if matches!(left_kind, Type::Bits) || matches!(right_kind, Type::Bits) {
+            if matches!(
+                op,
+                BinOp::Intersect | BinOp::Union | BinOp::SymDiff | BinOp::Exclude
+            ) {
+                self.unify(line, left, &Type::Bits);
+                self.unify(line, right, &Type::Bits);
+                return Type::Bits;
+            }
+            return self.error(line, "для Bits определены операции &, |, ^, --, << и >>");
         }
         let text = matches!(left_kind, Type::Str | Type::Char)
             || matches!(right_kind, Type::Str | Type::Char);
@@ -10501,6 +10534,7 @@ impl<'a> Infer<'a> {
             | Type::Set(_)
             | Type::Grid
             | Type::RectIndex
+            | Type::Bits
             | Type::AABox(_)
             | Type::Opt(_)
             | Type::Null
@@ -13632,13 +13666,13 @@ mod tests {
     }
 
     #[test]
-    fn m1_builtins_exact_three_way_split_22_33_91_equals_146() {
+    fn m1_builtins_exact_three_way_split_22_33_92_equals_147() {
         let core_count =
             CORE_PRELUDE_ALWAYS.len() + CORE_PRELUDE_FPU.len() + CORE_PRELUDE_ALLOC.len();
         assert_eq!(core_count, 22, "core::prelude must have 22 items");
         assert_eq!(STD_PRELUDE.len(), 33, "std::prelude must have 33 items");
-        assert_eq!(AOC_PRELUDE.len(), 91, "aoc::prelude must have 91 items");
-        assert_eq!(core_count + STD_PRELUDE.len() + AOC_PRELUDE.len(), 146);
+        assert_eq!(AOC_PRELUDE.len(), 92, "aoc::prelude must have 92 items");
+        assert_eq!(core_count + STD_PRELUDE.len() + AOC_PRELUDE.len(), 147);
 
         let mut all = HashSet::new();
         for &name in CORE_PRELUDE_ALWAYS
@@ -13650,7 +13684,7 @@ mod tests {
         {
             assert!(all.insert(name), "duplicate builtin name: {name}");
         }
-        assert_eq!(all.len(), 146);
+        assert_eq!(all.len(), 147);
     }
 
     #[test]
@@ -14318,5 +14352,74 @@ fn main():
         let prog = crate::parser::parse_with_profile(&toks, CompileProfile::Core).unwrap();
         analyze_with_options(&prog, &opts, &ModuleGraph::default())
             .expect("active exact sibling must override cfg_out_fns");
+    }
+
+    #[test]
+    fn generic_path_dijkstra_astar_infer_eq_hash_clone_bounds() {
+        let src = r#"
+common:
+    fn walk_path<T>(s: T, g: T) -> Opt<List<T>>:
+        return path(s, g, v => [g] if v == s else [])
+    fn solve_d<T: Eq + Hash + Clone>(s: T, g: T) -> Opt<(int, List<T>)>:
+        return dijkstra_path(s, g, v => [(g, 2)] if v == s else [])
+    fn solve_a<T: Ord + Hash + Clone>(s: T, g: T) -> Opt<(int, List<T>)>:
+        return astar(s, g, v => [(g, 2)] if v == s else [], v => 0 if v == g else 1)
+    fn solve_ord<T: Ord + Clone>(s: T, g: T) -> int:
+        return astar(s, g, v => [(g, 1)] if v == s else [], v => 0 if v == g else 1)![0]
+part1:
+    print(walk_path(0, 1)!, solve_d(Bits([0]), Bits([1]))!, solve_a(0, 1)!, solve_ord(0, 1))
+"#;
+        let analysis =
+            analyze_src(src).expect("generic path/dijkstra_path/astar should infer cleanly");
+        for fn_name in ["walk_path", "solve_d", "solve_a", "solve_ord"] {
+            let bounds = &analysis.inferred_fn_bounds[&Scope::Fn {
+                section: SectionKind::Common,
+                name: fn_name.to_string(),
+            }]["T"];
+            assert!(
+                bounds.iter().any(|b| b == "Eq")
+                    && bounds.iter().any(|b| b == "Hash")
+                    && bounds.iter().any(|b| b == "Clone"),
+                "{fn_name} should infer Eq + Hash + Clone, got {bounds:?}"
+            );
+            assert!(
+                !bounds.iter().any(|b| b == "Ord"),
+                "{fn_name} should not unnecessarily infer Ord, got {bounds:?}"
+            );
+        }
+
+        // Вызов `fn solve_ord<T: Ord + Clone>` с `RectIndex` (есть Ord + Clone, нет Hash) даёт чистую ошибку.
+        let bad_hash = r#"
+common:
+    fn solve_ord<T: Ord + Clone>(s: T, g: T) -> int:
+        return astar(s, g, v => [(g, 1)] if v == s else [], _ => 0)![0]
+part1:
+    r = RectIndex([(0, 0)])
+    print(solve_ord(r, r))
+"#;
+        let errs = analyze_src(bad_hash).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("не удовлетворяет ограничению «Hash»")),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn bits_pipe_count_and_any_resolve_to_bits_methods() {
+        let src = r#"
+common:
+    fn cnt(b):
+        return b |> count()
+part1:
+    b = Bits([1, 3])
+    xs = [b, Bits()]
+    mask = [true, false, true]
+    print(b |> count, b |> count(), b |> any, b |> any(), b |> empty)
+    print(xs |>> count, xs |>> count(), xs |>> any, xs |>> any())
+    print(cnt(b), xs |>> (m => m |> count()), xs |>> (m => m |> any()))
+    print(mask |> count, mask |> count(), mask |> any, mask |> any())
+"#;
+        analyze_src(src).expect("Bits count/any pipes and Bool mask pipes should both work");
     }
 }

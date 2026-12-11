@@ -406,6 +406,7 @@ pub fn rust_type(ty: &Type) -> String {
         Type::Grid => "aoclang::Grid".to_string(),
         Type::VisScene => "aoclang::vis::VisScene".to_string(),
         Type::RectIndex => "aoclang::RectIndex".to_string(),
+        Type::Bits => "aoclang::Bits".to_string(),
         Type::AABox(d) => format!("aoclang::AABox<{d}>"),
         Type::Segment(d) => format!("aoclang::Segment<{d}>"),
         Type::Ray(d) => format!("aoclang::Ray<{d}>"),
@@ -542,6 +543,7 @@ fn default_value(ty: &Type) -> String {
         Type::Grid => "aoclang::Grid::default()".to_string(),
         Type::VisScene => "aoclang::vis::VisScene::default()".to_string(),
         Type::RectIndex => "aoclang::RectIndex::default()".to_string(),
+        Type::Bits => "aoclang::Bits::ZERO".to_string(),
         Type::AABox(d) => format!("aoclang::AABox::<{d}>::default()"),
         Type::Segment(d) => format!("aoclang::Segment::<{d}>::default()"),
         Type::Ray(d) => format!("aoclang::Ray::<{d}>::default()"),
@@ -2471,6 +2473,7 @@ impl<'a> Gen<'a> {
                         "CString" => return "std::ffi::CString".to_string(),
                         "Grid" => return self.rust_type(&Type::Grid),
                         "RectIndex" => return self.rust_type(&Type::RectIndex),
+                        "Bits" => return self.rust_type(&Type::Bits),
                         "AABox" => return self.rust_type(&Type::AABox(2)),
                         "VisScene" => return format!("{}::vis::VisScene", self.io_mod()),
                         "c_void" => return "core::ffi::c_void".to_string(),
@@ -5954,6 +5957,27 @@ impl<'a> Gen<'a> {
 
     /// `x, y = …`: части кортежа или списка.
     fn unpack(&mut self, parts: &[Expr], value: &Expr, line: u32) {
+        // `cost, _ = astar(...)!` / `cost, _ = dijkstra_path(...)!` — путь отбрасывается,
+        // поэтому сразу понижаем в безаллокационный cost-only поиск.
+        if parts.len() == 2
+            && matches!(&parts[1].kind, ExprKind::Name(n) if n == "_")
+            && let Some(cost_code) = self.try_weighted_search_unwrap_cost(value)
+        {
+            if cost_code.ty == Type::Never {
+                self.emit(&cost_code);
+                if !matches!(&cost_code.val, Val::Owned(s) if is_temp_ident(s)) {
+                    self.line(&format!("let _ = {};", cost_code.value()));
+                }
+                return;
+            }
+            if !matches!(&parts[0].kind, ExprKind::Name(n) if n == "_") {
+                self.store(&parts[0], cost_code);
+            } else {
+                self.emit(&cost_code);
+                self.line(&format!("let _ = {};", cost_code.value()));
+            }
+            return;
+        }
         let code = self.expr(value);
         self.emit(&code);
         self.unpack_parts(parts, code, line);
@@ -7385,9 +7409,207 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// Проверяет, что выражение гарантированно чистое (не может изменять локальные
+    /// или `common`-переменные и не имеет наблюдаемых побочных эффектов), чтобы
+    /// слияние `((b & m) << s) | (b -- m)` не нарушило порядок вычислений.
+    fn expr_is_pure_for_fusion(&self, expr: &Expr) -> bool {
+        let e = self.analysis.lowered.get(&expr.id).unwrap_or(expr);
+        match &e.kind {
+            ExprKind::Int { .. }
+            | ExprKind::Float(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Str(_)
+            | ExprKind::Null
+            | ExprKind::Name(_)
+            | ExprKind::Path(_)
+            | ExprKind::It => true,
+            ExprKind::Unary { operand, .. }
+            | ExprKind::Not(operand)
+            | ExprKind::Cast { expr: operand, .. }
+            | ExprKind::Attr { recv: operand, .. } => self.expr_is_pure_for_fusion(operand),
+            ExprKind::Binary { lhs, rhs, .. } => {
+                self.expr_is_pure_for_fusion(lhs) && self.expr_is_pure_for_fusion(rhs)
+            }
+            _ => false,
+        }
+    }
+
+    /// Приводит величину сдвига битборда (`Bits << s` / `Bits >> s`) к `i64` без
+    /// молчаливого сужения или переворота знака (синхронно с WASM-интерпретатором).
+    fn bits_shift_to_i64_expr(rhs_val: &str, rhs_ty: &Type) -> String {
+        match rhs_ty {
+            Type::Int => rhs_val.to_string(),
+            Type::I8 | Type::I16 | Type::I32 | Type::U8 | Type::U16 | Type::U32 => {
+                format!("i64::from({rhs_val})")
+            }
+            Type::U64 | Type::U128 | Type::Usize => {
+                format!("i64::try_from({rhs_val}).unwrap_or(i64::MAX)")
+            }
+            Type::I128 => {
+                format!("i128::clamp({rhs_val}, i128::from(i64::MIN), i128::from(i64::MAX)) as i64")
+            }
+            Type::Isize => {
+                format!(
+                    "{{ let __s: isize = {rhs_val}; i64::try_from(__s).unwrap_or(if __s < 0 {{ i64::MIN }} else {{ i64::MAX }}) }}"
+                )
+            }
+            _ => format!("({rhs_val}) as i64"),
+        }
+    }
+
+    /// Приводит величину сдвига `Int << s` / `Int >> s` к `i64` так, чтобы значения
+    /// за пределами `0..64` гарантированно попадали в проверку диапазона `ishl`/`ishr`.
+    fn int_shift_to_i64_expr(rhs_val: &str, rhs_ty: &Type) -> String {
+        match rhs_ty {
+            Type::Int => rhs_val.to_string(),
+            Type::I8 | Type::I16 | Type::I32 | Type::U8 | Type::U16 | Type::U32 => {
+                format!("i64::from({rhs_val})")
+            }
+            Type::U64 | Type::U128 | Type::Usize => {
+                format!("i64::try_from({rhs_val}).unwrap_or(64i64)")
+            }
+            Type::I128 | Type::Isize => {
+                format!("i64::try_from({rhs_val}).unwrap_or(-1i64)")
+            }
+            _ => format!("({rhs_val}) as i64"),
+        }
+    }
+
+    /// Генерирует битовый сдвиг фиксированного целого (`u8..u128`, `i8..i128`, `usize`, `isize`)
+    /// с учётом `OverflowPolicy` (единая семантика в debug, `--release` и WASM).
+    fn sized_int_shift_expr(
+        &self,
+        is_left: bool,
+        a: &str,
+        b: &str,
+        right_ty: &Type,
+        line: u32,
+    ) -> String {
+        let wrap_m = if is_left {
+            "wrapping_shl"
+        } else {
+            "wrapping_shr"
+        };
+        let chk_m = if is_left {
+            "checked_shl"
+        } else {
+            "checked_shr"
+        };
+        match self.opts.overflow {
+            OverflowPolicy::Wrapping => match right_ty {
+                Type::U32 => format!("({a}).{wrap_m}({b})"),
+                Type::U8 | Type::U16 => format!("({a}).{wrap_m}(u32::from({b}))"),
+                _ => format!("({a}).{wrap_m}(({b}) as u32)"),
+            },
+            OverflowPolicy::Checked | OverflowPolicy::CargoDefault | OverflowPolicy::Saturating => {
+                let fail = self.checked_overflow_fail(line, "сдвиг вне допустимого диапазона");
+                match right_ty {
+                    Type::U32 => format!("({a}).{chk_m}({b}).unwrap_or_else(|| {fail})"),
+                    Type::U8 | Type::U16 => {
+                        format!("({a}).{chk_m}(u32::from({b})).unwrap_or_else(|| {fail})")
+                    }
+                    _ => format!(
+                        "u32::try_from({b}).ok().and_then(|__s| ({a}).{chk_m}(__s)).unwrap_or_else(|| {fail})"
+                    ),
+                }
+            }
+        }
+    }
+
+    /// Распознаёт чистую идиому условного сдвига битборда:
+    /// `((b & m) << s) | (b -- m)` / `(b -- m) | ((b & m) << s)` (и аналогично для `>>`),
+    /// где `b` и `m` — чистые локальные идентификаторы `Bits`, а `s` — чистое выражение.
+    fn try_bits_masked_shift<'b>(&mut self, lhs: &'b Expr, rhs: &'b Expr, line: u32) -> Option<Code>
+    where
+        'a: 'b,
+    {
+        let unwrap = |e: &'b Expr| self.analysis.lowered.get(&e.id).unwrap_or(e);
+        let ident_name = |e: &'b Expr| -> Option<&'b str> {
+            match &unwrap(e).kind {
+                ExprKind::Name(n) => Some(n.as_str()),
+                _ => None,
+            }
+        };
+        let match_pair = |shifted_side: &'b Expr,
+                          stay_side: &'b Expr|
+         -> Option<(bool, &'b Expr, &'b Expr, &'b Expr)> {
+            let ExprKind::Binary {
+                op: BinOp::Exclude,
+                lhs: stay_b,
+                rhs: stay_m,
+            } = &unwrap(stay_side).kind
+            else {
+                return None;
+            };
+            let b_name = ident_name(stay_b)?;
+            let m_name = ident_name(stay_m)?;
+            let ExprKind::Binary {
+                op: sh_op @ (BinOp::Shl | BinOp::Shr),
+                lhs: sh_lhs,
+                rhs: sh_amt,
+            } = &unwrap(shifted_side).kind
+            else {
+                return None;
+            };
+            let ExprKind::Binary {
+                op: BinOp::Intersect,
+                lhs: and_l,
+                rhs: and_r,
+            } = &unwrap(sh_lhs).kind
+            else {
+                return None;
+            };
+            let (al, ar) = (ident_name(and_l)?, ident_name(and_r)?);
+            if !((al == b_name && ar == m_name) || (al == m_name && ar == b_name)) {
+                return None;
+            }
+            if self.ty(stay_b) != Type::Bits || self.ty(stay_m) != Type::Bits {
+                return None;
+            }
+            Some((*sh_op == BinOp::Shl, stay_b, stay_m, sh_amt))
+        };
+
+        let (is_left, b_expr, m_expr, s_expr) =
+            match_pair(lhs, rhs).or_else(|| match_pair(rhs, lhs))?;
+        if !self.expr_is_pure_for_fusion(s_expr) {
+            return None;
+        }
+        let b_code = self.expr(b_expr);
+        let m_code = self.expr(m_expr);
+        let s_code = self.expr(s_expr);
+        let (pre, codes) = self.materialize(vec![b_code, m_code, s_code]);
+        if codes.iter().any(|c| c.ty == Type::Never) {
+            return Some(self.never_code_from(pre, &codes, Type::Bits));
+        }
+        let deferred_effect = codes.iter().any(|c| c.deferred_effect);
+        let method = if is_left {
+            "shift_masked_left"
+        } else {
+            "shift_masked_right"
+        };
+        let shift_arg = Self::bits_shift_to_i64_expr(&codes[2].value(), &codes[2].ty);
+        let text = format!(
+            "({}).{method}({}, {shift_arg}, {line})",
+            codes[0].refer(),
+            codes[1].refer(),
+        );
+        Some(Code {
+            pre,
+            val: Val::Owned(text),
+            ty: Type::Bits,
+            deferred_effect,
+        })
+    }
+
     fn binary(&mut self, expr: &Expr, op: BinOp, lhs: &Expr, rhs: &Expr) -> Code {
         let line = expr.line;
         let result = self.ty(expr);
+        if op == BinOp::Union
+            && matches!(result, Type::Bits)
+            && let Some(fused) = self.try_bits_masked_shift(lhs, rhs, line)
+        {
+            return fused;
+        }
         let left_ty = self.ty(lhs);
         let right_ty = self.ty(rhs);
         let left = self.expr(lhs);
@@ -7657,6 +7879,7 @@ impl<'a> Gen<'a> {
             | Type::Set(_)
             | Type::Grid
             | Type::RectIndex
+            | Type::Bits
             | Type::AABox(_) => {
                 format!("(!{probe}.is_empty())")
             }
@@ -7682,6 +7905,7 @@ impl<'a> Gen<'a> {
                 | Type::Set(_)
                 | Type::Grid
                 | Type::RectIndex
+                | Type::Bits
                 | Type::AABox(_) => {
                     format!("(({probe}).as_ref().is_some_and(|__v| !__v.is_empty()))")
                 }
@@ -9814,6 +10038,24 @@ impl<'a> Gen<'a> {
         if dataset::is_dataset(left_ty) || dataset::is_dataset(right_ty) {
             return dataset::dataset_text(self, op, left, left_ty, right, right_ty, result, line);
         }
+        if matches!(left_ty, Type::Bits) || matches!(right_ty, Type::Bits) {
+            let lr = left.refer();
+            return match op {
+                BinOp::Intersect => format!("({lr}).and({})", right.refer()),
+                BinOp::Union => format!("({lr}).or({})", right.refer()),
+                BinOp::SymDiff => format!("({lr}).xor({})", right.refer()),
+                BinOp::Exclude => format!("({lr}).and_not({})", right.refer()),
+                BinOp::Shl => format!(
+                    "({lr}).shl({}, {line})",
+                    Self::bits_shift_to_i64_expr(&right.value(), right_ty)
+                ),
+                BinOp::Shr => format!(
+                    "({lr}).shr({}, {line})",
+                    Self::bits_shift_to_i64_expr(&right.value(), right_ty)
+                ),
+                _ => unreachable!("операции над Bits: &, |, ^, --, <<, >>"),
+            };
+        }
         if matches!(left_ty, Type::AABox(_)) || matches!(right_ty, Type::AABox(_)) {
             return geom::aabox_binary_text(op, left, left_ty, right, right_ty, line);
         }
@@ -10102,16 +10344,18 @@ impl<'a> Gen<'a> {
             }
             BinOp::Shl => {
                 if sfx == "i64" {
-                    self.call_rt_core_bin("ishl", &a, &b, line)
+                    let sb = Self::int_shift_to_i64_expr(&b, right_ty);
+                    self.call_rt_core_bin("ishl", &a, &sb, line)
                 } else {
-                    format!("(({a}) << ({b}))")
+                    self.sized_int_shift_expr(true, &a, &b, right_ty, line)
                 }
             }
             BinOp::Shr => {
                 if sfx == "i64" {
-                    self.call_rt_core_bin("ishr", &a, &b, line)
+                    let sb = Self::int_shift_to_i64_expr(&b, right_ty);
+                    self.call_rt_core_bin("ishr", &a, &sb, line)
                 } else {
-                    format!("(({a}) >> ({b}))")
+                    self.sized_int_shift_expr(false, &a, &b, right_ty, line)
                 }
             }
             BinOp::Intersect => format!("({a} & {b})"),

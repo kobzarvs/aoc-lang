@@ -123,6 +123,7 @@ pub fn builtin_types(opts: &CompileOptions) -> Vec<(&'static str, &'static str)>
             out.extend_from_slice(&[
                 ("Grid", "2D character grid"),
                 ("RectIndex", "2D prefix-sum point index"),
+                ("Bits", "Hybrid SIMD bitmask / bitboard of arbitrary width"),
                 ("AABox", "Axis-aligned 2D bounding box (`Rectangle`)"),
             ]);
         }
@@ -808,6 +809,72 @@ pub fn members_for_type(ty: &Type) -> Vec<MemberEntry> {
                 "regions",
                 "fn([diag=false]) -> List<List<(Int, Int)>>",
                 "Connected components of identical cells.",
+            ),
+        ],
+        Type::Bits => vec![
+            f("empty", "Bool", "True if no bits are set."),
+            m(
+                "with_bit",
+                "fn(idx: Int) -> Bits",
+                "Copy with bit `idx` set.",
+            ),
+            m(
+                "without_bit",
+                "fn(idx: Int) -> Bits",
+                "Copy with bit `idx` cleared.",
+            ),
+            m(
+                "flip_bit",
+                "fn(idx: Int) -> Bits",
+                "Copy with bit `idx` toggled.",
+            ),
+            m("get", "fn(idx: Int) -> Bool", "True if bit `idx` is set."),
+            m(
+                "contains",
+                "fn(idx: Int) -> Bool",
+                "True if bit `idx` is set (`idx in b`).",
+            ),
+            m("count", "fn() -> Int", "Number of set bits (`popcount`)."),
+            m("any", "fn() -> Bool", "True if at least one bit is set."),
+            m(
+                "overlaps",
+                "fn(other: Bits) -> Bool",
+                "True if `(self & other)` has any set bit.",
+            ),
+            m(
+                "invert",
+                "fn(width: Int) -> Bits",
+                "Bitwise complement within `0..width`.",
+            ),
+            m(
+                "first",
+                "fn() -> Int?",
+                "Lowest set bit index, or `null` if empty.",
+            ),
+            m(
+                "last",
+                "fn() -> Int?",
+                "Highest set bit index, or `null` if empty.",
+            ),
+            m(
+                "bits",
+                "fn() -> List<Int>",
+                "Sorted list of all set bit indices.",
+            ),
+            m(
+                "max_at",
+                "fn(weights: List<Int>) -> Int",
+                "Maximum `weights[i]` across set bits `i`.",
+            ),
+            m(
+                "min_at",
+                "fn(weights: List<Int>) -> Int",
+                "Minimum `weights[i]` across set bits `i`.",
+            ),
+            m(
+                "sum_at",
+                "fn(weights: List<Int>) -> Int",
+                "Sum of `weights[i]` across set bits `i`.",
             ),
         ],
         Type::RectIndex => vec![
@@ -1740,6 +1807,10 @@ fn builtin_entry(name: &'static str) -> BuiltinEntry {
             "fn RectIndex(points) -> RectIndex",
             "2D prefix-sum/coordinate-compression index for rectangle queries.",
         ),
+        "Bits" => (
+            "fn Bits([indices]) -> Bits",
+            "Constructs a hybrid SIMD bitmask/bitboard of arbitrary width (512-bit NEON/SSE2 inline, sparse inline, or dense).",
+        ),
         "in_rect" => (
             "fn in_rect(target, rect | a, b, [border=true]) -> Bool",
             "True if point, any point in collection, or `RectIndex` intersects rectangle.",
@@ -2191,6 +2262,15 @@ mod parity_tests {
             // RectIndex
             (Type::RectIndex, "any" | "count") => "(0, 0), (1, 1)",
 
+            // Bits
+            (
+                Type::Bits,
+                "with_bit" | "without_bit" | "flip_bit" | "get" | "contains" | "invert",
+            ) => "1",
+            (Type::Bits, "count" | "any" | "first" | "last" | "bits") => "",
+            (Type::Bits, "overlaps") => "Bits([1])",
+            (Type::Bits, "max_at" | "min_at" | "sum_at") => "[10, 20]",
+
             // AABox(2) & AABox(3)
             (Type::AABox(2), "resize") => "1",
             (Type::AABox(2), "shift" | "contains") => "(1, 2)",
@@ -2283,6 +2363,7 @@ mod parity_tests {
             (Type::Set(Box::new(Type::Str)), "v = {\"1\"}"),
             (Type::Grid, "v = Grid([\"#.\"])"),
             (Type::RectIndex, "v = RectIndex([(0, 0)])"),
+            (Type::Bits, "v = Bits([0, 1])"),
             (Type::AABox(2), "v = Rectangle((0, 0), (2, 2))"),
             (Type::AABox(3), "v = Box((0, 0, 0), (2, 2, 2))"),
             (Type::Segment(2), "v = Segment((0, 0), (2, 2))"),

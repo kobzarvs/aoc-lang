@@ -10,7 +10,7 @@
   - **Автоматический fallback**: если бинарник `aoclang-lsp` не установлен или отключён (`aoclang.lsp.enabled = false`), расширение автоматически переключается на проверку через `aoc check --json --stdin`.
 - **Подсветка синтаксиса** (`source.aoclang` для `.aoc`, TextMate-инъекция `aoclang.injection` для Rust `aoc!` / `program!` / `module!` / `tests!` и `markdown.aoclang.codeblock` для fenced-блоков Markdown ```` ```aoclang ```` / ```` ```aoc ```` и `~~~aoclang` / `~~~aoc`, включая опции мета-строки вроде `snippet`, `compile-error`, `title="..."`): ключевые слова ядра (`import`, `pub`, `struct`, `enum`, `impl`, `unsafe`, `extern`, `when`, `type`, `as`, `let`, `mut`, `async`, `await`, `test`), контекстные секции `const:`, `common:`, `part1:`, `part2:`, `do { ... }`, оператор `?`, размерные типы (`i8`..`u128`, `isize`, `usize`, `f32`, `Bytes`, `Result`, `Ok`, `Err`), конвейеры `|>`, `|?>`, `|>>`, `|?>>`.
 - **Конфигурация языка для `.aoc`**: комментарии `//`, автозакрытие скобок и кавычек, сворачивание по отступам и автоотступ после `:`.
-- **Команды запуска**: кнопка `▶` в заголовке редактора и команды `aoclang: Run .aoc File` / `aoclang: Run .aoc File (Release)`.
+- **Команды запуска**: кнопка `▶` в заголовке редактора, команды `aoclang: Run .aoc File` / `aoclang: Run .aoc File (Release)` и горячие клавиши для `.aoc`-файлов: `F5` (Release) и `Cmd+F5` / `Ctrl+F5` (Debug).
 
 ## Установка LSP, CLI и расширения
 

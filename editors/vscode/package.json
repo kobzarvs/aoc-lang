@@ -67,6 +67,19 @@
         "icon": "$(rocket)"
       }
     ],
+    "keybindings": [
+      {
+        "command": "aoclang.runFileRelease",
+        "key": "f5",
+        "when": "editorLangId == aoclang && !inDebugMode"
+      },
+      {
+        "command": "aoclang.runFile",
+        "key": "ctrl+f5",
+        "mac": "cmd+f5",
+        "when": "editorLangId == aoclang && !inDebugMode"
+      }
+    ],
     "menus": {
       "editor/title": [
         {

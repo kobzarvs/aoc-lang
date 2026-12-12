@@ -541,6 +541,7 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
 </div>
 
 <script>
+  import { normalizeDiagFilePath as normalizeDiagFile, normalizeModuleFilename } from '../../../shared/vfs';
   import { highlightAocLine, highlightRustCode } from '../data/highlight';
   import {
     classifyWorkerFailure,
@@ -737,10 +738,6 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
         wrap.appendChild(del);
         modTabsHost.appendChild(wrap);
       });
-    }
-
-    function normalizeDiagFile(f?: string): string {
-      return (f || '').trim().replace(/^\.\//, '');
     }
 
     function diagBelongsToActiveFile(d: DiagnosticItem): boolean {
@@ -1370,10 +1367,12 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
       }
       const rawName = window.prompt('Имя нового виртуального модуля (.aoc):', suggested);
       if (!rawName) return;
-      let norm = rawName.trim().replace(/^\/+/, '');
-      if (!norm) return;
-      if (!norm.startsWith('./') && !norm.startsWith('../')) norm = `./${norm}`;
-      if (!norm.endsWith('.aoc')) norm = `${norm}.aoc`;
+      const path = normalizeModuleFilename(rawName, currentBlockName);
+      if (!path || path === 'solution.aoc') {
+        window.alert('Задайте имя модуля, отличное от имени основного файла.');
+        return;
+      }
+      const norm = Object.keys(virtualFiles).find(key => normalizeDiagFile(key) === path) ?? `./${path}`;
       if (virtualFiles[norm] === undefined) {
         virtualFiles[norm] = 'pub fn helper(x: int) -> int:\n    return x + 1\n';
       }
@@ -1970,7 +1969,7 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
     scrollbar-width: thin;
   }
 
-  .aoc-ide-file-tab {
+  .aoc-ide-pane-tabs :global(.aoc-ide-file-tab) {
     height: 100%;
     flex-shrink: 0;
     display: inline-flex;
@@ -1988,11 +1987,11 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
     cursor: pointer;
   }
 
-  .aoc-ide-file-tab:hover {
+  .aoc-ide-pane-tabs :global(.aoc-ide-file-tab:hover) {
     color: #eef1e6;
   }
 
-  .aoc-ide-file-tab.is-active {
+  .aoc-ide-pane-tabs :global(.aoc-ide-file-tab.is-active) {
     border-bottom-color: #dafa7b;
     color: #dafa7b;
     font-weight: 600;
@@ -2060,6 +2059,10 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
   .aoc-ide-file-icon {
     font-size: 0.75rem;
     opacity: 0.85;
+  }
+
+  .aoc-ide-mod-tabs:not(:empty) ~ .aoc-ide-block-pill {
+    display: none;
   }
 
   .aoc-ide-block-pill {

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { normalizeDiagFilePath } from '../../../shared/vfs';
 import {
   computed,
   inject,
@@ -34,6 +35,7 @@ const props = withDefaults(
     code: string;
     generatedRust: string;
     blockName: string;
+    dayKey?: string;
     profile?: CompileProfile;
     projectFiles?: ProjectFilesMap;
     activeFile?: string | null;
@@ -111,9 +113,16 @@ const editorDocumentCode = computed(() => {
   return props.code;
 });
 
-function normalizeDiagFilePath(file: string | undefined): string {
-  return (file ?? '').trim().replace(/^\.\//, '');
-}
+watch(
+  [() => props.dayKey ?? props.blockName, sortedProjectFileNames],
+  ([day, files], [oldDay, oldFiles]) => {
+    if (day !== oldDay) return;
+    for (const name of oldFiles) {
+      if (!files.includes(name)) editorRef.value?.forgetDocument?.(day + '/' + name);
+    }
+  },
+  { flush: 'post' },
+);
 
 function diagnosticBelongsToActiveFile(diag: WasmDiagnostic): boolean {
   const normDiagFile = normalizeDiagFilePath(diag.file);
@@ -658,6 +667,7 @@ defineExpose({ jumpToDiagnostic });
           <CodeEditor
             v-show="activeTab === 'aoc'"
             ref="editor"
+            :document-key="(dayKey ?? blockName) + '/' + (activeFile ?? '')"
             :model-value="editorDocumentCode"
             :theme="theme"
             :diagnostics="activeFileDiagnostics"

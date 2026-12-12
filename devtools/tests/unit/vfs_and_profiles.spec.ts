@@ -28,6 +28,10 @@ describe('Studio Profile Selector & Multi-file VFS Modules', () => {
     expect(normalizeModuleFilename('')).toBeNull();
     expect(normalizeModuleFilename('../secret.aoc')).toBeNull();
     expect(normalizeModuleFilename('main.aoc')).toBeNull();
+    expect(normalizeModuleFilename('././main')).toBeNull();
+    expect(normalizeModuleFilename('util//./x')).toBe('util/x.aoc');
+    expect(normalizeModuleFilename('day01', 'day01')).toBeNull();
+    expect(normalizeModuleFilename('sub/../day01', 'day01')).toBeNull();
     expect(normalizeModuleFilename('bad\\path.aoc')).toBeNull();
   });
 
@@ -127,6 +131,21 @@ describe('Studio Profile Selector & Multi-file VFS Modules', () => {
       }),
     );
 
+    const writeText=vi.fn(async (_text:string)=>undefined);
+    Object.defineProperty(navigator,'clipboard',{value:{writeText},configurable:true});
+    await wrapper.get('[data-testid="copy-rust-btn"]').trigger('click');
+    await flushPromises();
+    expect(writeText).toHaveBeenCalledWith('fn main() {}');
+    writeText.mockClear();
+    const pane = wrapper.getComponent({ name: 'PlaygroundPane' });
+    checkSpy.mockImplementationOnce(async ()=>{
+      pane.vm.$emit('updateProjectFile','helper.aoc','edited');
+      return {ok:true,diagnostics:[],warnings:[],generated_rust:'stale'};
+    });
+    await wrapper.get('[data-testid="copy-rust-btn"]').trigger('click');
+    await flushPromises();
+    expect(writeText).not.toHaveBeenCalled();
+
     // Return to main AoC tab and close helper.aoc
     await wrapper.get('[data-testid="tab-aoc"]').trigger('click');
     await wrapper.get('[data-testid="close-vfs-helper.aoc"]').trigger('click');
@@ -135,6 +154,109 @@ describe('Studio Profile Selector & Multi-file VFS Modules', () => {
     expect(await vault.getRecord('projectFiles', '2026-01')).toEqual({});
 
     wrapper.unmount();
+  });
+
+  it('isolates module history, pending saves and day changes', async () => {
+    const vault = new InMemoryStorageVault();
+    const mockClient = new MockAocPageClient('2026-day1');
+    const lintSpy = vi.fn(async (blockName: string) => ({
+      ok: true,
+      block_name: blockName,
+      diagnostics: [],
+      warnings: [],
+      symbols: [],
+    }));
+    const checkSpy = vi.fn(async () => ({
+      ok: true,
+      diagnostics: [],
+      warnings: [],
+      generated_rust: 'fn main() {}',
+    }));
+    const runSuiteSpy = vi.fn(async () => ({
+      check: { ok: true, diagnostics: [], warnings: [], generated_rust: '' },
+      results: [],
+      cancelled: false,
+    }));
+    const fakeWasm: IWasmRunner = {
+      init: vi.fn(async () => undefined),
+      lint: lintSpy,
+      check: checkSpy,
+      runSuite: runSuiteSpy,
+      kill: vi.fn(),
+      dispose: vi.fn(),
+    };
+
+    const wrapper = mount(StudioApp, {
+      global: {
+        provide: {
+          [VAULT_KEY]: vault,
+          [PAGE_CLIENT_KEY]: mockClient,
+          [HARNESS_CLIENT_KEY]: mockClient,
+          [EXTRACTOR_KEY]: new DomPuzzleExtractor(),
+          [PURIFIER_KEY]: new DeterministicBriefPurifier(),
+          [ADVISOR_KEY]: new OfflineAlgorithmAdvisor(),
+          [TRANSLATOR_KEY]: new FallbackGlossaryTranslator(),
+          [WASM_RUNNER_KEY]: fakeWasm,
+        },
+      },
+    });
+
+    await flushPromises();
+
+    // Add a VFS module `helper.aoc`
+    lintSpy.mockClear();
+    await wrapper.get('[data-testid="add-vfs-file-btn"]').trigger('click');
+    await wrapper.get('[data-testid="new-vfs-filename-input"]').setValue('./helper');
+    await wrapper.get('[data-testid="confirm-vfs-file-btn"]').trigger('click');
+    await flushPromises();
+
+    const helperTab = wrapper.get('[data-testid="tab-vfs-helper.aoc"]');
+    expect(helperTab.attributes('aria-selected')).toBe('true');
+    expect(wrapper.get('[data-testid="tab-aoc"]').attributes('aria-selected')).toBe('false');
+    expect(wrapper.findAll('[data-testid="code-editor"]')).toHaveLength(1);
+
+    const storedFiles = await vault.getRecord('projectFiles', '2026-01');
+    expect(storedFiles).toBeDefined();
+    expect(Object.keys(storedFiles ?? {})).toEqual(['helper.aoc']);
+    expect(storedFiles?.['helper.aoc']).toContain('pub fn helper(x: int) -> int:');
+    expect(storedFiles?.['helper.aoc']).toContain('return x + 1');
+
+
+    const pane = wrapper.getComponent({ name: 'PlaygroundPane' });
+    const { EditorView } = await import('@codemirror/view');
+    const { undo } = await import('@codemirror/commands');
+    const view = EditorView.findFromDOM(wrapper.get('.cm-content').element as HTMLElement)!;
+    expect(undo(view)).toBe(false);
+    view.dispatch({changes:{from:0,to:view.state.doc.length,insert:'EDIT'}});
+    await flushPromises();
+    await wrapper.get('[data-testid="tab-aoc"]').trigger('click');
+    await flushPromises();
+    expect(undo(view)).toBe(false);
+    await helperTab.trigger('click');
+    await flushPromises();
+    expect(undo(view)).toBe(true);
+    await flushPromises();
+    expect(view.state.doc.toString()).toContain('pub fn helper');
+    await vault.setRecord('projectFiles','2026-02',{'b.aoc':'DAY2'});
+    pane.vm.$emit('updateProjectFile','helper.aoc','EDIT');
+    pane.vm.$emit('removeProjectFile','helper.aoc');
+    await mockClient.navigateToDay(2026,2);
+    await flushPromises();
+    await new Promise(resolve=>window.setTimeout(resolve,350));
+    expect(await vault.getRecord('projectFiles','2026-01')).toEqual({});
+    const set = vi.spyOn(vault,'setRecord');
+    set.mockRejectedValueOnce(new Error('quota'));
+    pane.vm.$emit('updateProjectFile','b.aoc','retry');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="save-error-banner"]').exists()).toBe(true);
+    await wrapper.get('[data-testid="retry-save-btn"]').trigger('click');
+    await flushPromises();
+    expect(await vault.getRecord('projectFiles','2026-02')).toEqual({'b.aoc':'retry'});
+    pane.vm.$emit('updateProjectFile','b.aoc','last');
+    window.dispatchEvent(new Event('pagehide'));
+    wrapper.unmount();
+    await flushPromises();
+    expect(await vault.getRecord('projectFiles','2026-02')).toEqual({'b.aoc':'last'});
   });
 
   it('filters CodeEditor diagnostics/warnings by active file and awaits nextTick before jumping across VFS tabs', async () => {
@@ -163,7 +285,7 @@ describe('Studio Profile Selector & Multi-file VFS Modules', () => {
         activeFile: null,
         theme: 'dark',
         diagnostics: [
-          { line: 2, col: 5, stage: 'type', file: 'helper.aoc', message: 'Ошибка в helper.aoc' },
+          { line: 2, col: 5, stage: 'type', file: '././helper.aoc', message: 'Ошибка в helper.aoc' },
           { line: 3, col: 5, stage: 'type', file: 'main.aoc', message: 'Ошибка в main.aoc' },
         ],
         warnings: [
@@ -203,7 +325,7 @@ describe('Studio Profile Selector & Multi-file VFS Modules', () => {
       },
     ]);
     expect(editorComp.props('diagnostics')).toEqual([
-      { line: 2, col: 5, stage: 'type', file: 'helper.aoc', message: 'Ошибка в helper.aoc' },
+      { line: 2, col: 5, stage: 'type', file: '././helper.aoc', message: 'Ошибка в helper.aoc' },
     ]);
     expect(editorComp.props('warnings')).toEqual([
       { line: 1, col: 1, stage: 'warning', file: 'helper.aoc', message: 'Warn helper' },

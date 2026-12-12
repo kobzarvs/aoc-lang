@@ -23,6 +23,7 @@ import { computeDiagnosticRange } from './diagnosticRange';
 const props = withDefaults(
   defineProps<{
     modelValue: string;
+    documentKey?: string;
     theme: 'dark' | 'light';
     readOnly?: boolean;
     diagnostics?: WasmDiagnostic[];
@@ -79,10 +80,10 @@ function applyDiagnostics(
   view.dispatch(setDiagnostics(view.state, cmItems));
 }
 
-onMounted(() => {
-  if (!hostEl.value) return;
+const documents = new Map<string, { state: EditorState; top: number; left: number }>();
 
-  const state = EditorState.create({
+function createState(): EditorState {
+  return EditorState.create({
     doc: props.modelValue,
     extensions: [
       lineNumbers(),
@@ -130,9 +131,12 @@ onMounted(() => {
       }),
     ],
   });
+}
 
+onMounted(() => {
+  if (!hostEl.value) return;
   const view = new EditorView({
-    state,
+    state: createState(),
     parent: hostEl.value,
   });
   viewRef.value = view;
@@ -142,16 +146,31 @@ onMounted(() => {
 });
 
 watch(
-  () => props.modelValue,
-  (next) => {
+  [() => props.documentKey, () => props.modelValue],
+  ([key, next], [previous]) => {
     const view = viewRef.value;
-    if (!view) return;
-    const current = view.state.doc.toString();
-    if (current !== next) {
-      view.dispatch({
-        changes: { from: 0, to: current.length, insert: next },
+    if (!view || (key === previous && view.state.doc.toString() === next)) return;
+    if (previous && previous !== key) {
+      documents.set(previous, {
+        state: view.state, top: view.scrollDOM.scrollTop, left: view.scrollDOM.scrollLeft,
       });
     }
+    const cached = key ? documents.get(key) : undefined;
+    const saved = cached?.state.doc.toString() === next ? cached : undefined;
+    if (key) documents.delete(key);
+    // setState avoids a synthetic edit and keeps history isolated per file.
+    view.setState(saved?.state ?? createState());
+    if (saved) {
+      view.dispatch({ effects: [
+        themeCompartment.reconfigure(createAoclangTheme(props.theme)),
+        readOnlyCompartment.reconfigure([
+          EditorState.readOnly.of(props.readOnly), EditorView.editable.of(!props.readOnly),
+        ]),
+      ] });
+    }
+    applyDiagnostics(view, props.diagnostics, props.warnings);
+    view.scrollDOM.scrollLeft = saved?.left ?? 0;
+    view.scrollDOM.scrollTop = saved?.top ?? 0;
   },
 );
 
@@ -202,7 +221,11 @@ function jumpToLine(lineNo: number): void {
   view.focus();
 }
 
-defineExpose({ jumpToLine });
+function forgetDocument(key: string): void {
+  documents.delete(key);
+}
+
+defineExpose({ jumpToLine, forgetDocument });
 
 onBeforeUnmount(() => {
   viewRef.value?.destroy();

@@ -89,6 +89,10 @@ function mountStudio(opts: {
 }
 
 describe('А1 & Б12: Atomic Per-Day Storage, Legacy Fallback, Dirty Save Queue & Quota Eviction', () => {
+  it('exports a standalone Core program',()=>{
+    expect(formatRustDayFile('day01','fn main():\\n    pass','core')).toContain('program! { day01');
+  });
+
   it('saves concurrent edits from two open panels on Day 1 and Day 2 without clobbering each other', async () => {
     const rawChromeStore: Record<string, unknown> = {};
     const prevChrome = (globalThis as Record<string, unknown>).chrome;

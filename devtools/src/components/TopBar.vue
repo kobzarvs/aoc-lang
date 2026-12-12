@@ -106,7 +106,7 @@ function onScenarioChange(event: Event): void {
         type="button"
         class="btn btn-ghost"
         data-testid="copy-rust-btn"
-        title="Скопировать готовый файл Rust с обёрткой aoc! { ... }"
+        title="Скопировать проект в виде одного файла Rust"
         @click="emit('copyRust')"
       >
         Копировать {{ blockName }}.rs
@@ -116,7 +116,7 @@ function onScenarioChange(event: Event): void {
         type="button"
         class="btn btn-ghost"
         data-testid="download-rust-btn"
-        title="Скачать файл dayXX.rs"
+        title="Скачать проект в виде одного файла Rust"
         @click="emit('downloadRust')"
       >
         ↓ .rs

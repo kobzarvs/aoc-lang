@@ -1,3 +1,4 @@
+import { normalizeDiagFilePath, normalizeModuleFilename } from '../../../shared/vfs';
 import {
   computed,
   getCurrentInstance,
@@ -70,18 +71,7 @@ export interface PuzzleContext {
   readonly blockName: string;
 }
 
-export function normalizeModuleFilename(raw: string): string | null {
-  let trimmed = raw.trim().replace(/^\.\//, '').replace(/^\/+/, '');
-  if (!trimmed) return null;
-  if (trimmed.includes('..') || trimmed.includes('\\') || /[\u0000-\u001f]/.test(trimmed)) {
-    return null;
-  }
-  if (!trimmed.endsWith('.aoc')) {
-    trimmed = `${trimmed}.aoc`;
-  }
-  if (trimmed === 'main.aoc' || trimmed === '.aoc') return null;
-  return trimmed;
-}
+export { normalizeModuleFilename };
 
 export function buildDefaultStarterCode(year: number | null, day: number | null): string {
   const yrArg = year !== null ? `${year}` : '';
@@ -282,9 +272,10 @@ export function canEmbedInRustBraces(code: string): boolean {
   return stack.length === 0;
 }
 
-export function formatRustDayFile(blockName: string, rawCode: string): string {
+export function formatRustDayFile(blockName: string, rawCode: string, profile: CompileProfile = 'aoc'): string {
+  const macro = profile === 'core' ? 'program' : 'aoc';
   const trimmed = rawCode.trim();
-  if (/^\s*(?:use\s+aoclang::aoc;|aoc!\s*\{)/.test(trimmed)) {
+  if (/^\s*(?:use\s+aoclang::(?:aoc|program);|(?:aoc|program)!\s*\{)/.test(trimmed)) {
     return `${trimmed}\n`;
   }
   const safeBlockName = /^[A-Za-z_][A-Za-z0-9_]*$/.test(blockName) ? blockName : 'playground';
@@ -295,7 +286,7 @@ export function formatRustDayFile(blockName: string, rawCode: string): string {
     .join('\n');
 
   if (canEmbedInRustBraces(normalized)) {
-    return `use aoclang::aoc;\n\naoc! { ${safeBlockName} {\n${indented}\n}}\n`;
+    return `use aoclang::${macro};\n\n${macro}! { ${safeBlockName} {\n${indented}\n}}\n`;
   }
 
   let hashes = 1;
@@ -304,7 +295,7 @@ export function formatRustDayFile(blockName: string, rawCode: string): string {
     if (needed > hashes) hashes = needed;
   }
   const fence = '#'.repeat(hashes);
-  return `use aoclang::aoc;\n\naoc! { ${safeBlockName} r${fence}"\n${indented}\n"${fence} }\n`;
+  return `use aoclang::${macro};\n\n${macro}! { ${safeBlockName} r${fence}"\n${indented}\n"${fence} }\n`;
 }
 
 function hashText(s: string): string {
@@ -464,8 +455,8 @@ export function useStudioState() {
 
   let lintTimer: number | undefined;
   let saveTimer: number | undefined;
-  let projectSaveTimer: number | undefined;
-  let hasDirtyProjectFiles = false;
+  const dirtyFilesByDay = new Map<string, { files: ProjectFilesMap; rev: number }>();
+  const writes = new Map<string, Promise<boolean>>();
   let toastTimer: number | undefined;
   let navResetTimer: number | undefined;
   let snapshotSeq = 0;
@@ -587,33 +578,44 @@ export function useStudioState() {
     }, 2800);
   }
 
-  async function flushPendingCodeSave(opts?: { throwOnError?: boolean }): Promise<boolean> {
-    window.clearTimeout(saveTimer);
-    if (dirtyCodeByDay.size === 0) {
-      saveError.value = null;
-      return true;
-    }
-    let ok = true;
-    let firstErr: unknown = null;
-    for (const [key, entry] of Array.from(dirtyCodeByDay.entries())) {
+  // One writer per puzzle. Edits replace only the pending successor of an in-flight write.
+  function saveDay(key: string): Promise<boolean> {
+    const running = writes.get(key);
+    if (running) return running;
+    const task = Promise.resolve().then(async () => {
       try {
-        await vault.setRecord('code', key, entry.code);
-        if (dirtyCodeByDay.get(key)?.rev === entry.rev) {
-          dirtyCodeByDay.delete(key);
+        while (dirtyFilesByDay.has(key) || dirtyCodeByDay.has(key)) {
+          const modules = dirtyFilesByDay.get(key);
+          if (modules) {
+            await vault.setRecord('projectFiles', key, modules.files);
+            if (dirtyFilesByDay.get(key)?.rev === modules.rev) dirtyFilesByDay.delete(key);
+          }
+          const main = dirtyCodeByDay.get(key);
+          if (main) {
+            await vault.setRecord('code', key, main.code);
+            if (dirtyCodeByDay.get(key)?.rev === main.rev) dirtyCodeByDay.delete(key);
+          }
         }
+        if (!dirtyFilesByDay.size && !dirtyCodeByDay.size) saveError.value = null;
+        return true;
       } catch (err) {
-        ok = false;
-        if (firstErr === null) firstErr = err;
         saveError.value = `Не удалось сохранить решение ${key}: ${formatError(err)}`;
         showToast(saveError.value);
+        return false;
+      } finally {
+        writes.delete(key);
       }
-    }
-    if (ok && dirtyCodeByDay.size === 0) {
-      saveError.value = null;
-    }
-    if (!ok && opts?.throwOnError) {
-      throw firstErr ?? new Error(saveError.value ?? 'Ошибка сохранения');
-    }
+    });
+    writes.set(key, task);
+    return task;
+  }
+
+  async function flushPendingCodeSave(opts?: { throwOnError?: boolean }): Promise<boolean> {
+    window.clearTimeout(saveTimer);
+    const keys = new Set([...dirtyCodeByDay.keys(), ...dirtyFilesByDay.keys(), ...writes.keys()]);
+    const results = await Promise.all([...keys].map(saveDay));
+    const ok = results.every(Boolean);
+    if (!ok && opts?.throwOnError) throw new Error(saveError.value ?? 'Ошибка сохранения');
     return ok;
   }
 
@@ -629,6 +631,7 @@ export function useStudioState() {
   async function discardUnsavedAndContinue(): Promise<void> {
     window.clearTimeout(saveTimer);
     dirtyCodeByDay.clear();
+    dirtyFilesByDay.clear();
     saveError.value = null;
     const pending = pendingNavAction;
     pendingNavAction = null;
@@ -888,13 +891,23 @@ export function useStudioState() {
       ++runSeq;
     }
 
-    if (hasDirtyProjectFiles) {
-      window.clearTimeout(projectSaveTimer);
-      await persistProjectFiles(dayKey.value);
-    }
     await flushPendingCodeSave();
     if (seq !== snapshotSeq) return;
+    const key =
+      snap.year !== null && snap.day !== null
+        ? `${snap.year}-${String(snap.day).padStart(2, '0')}`
+        : 'scratch';
 
+    const [savedCode, savedProfile, savedFiles] = await Promise.all([
+      vault.getRecord('code', key).catch(() => undefined),
+      vault.getRecord('profile', key).catch(() => undefined),
+      vault.getRecord('projectFiles', key).catch(() => undefined),
+    ]);
+    if (seq !== snapshotSeq) return;
+    // Keep the old editor live until all three reads complete.
+    const sameDay = snapshot.value && dayKey.value === key;
+    const main = dirtyCodeByDay.get(key)?.code ?? (sameDay ? code.value : savedCode);
+    const modules = dirtyFilesByDay.get(key)?.files ?? (sameDay ? projectFiles.value : savedFiles);
     window.clearTimeout(navResetTimer);
     navigatingToDay.value = null;
     navigatingToYear.value = null;
@@ -924,48 +937,13 @@ export function useStudioState() {
     extractedOverrides.value = {};
     rebuildExtractedTestsWithOverrides();
 
-    const key =
-      snap.year !== null && snap.day !== null
-        ? `${snap.year}-${String(snap.day).padStart(2, '0')}`
-        : 'scratch';
-
-    // Load saved code (preferring unsaved in-memory dirty draft so failed saves are never clobbered)
-    const dirtyEntry = dirtyCodeByDay.get(key);
-    let savedCode: string | undefined;
-    if (dirtyEntry !== undefined) {
-      savedCode = dirtyEntry.code;
-    } else {
-      try {
-        savedCode = await vault.getRecord('code', key);
-      } catch {
-        savedCode = undefined;
-      }
-      if (seq !== snapshotSeq) return;
-    }
     suppressCodeWatch = true;
-    code.value = savedCode ?? buildDefaultStarterCode(snap.year, snap.day);
+    code.value = main ?? buildDefaultStarterCode(snap.year, snap.day);
     suppressCodeWatch = false;
-
-    // Load per-day compile profile and virtual project module files (VFS)
     activeFile.value = null;
-    try {
-      const savedProfile = await vault.getRecord('profile', key);
-      if (seq !== snapshotSeq) return;
-      profile.value = savedProfile === 'core' ? 'core' : 'aoc';
-    } catch {
-      if (seq !== snapshotSeq) return;
-      profile.value = 'aoc';
-    }
-
-    try {
-      const savedFiles = await vault.getRecord('projectFiles', key);
-      if (seq !== snapshotSeq) return;
-      projectFiles.value =
-        savedFiles && typeof savedFiles === 'object' ? { ...savedFiles } : {};
-    } catch {
-      if (seq !== snapshotSeq) return;
-      projectFiles.value = {};
-    }
+    generatedRust.value = '';
+    if (!sameDay) profile.value = savedProfile === 'core' ? 'core' : 'aoc';
+    projectFiles.value = { ...modules };
 
     // Load per-day extracted test overrides and custom tests
     try {
@@ -1153,13 +1131,10 @@ export function useStudioState() {
     }, 120);
   }
 
-  async function persistProjectFiles(targetKey = dayKey.value): Promise<void> {
-    hasDirtyProjectFiles = false;
-    try {
-      await vault.setRecord('projectFiles', targetKey, { ...projectFiles.value });
-    } catch {
-      // Ignore storage write errors for virtual files
-    }
+  function persistProjectFiles(): void {
+    const key = dayKey.value;
+    dirtyFilesByDay.set(key, { files: { ...projectFiles.value }, rev: ++codeRev });
+    void saveDay(key);
   }
 
   function setProfile(next: CompileProfile): void {
@@ -1179,20 +1154,22 @@ export function useStudioState() {
   }
 
   function addProjectFile(rawName: string, initialContent?: string): string | null {
-    const normalized = normalizeModuleFilename(rawName);
+    const normalized = normalizeModuleFilename(rawName, blockName.value);
     if (!normalized) {
       showToast('Некорректное имя модуля (пример: helper.aoc)');
       return null;
     }
-    if (normalized in projectFiles.value) {
-      activeFile.value = normalized;
-      return normalized;
+    const existing = Object.keys(projectFiles.value).find(name =>
+      normalizeDiagFilePath(name) === normalized);
+    if (existing) {
+      activeFile.value = existing;
+      return existing;
     }
     const starter =
       initialContent ?? `// Модуль ${normalized}\npub fn helper(x: int) -> int:\n    return x + 1\n`;
     projectFiles.value = { ...projectFiles.value, [normalized]: starter };
     activeFile.value = normalized;
-    void persistProjectFiles();
+    persistProjectFiles();
     scheduleLint();
     return normalized;
   }
@@ -1200,13 +1177,8 @@ export function useStudioState() {
   function updateProjectFile(name: string, nextContent: string): void {
     if (!(name in projectFiles.value)) return;
     projectFiles.value = { ...projectFiles.value, [name]: nextContent };
-    hasDirtyProjectFiles = true;
+    persistProjectFiles();
     scheduleLint();
-    const targetKey = dayKey.value;
-    window.clearTimeout(projectSaveTimer);
-    projectSaveTimer = window.setTimeout(() => {
-      void persistProjectFiles(targetKey);
-    }, 300);
   }
 
   function removeProjectFile(name: string): void {
@@ -1217,7 +1189,7 @@ export function useStudioState() {
     if (activeFile.value === name) {
       activeFile.value = null;
     }
-    void persistProjectFiles();
+    persistProjectFiles();
     scheduleLint();
   }
 
@@ -1938,27 +1910,64 @@ export function useStudioState() {
     }
   }
 
-  async function copyRustDayFile(): Promise<string> {
-    const content = formatRustDayFile(blockName.value, code.value);
-    try {
-      await navigator.clipboard.writeText(content);
-      showToast(`Скопирован файл ${blockName.value}.rs`);
-    } catch {
-      showToast(`Сформирован ${blockName.value}.rs`);
+  let exportRevision = 0;
+  watch([dayKey, code, profile, projectFiles], () => {
+    ++exportRevision;
+    ++checkSeq;
+    ++lintSeq;
+    generatedRust.value = '';
+  }, { flush: 'sync' });
+
+  async function rustExport(): Promise<{ name: string; content: string } | null> {
+    const revision = ++exportRevision;
+    const block = blockName.value;
+    const name = block + '.rs';
+    const source = code.value;
+    if (!Object.keys(projectFiles.value).length) {
+      return { name, content: formatRustDayFile(block, source, profile.value) };
     }
-    return content;
+    try {
+      const result = await wasmRunner.check(block, source, currentProjectOptions());
+      if (revision !== exportRevision) return null;
+      diagnostics.value = result.diagnostics;
+      warnings.value = result.warnings ?? [];
+      lintOk.value = result.ok;
+      if (!result.ok || !result.generated_rust.trim()) {
+        showToast('Не удалось экспортировать проект. Исправьте ошибки компиляции.');
+        return null;
+      }
+      generatedRust.value = result.generated_rust;
+      return { name, content: result.generated_rust };
+    } catch (err) {
+      if (revision === exportRevision) showToast(formatError(err));
+      return null;
+    }
   }
 
-  function downloadRustDayFile(): void {
-    const content = formatRustDayFile(blockName.value, code.value);
+  async function copyRustDayFile(): Promise<string> {
+    const file = await rustExport();
+    if (!file) return '';
+    try {
+      await navigator.clipboard.writeText(file.content);
+      showToast(`Скопирован файл ${file.name}`);
+    } catch {
+      showToast(`Не удалось скопировать ${file.name}`);
+    }
+    return file.content;
+  }
+
+  async function downloadRustDayFile(): Promise<void> {
+    const file = await rustExport();
+    if (!file) return;
+    const { name, content } = file;
     const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${blockName.value}.rs`;
+    a.download = name;
     a.click();
     URL.revokeObjectURL(url);
-    showToast(`Сохранён ${blockName.value}.rs`);
+    showToast(`Сохранён ${name}`);
   }
 
   const onVisibilityChange = () => {
@@ -2074,7 +2083,6 @@ export function useStudioState() {
     window.removeEventListener('pagehide', onPageHide);
     window.clearTimeout(lintTimer);
     window.clearTimeout(saveTimer);
-    window.clearTimeout(projectSaveTimer);
     window.clearTimeout(toastTimer);
     window.clearTimeout(navResetTimer);
     void flushPendingCodeSave();
@@ -2138,6 +2146,7 @@ export function useStudioState() {
     exampleOutputSplitPct,
     toastMessage,
     blockName,
+    dayKey,
     testSummary,
     setBriefViewMode,
     setProfile,

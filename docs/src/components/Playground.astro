@@ -350,6 +350,7 @@ const initialPart2Text =
 </div>
 
 <script>
+  import { normalizeDiagFilePath as normalizeDiagFile, normalizeModuleFilename } from '../../../shared/vfs';
   import { highlightAocLine, highlightRustCode } from '../data/highlight';
   import {
     classifyWorkerFailure,
@@ -530,10 +531,6 @@ const initialPart2Text =
         wrap.appendChild(del);
         modTabsHost.appendChild(wrap);
       });
-    }
-
-    function normalizeDiagFile(f?: string): string {
-      return (f || '').trim().replace(/^\.\//, '');
     }
 
     function diagBelongsToActiveFile(d: DiagnosticItem): boolean {
@@ -1110,10 +1107,12 @@ const initialPart2Text =
       }
       const rawName = window.prompt('Имя нового виртуального модуля (.aoc):', suggested);
       if (!rawName) return;
-      let norm = rawName.trim().replace(/^\/+/, '');
-      if (!norm) return;
-      if (!norm.startsWith('./') && !norm.startsWith('../')) norm = `./${norm}`;
-      if (!norm.endsWith('.aoc')) norm = `${norm}.aoc`;
+      const path = normalizeModuleFilename(rawName, currentBlockName);
+      if (!path || path === 'solution.aoc') {
+        window.alert('Задайте имя модуля, отличное от имени основного файла.');
+        return;
+      }
+      const norm = Object.keys(virtualFiles).find(key => normalizeDiagFile(key) === path) ?? `./${path}`;
       if (virtualFiles[norm] === undefined) {
         virtualFiles[norm] = 'pub fn helper(x: int) -> int:\n    return x + 1\n';
       }

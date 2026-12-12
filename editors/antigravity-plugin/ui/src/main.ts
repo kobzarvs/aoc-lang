@@ -1,3 +1,4 @@
+import { editedPayload } from './revisions';
 import {
   App,
   applyDocumentTheme,
@@ -974,6 +975,23 @@ function bootstrap(): void {
     }
   }
 
+  let revision = 0;
+  let hostRevision = 0;
+  function edited(): void {
+    ++revision;
+    ++runRequestSeq;
+    ++checkRequestSeq;
+    state.payload = editedPayload(state.payload, state.code, state.input);
+    state.status = 'idle';
+    state.statusNote = null;
+    renderHeaderControls();
+    renderOutputPanel();
+    if (state.activeTab === 'rust') renderRustReader();
+    else if (state.editing) renderEditorOverlay();
+    else renderCodeReader();
+    scheduleLiveCheck();
+  }
+
   function scheduleLiveCheck(): void {
     if (checkDebounceTimer !== null) {
       window.clearTimeout(checkDebounceTimer);
@@ -1053,6 +1071,7 @@ function bootstrap(): void {
     const seq = ++runRequestSeq;
     const codeSnapshot = state.code;
     const inputSnapshot = state.input;
+    const runRevision = revision;
 
     state.status = 'running';
     state.statusNote = null;
@@ -1068,7 +1087,7 @@ function bootstrap(): void {
           title: state.payload.title,
         },
       });
-      if (seq !== runRequestSeq) return;
+      if (seq !== runRequestSeq || revision !== runRevision) return;
 
       if (result.structuredContent) {
         const next = normalizePayload(result.structuredContent, {
@@ -1076,12 +1095,7 @@ function bootstrap(): void {
           code: codeSnapshot,
           input: inputSnapshot,
         });
-        // Preserve any concurrent user edits while updating diagnostics/outputs
-        state.payload = {
-          ...next,
-          code: state.code,
-          input: state.input,
-        };
+        state.payload = { ...next, code: codeSnapshot, input: inputSnapshot };
         state.status = computeDerivedStatus(state.payload);
       } else if (result.isError) {
         const errText =
@@ -1097,7 +1111,7 @@ function bootstrap(): void {
         state.status = 'error';
       }
     } catch (err) {
-      if (seq !== runRequestSeq) return;
+      if (seq !== runRequestSeq || revision !== runRevision) return;
       state.payload = {
         ...state.payload,
         ok: false,
@@ -1168,9 +1182,7 @@ function bootstrap(): void {
 
   editorTextarea.addEventListener('input', () => {
     state.code = editorTextarea.value;
-    state.payload.code = state.code;
-    renderEditorOverlay();
-    scheduleLiveCheck();
+    edited();
   });
 
   editorTextarea.addEventListener('keydown', (e) => {
@@ -1201,9 +1213,7 @@ function bootstrap(): void {
         }
       }
       state.code = editorTextarea.value;
-      state.payload.code = state.code;
-      renderEditorOverlay();
-      scheduleLiveCheck();
+      edited();
       return;
     }
 
@@ -1221,9 +1231,7 @@ function bootstrap(): void {
         editorTextarea.value = val.slice(0, start) + insert + val.slice(end);
         editorTextarea.selectionStart = editorTextarea.selectionEnd = start + insert.length;
         state.code = editorTextarea.value;
-        state.payload.code = state.code;
-        renderEditorOverlay();
-        scheduleLiveCheck();
+        edited();
       }
     }
   });
@@ -1315,14 +1323,14 @@ function bootstrap(): void {
 
   inputClearBtn.addEventListener('click', () => {
     state.input = '';
-    state.payload.input = '';
+    edited();
     renderInputDrawer();
     inputTextarea.focus();
   });
 
   inputTextarea.addEventListener('input', () => {
     state.input = inputTextarea.value;
-    state.payload.input = state.input;
+    edited();
     const lines = countLines(state.input);
     inputCountEl.textContent = lines === 0 ? 'Empty' : `${lines} ${lines === 1 ? 'line' : 'lines'}`;
     inputClearBtn.hidden = state.input.length === 0;
@@ -1391,10 +1399,12 @@ function bootstrap(): void {
     const isLikelyCodeOnly =
       document.documentElement.dataset.layout === 'inline' && !hasRunnerArgs && typeof a.code === 'string';
 
+    ++runRequestSeq;
+    hostRevision = ++revision;
     state.code = previewCode;
     state.input = previewInput;
     state.payload = {
-      ...state.payload,
+      ...editedPayload(state.payload, previewCode, previewInput),
       mode: isLikelyCodeOnly ? 'code' : state.payload.mode,
       title: previewTitle,
       code: previewCode,
@@ -1407,6 +1417,7 @@ function bootstrap(): void {
   };
 
   app.ontoolresult = (result) => {
+    if (revision !== hostRevision) return;
     if (checkDebounceTimer !== null) {
       window.clearTimeout(checkDebounceTimer);
       checkDebounceTimer = null;
@@ -1440,6 +1451,7 @@ function bootstrap(): void {
   };
 
   app.ontoolcancelled = ({ reason }) => {
+    if (revision !== hostRevision) return;
     state.status = 'cancelled';
     state.statusNote = reason || 'Tool execution was cancelled.';
     renderAll();

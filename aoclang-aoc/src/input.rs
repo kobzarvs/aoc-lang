@@ -6,32 +6,48 @@ use std::collections::BTreeMap;
 use std::io::{self, ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::rt::fail;
 
 const AOC_BASE_URL: &str = "https://adventofcode.com";
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum CacheKey {
-    Default,
-    Year(i64),
-    File(String),
+struct CacheKey {
+    name: String,
+    source: PathBuf,
+    year: Option<i64>,
 }
 
-static CACHE: OnceLock<Mutex<BTreeMap<CacheKey, String>>> = OnceLock::new();
+type CachedInput = Arc<OnceLock<String>>;
+static CACHE: OnceLock<Mutex<BTreeMap<CacheKey, CachedInput>>> = OnceLock::new();
 
 fn cached(key: CacheKey, loader: impl FnOnce() -> String) -> String {
     let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
-    if let Some(text) = cache.lock().expect("блокировка кэша ввода").get(&key) {
-        return text.clone();
-    }
-    let text = loader();
-    cache
+    let slot = cache
         .lock()
         .expect("блокировка кэша ввода")
-        .insert(key, text.clone());
-    text
+        .entry(key)
+        .or_default()
+        .clone();
+    slot.get_or_init(loader).clone()
+}
+
+fn source_key(name: &str, paths: &[PathBuf], fallback: &Path, year: Option<i64>) -> CacheKey {
+    let path = paths
+        .iter()
+        .find(|p| p.exists())
+        .map(PathBuf::as_path)
+        .unwrap_or(fallback);
+    let source = path
+        .canonicalize()
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_owned());
+    CacheKey {
+        name: name.into(),
+        source,
+        year,
+    }
 }
 
 fn resolve_crate_dir(env_project_dir: Option<&str>, crate_dir: &str) -> PathBuf {
@@ -48,36 +64,52 @@ fn effective_crate_dir(crate_dir: &str) -> PathBuf {
 
 /// Весь файл ввода одной строкой (с завершающим переводом, если он есть в файле).
 pub fn read(name: &'static str, crate_dir: &'static str, line: u32) -> String {
-    cached(CacheKey::Default, || load(name, crate_dir, line))
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let project = effective_crate_dir(crate_dir);
+    let input = std::env::var("AOC_INPUT").ok();
+    let paths = candidates(&cwd, &project, input.as_deref(), name);
+    cached(source_key(name, &paths, &paths[0], None), || {
+        load_with(&cwd, &project, input.as_deref(), name)
+            .unwrap_or_else(|message| fail(line, message))
+    })
 }
 
 /// Чтение `<имя>.txt` для года `year`; если файла нет локально, скачивает его с adventofcode.com
 /// в `<crate_dir>/<имя>.txt` (используя cookie из `AOC_SESSION` или `session.txt`).
 pub fn read_year(name: &'static str, crate_dir: &'static str, year: i64, line: u32) -> String {
-    cached(CacheKey::Year(year), || {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let project_dir = effective_crate_dir(crate_dir);
-        let env_input = std::env::var("AOC_INPUT").ok();
-        let env_session = std::env::var("AOC_SESSION").ok();
-        load_year_with(
-            &cwd,
-            &project_dir,
-            env_input.as_deref(),
-            env_session.as_deref(),
-            name,
-            year,
-            AOC_BASE_URL,
-            download_url,
-        )
-        .unwrap_or_else(|message| fail(line, message))
-    })
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let project_dir = effective_crate_dir(crate_dir);
+    let env_input = std::env::var("AOC_INPUT").ok();
+    let file = format!("{name}.txt");
+    let paths = match env_input.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(path) => vec![PathBuf::from(path)],
+        None => file_candidates(&cwd, &project_dir, &file),
+    };
+    cached(
+        source_key(name, &paths, &project_dir.join(&file), Some(year)),
+        || {
+            let env_session = std::env::var("AOC_SESSION").ok();
+            load_year_with(
+                &cwd,
+                &project_dir,
+                env_input.as_deref(),
+                env_session.as_deref(),
+                name,
+                year,
+                AOC_BASE_URL,
+                download_url,
+            )
+            .unwrap_or_else(|message| fail(line, message))
+        },
+    )
 }
 
 /// Чтение конкретного файла ввода (без скачивания с сайта).
 pub fn read_file(crate_dir: &'static str, file: &str, line: u32) -> String {
-    cached(CacheKey::File(file.to_string()), || {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let project_dir = effective_crate_dir(crate_dir);
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let project_dir = effective_crate_dir(crate_dir);
+    let paths = file_candidates(&cwd, &project_dir, file);
+    cached(source_key("", &paths, &paths[0], None), || {
         load_explicit_file(&cwd, &project_dir, file).unwrap_or_else(|message| fail(line, message))
     })
 }
@@ -151,14 +183,6 @@ fn load_with(
     Err(format!(
         "не найден файл ввода; проверены пути:\n    {listed}"
     ))
-}
-
-fn load(name: &str, crate_dir: &str, line: u32) -> String {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let project_dir = effective_crate_dir(crate_dir);
-    let env_input = std::env::var("AOC_INPUT").ok();
-    load_with(&cwd, &project_dir, env_input.as_deref(), name)
-        .unwrap_or_else(|message| fail(line, message))
 }
 
 fn read_first(paths: &[PathBuf]) -> Result<Option<String>, String> {
@@ -449,6 +473,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("временный каталог");
         dir
+    }
+
+    #[test]
+    fn input_cache_is_bound_to_source() {
+        let a = temp_dir("cache1");
+        let b = temp_dir("cache2");
+        let a: &'static str = a.to_str().unwrap().to_string().leak();
+        let b: &'static str = b.to_str().unwrap().to_string().leak();
+        for (root, file, text) in [(a, "alpha", "A"), (a, "beta", "B"), (b, "alpha", "C")] {
+            std::fs::write(Path::new(root).join(format!("{file}.txt")), text).unwrap();
+            assert_eq!(read(file, root, 1), text);
+            assert_eq!(read_year(file, root, 2026, 1), text);
+            assert_eq!(read_file(root, &format!("{file}.txt"), 1), text);
+        }
+        std::fs::write(Path::new(a).join("alpha.txt"), "changed").unwrap();
+        assert_eq!(read("alpha", a, 1), "A");
+        std::fs::remove_dir_all(a).unwrap();
+        std::fs::remove_dir_all(b).unwrap();
     }
 
     fn shown(cwd: &Path, crate_dir: &Path, env_input: Option<&str>) -> Vec<String> {

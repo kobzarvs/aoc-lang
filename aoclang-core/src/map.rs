@@ -396,6 +396,19 @@ impl<'a> JsonParser<'a> {
         }
     }
 
+    fn hex_unit(&mut self) -> Result<u16, String> {
+        let part = self
+            .bytes
+            .get(self.pos..self.pos + 4)
+            .ok_or("неполный код Unicode")?;
+        self.pos += 4;
+        if !part.iter().all(u8::is_ascii_hexdigit) {
+            return Err("некорректный код Unicode".into());
+        }
+        u16::from_str_radix(std::str::from_utf8(part).expect("ASCII"), 16)
+            .map_err(|e| e.to_string())
+    }
+
     fn parse_str(&mut self) -> Result<String, String> {
         self.ws();
         self.pos += 1;
@@ -415,7 +428,26 @@ impl<'a> JsonParser<'a> {
                     b'n' => out.push('\n'),
                     b'r' => out.push('\r'),
                     b't' => out.push('\t'),
-                    _ => out.push(esc as char),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\x08'),
+                    b'f' => out.push('\x0c'),
+                    b'u' => {
+                        let head = self.hex_unit()?;
+                        let mut code = u32::from(head);
+                        if (0xd800..=0xdbff).contains(&head) {
+                            if !self.bytes[self.pos..].starts_with(br"\u") {
+                                return Err("неполная пара суррогатов".into());
+                            }
+                            self.pos += 2;
+                            let tail = self.hex_unit()?;
+                            if !(0xdc00..=0xdfff).contains(&tail) {
+                                return Err("неверная пара суррогатов".into());
+                            }
+                            code = 0x10000 + ((code - 0xd800) << 10) + u32::from(tail - 0xdc00);
+                        }
+                        out.push(char::from_u32(code).ok_or("неверный символ Unicode")?);
+                    }
+                    _ => return Err("недопустимая escape-последовательность JSON".into()),
                 }
             } else {
                 let start = self.pos - 1;
@@ -503,4 +535,14 @@ mod tests {
             }
         );
     }
+}
+
+#[test]
+fn escaped_unicode_round_trip() {
+    let mut m = AocMap::new();
+    m.push_span("lib.rs", 0, 1, 1, "ф\u{c}😀.aoc", 1, 1, "fn");
+    let text = m.to_json().replace('😀', r"\ud83d\ude00");
+    let other = AocMap::from_json(&text).unwrap();
+    assert_eq!(other.spans[0].aoc_file, m.spans[0].aoc_file);
+    assert!(AocMap::from_json(&text.replace(r"\ude00", "")).is_err());
 }

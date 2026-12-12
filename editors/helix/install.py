@@ -9,11 +9,15 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 try:
     import tomllib
 except ImportError:
-    tomllib = None  # type: ignore[assignment]
+    try:
+        import tomli as tomllib
+    except ImportError:
+        tomllib = None  # type: ignore[assignment]
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 GRAMMAR_DIR = ROOT / "tree-sitter-aoclang"
@@ -85,7 +89,11 @@ def install_queries() -> pathlib.Path:
 
 
 def _has_lsp_server_section(text: str) -> bool:
-    return bool(re.search(r"^\s*\[language-server\.aoclang-lsp\]\s*(?:#.*)?$", text, re.MULTILINE))
+    return "aoclang-lsp" in tomllib.loads(text).get("language-server", {})
+
+
+def _key(key: str) -> str:
+    return rf"""(?:{key}|'{key}'|"{key}")"""
 
 
 def _find_toml_array_end(section: list[str], start_idx: int) -> int | None:
@@ -180,18 +188,21 @@ def ensure_languages_toml() -> str:
         else ""
     )
 
+    if tomllib is None:
+        raise RuntimeError("Для проверки languages.toml нужен Python 3.11+ или tomli")
+    tomllib.loads(existing)
     lines = existing.splitlines(keepends=True)
     lang_start: int | None = None
     lang_end: int | None = None
 
     i = 0
     while i < len(lines):
-        if re.match(r"^\s*\[\[language\]\]\s*(?:#.*)?$", lines[i]):
+        if re.match(rf"^\s*\[\[\s*{_key('language')}\s*\]\]\s*(?:#.*)?$", lines[i]):
             j = i + 1
             while j < len(lines) and not re.match(r"^\s*\[", lines[j]):
                 j += 1
             if any(
-                re.match(r"""^\s*name\s*=\s*["']aoclang["']\s*(?:#.*)?$""", line)
+                re.match(rf"""^\s*{_key('name')}\s*=\s*["']aoclang["']\s*(?:#.*)?$""", line)
                 for line in lines[i + 1 : j]
             ):
                 lang_start, lang_end = i, j
@@ -212,18 +223,19 @@ def ensure_languages_toml() -> str:
         changed = False
 
         for idx, line in enumerate(section):
-            if re.match(r'^\s*roots\s*=\s*\[\s*"\.aocbuild"\s*,\s*"\.git"\s*\]\s*(?:#.*)?$', line):
-                nl = "\n" if line.endswith("\n") else ""
-                section[idx] = f'roots = ["aoclang.toml", ".aocbuild", ".git"]{nl}'
-                changed = True
+            if re.match(rf"^\s*{_key('roots')}\s*=",line):
+                end = _find_toml_array_end(section, idx)
+                if end is not None and tomllib.loads("".join(section[idx:end+1])).get("roots") == [".aocbuild", ".git"]:
+                    section[idx] = line.replace("[", '["aoclang.toml", ', 1)
+                    changed = True
 
-        has_ls = any(re.match(r"^\s*language-servers\s*=", line) for line in section)
+        has_ls = any(re.match(rf"^\s*{_key('language-servers')}\s*=", line) for line in section)
         if not has_ls:
             insert_at = len(section)
             while insert_at > 1 and not section[insert_at - 1].strip():
                 insert_at -= 1
             for idx, line in enumerate(section):
-                if re.match(r"^\s*roots\s*=", line):
+                if re.match(rf"^\s*{_key('roots')}\s*=", line):
                     end_idx = _find_toml_array_end(section, idx)
                     if end_idx is not None:
                         insert_at = end_idx + 1
@@ -246,9 +258,16 @@ def ensure_languages_toml() -> str:
         updated = "".join(prefix + section + suffix)
         status = "updated"
 
-    if tomllib is not None:
-        tomllib.loads(updated)
-    HELIX_LANGUAGES_TOML.write_text(updated, encoding="utf-8")
+    tomllib.loads(updated)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=HELIX_CONFIG_DIR, delete=False) as tmp:
+        tmp.write(updated)
+    pending = pathlib.Path(tmp.name)
+    try:
+        if HELIX_LANGUAGES_TOML.exists():
+            shutil.copymode(HELIX_LANGUAGES_TOML, pending)
+        pending.replace(HELIX_LANGUAGES_TOML.resolve())
+    finally:
+        pending.unlink(missing_ok=True)
     return status
 
 

@@ -711,11 +711,13 @@ async function runAocFile(resourceUri, release) {
     return;
   }
 
-  if (doc.isUntitled) {
-    const saved = await doc.save();
-    if (!saved) return;
-  } else if (doc.isDirty) {
-    await doc.save();
+  if (doc.isUntitled || doc.isDirty) {
+    try {
+      if (!(await doc.save()) || doc.isDirty || doc.isUntitled) return;
+    } catch (error) {
+      vscode.window.showErrorMessage(`Не удалось сохранить файл: ${error.message}`);
+      return;
+    }
   }
 
   const cli = resolveCliPath();

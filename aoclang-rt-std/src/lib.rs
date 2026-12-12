@@ -120,15 +120,9 @@ pub fn with_runtime_sink<R>(sink: Arc<dyn RuntimeSink>, f: impl FnOnce() -> R) -
 }
 
 fn emit_stdout(text: &str) {
-    let handled = THREAD_SINK.with(|slot| {
-        if let Some(sink) = slot.borrow().as_ref() {
-            sink.write_stdout(text);
-            true
-        } else {
-            false
-        }
-    });
-    if handled {
+    let local = THREAD_SINK.with(|slot| slot.borrow().clone());
+    if let Some(sink) = local {
+        sink.write_stdout(text);
         return;
     }
     if let Some(sink) = GLOBAL_SINK.get() {
@@ -139,15 +133,9 @@ fn emit_stdout(text: &str) {
 }
 
 pub fn emit_stderr(text: &str) {
-    let handled = THREAD_SINK.with(|slot| {
-        if let Some(sink) = slot.borrow().as_ref() {
-            sink.write_stderr(text);
-            true
-        } else {
-            false
-        }
-    });
-    if handled {
+    let local = THREAD_SINK.with(|slot| slot.borrow().clone());
+    if let Some(sink) = local {
+        sink.write_stderr(text);
         return;
     }
     if let Some(sink) = GLOBAL_SINK.get() {
@@ -446,6 +434,37 @@ define_sync_mut_funcs! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sink_reentrant_callbacks_restore_previous_sink() {
+        struct Nested(Arc<BufferSink>);
+        impl RuntimeSink for Nested {
+            fn write_stdout(&self, text: &str) {
+                with_runtime_sink(self.0.clone(), || emit_stdout(text));
+            }
+            fn write_stderr(&self, text: &str) {
+                with_runtime_sink(self.0.clone(), || emit_stderr(text));
+            }
+        }
+        let buf = Arc::new(BufferSink::new());
+        with_runtime_sink(Arc::new(Nested(buf.clone())), || {
+            emit_stdout("before");
+            let other = Arc::new(BufferSink::new());
+            std::thread::spawn(move || with_runtime_sink(other, || emit_stdout("other")))
+                .join()
+                .unwrap();
+            assert!(
+                std::panic::catch_unwind(|| with_runtime_sink(
+                    Arc::new(BufferSink::new()),
+                    || panic!("reset")
+                ))
+                .is_err()
+            );
+            emit_stderr("after");
+        });
+        assert_eq!(buf.stdout_text(), "before");
+        assert_eq!(buf.stderr_text(), "after");
+    }
 
     #[test]
     fn runtime_sink_captures_print_output() {

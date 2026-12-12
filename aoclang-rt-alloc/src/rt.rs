@@ -78,7 +78,14 @@ pub fn str_add(mut a: String, b: &str) -> String {
     a
 }
 
-pub fn try_resolve_index(len: usize, index: i64) -> Result<usize, String> {
+fn signed_index(index: impl TryInto<i64>) -> Result<i64, String> {
+    index
+        .try_into()
+        .map_err(|_| "индекс за пределами диапазона".to_string())
+}
+
+pub fn try_resolve_index(len: usize, index: impl TryInto<i64>) -> Result<usize, String> {
+    let index = signed_index(index)?;
     let len128 = len as i128;
     let position = if index < 0 {
         len128 + i128::from(index)
@@ -91,29 +98,35 @@ pub fn try_resolve_index(len: usize, index: i64) -> Result<usize, String> {
     usize::try_from(position).map_err(|_| format!("индекс {index} вне диапазона"))
 }
 
-pub fn at_policy<T>(xs: &[T], index: i64, line: u32, policy: RuntimePolicy) -> &T {
+pub fn at_policy<T>(xs: &[T], index: impl TryInto<i64>, line: u32, policy: RuntimePolicy) -> &T {
     let idx = try_resolve_index(xs.len(), index).unwrap_or_else(|message| {
         fail_alloc(policy, RuntimeErrorKind::IndexOutOfBounds, line, message)
     });
     &xs[idx]
 }
 
-pub fn at<T>(xs: &[T], index: i64, line: u32) -> &T {
+pub fn at<T>(xs: &[T], index: impl TryInto<i64>, line: u32) -> &T {
     at_policy(xs, index, line, RuntimePolicy::Panic)
 }
 
-pub fn at_mut_policy<T>(xs: &mut [T], index: i64, line: u32, policy: RuntimePolicy) -> &mut T {
+pub fn at_mut_policy<T>(
+    xs: &mut [T],
+    index: impl TryInto<i64>,
+    line: u32,
+    policy: RuntimePolicy,
+) -> &mut T {
     let idx = try_resolve_index(xs.len(), index).unwrap_or_else(|message| {
         fail_alloc(policy, RuntimeErrorKind::IndexOutOfBounds, line, message)
     });
     &mut xs[idx]
 }
 
-pub fn at_mut<T>(xs: &mut [T], index: i64, line: u32) -> &mut T {
+pub fn at_mut<T>(xs: &mut [T], index: impl TryInto<i64>, line: u32) -> &mut T {
     at_mut_policy(xs, index, line, RuntimePolicy::Panic)
 }
 
-pub fn try_char_at(text: &str, index: i64) -> Result<char, String> {
+pub fn try_char_at(text: &str, index: impl TryInto<i64>) -> Result<char, String> {
+    let index = signed_index(index)?;
     let found = if index < 0 {
         usize::try_from(index.unsigned_abs() - 1)
             .ok()
@@ -126,13 +139,18 @@ pub fn try_char_at(text: &str, index: i64) -> Result<char, String> {
     found.ok_or_else(|| format!("индекс {index} вне списка длины {}", text.chars().count()))
 }
 
-pub fn char_at_policy(text: &str, index: i64, line: u32, policy: RuntimePolicy) -> char {
+pub fn char_at_policy(
+    text: &str,
+    index: impl TryInto<i64>,
+    line: u32,
+    policy: RuntimePolicy,
+) -> char {
     try_char_at(text, index).unwrap_or_else(|message| {
         fail_alloc(policy, RuntimeErrorKind::IndexOutOfBounds, line, message)
     })
 }
 
-pub fn char_at(text: &str, index: i64, line: u32) -> char {
+pub fn char_at(text: &str, index: impl TryInto<i64>, line: u32) -> char {
     char_at_policy(text, index, line, RuntimePolicy::Panic)
 }
 
@@ -286,6 +304,31 @@ pub fn check_alloc_at<T>(count: u128, extra_bytes: u128, op: &str, line: u32) ->
     check_alloc_at_policy::<T>(count, extra_bytes, op, line, RuntimePolicy::Panic)
 }
 
+pub fn try_char_range_vec(start: char, stop: char, inclusive: bool) -> Result<Vec<char>, String> {
+    // Rust char ranges skip the surrogate interval.
+    let ordinal = |c: char| u32::from(c) - if c >= '\u{e000}' { 0x800 } else { 0 };
+    let count = (ordinal(stop) + u32::from(inclusive)).saturating_sub(ordinal(start));
+    let cap = try_check_alloc::<char>(u128::from(count), 0, "range")?;
+    let mut out = try_vec_with_capacity(cap, "range")?;
+    if inclusive {
+        out.extend(start..=stop);
+    } else {
+        out.extend(start..stop);
+    }
+    Ok(out)
+}
+
+pub fn char_range_vec_at_policy(
+    start: char,
+    stop: char,
+    inclusive: bool,
+    line: u32,
+    policy: RuntimePolicy,
+) -> Vec<char> {
+    try_char_range_vec(start, stop, inclusive)
+        .unwrap_or_else(|message| fail_alloc(policy, RuntimeErrorKind::AllocLimit, line, message))
+}
+
 pub fn try_range_vec(start: i64, stop: i64, inclusive: bool) -> Result<Vec<i64>, String> {
     let diff = i128::from(stop) - i128::from(start);
     let count: u128 = if inclusive {
@@ -324,51 +367,7 @@ pub fn range_vec(start: i64, stop: i64, inclusive: bool) -> Vec<i64> {
     range_vec_at(start, stop, inclusive, 0)
 }
 
-pub struct StepRange {
-    cur: i128,
-    stop: i128,
-    step: i128,
-}
-
-impl Iterator for StepRange {
-    type Item = i64;
-
-    fn next(&mut self) -> Option<i64> {
-        let active = if self.step > 0 {
-            self.cur < self.stop
-        } else {
-            self.cur > self.stop
-        };
-        if !active {
-            return None;
-        }
-        let out = self.cur as i64;
-        self.cur += self.step;
-        Some(out)
-    }
-}
-
-pub fn try_step_range(start: i64, stop: i64, step: i64) -> Result<StepRange, &'static str> {
-    if step == 0 {
-        return Err("range: шаг не может быть равен нулю");
-    }
-    Ok(StepRange {
-        cur: i128::from(start),
-        stop: i128::from(stop),
-        step: i128::from(step),
-    })
-}
-
-pub fn step_range_policy(
-    start: i64,
-    stop: i64,
-    step: i64,
-    line: u32,
-    policy: RuntimePolicy,
-) -> StepRange {
-    try_step_range(start, stop, step)
-        .unwrap_or_else(|message| fail_core(policy, RuntimeErrorKind::UserFail, line, message))
-}
+pub use aoclang_rt_core::{StepRange, step_range_policy, try_step_range};
 
 pub fn step_range(start: i64, stop: i64, step: i64, line: u32) -> StepRange {
     step_range_policy(start, stop, step, line, RuntimePolicy::Panic)
@@ -393,11 +392,7 @@ pub fn try_step_range_vec(start: i64, stop: i64, step: i64) -> Result<Vec<i64>, 
     };
     let cap = try_check_alloc::<i64>(count, 0, "range")?;
     let mut out = try_vec_with_capacity::<i64>(cap, "range")?;
-    out.extend(StepRange {
-        cur: i128::from(start),
-        stop: i128::from(stop),
-        step: i128::from(step),
-    });
+    out.extend(try_step_range(start, stop, step)?);
     Ok(out)
 }
 
@@ -696,8 +691,7 @@ pub fn try_repeat_str(text: &str, count: i64) -> Result<String, String> {
     let mut out = String::new();
     out.try_reserve_exact(cap)
         .map_err(|_| "repeat: не удалось выделить память".to_string())?;
-    let times = usize::try_from(count_u)
-        .map_err(|_| "repeat: превышен лимит памяти (1 ГиБ)".to_string())?;
+    let times = usize::try_from(count_u).map_err(|_| crate::limit_error("repeat"))?;
     for _ in 0..times {
         out.push_str(text);
     }

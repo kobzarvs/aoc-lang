@@ -2029,8 +2029,7 @@ pub fn try_repeat_to_str(s: &str, n: i64) -> Result<String, String> {
     let n_u = n as u128;
     let char_len_u = char_len as u128;
     let full_u = n_u / char_len_u;
-    let rem_u = usize::try_from(n_u % char_len_u)
-        .map_err(|_| "repeat_to: превышен лимит памяти (1 ГиБ)".to_string())?;
+    let rem_u = usize::try_from(n_u % char_len_u).map_err(|_| crate::limit_error("repeat_to"))?;
     let rem_bytes = if rem_u == 0 {
         0
     } else {
@@ -2041,8 +2040,7 @@ pub fn try_repeat_to_str(s: &str, n: i64) -> Result<String, String> {
         .and_then(|b| b.checked_add(rem_bytes as u128))
         .unwrap_or(u128::MAX);
     let cap = try_check_alloc::<u8>(cap_u, 0, "repeat_to")?;
-    let full = usize::try_from(full_u)
-        .map_err(|_| "repeat_to: превышен лимит памяти (1 ГиБ)".to_string())?;
+    let full = usize::try_from(full_u).map_err(|_| crate::limit_error("repeat_to"))?;
     let mut out = String::new();
     out.try_reserve_exact(cap)
         .map_err(|_| "repeat_to: не удалось выделить память".to_string())?;

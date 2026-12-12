@@ -7,6 +7,52 @@
 
 pub mod mmio;
 
+pub struct StepRange {
+    cur: i128,
+    stop: i128,
+    step: i128,
+}
+
+impl Iterator for StepRange {
+    type Item = i64;
+
+    fn next(&mut self) -> Option<i64> {
+        let active = if self.step > 0 {
+            self.cur < self.stop
+        } else {
+            self.cur > self.stop
+        };
+        if !active {
+            return None;
+        }
+        let out = self.cur as i64;
+        self.cur += self.step;
+        Some(out)
+    }
+}
+
+pub fn try_step_range(start: i64, stop: i64, step: i64) -> Result<StepRange, &'static str> {
+    if step == 0 {
+        return Err("range: шаг не может быть равен нулю");
+    }
+    Ok(StepRange {
+        cur: i128::from(start),
+        stop: i128::from(stop),
+        step: i128::from(step),
+    })
+}
+
+pub fn step_range_policy(
+    start: i64,
+    stop: i64,
+    step: i64,
+    line: u32,
+    policy: RuntimePolicy,
+) -> StepRange {
+    try_step_range(start, stop, step)
+        .unwrap_or_else(|message| fail_core(policy, RuntimeErrorKind::UserFail, line, message))
+}
+
 use core::fmt;
 
 /// Классификация ошибок времени выполнения.

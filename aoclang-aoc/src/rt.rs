@@ -138,21 +138,21 @@ pub fn ipow(a: i64, b: i64, line: u32) -> i64 {
 use std::collections::BTreeMap;
 
 /// Элемент списка по индексу языка: отрицательные считаются с конца, выход за границы останавливает.
-pub fn at<T>(xs: &[T], index: i64, line: u32) -> &T {
+pub fn at<T>(xs: &[T], index: impl TryInto<i64>, line: u32) -> &T {
     let idx = try_resolve_index(xs.len(), index)
         .unwrap_or_else(|message| fail_kind(RuntimeErrorKind::IndexOutOfBounds, line, message));
     &xs[idx]
 }
 
 /// То же для записи: `xs[i] = v`.
-pub fn at_mut<T>(xs: &mut [T], index: i64, line: u32) -> &mut T {
+pub fn at_mut<T>(xs: &mut [T], index: impl TryInto<i64>, line: u32) -> &mut T {
     let idx = try_resolve_index(xs.len(), index)
         .unwrap_or_else(|message| fail_kind(RuntimeErrorKind::IndexOutOfBounds, line, message));
     &mut xs[idx]
 }
 
 /// Символ строки по индексу языка.
-pub fn char_at(text: &str, index: i64, line: u32) -> char {
+pub fn char_at(text: &str, index: impl TryInto<i64>, line: u32) -> char {
     aoclang_rt_alloc::rt::try_char_at(text, index).unwrap_or_else(|message| fail(line, message))
 }
 
@@ -193,6 +193,11 @@ pub fn ishr(a: i64, b: i64, line: u32) -> i64 {
 /// памяти нативного рантайма и `usize`, иначе останавливает программу с номером строки.
 pub fn check_alloc_at<T>(count: u128, extra_bytes: u128, op: &str, line: u32) -> usize {
     try_check_alloc::<T>(count, extra_bytes, op).unwrap_or_else(|message| fail(line, message))
+}
+
+pub fn char_range_vec_at(start: char, stop: char, inclusive: bool, line: u32) -> Vec<char> {
+    aoclang_rt_alloc::rt::try_char_range_vec(start, stop, inclusive)
+        .unwrap_or_else(|msg| fail(line, msg))
 }
 
 /// Список целых диапазона `start..stop` или `start..=stop` с контролем памяти и строкой.

@@ -37,16 +37,25 @@ pub fn max_single_alloc_bytes() -> u128 {
     u128::from(MAX_SINGLE_ALLOC_BYTES.load(Ordering::Relaxed))
 }
 
+pub(crate) fn limit_error(op: &str) -> String {
+    let limit = max_single_alloc_bytes();
+    if limit == MAX_NATIVE_ALLOC_BYTES {
+        format!("{op}: превышен лимит памяти (1 ГиБ)")
+    } else {
+        format!("{op}: превышен лимит памяти ({limit} байт)")
+    }
+}
+
 pub fn try_check_alloc<T>(count: u128, extra_bytes: u128, op: &str) -> Result<usize, String> {
     let elem_size = (core::mem::size_of::<T>().max(1)) as u128;
     let total = count
         .checked_mul(elem_size)
         .and_then(|bytes| bytes.checked_add(extra_bytes));
     let limit = max_single_alloc_bytes();
-    if total.is_none_or(|bytes| bytes > limit) {
-        return Err(format!("{op}: превышен лимит памяти (1 ГиБ)"));
+    if total.is_none_or(|bytes| bytes > limit || bytes > usize::MAX as u128) {
+        return Err(limit_error(op));
     }
-    usize::try_from(count).map_err(|_| format!("{op}: превышен лимит памяти (1 ГиБ)"))
+    usize::try_from(count).map_err(|_| limit_error(op))
 }
 
 pub fn try_vec_with_capacity<T>(cap: usize, op: &str) -> Result<Vec<T>, String> {

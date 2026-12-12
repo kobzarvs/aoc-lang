@@ -26,7 +26,10 @@ pub fn lcm(a: i64, b: i64) -> i64 {
 
 /// НОК всех чисел списка.
 pub fn lcm_all(xs: &[i64]) -> i64 {
-    xs.iter().copied().reduce(lcm).unwrap_or(1)
+    if xs.contains(&0) {
+        return 0;
+    }
+    xs.iter().copied().fold(1, lcm)
 }
 
 /// `a ^ e mod m` за O(log e). Работает и для составного `m`.
@@ -458,4 +461,11 @@ mod tests {
         let triangle = [(0, 0), (3, 0), (0, 3)];
         assert_eq!(pick_interior_from_area2(shoelace_area2(&triangle), 9), 1);
     }
+}
+
+#[test]
+fn lcm_list_sign_and_zero() {
+    assert_eq!(lcm_all(&[-3]), 3);
+    assert_eq!(lcm_all(&[]), 1);
+    assert_eq!(lcm_all(&[i64::MAX, 2, 0]), 0);
 }

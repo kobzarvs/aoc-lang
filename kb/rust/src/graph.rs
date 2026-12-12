@@ -121,8 +121,13 @@ where
     T: Copy + Eq + Hash,
     F: Fn(&T) -> Vec<T>,
 {
-    let mut indeg: HashMap<T, usize> = nodes.iter().map(|&n| (n, 0)).collect();
-    for &v in nodes {
+    let mut indeg: HashMap<T, usize> = HashMap::new();
+    let nodes = nodes
+        .iter()
+        .copied()
+        .filter(|&v| indeg.insert(v, 0).is_none())
+        .collect::<Vec<_>>();
+    for &v in &nodes {
         for u in edges(&v) {
             if let Some(d) = indeg.get_mut(&u) {
                 *d += 1;
@@ -317,4 +322,13 @@ mod tests {
         d.union(0, 3);
         assert_eq!(d.count(), 1);
     }
+}
+
+#[test]
+fn repeated_nodes_are_not_cycles() {
+    assert_eq!(
+        toposort(&[1, 2, 2, 1], |n| if *n == 1 { vec![2] } else { vec![] }),
+        Some(vec![1, 2])
+    );
+    assert_eq!(toposort(&[1, 1], |_| vec![1]), None);
 }

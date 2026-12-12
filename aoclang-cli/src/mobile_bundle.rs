@@ -88,6 +88,14 @@ pub fn android_needs_cpp_shared(
 
 /// Генерирует секции `.cargo/config.toml` для мобильных целей (`ios`, `android`).
 pub fn render_mobile_cargo_config(manifest: &AocManifest, target_name: Option<&str>) -> String {
+    crate::targets_sys::render_blocks(mobile_blocks(manifest, target_name, true))
+}
+
+pub(crate) fn mobile_blocks(
+    manifest: &AocManifest,
+    target_name: Option<&str>,
+    with_user_flags: bool,
+) -> crate::targets_sys::TargetBlocks {
     let mut target_blocks: BTreeMap<String, (Option<String>, Vec<String>)> = BTreeMap::new();
 
     let mut include_android = false;
@@ -122,12 +130,10 @@ pub fn render_mobile_cargo_config(manifest: &AocManifest, target_name: Option<&s
                 flags.push("-C".to_string());
                 flags.push("link-arg=-Wl,-z,max-page-size=16384".to_string());
             }
-            if let Some(c) = cfg.as_ref() {
-                for f in &c.rustflags {
-                    if !flags.contains(f) {
-                        flags.push(f.clone());
-                    }
-                }
+            if let Some(c) = cfg.as_ref()
+                && (with_user_flags || c.triples().is_empty())
+            {
+                flags.extend_from_slice(&c.rustflags);
             }
             let linker = cfg.as_ref().and_then(|c| c.linker.clone());
             target_blocks.insert(triple, (linker, flags));
@@ -154,35 +160,17 @@ pub fn render_mobile_cargo_config(manifest: &AocManifest, target_name: Option<&s
                 "-C".to_string(),
                 format!("link-arg=-mios-version-min={min_ios}"),
             ];
-            if let Some(c) = cfg.as_ref() {
-                for f in &c.rustflags {
-                    if !flags.contains(f) {
-                        flags.push(f.clone());
-                    }
-                }
+            if let Some(c) = cfg.as_ref()
+                && (with_user_flags || c.triples().is_empty())
+            {
+                flags.extend_from_slice(&c.rustflags);
             }
             let linker = cfg.as_ref().and_then(|c| c.linker.clone());
             target_blocks.insert(triple, (linker, flags));
         }
     }
 
-    if target_blocks.is_empty() {
-        return String::new();
-    }
-
-    let mut out = String::new();
-    for (triple, (linker, flags)) in target_blocks {
-        out.push_str(&format!("[target.{triple}]\n"));
-        if let Some(l) = linker {
-            out.push_str(&format!("linker = {l:?}\n"));
-        }
-        if !flags.is_empty() {
-            let quoted: Vec<String> = flags.iter().map(|f| format!("{f:?}")).collect();
-            out.push_str(&format!("rustflags = [{}]\n", quoted.join(", ")));
-        }
-        out.push('\n');
-    }
-    out
+    target_blocks
 }
 
 pub fn android_abi_for_triple(triple: &str) -> &'static str {
@@ -291,26 +279,48 @@ pub fn render_xcframework_info_plist(module_name: &str) -> String {
     )
 }
 
-pub fn render_ios_build_xcframework_script(
+fn shell_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn script_header(project: &Path) -> String {
+    format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+cd -- {}
+"#,
+        shell_literal(&project.to_string_lossy())
+    )
+}
+
+fn render_ios_build_xcframework_script(
+    project: &Path,
     crate_ident: &str,
     module_name: &str,
     min_ios: &str,
+    config: Option<&TargetConfig>,
 ) -> String {
-    format!(
-        "#!/usr/bin/env bash\n\
-         set -euo pipefail\n\
-         ROOT=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\n\
-         export IPHONEOS_DEPLOYMENT_TARGET=\"{min_ios}\"\n\
-         cargo build --release --target aarch64-apple-ios\n\
-         cargo build --release --target aarch64-apple-ios-sim\n\
-         rm -rf \"$ROOT/{module_name}.xcframework\"\n\
-         xcodebuild -create-xcframework \\\n\
-             -library \"target/aarch64-apple-ios/release/lib{crate_ident}.a\" \\\n\
-             -headers \"$ROOT/include\" \\\n\
-             -library \"target/aarch64-apple-ios-sim/release/lib{crate_ident}.a\" \\\n\
-             -headers \"$ROOT/include\" \\\n\
-             -output \"$ROOT/{module_name}.xcframework\"\n"
-    )
+    let mut script = script_header(project);
+    script.push_str(&format!(
+        "export IPHONEOS_DEPLOYMENT_TARGET={}\n",
+        shell_literal(min_ios)
+    ));
+    let mut targets = config.map(TargetConfig::triples).unwrap_or_default();
+    if targets.is_empty() {
+        targets = vec!["aarch64-apple-ios", "aarch64-apple-ios-sim"];
+    }
+    let mut libraries = String::new();
+    for (n, triple) in targets.iter().enumerate() {
+        let dest = format!("\"$ROOT/archives/{n}/lib{crate_ident}.a\"");
+        script.push_str(&format!(
+            "aoclangc build --release --target {} -o {dest}\n",
+            shell_literal(triple)
+        ));
+        libraries.push_str(&format!(" -library {dest} -headers \"$ROOT/include\""));
+    }
+    script.push_str(&format!("rm -rf \"$ROOT/{module_name}.xcframework\"\nxcodebuild -create-xcframework{libraries} -output \"$ROOT/{module_name}.xcframework\"\n"));
+    script
 }
 
 pub fn render_swift_throws_adapter(crate_ident: &str, module_name: &str) -> String {
@@ -512,19 +522,23 @@ pub fn render_android_gradle_kts(cpp_shared: bool) -> String {
     )
 }
 
-pub fn render_android_build_script(
+fn render_android_build_script(
+    project: &Path,
+    page_16kb: bool,
     crate_ident: &str,
     abis: &[&str],
     cpp_shared: bool,
     ndk_home: Option<&str>,
 ) -> String {
-    let mut out = format!(
-        "#!/usr/bin/env bash\n\
-         set -euo pipefail\n\
-         ROOT=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\n\
-         NDK=\"${{ANDROID_NDK_HOME:-{}}}\"\n",
-        ndk_home.unwrap_or("")
-    );
+    let mut out = script_header(project);
+    out.push_str(&format!(
+        "NDK=${{ANDROID_NDK_HOME:-{}}}\n",
+        shell_literal(ndk_home.unwrap_or(""))
+    ));
+    if page_16kb {
+        // Non-empty RUSTFLAGS overrides the generated Cargo target config.
+        out.push_str("if [[ -n \"${RUSTFLAGS:-}\" ]]; then export RUSTFLAGS=\"$RUSTFLAGS -C link-arg=-Wl,-z,max-page-size=16384\"; fi\n");
+    }
     for abi in abis {
         let triple = match *abi {
             "arm64-v8a" => "aarch64-linux-android",
@@ -534,11 +548,20 @@ pub fn render_android_build_script(
             _ => "aarch64-linux-android",
         };
         let ndk_sys = ndk_lib_triple_for_abi(abi);
-        out.push_str(&format!(
-            "mkdir -p \"$ROOT/jniLibs/{abi}\"\n\
-             RUSTFLAGS=\"${{RUSTFLAGS:-}} -C link-arg=-Wl,-z,max-page-size=16384\" cargo build --release --target {triple}\n\
-             cp \"target/{triple}/release/lib{crate_ident}.so\" \"$ROOT/jniLibs/{abi}/lib{crate_ident}.so\"\n"
-        ));
+        let env_key = triple.replace('-', "_").to_ascii_uppercase();
+        let clang_triple = if triple == "armv7-linux-androideabi" {
+            "armv7a-linux-androideabi"
+        } else {
+            triple
+        };
+        out.push_str(&format!(r#"if [[ -n "$NDK" && -z "${{CARGO_TARGET_{env_key}_LINKER:-}}" ]]; then
+    for cc in "$NDK"/toolchains/llvm/prebuilt/*/bin/{clang_triple}"${{ANDROID_API_LEVEL:-21}}"-clang; do
+        if [[ -x "$cc" ]]; then export CARGO_TARGET_{env_key}_LINKER="$cc"; break; fi
+    done
+fi
+mkdir -p "$ROOT/jniLibs/{abi}"
+aoclangc build --release --target {triple} -o "$ROOT/jniLibs/{abi}/lib{crate_ident}.so"
+"#));
         if cpp_shared {
             out.push_str(&format!(
                 "if [ -n \"$NDK\" ]; then\n\
@@ -576,6 +599,7 @@ pub fn bundle_mobile_project(
     manifest_dir: &Path,
     opts: &MobileBundleOpts,
 ) -> Result<MobileBundleReport, String> {
+    let project = std::path::absolute(manifest_dir).map_err(|e| e.to_string())?;
     let app_name = manifest.package_name().unwrap_or("aoc_mobile").to_string();
     let crate_ident = rust_ident(&app_name);
     let module_name = pascal_ident(&app_name);
@@ -642,7 +666,13 @@ pub fn bundle_mobile_project(
         let xcfw_sh = ios_dir.join("build_xcframework.sh");
         fs::write(
             &xcfw_sh,
-            render_ios_build_xcframework_script(&crate_ident, &module_name, min_ios),
+            render_ios_build_xcframework_script(
+                &project,
+                &crate_ident,
+                &module_name,
+                min_ios,
+                ios_cfg.as_ref(),
+            ),
         )
         .map_err(|e| format!("не удалось записать {}: {e}", xcfw_sh.display()))?;
         generated_files.push(xcfw_sh);
@@ -746,7 +776,17 @@ pub fn bundle_mobile_project(
         let script_path = and_dir.join("build_android_cdylib.sh");
         fs::write(
             &script_path,
-            render_android_build_script(&crate_ident, &abis, needs_cpp, ndk_path.as_deref()),
+            render_android_build_script(
+                &project,
+                and_cfg
+                    .as_ref()
+                    .and_then(|cfg| cfg.page_size_16kb)
+                    .unwrap_or(true),
+                &crate_ident,
+                &abis,
+                needs_cpp,
+                ndk_path.as_deref(),
+            ),
         )
         .map_err(|e| format!("не удалось записать {}: {e}", script_path.display()))?;
         generated_files.push(script_path);
@@ -835,6 +875,40 @@ page-size-16kb = true
         let build_sh = fs::read_to_string(and_dir.join("build_android_cdylib.sh")).unwrap();
         assert!(build_sh.contains("max-page-size=16384"));
         assert!(build_sh.contains("libc++_shared.so"));
+        assert!(build_sh.contains("aoclangc") && !build_sh.contains("cargo build"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tools = tmp.join("mock");
+            fs::create_dir_all(&tools).unwrap();
+            for (file, body) in [
+                (
+                    "aoclangc",
+                    r#"test "$(pwd -P)" = "$PROJECT" && test "$1" = build || exit 9
+while [ "$1" != -o ]; do shift; done
+mkdir -p "$(dirname "$2")"
+printf 'built' > "$2"
+"#,
+                ),
+                ("xcodebuild", "test -e \"$3\"\n"),
+            ] {
+                fs::write(tools.join(file), format!("#!/bin/bash\nset -eu\n{body}")).unwrap();
+                fs::set_permissions(tools.join(file), fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            for script in [
+                and_dir.join("build_android_cdylib.sh"),
+                and_dir.parent().unwrap().join("ios/build_xcframework.sh"),
+            ] {
+                let status = std::process::Command::new("bash")
+                    .arg(script)
+                    .current_dir(&tools)
+                    .env("PROJECT", tmp.canonicalize().unwrap())
+                    .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

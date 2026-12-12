@@ -253,6 +253,26 @@ fn synthesize_macos(
     Ok(())
 }
 
+// Custom UUIDv8 from the stable product identity. Do not include version or build path.
+fn upgrade_code(identity: &str) -> String {
+    let mut hash = 0x6c62272e07bb014262b821756295c58du128;
+    for byte in identity.bytes() {
+        hash = (hash ^ u128::from(byte)).wrapping_mul(0x0000000001000000000000000000013b);
+    }
+    let id = format!(
+        "{:032X}",
+        (hash & !0xf000_c000_0000_0000_0000u128) | 0x8000_8000_0000_0000_0000u128
+    );
+    format!(
+        "{}-{}-{}-{}-{}",
+        &id[..8],
+        &id[8..12],
+        &id[12..16],
+        &id[16..20],
+        &id[20..]
+    )
+}
+
 fn synthesize_windows(
     out_dir: &Path,
     display_name: &str,
@@ -343,10 +363,22 @@ fn synthesize_windows(
     generated.push(exe_manifest_path);
 
     let wxs_path = win_root.join(format!("{bin_name}.wxs"));
+    let fallback = format!(
+        "{publisher}/{}",
+        manifest
+            .and_then(AocManifest::package_name)
+            .unwrap_or(bin_name)
+    );
+    let identity = win_cfg
+        .as_ref()
+        .and_then(|cfg| cfg.bundle_id.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&fallback);
+    let upgrade = upgrade_code(identity);
     let wxs = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <Wix xmlns=\"http://schemas.microsoft.com/wix/2006/wi\">\n\
-           <Product Id=\"*\" Name=\"{}\" Language=\"1033\" Version=\"{v_maj}.{v_min}.{v_pat}.0\" Manufacturer=\"{}\" UpgradeCode=\"7A8C61C0-5E10-4D3E-8E3B-000000000001\">\n\
+           <Product Id=\"*\" Name=\"{}\" Language=\"1033\" Version=\"{v_maj}.{v_min}.{v_pat}.0\" Manufacturer=\"{}\" UpgradeCode=\"{upgrade}\">\n\
              <Package InstallerVersion=\"500\" Compressed=\"yes\" InstallScope=\"perMachine\"/>\n\
              <MajorUpgrade DowngradeErrorMessage=\"A newer version of [ProductName] is already installed.\"/>\n\
              <MediaTemplate EmbedCab=\"yes\"/>\n\
@@ -521,4 +553,23 @@ publisher = \"AocLang Team\"
 
         let _ = fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn product_upgrade_identity() {
+    let dir = std::env::temp_dir().join(format!("aoc-wix-{}", std::process::id()));
+    let code = |name: &str, version: &str| {
+        synthesize_windows(&dir, name, name, version, None, &mut Vec::new()).unwrap();
+        let xml = fs::read_to_string(dir.join(format!("windows/{name}.wxs"))).unwrap();
+        xml.split("UpgradeCode=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(code("first", "1.0.0"), code("first", "2.0.0"));
+    assert_ne!(code("first", "1.0.0"), code("second", "1.0.0"));
+    fs::remove_dir_all(&dir).unwrap();
 }

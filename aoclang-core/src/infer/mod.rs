@@ -1356,6 +1356,8 @@ pub struct Analysis {
     pub typed_assign_vars: HashMap<usize, String>,
     /// Константы модулей (`(module_id, name)`).
     pub module_constants: HashSet<(usize, String)>,
+    /// Modules whose reference objects and implementations come from the embedding host.
+    pub host_modules: HashSet<usize>,
     /// Номинальные структуры по `TypeId`.
     pub struct_defs: HashMap<crate::types::TypeId, StructDefInfo>,
     /// Номинальные перечисления по `TypeId`.
@@ -1408,9 +1410,27 @@ pub fn analyze_with_options(
     opts: &CompileOptions,
     module_graph: &ModuleGraph,
 ) -> Result<Analysis, Vec<CompileError>> {
-    let (first, _) = run(program, opts, module_graph, None);
-    let (second, _) = run(program, opts, module_graph, Some(&first));
-    let (third, mut errors) = run(program, opts, module_graph, Some(&second));
+    analyze_with_host_properties(program, opts, module_graph, &[])
+}
+
+/// An embedding may opt specific fields into reference semantics. Ordinary
+/// structs (including same-named types in another module) retain value semantics.
+pub struct HostProperty {
+    pub module_id: usize,
+    pub object: &'static str,
+    pub field: &'static str,
+    pub scalar: bool,
+}
+
+pub fn analyze_with_host_properties(
+    program: &Program,
+    opts: &CompileOptions,
+    module_graph: &ModuleGraph,
+    properties: &[HostProperty],
+) -> Result<Analysis, Vec<CompileError>> {
+    let (first, _) = run(program, opts, module_graph, None, properties);
+    let (second, _) = run(program, opts, module_graph, Some(&first), properties);
+    let (third, mut errors) = run(program, opts, module_graph, Some(&second), properties);
     let taint_errors = web_taint::check_cross_boundary_leaks(
         program,
         &module_graph.modules,
@@ -1434,11 +1454,13 @@ fn run(
     opts: &CompileOptions,
     module_graph: &ModuleGraph,
     previous: Option<&Analysis>,
+    properties: &[HostProperty],
 ) -> (Analysis, Vec<CompileError>) {
     let synth_base = pipe::max_expr_id_in_modules(program, &module_graph.modules) + 16;
     let mut table = TypeTable::new();
     table.pointer_width_64 = false;
     Infer {
+        host_properties: properties,
         needs_aoc_runtime: false,
         program,
         opts,
@@ -1758,6 +1780,7 @@ struct DeferredGenericBound {
 }
 
 struct Infer<'a> {
+    host_properties: &'a [HostProperty],
     needs_aoc_runtime: bool,
     program: &'a Program,
     opts: &'a CompileOptions,
@@ -2522,6 +2545,10 @@ impl<'a> Infer<'a> {
             }
         }
         if profile != CompileProfile::NoStd {
+            if !self.opts.fpu_forbid {
+                env.active_builtins
+                    .extend(crate::math::NAMES.iter().map(|s| s.to_string()));
+            }
             for &b in STD_PRELUDE {
                 env.active_builtins.insert(b.to_string());
             }
@@ -6399,6 +6426,8 @@ impl<'a> Infer<'a> {
             })
             .collect();
         let needs_aoc_runtime = self.needs_aoc_runtime
+            // String pattern methods emit calls to aoclang::text even in Core.
+            || !self.parsed_templates.is_empty()
             || self.resolved_refs.values().any(
                 |r| matches!(r, ResolvedRef::Builtin(name) if AOC_PRELUDE.contains(&name.as_str())),
             );
@@ -6442,6 +6471,7 @@ impl<'a> Infer<'a> {
             var_lines: self.var_lines,
             typed_assign_vars: self.typed_assign_vars,
             module_constants: self.module_constants,
+            host_modules: self.host_properties.iter().map(|p| p.module_id).collect(),
             struct_defs: self.struct_defs,
             enum_defs: self.enum_defs,
             type_names: self.type_names,
@@ -8901,6 +8931,16 @@ impl<'a> Infer<'a> {
                     Type::Float
                 }
             }
+            ExprKind::TemplateArg {
+                ordinary, error, ..
+            } => {
+                if let Some(err) = error {
+                    self.errors.push((**err).clone());
+                    return Type::Error;
+                }
+                self.lowered.insert(expr.id, (**ordinary).clone());
+                self.expr(scope, ordinary, state)
+            }
             ExprKind::Str(text) => {
                 if text.chars().count() == 1 {
                     self.table.fresh_flex(Flex::CharLit)
@@ -9170,11 +9210,7 @@ impl<'a> Infer<'a> {
                 ty
             }
             ExprKind::Range { start, stop, .. } => {
-                let s_ty = self.expr(scope, start, state);
-                self.expect_int(start.line, start, &s_ty);
-                let e_ty = self.expr(scope, stop, state);
-                self.expect_int(stop.line, stop, &e_ty);
-                Type::List(Box::new(Type::Int))
+                Type::List(Box::new(self.range_element(scope, start, stop, state)))
             }
             ExprKind::Unwrap(inner) => self.unwrap_expr(scope, expr, inner, state),
             ExprKind::Try(inner) => self.try_expr(scope, expr, inner, state),
@@ -11512,6 +11548,11 @@ impl<'a> Infer<'a> {
             }
             return self.call_value(expr, func, &ty, args, scope, state);
         };
+        if fname == crate::ast::INTERPOLATION_STR {
+            self.resolved_refs
+                .insert(func.id, ResolvedRef::Builtin("str".into()));
+            return self.call_builtin(scope, expr, func, "str", args, state);
+        }
         let key = self.function_key(scope, fname);
         // переменная или параметр, в котором хранится функция-значение: f = x => x * 2; f(3)
         let stored = match self.find_var(scope, fname) {

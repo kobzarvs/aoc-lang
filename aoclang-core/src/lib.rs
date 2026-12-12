@@ -5,10 +5,12 @@
 pub mod ast;
 pub mod codegen;
 pub mod diag;
+pub mod directives;
 pub mod hir;
 pub mod infer;
 pub mod lexer;
 pub mod map;
+pub mod math;
 pub mod meta;
 pub mod module_graph;
 pub mod params;
@@ -131,6 +133,9 @@ pub struct CompileOptions {
     /// Сериализация `i64`/`u64` как JSON-строк (`json_i64 = "string"`).
     pub json_i64_string: bool,
     pub target: TargetSpec,
+    pub target_triple: Option<String>,
+    pub target_endian: String,
+    pub debug_assertions: bool,
     pub import_roots: Vec<PathBuf>,
     /// Прямая линковка `aoclang-rt-{core,alloc,std}` без фасада `aoclang` (для `aoc build`).
     pub standalone_rt: bool,
@@ -158,6 +163,14 @@ impl CompileOptions {
             windows_subsystem: None,
             json_i64_string: false,
             target: TargetSpec::host(),
+            target_triple: None,
+            target_endian: if cfg!(target_endian = "big") {
+                "big"
+            } else {
+                "little"
+            }
+            .into(),
+            debug_assertions: cfg!(debug_assertions),
             import_roots: Vec::new(),
             standalone_rt: false,
             extern_crates: Vec::new(),
@@ -182,6 +195,14 @@ impl CompileOptions {
             windows_subsystem: None,
             json_i64_string: false,
             target: TargetSpec::host(),
+            target_triple: None,
+            target_endian: if cfg!(target_endian = "big") {
+                "big"
+            } else {
+                "little"
+            }
+            .into(),
+            debug_assertions: cfg!(debug_assertions),
             import_roots: Vec::new(),
             standalone_rt: false,
             extern_crates: Vec::new(),
@@ -206,6 +227,14 @@ impl CompileOptions {
             windows_subsystem: None,
             json_i64_string: false,
             target: TargetSpec::host(),
+            target_triple: None,
+            target_endian: if cfg!(target_endian = "big") {
+                "big"
+            } else {
+                "little"
+            }
+            .into(),
+            debug_assertions: cfg!(debug_assertions),
             import_roots: Vec::new(),
             standalone_rt: true,
             extern_crates: Vec::new(),

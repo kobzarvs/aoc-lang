@@ -27,8 +27,10 @@ mod web;
 
 /// Сгенерированный код не обязан быть безупречным для rustc: переменные объявлены заранее,
 /// поэтому часть присваиваний «не используется», а имена пользователя могут нарушать змеиный регистр.
+// arithmetic_overflow проверяет константы до запуска. Сами проверки операций
+// CargoDefault должны зависеть от overflow-checks выбранного профиля Rust.
 const ALLOW: &str = "#[allow(unused_mut, unused_variables, unused_assignments, unused_parens, \
-     unused_braces, unreachable_code, non_snake_case, dead_code, clippy::all)]";
+     unused_braces, unreachable_code, non_snake_case, dead_code, arithmetic_overflow, clippy::all)]";
 
 const INDENT: &str = "    ";
 
@@ -3919,6 +3921,12 @@ impl<'a> Gen<'a> {
 
     fn emit_imported_module(&mut self, m: &'a LoadedModule) {
         self.line("");
+        if self.analysis.host_modules.contains(&m.id) {
+            // Interface bodies exist only for type checking. Never emit their dummy returns.
+            self.line("// Реализацию модуля предоставляет приложение при запуске.");
+            self.line(&format!("pub mod {};", m.rust_ident));
+            return;
+        }
         self.line(&format!("pub mod {} {{", m.rust_ident));
         self.indent += 1;
         if self.opts.profile == CompileProfile::NoStd
@@ -5738,6 +5746,10 @@ impl<'a> Gen<'a> {
                 let ident = rust_item_ident(name);
                 if let Type::Struct { id, args } = &recv_ty {
                     let sdef = self.analysis.struct_defs.get(id);
+                    if sdef.is_some_and(|sd| self.analysis.host_modules.contains(&sd.module_id)) {
+                        self.line(&format!("{place}.set_{name}({});", code.value()));
+                        return;
+                    }
                     let gmap: HashMap<String, Type> = sdef
                         .map(|sd| {
                             sd.generics
@@ -6448,6 +6460,7 @@ impl<'a> Gen<'a> {
                 }
                 return;
             }
+            let is_char = values[1].ty == Type::Char;
             let mut names = Vec::new();
             for value in values {
                 let name = self.fresh();
@@ -6456,7 +6469,7 @@ impl<'a> Gen<'a> {
             }
             let (x, a, b) = (&names[0], &names[1], &names[2]);
             let dots = if *inclusive { "..=" } else { ".." };
-            let in_range_expr = if self.is_standalone_core() {
+            let in_range_expr = if self.is_standalone_core() || is_char {
                 if *inclusive {
                     format!("({a}..={b}).contains(&{x})")
                 } else {
@@ -6548,6 +6561,7 @@ impl<'a> Gen<'a> {
                 let text = format_float_literal(*value, &ty);
                 Code::owned(text, ty)
             }
+            ExprKind::TemplateArg { .. } => unreachable!("resolved template"),
             ExprKind::Str(text) => {
                 let literal = if ty == Type::Char {
                     format!("{:?}", text.chars().next().expect("в символе один знак"))
@@ -8567,7 +8581,9 @@ impl<'a> Gen<'a> {
 
     fn abs_text(&self, code: &Code, arg_ty: &Type, line: u32) -> String {
         let abs = |value: &str, ty: &Type| {
-            if self.opts.forbid_implicit_panics && ty.is_signed_int() {
+            if ty.is_unsigned_int() {
+                value.to_string()
+            } else if self.opts.forbid_implicit_panics && ty.is_signed_int() {
                 format!("({value}).wrapping_abs()")
             } else if *ty == Type::Int {
                 if self.is_standalone_core() {
@@ -8893,6 +8909,17 @@ impl<'a> Gen<'a> {
         }
         let deferred_effect = s.deferred_effect || e.deferred_effect;
         let line = expr.line;
+        if s.ty == Type::Char {
+            return Code {
+                pre,
+                val: Val::Owned(self.call_rt_policy(
+                    "char_range_vec_at",
+                    &format!("{}, {}, {inclusive}, {line}", s.value(), e.value()),
+                )),
+                ty,
+                deferred_effect,
+            };
+        }
         Code {
             pre,
             val: Val::Owned(self.call_rt_policy(
@@ -10193,6 +10220,20 @@ impl<'a> Gen<'a> {
                 _ => unreachable!("для строк вывод типов допускает только +, ++ и *"),
             };
         }
+        self.numeric_text(op, left, left_ty, right, right_ty, result, line)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn numeric_text(
+        &self,
+        op: BinOp,
+        left: &Code,
+        left_ty: &Type,
+        right: &Code,
+        right_ty: &Type,
+        result: &Type,
+        line: u32,
+    ) -> String {
         let float = result.is_float();
         let operand = |code: &Code, ty: &Type| {
             let value = code.value();

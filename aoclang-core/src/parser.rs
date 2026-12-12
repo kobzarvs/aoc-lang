@@ -32,21 +32,7 @@ pub(crate) fn parse_with_profile_offsets(
     expr_id_offset: usize,
     stmt_id_offset: usize,
 ) -> PResult<(Program, usize, usize)> {
-    let mut parser = Parser {
-        toks: tokens,
-        pos: 0,
-        pending_newline: None,
-        pending_gt: false,
-        in_match_subject: false,
-        depths: Vec::new(),
-        expr_id_offset,
-        nesting: 0,
-        next_stmt_id: stmt_id_offset,
-        do_depth: 0,
-        last_stmt_semi: false,
-        profile,
-        fn_sigs: std::collections::BTreeMap::new(),
-    };
+    let mut parser = Parser::new(tokens, profile, expr_id_offset, stmt_id_offset);
     let program = parser.program()?;
     let next_expr = expr_id_offset + parser.depths.len();
     let next_stmt = parser.next_stmt_id;
@@ -75,7 +61,7 @@ fn describe(tok: &Tok) -> String {
         Tok::Kw(word) => format!("«{word}»"),
         Tok::Punct(p) => format!("«{p}»"),
         Tok::Int(_) | Tok::Float(_) => "число".to_string(),
-        Tok::Str(_) => "строку".to_string(),
+        Tok::Str(_) | Tok::BracedStr { .. } => "строку".to_string(),
         Tok::Newline => "конец строки".to_string(),
         Tok::Indent => "отступ".to_string(),
         Tok::Dedent => "конец блока".to_string(),
@@ -95,7 +81,36 @@ const BINARY_LEVELS: [&[(&str, BinOp)]; 7] = [
     &[("*", BinOp::Mul), ("/", BinOp::Div), ("%", BinOp::Mod)],
 ];
 
+mod interpolation;
+
+fn is_template_method(name: &str) -> bool {
+    matches!(name, "parse" | "scan" | "matches")
+}
+
 impl<'a> Parser<'a> {
+    fn new(
+        tokens: &'a [Token],
+        profile: CompileProfile,
+        expr_id_offset: usize,
+        stmt_id_offset: usize,
+    ) -> Self {
+        Self {
+            toks: tokens,
+            pos: 0,
+            pending_newline: None,
+            pending_gt: false,
+            in_match_subject: false,
+            depths: Vec::new(),
+            expr_id_offset,
+            nesting: 0,
+            next_stmt_id: stmt_id_offset,
+            do_depth: 0,
+            last_stmt_semi: false,
+            profile,
+            fn_sigs: std::collections::BTreeMap::new(),
+        }
+    }
+
     // ---------------------------------------------------------------- служебное
 
     fn peek(&self) -> &Token {
@@ -588,7 +603,9 @@ impl<'a> Parser<'a> {
                                 Tok::Ident(s) => parts.push(s),
                                 Tok::Kw(s) => parts.push(s.to_string()),
                                 Tok::Int(s) | Tok::Float(s) => parts.push(s),
-                                Tok::Str(s) => parts.push(format!("{s:?}")),
+                                Tok::Str(s) | Tok::BracedStr { text: s, .. } => {
+                                    parts.push(format!("{s:?}"))
+                                }
                                 Tok::Punct("(") => {
                                     depth += 1;
                                     parts.push("(".to_string());
@@ -670,7 +687,7 @@ impl<'a> Parser<'a> {
                     inner: Box::new(self.parse_type_expr()?),
                 }
             } else if self.eat_word("extern") {
-                let _abi = if let Tok::Str(s) = &self.peek().tok {
+                let _abi = if let Tok::Str(s) | Tok::BracedStr { text: s, .. } = &self.peek().tok {
                     let s = s.clone();
                     self.bump();
                     s
@@ -724,7 +741,7 @@ impl<'a> Parser<'a> {
                 inner: Box::new(self.parse_type_expr()?),
             }
         } else if self.eat_word("extern") {
-            let _abi = if let Tok::Str(s) = &self.peek().tok {
+            let _abi = if let Tok::Str(s) | Tok::BracedStr { text: s, .. } = &self.peek().tok {
                 let s = s.clone();
                 self.bump();
                 s
@@ -1161,7 +1178,7 @@ impl<'a> Parser<'a> {
         }
         if self.at_kw("extern")
             && (matches!(self.after(), Tok::Punct(":"))
-                || (matches!(self.after(), Tok::Str(_))
+                || (matches!(self.after(), Tok::Str(_) | Tok::BracedStr { .. })
                     && matches!(
                         self.toks.get(self.pos + 2).map(|t| &t.tok),
                         Some(Tok::Punct(":"))
@@ -1221,7 +1238,7 @@ impl<'a> Parser<'a> {
             };
             let extern_abi = if self.at_kw("extern") {
                 self.bump();
-                let abi = if let Tok::Str(s) = &self.peek().tok {
+                let abi = if let Tok::Str(s) | Tok::BracedStr { text: s, .. } = &self.peek().tok {
                     let s = s.clone();
                     self.bump();
                     s
@@ -1267,7 +1284,7 @@ impl<'a> Parser<'a> {
             let line = self.peek().line;
             self.bump(); // test
             let desc = match self.peek().tok.clone() {
-                Tok::Str(s) => {
+                Tok::Str(s) | Tok::BracedStr { text: s, .. } => {
                     self.bump();
                     s
                 }
@@ -1293,7 +1310,7 @@ impl<'a> Parser<'a> {
         if matches!(self.after(), Tok::Kw("fn")) {
             return true;
         }
-        if matches!(self.after(), Tok::Str(_)) {
+        if matches!(self.after(), Tok::Str(_) | Tok::BracedStr { .. }) {
             return matches!(
                 self.toks.get(self.pos + 2).map(|t| &t.tok),
                 Some(Tok::Kw("fn"))
@@ -1450,7 +1467,7 @@ impl<'a> Parser<'a> {
         self.next_stmt_id += 1;
         let line = self.peek().line;
         self.bump(); // extern
-        let abi = if let Tok::Str(s) = &self.peek().tok {
+        let abi = if let Tok::Str(s) | Tok::BracedStr { text: s, .. } = &self.peek().tok {
             let s = s.clone();
             self.bump();
             s
@@ -1630,7 +1647,7 @@ impl<'a> Parser<'a> {
         }
         if self.eat_punct("=") {
             let value = match &self.peek().tok {
-                Tok::Str(s) => {
+                Tok::Str(s) | Tok::BracedStr { text: s, .. } => {
                     let s = s.clone();
                     self.bump();
                     s
@@ -2241,7 +2258,7 @@ impl<'a> Parser<'a> {
                 self.bump();
                 Ok(MatchPat::Bool(false))
             }
-            Tok::Str(text) => {
+            Tok::Str(text) | Tok::BracedStr { text, .. } => {
                 self.bump();
                 Ok(MatchPat::Str(text))
             }
@@ -2456,7 +2473,7 @@ impl<'a> Parser<'a> {
         let tpl_line = self.peek().line;
         let tpl_col = self.peek().col;
         let template_str = match self.peek().tok.clone() {
-            Tok::Str(s) => {
+            Tok::Str(s) | Tok::BracedStr { text: s, .. } => {
                 self.bump();
                 s
             }
@@ -3474,7 +3491,7 @@ impl<'a> Parser<'a> {
                     let line = expr.line;
                     let col = expr.col;
                     let func = self.mk(line, col, ExprKind::Name(name))?;
-                    let args = self.args()?;
+                    let args = self.args(false)?;
                     expr = self.mk(
                         line,
                         col,
@@ -3491,7 +3508,8 @@ impl<'a> Parser<'a> {
                     expr = self.mk(line, col, ExprKind::MacroCall { path, raw_args })?;
                 }
             } else if self.at_punct("(") {
-                let args = self.args()?;
+                let template = matches!(&expr.kind, ExprKind::Name(n) if is_template_method(n));
+                let args = self.args(template)?;
                 let line = expr.line;
                 let col = expr.col;
                 expr = self.mk(
@@ -3522,7 +3540,7 @@ impl<'a> Parser<'a> {
                     name.push('!');
                 }
                 expr = if self.at_punct("(") {
-                    let args = self.args()?;
+                    let args = self.args(is_template_method(&name))?;
                     self.mk(
                         line,
                         col,
@@ -3738,7 +3756,45 @@ impl<'a> Parser<'a> {
         Ok(clauses)
     }
 
-    fn args(&mut self) -> PResult<Vec<Arg>> {
+    fn template_candidate(&mut self) -> PResult<Option<Expr>> {
+        let token = |i: usize| self.toks.get(i).map(|t| &t.tok);
+        let mut pos = self.pos;
+        while matches!(token(pos), Some(Tok::Punct("("))) {
+            pos += 1;
+        }
+        let Some(Tok::BracedStr { text, raw }) = token(pos) else {
+            return Ok(None);
+        };
+        let end = pos + 1 + (pos - self.pos);
+        if !(pos + 1..end).all(|p| matches!(token(p), Some(Tok::Punct(")"))))
+            || !matches!(token(end), Some(Tok::Punct(")" | ",")))
+        {
+            return Ok(None);
+        }
+        let (text, raw) = (text.clone(), raw.clone());
+        let (line, col) = (self.toks[pos].line, self.toks[pos].col);
+        self.pos = end;
+        let literal = Box::new(self.mk(line, col, ExprKind::Str(text))?);
+        let (ordinary, error) = match self.interpolated_string(&raw, line, col) {
+            Ok(value) => (Box::new(value), None),
+            Err(err) => (
+                Box::new(self.mk(line, col, ExprKind::Str(String::new()))?),
+                Some(Box::new(err)),
+            ),
+        };
+        self.mk(
+            line,
+            col,
+            ExprKind::TemplateArg {
+                literal,
+                ordinary,
+                error,
+            },
+        )
+        .map(Some)
+    }
+
+    fn args(&mut self, template: bool) -> PResult<Vec<Arg>> {
         self.expect_punct("(")?;
         let mut args = Vec::new();
         let mut names = HashSet::new();
@@ -3756,7 +3812,15 @@ impl<'a> Parser<'a> {
                 }
                 self.bump();
             }
-            let value = self.expression()?;
+            let value = if template
+                && args.is_empty()
+                && name.is_none()
+                && let Some(candidate) = self.template_candidate()?
+            {
+                candidate
+            } else {
+                self.expression()?
+            };
             if args.is_empty() && name.is_none() && self.at_kw("for") {
                 let line = value.line;
                 let col = value.col;
@@ -3806,6 +3870,10 @@ impl<'a> Parser<'a> {
                     .parse()
                     .map_err(|_| CompileError::with_col(line, col, "неверное дробное число"))?;
                 ExprKind::Float(value)
+            }
+            Tok::BracedStr { raw, .. } => {
+                self.bump();
+                return self.interpolated_string(&raw, line, col);
             }
             Tok::Str(text) => {
                 self.bump();
@@ -4265,7 +4333,7 @@ fn format_rust_macro_tokens(tokens: &[Token]) -> String {
                 prev_colon_semi_comma = false;
                 prev_open = false;
             }
-            Tok::Str(s) => {
+            Tok::Str(s) | Tok::BracedStr { text: s, .. } => {
                 if prev_word_or_lit || prev_colon_semi_comma {
                     out.push(' ');
                 }
@@ -4472,21 +4540,7 @@ mod tests {
 
     fn parse_expr(text: &str) -> Expr {
         let tokens = lex(&format!("{text}\n")).expect("лексика");
-        let mut parser = Parser {
-            toks: &tokens,
-            pos: 0,
-            pending_newline: None,
-            pending_gt: false,
-            in_match_subject: false,
-            depths: Vec::new(),
-            expr_id_offset: 0,
-            nesting: 0,
-            next_stmt_id: 0,
-            do_depth: 0,
-            last_stmt_semi: false,
-            profile: CompileProfile::Aoc,
-            fn_sigs: std::collections::BTreeMap::new(),
-        };
+        let mut parser = Parser::new(&tokens, CompileProfile::Aoc, 0, 0);
         let expr = parser.expression().expect("разбор выражения");
         assert_eq!(
             parser.peek().tok,
@@ -4512,6 +4566,7 @@ mod tests {
                 }
             }
             Float(n) => format!("{n}?"),
+            TemplateArg { literal, .. } => show(literal),
             Str(s) => format!("{s:?}"),
             Bool(b) => b.to_string(),
             Null => "null".to_string(),

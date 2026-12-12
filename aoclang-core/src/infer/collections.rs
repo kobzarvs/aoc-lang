@@ -1533,6 +1533,49 @@ impl<'a> Infer<'a> {
         if matches!(kind, Type::Never | Type::Error) {
             return;
         }
+        if let Type::Struct { id, .. } = &kind
+            && let Some(s) = self.struct_defs.get(id)
+            && self
+                .host_properties
+                .iter()
+                .any(|p| p.module_id == s.module_id)
+        {
+            let Some(prop) = self
+                .host_properties
+                .iter()
+                .find(|p| p.module_id == s.module_id && p.object == s.name && p.field == name)
+            else {
+                self.error(
+                    target.line,
+                    format!(
+                        "Свойство «{}.{name}» доступно только для чтения или отсутствует",
+                        s.name
+                    ),
+                );
+                return;
+            };
+            if prop.scalar {
+                if !matches!(
+                    self.table.resolve(value),
+                    Type::Int
+                        | Type::Float
+                        | Type::Bool
+                        | Type::Str
+                        | Type::Char
+                        | Type::Var(_)
+                        | Type::Error
+                ) {
+                    self.error(
+                        target.line,
+                        "Для ячейки ожидается строка, число или логическое значение",
+                    );
+                }
+            } else if let Some((_, true, ty)) = s.fields.iter().find(|(n, _, _)| n == name) {
+                let ty = ty.clone();
+                self.unify_at_expr(target.line, value_expr, &ty, value);
+            }
+            return;
+        }
         if !matches!(
             recv.kind,
             ExprKind::Name(_)
@@ -1845,6 +1888,33 @@ impl<'a> Infer<'a> {
 
     // ---------------------------------------------------------------- цикл for
 
+    pub(super) fn range_element(
+        &mut self,
+        scope: &Scope,
+        start: &Expr,
+        stop: &Expr,
+        state: &FlowState,
+    ) -> Type {
+        let a = self.expr(scope, start, state);
+        let b = self.expr(scope, stop, state);
+        let chars = matches!(
+            self.resolved_fresh(start.line, &a, Some(start)),
+            Type::Char | Type::Str
+        ) || matches!(
+            self.resolved_fresh(stop.line, &b, Some(stop)),
+            Type::Char | Type::Str
+        );
+        if chars {
+            self.expect_char(start.line, start, &a);
+            self.expect_char(stop.line, stop, &b);
+            Type::Char
+        } else {
+            self.expect_int(start.line, start, &a);
+            self.expect_int(stop.line, stop, &b);
+            Type::Int
+        }
+    }
+
     fn iterable_kind(&mut self, scope: &Scope, iter: &Expr, state: &FlowState) -> Option<Iterable> {
         if let ExprKind::Call { func, args } = &iter.kind
             && let ExprKind::Name(n) = &func.kind
@@ -1855,13 +1925,21 @@ impl<'a> Infer<'a> {
             if !self.arity(iter.line, "range", args, 1..=3, &[]) {
                 return Some(Iterable::Range);
             }
-            for arg in args {
-                let ty = self.expr(scope, &arg.value, state);
-                if self.numeric(&arg.value, &ty) {
-                    self.unify(arg.value.line, &Type::Int, &ty);
-                }
+            let element = if args.len() >= 2 {
+                self.range_element(scope, &args[0].value, &args[1].value, state)
+            } else {
+                Type::Int
+            };
+            if args.len() != 2 {
+                let expr = &args.last().unwrap().value;
+                let ty = self.expr(scope, expr, state);
+                self.expect_int(expr.line, expr, &ty);
             }
-            return Some(Iterable::Range);
+            return Some(if element == Type::Char {
+                Iterable::List(Type::Char)
+            } else {
+                Iterable::Range
+            });
         }
         let ty = self.expr(scope, iter, state);
         if self.unchecked(iter, &ty) {
@@ -3155,7 +3233,15 @@ impl<'a> Infer<'a> {
                 if !self.arity(line, name, args, 1..=1, &[]) {
                     return Type::Error;
                 }
-                let (arg_expr, _) = self.arg(scope, args, 0, state);
+                let original = &args[0].value;
+                let arg_expr = if let ExprKind::TemplateArg { literal, .. } = &original.kind {
+                    self.lowered.insert(original.id, (**literal).clone());
+                    self.expr_types.insert(original.id, Type::Str);
+                    literal.as_ref()
+                } else {
+                    original
+                };
+                self.expr(scope, arg_expr, state);
                 let ExprKind::Str(raw) = &arg_expr.kind else {
                     return self.error(
                         arg_expr.line,
@@ -5681,6 +5767,21 @@ impl<'a> Infer<'a> {
                 }
             }
             "sign" => self.math1(scope, expr, name, args, state, Type::Int, Type::Int),
+            _ if crate::math::lookup(name).is_some() => {
+                let f = crate::math::resolve(name, args.len()).unwrap();
+                let result = if f.predicate { Type::Bool } else { Type::Float };
+                if f.arity == 1 {
+                    self.math1(scope, expr, name, args, state, result.clone(), result)
+                } else if self.arity(line, name, args, f.arity..=f.arity, &[]) {
+                    for i in 0..args.len() {
+                        let (arg, ty) = self.arg(scope, args, i, state);
+                        self.numeric_element(arg.line, &ty);
+                    }
+                    result
+                } else {
+                    Type::Error
+                }
+            }
             "sqrt" => self.math1(scope, expr, name, args, state, Type::Float, Type::Float),
             "floor" | "ceil" | "round" => {
                 self.math1(scope, expr, name, args, state, Type::Int, Type::Int)

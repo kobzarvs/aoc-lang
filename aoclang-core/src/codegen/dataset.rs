@@ -11,7 +11,7 @@ pub(super) fn is_dataset(ty: &Type) -> bool {
 fn element(ty: &Type) -> &Type {
     match ty {
         Type::List(item) | Type::Set(item) => item,
-        _ => unreachable!("набор данных — список или множество"),
+        _ => ty,
     }
 }
 
@@ -64,63 +64,6 @@ fn map_scalar(
     format!("{{ {operands} {seq}::map(__items, |__item| {body}) }}")
 }
 
-/// Арифметика двух значений-выражений `a` и `b` по типу элемента.
-fn arithmetic(
-    op: BinOp,
-    a: &str,
-    b: &str,
-    item: &Type,
-    line: u32,
-    opts: &crate::CompileOptions,
-) -> String {
-    let float = matches!(item, Type::Float);
-    if opts.standalone_rt {
-        let pol = policy_expr(opts);
-        return match op {
-            BinOp::Add => format!("({a} + {b})"),
-            BinOp::Sub => format!("({a} - {b})"),
-            BinOp::Mul => format!("({a} * {b})"),
-            BinOp::Div if float => {
-                if opts.profile == crate::CompileProfile::Core {
-                    format!("aoclang_rt_std::fdiv_policy({a}, {b}, {line}, {pol})")
-                } else {
-                    format!("({a} / {b})")
-                }
-            }
-            BinOp::Mod if float => {
-                if opts.profile == crate::CompileProfile::Core {
-                    format!("aoclang_rt_std::fmod_policy({a}, {b}, {line}, {pol})")
-                } else {
-                    format!("({a} % {b})")
-                }
-            }
-            BinOp::Pow if float => {
-                if opts.profile == crate::CompileProfile::Core {
-                    format!("aoclang_rt_std::fpow({a}, {b})")
-                } else {
-                    format!("({a}).powf({b})")
-                }
-            }
-            BinOp::Div => format!("aoclang_rt_core::idiv_policy({a}, {b}, {line}, {pol})"),
-            BinOp::Mod => format!("aoclang_rt_core::imod_policy({a}, {b}, {line}, {pol})"),
-            BinOp::Pow => format!("aoclang_rt_core::ipow_policy({a}, {b}, {line}, {pol})"),
-            _ => unreachable!("арифметическая операция"),
-        };
-    }
-    match op {
-        BinOp::Add => format!("({a} + {b})"),
-        BinOp::Sub => format!("({a} - {b})"),
-        BinOp::Mul => format!("({a} * {b})"),
-        BinOp::Div if float => format!("aoclang::rt::fdiv({a}, {b}, {line})"),
-        BinOp::Mod if float => format!("aoclang::rt::fmod({a}, {b}, {line})"),
-        BinOp::Pow if float => format!("aoclang::rt::fpow({a}, {b})"),
-        BinOp::Div => format!("aoclang::rt::idiv({a}, {b}, {line})"),
-        BinOp::Mod => format!("aoclang::rt::imod({a}, {b}, {line})"),
-        BinOp::Pow => format!("aoclang::rt::ipow({a}, {b}, {line})"),
-        _ => unreachable!("арифметическая операция"),
-    }
-}
-
 fn comparison(op: CmpOp, a: &str, b: &str) -> String {
     format!(
         "({a} {} {b})",
@@ -150,6 +93,19 @@ pub(super) fn dataset_text(
 ) -> String {
     let opts = cg.opts;
     let seq = seq_mod(opts);
+    let arithmetic = |a: &str, b: &str| {
+        let l = element(left_ty);
+        let r = element(right_ty);
+        cg.numeric_text(
+            op,
+            &Code::owned(a, l.clone()),
+            l,
+            &Code::owned(b, r.clone()),
+            r,
+            element(result),
+            line,
+        )
+    };
     match (left_ty, right_ty) {
         // два множества: теоретико-множественные операции напрямую над BTreeSet
         (Type::Set(_), Type::Set(_))
@@ -180,7 +136,7 @@ pub(super) fn dataset_text(
                 _ => {
                     let item = element(left_ty);
                     let ty = cg.rust_type(item);
-                    let body = arithmetic(op, "(*v_x)", "(*v_y)", item, line, opts);
+                    let body = arithmetic("(*v_x)", "(*v_y)");
                     return if opts.standalone_rt {
                         format!(
                             "aoclang_rt_alloc::seq::zip_with_policy({a}, {b}, {line}, |v_x: &{ty}, v_y: &{ty}| {body}, {})",
@@ -201,12 +157,12 @@ pub(super) fn dataset_text(
             }
         }
         // список и число
-        (Type::List(item), _) => {
-            let body = arithmetic(op, "(*__item)", "__scalar", item, line, opts);
+        (Type::List(_), _) => {
+            let body = arithmetic("(*__item)", "__scalar");
             map_scalar(left, right, false, body, opts)
         }
-        (_, Type::List(item)) => {
-            let body = arithmetic(op, "__scalar", "(*__item)", item, line, opts);
+        (_, Type::List(_)) => {
+            let body = arithmetic("__scalar", "(*__item)");
             map_scalar(right, left, true, body, opts)
         }
         _ => unreachable!("хотя бы один операнд — список"),

@@ -625,13 +625,23 @@ impl<'a> Gen<'a> {
                 return self.never_code_from(pre, &codes, self.ty(expr));
             }
             let deferred_effect = codes.iter().any(|c| c.deferred_effect);
-            let call = format!(
-                "{}::in_range({}, {}, {}, {inclusive})",
-                self.rt_mod(),
-                codes[0].value(),
-                codes[1].value(),
-                codes[2].value()
-            );
+            let call = if codes[1].ty == Type::Char {
+                let dots = if *inclusive { "..=" } else { ".." };
+                format!(
+                    "({}{dots}{}).contains(&{})",
+                    codes[1].value(),
+                    codes[2].value(),
+                    codes[0].value()
+                )
+            } else {
+                format!(
+                    "{}::in_range({}, {}, {}, {inclusive})",
+                    self.rt_mod(),
+                    codes[0].value(),
+                    codes[1].value(),
+                    codes[2].value()
+                )
+            };
             return Code {
                 pre,
                 val: Val::Owned(if negated { format!("(!{call})") } else { call }),
@@ -1144,6 +1154,8 @@ impl<'a> Gen<'a> {
             pre.push(stmt_line("for _ in 0..0usize {"));
             return Some(pre);
         }
+        let element_ty = start.ty.clone();
+        let char_step = element_ty == Type::Char && step.is_some();
         let range = if let Some(step) = step {
             let (mut pre, materialized) = self.materialize(vec![start, stop, step]);
             let mut it = materialized.into_iter();
@@ -1155,13 +1167,20 @@ impl<'a> Gen<'a> {
             let stride = self.fresh();
             pre.push(stmt_line(format!("let {first} = {s_val};")));
             pre.push(stmt_line(format!("let {last} = {e_val};")));
+            // Rank Unicode scalars densely, skipping the surrogate interval.
+            if char_step {
+                for v in [&first, &last] {
+                    pre.push(stmt_line(format!(
+                        "let {v} = {v} as i64 - if {v} as u32 >= 0xe000 {{ 0x800 }} else {{ 0 }};"
+                    )));
+                }
+            }
             pre.push(stmt_line(format!("let {stride} = {st_val};")));
             (
                 pre,
                 if self.is_standalone_core() {
                     format!(
-                        "{}::step_range_policy({first}, {last}, {stride}, {line}, {})",
-                        self.alloc_rt_mod(),
+                        "aoclang_rt_core::step_range_policy({first}, {last}, {stride}, {line}, {})",
                         self.runtime_policy_expr()
                     )
                 } else {
@@ -1178,6 +1197,13 @@ impl<'a> Gen<'a> {
             (pre, format!("({first}{dots}{last})"))
         };
         let (mut pre, range) = range;
+        let range = if char_step {
+            format!(
+                "{range}.map(|u| core::char::from_u32(u as u32 + if u >= 0xd800 {{ 0x800 }} else {{ 0 }}).unwrap())"
+            )
+        } else {
+            range
+        };
         let (element, index) = targets.split_last().expect("диапазон имеет образец");
         let value = if element == "_" {
             "_".to_owned()
@@ -1197,7 +1223,7 @@ impl<'a> Gen<'a> {
             pre.push(stmt_line(format!("for {value} in {range} {{")));
         }
         if element != "_" {
-            let bound = self.wrap_optional(element, &Type::Int, value);
+            let bound = self.wrap_optional(element, &element_ty, value);
             pre.push(deep(1, format!("{} = {bound};", rust_ident(element))));
         }
         Some(pre)
@@ -1963,7 +1989,11 @@ impl<'a> Gen<'a> {
                     out.push(entry);
                 }
             }
-            ExprKind::Unary { operand, .. } | ExprKind::Not(operand) => {
+            ExprKind::TemplateArg {
+                ordinary: operand, ..
+            }
+            | ExprKind::Unary { operand, .. }
+            | ExprKind::Not(operand) => {
                 self.collect_free_captures_full(operand, bound, out, uses_common_fn, mutates_state);
             }
             ExprKind::Binary { lhs, rhs, .. } => {
@@ -3635,7 +3665,8 @@ impl<'a> Gen<'a> {
             }
             (Type::Ptr { .. }, "is_null") => format!("({}).is_null()", r.value()),
             (Type::Ptr { .. }, "add" | "sub" | "offset" | "wrapping_add" | "wrapping_sub") => {
-                format!("unsafe {{ ({}).{name}(({}) as usize) }}", r.value(), arg(0))
+                let ty = if name == "offset" { "isize" } else { "usize" };
+                format!("unsafe {{ ({}).{name}(({}) as {ty}) }}", r.value(), arg(0))
             }
             (Type::Ptr { .. }, "read" | "read_unaligned" | "read_volatile") => {
                 format!("unsafe {{ ({}).{name}() }}", r.value())
@@ -4358,6 +4389,14 @@ impl<'a> Gen<'a> {
             "choose" => format!("aoclang::comb::choose({}, {}, {line})", value(0), value(1)),
             "factorial" => format!("aoclang::comb::factorial({}, {line})", value(0)),
             // ---- математика и направления
+            _ if crate::math::lookup(name).is_some() => {
+                let f = crate::math::resolve(name, codes.len()).unwrap();
+                if f.arity == 1 {
+                    self.math_text(f.name, &codes[0], line)
+                } else {
+                    f.emit(&codes.iter().map(Code::value).collect::<Vec<_>>())
+                }
+            }
             "sign" | "sqrt" | "floor" | "ceil" | "round" => self.math_text(name, &codes[0], line),
             "mod_pow" => self.call_seq_policy(
                 "mod_pow",
@@ -4785,6 +4824,9 @@ impl<'a> Gen<'a> {
                         format!("(({x}).signum() as i64)")
                     }
                 }
+                (n, _) if crate::math::lookup(n).is_some() => {
+                    crate::math::lookup(n).unwrap().emit(&[x.to_string()])
+                }
                 ("sqrt", Type::Float) => format!("({x}.sqrt())"),
                 ("sqrt", _) => format!("((({x}) as f64).sqrt())"),
                 ("floor", Type::Float) => {
@@ -4824,7 +4866,7 @@ impl<'a> Gen<'a> {
                 )
             }
             Type::Set(item) => {
-                if name == "sqrt" {
+                if name == "sqrt" || crate::math::lookup(name).is_some() {
                     format!(
                         "({}).iter().copied().map(|x| {}).collect::<Vec<_>>()",
                         code.place(),

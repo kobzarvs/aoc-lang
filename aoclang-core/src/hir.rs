@@ -919,6 +919,7 @@ impl<'a> Lowerer<'a> {
                 mag: *mag,
             },
             ExprKind::Float(v) => HirExprKind::Float(*v),
+            ExprKind::TemplateArg { .. } => unreachable!("resolved template"),
             ExprKind::Str(v) => HirExprKind::Str(v.clone()),
             ExprKind::Bool(v) => HirExprKind::Bool(*v),
             ExprKind::Null => HirExprKind::Null,

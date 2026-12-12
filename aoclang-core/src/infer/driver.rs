@@ -450,7 +450,9 @@ impl<'a> DriverVerifier<'a> {
                     meta.is_blocking = true;
                 }
                 if let Some(bname) = self.resolved_builtin_name(func) {
-                    if FPU_BUILTINS.contains(&bname.as_str()) {
+                    if FPU_BUILTINS.contains(&bname.as_str())
+                        || crate::math::lookup(&bname).is_some()
+                    {
                         meta.uses_fpu = true;
                     }
                     if ALLOC_BUILTINS.contains(&bname.as_str()) {
@@ -1410,7 +1412,10 @@ impl<'a> DriverVerifier<'a> {
                 }
 
                 if let Some(bname) = self.resolved_builtin_name(func) {
-                    if ctx.no_fpu && FPU_BUILTINS.contains(&bname.as_str()) {
+                    if ctx.no_fpu
+                        && (FPU_BUILTINS.contains(&bname.as_str())
+                            || crate::math::lookup(&bname).is_some())
+                    {
                         let tag = if ctx.in_isr {
                             "E_ISR_FORBIDDEN (E_KERNEL_FPU_FORBIDDEN)"
                         } else {

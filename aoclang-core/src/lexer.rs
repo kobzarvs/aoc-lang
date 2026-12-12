@@ -10,6 +10,9 @@ pub enum Tok {
     Int(String),
     Float(String),
     Str(String),
+    // Keep source escapes and offsets until the parser knows whether this is
+    // an expression, a pattern, a macro argument or a parse/scan template.
+    BracedStr { text: String, raw: Box<str> },
     Newline,
     Indent,
     Dedent,
@@ -147,6 +150,8 @@ pub fn lex(source: &str) -> Result<Vec<Token>, CompileError> {
 }
 
 pub fn lex_with_profile(source: &str, profile: CompileProfile) -> Result<Vec<Token>, CompileError> {
+    let prepared = crate::directives::prepare(source, crate::directives::Language::Aoc)?;
+    let source = prepared.source.as_ref();
     let mut out: Vec<Token> = Vec::new();
     // блок обычно записан с отступом внутри вызова aoc!: отступ первой строки считается нулевым
     let base = base_indent(source);
@@ -331,7 +336,18 @@ fn lex_line(
         }
         let (tok, next) = if c == '"' || c == '\'' {
             let (text, next) = lex_string(chars, i, line)?;
-            (Tok::Str(text), next)
+            let tok = if c == '"' && (text.contains('{') || text.contains("}}")) {
+                Tok::BracedStr {
+                    raw: chars[i + 1..next - 1]
+                        .iter()
+                        .collect::<String>()
+                        .into_boxed_str(),
+                    text,
+                }
+            } else {
+                Tok::Str(text)
+            };
+            (tok, next)
         } else if c.is_ascii_digit() {
             let (is_float, text, next) = lex_number(chars, i);
             (
@@ -515,42 +531,50 @@ fn lex_string(chars: &[char], start: usize, line: u32) -> Result<(String, usize)
             i += 1;
             continue;
         }
-        let esc = *chars
-            .get(i + 1)
-            .ok_or_else(|| CompileError::new(line, "незакрытая строка"))?;
-        let (decoded, len) = match esc {
-            'n' => ('\n', 2),
-            't' => ('\t', 2),
-            'r' => ('\r', 2),
-            '0' => ('\0', 2),
-            '\\' => ('\\', 2),
-            '"' => ('"', 2),
-            '\'' => ('\'', 2),
-            'x' => {
-                let hex: String = chars
-                    .get(i + 2..i + 4)
-                    .map(|s| s.iter().collect())
-                    .unwrap_or_default();
-                let value = u32::from_str_radix(&hex, 16).map_err(|_| {
-                    CompileError::new(line, "после \\x ожидались две шестнадцатеричные цифры")
-                })?;
-                (
-                    char::from_u32(value)
-                        .ok_or_else(|| CompileError::new(line, "недопустимый код символа в \\x"))?,
-                    4,
-                )
-            }
-            other => {
-                return Err(CompileError::new(
-                    line,
-                    format!("неизвестная escape-последовательность \\{other}"),
-                ));
-            }
-        };
+        let (decoded, len) = lex_escape(chars, i, line)?;
         text.push(decoded);
         i += len;
     }
     Err(CompileError::new(line, "незакрытая строка"))
+}
+
+pub(crate) fn lex_escape(
+    chars: &[char],
+    i: usize,
+    line: u32,
+) -> Result<(char, usize), CompileError> {
+    let esc = *chars
+        .get(i + 1)
+        .ok_or_else(|| CompileError::new(line, "незакрытая строка"))?;
+    Ok(match esc {
+        'n' => ('\n', 2),
+        't' => ('\t', 2),
+        'r' => ('\r', 2),
+        '0' => ('\0', 2),
+        '\\' => ('\\', 2),
+        '"' => ('"', 2),
+        '\'' => ('\'', 2),
+        'x' => {
+            let hex: String = chars
+                .get(i + 2..i + 4)
+                .map(|s| s.iter().collect())
+                .unwrap_or_default();
+            let value = u32::from_str_radix(&hex, 16).map_err(|_| {
+                CompileError::new(line, "после \\x ожидались две шестнадцатеричные цифры")
+            })?;
+            (
+                char::from_u32(value)
+                    .ok_or_else(|| CompileError::new(line, "недопустимый код символа в \\x"))?,
+                4,
+            )
+        }
+        other => {
+            return Err(CompileError::new(
+                line,
+                format!("неизвестная escape-последовательность \\{other}"),
+            ));
+        }
+    })
 }
 
 #[cfg(test)]

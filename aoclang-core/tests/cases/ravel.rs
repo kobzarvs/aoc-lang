@@ -450,7 +450,7 @@ pub const PROGRAMS: &[Program] = &[
             "    print(\"foo_1: bar-baz ! \\t rest=a b c\".parse(\"{ident}: {word} {char}{ws}{_}={rest}\")!)\n",
             "    print(\"head::tail\".parse(\"{rest}::{word}\")!)\n",
             "    print(\"skip_me->42\".parse(\"{_}->{int}\")!)\n",
-            "    print(\"{a} = {42}\".parse(\"{{a}} = {{{int}}}\")!)\n",
+            "    print(\"{{a}} = {{42}}\".parse(\"{{a}} = {{{int}}}\")!)\n",
             "    print(\"foo:bar\".parse(\"{word}:{word}\")!, \"🦀!\".parse(\"{char}!\")!)\n",
             "    print(\"mul(2,4)xmul(11,8)\".scan(\"mul({int},{int})\"))\n",
             "    print(\"btn: +5\".matches(\"btn:{ws}{int}\"))\n",
@@ -984,6 +984,20 @@ pub const PROGRAMS: &[Program] = &[
             "{1, 3, 4, 5} [9, 1, 2] {1, 3, 4, 5}\n",
             "24 12 35 6 [[1, 1], [1, 2], [2, 1], [2, 2]] [(1, 2), (1, 3), (2, 3)] 1 [(1, 4), (5, 8)] [(0, 2), (4, 6), (8, 10)] 6\n",
         ),
+    ),
+    Program::new(
+        "ravel_character_ranges",
+        r#"part1:
+    for i, c in range('A','D'):
+        print(i, c)
+    for c in 'x'..='z':
+        print(c)
+    print("".join([c for c in range('я', 'щ', -2)]))
+    print("".join('A'..'D'))
+    print('Ж' in 'А'..='Я')
+    assert 'z' in 'a'..='z'
+"#,
+        "0 A\n1 B\n2 C\nx\ny\nz\nяэы\nABC\ntrue\n",
     ),
     Program::new(
         "ravel_set_remove_missing_stops",

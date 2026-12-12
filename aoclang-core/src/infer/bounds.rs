@@ -545,7 +545,10 @@ impl<'a> Infer<'a> {
                     self.walk_expr_for_bounds(v, gen_params, out);
                 }
             }
-            ExprKind::Unary { operand, .. }
+            ExprKind::TemplateArg {
+                ordinary: operand, ..
+            }
+            | ExprKind::Unary { operand, .. }
             | ExprKind::Not(operand)
             | ExprKind::Unwrap(operand)
             | ExprKind::Try(operand)

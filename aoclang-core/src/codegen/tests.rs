@@ -43,7 +43,7 @@ const SMALL: &str = "common:\n    n = 5\n\npart1:\n    print(n * 2)\n";
 #[test]
 fn a_small_program_in_full() {
     let allow = "#[allow(unused_mut, unused_variables, unused_assignments, unused_parens, \
-     unused_braces, unreachable_code, non_snake_case, dead_code, clippy::all)]";
+     unused_braces, unreachable_code, non_snake_case, dead_code, arithmetic_overflow, clippy::all)]";
     let expected = format!(
         r#"// aoclang: блок «day01», сгенерировано макросом aoc!
 const AOC_NAME: &str = "day01";

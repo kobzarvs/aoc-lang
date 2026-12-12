@@ -582,9 +582,12 @@ pub(crate) fn walk_expr_scoped<'a>(
     }
     visit(expr, bound_lambdas);
     match &expr.kind {
-        ExprKind::Unary { operand, .. } | ExprKind::Not(operand) | ExprKind::Unwrap(operand) => {
-            walk_expr_scoped(operand, lowered, bound_lambdas, visit)
+        ExprKind::TemplateArg {
+            ordinary: operand, ..
         }
+        | ExprKind::Unary { operand, .. }
+        | ExprKind::Not(operand)
+        | ExprKind::Unwrap(operand) => walk_expr_scoped(operand, lowered, bound_lambdas, visit),
         ExprKind::Binary { lhs, rhs, .. }
         | ExprKind::Coalesce { lhs, rhs }
         | ExprKind::Pipe { lhs, rhs, .. } => {
@@ -1794,7 +1797,10 @@ fn collect_loop_mods_expr(
         out.insert(mutated.clone());
     }
     match &expr.kind {
-        ExprKind::Unary { operand, .. }
+        ExprKind::TemplateArg {
+            ordinary: operand, ..
+        }
+        | ExprKind::Unary { operand, .. }
         | ExprKind::Not(operand)
         | ExprKind::Unwrap(operand)
         | ExprKind::Try(operand)

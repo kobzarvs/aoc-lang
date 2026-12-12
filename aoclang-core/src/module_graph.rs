@@ -67,6 +67,16 @@ pub fn load_module_graph_with_options(
     opts: &CompileOptions,
     entry_file: Option<&Path>,
 ) -> Result<ModuleGraph, Vec<CompileError>> {
+    load_module_graph_with_overlay(root_program, opts, entry_file, &mut |_| None)
+}
+
+/// Consult open documents before disk, including candidates that have not been saved yet.
+pub fn load_module_graph_with_overlay(
+    root_program: &mut Program,
+    opts: &CompileOptions,
+    entry_file: Option<&Path>,
+    overlay: &mut dyn FnMut(&Path) -> Option<String>,
+) -> Result<ModuleGraph, Vec<CompileError>> {
     prune_when_program(root_program, opts);
     let import_roots = &opts.import_roots;
     let root_profile = opts.profile;
@@ -77,6 +87,7 @@ pub fn load_module_graph_with_options(
 
     let (next_expr_id, next_stmt_id) = root_program.next_free_ids();
     let mut ctx = GraphBuilder {
+        overlay,
         opts,
         import_roots,
         modules_by_path: HashMap::new(),
@@ -119,6 +130,7 @@ pub fn load_module_graph_with_options(
 }
 
 struct GraphBuilder<'a> {
+    overlay: &'a mut dyn FnMut(&Path) -> Option<String>,
     opts: &'a CompileOptions,
     import_roots: &'a [PathBuf],
     modules_by_path: HashMap<PathBuf, usize>,
@@ -145,8 +157,14 @@ impl<'a> GraphBuilder<'a> {
         importer_dir: Option<&Path>,
         module_profile: CompileProfile,
     ) -> Result<usize, Vec<CompileError>> {
-        let resolved = resolve_local_path(rel_spec, decl, importer_dir, self.import_roots)
-            .map_err(|e| vec![e])?;
+        let (resolved, buffer) = resolve_local_path(
+            rel_spec,
+            decl,
+            importer_dir,
+            self.import_roots,
+            self.overlay,
+        )
+        .map_err(|e| vec![e])?;
 
         match self.visit_state.get(&resolved).copied() {
             Some(VisitState::Visiting) => {
@@ -171,16 +189,18 @@ impl<'a> GraphBuilder<'a> {
         }
 
         self.push_tracked(resolved.clone());
-        let source = std::fs::read_to_string(&resolved).map_err(|err| {
-            vec![CompileError::with_col(
-                decl.line,
-                decl.col,
-                format!(
-                    "не удалось прочитать импортируемый модуль «{rel_spec}» ({}): {err}",
-                    resolved.display()
-                ),
-            )]
-        })?;
+        let source = buffer
+            .map_or_else(|| std::fs::read_to_string(&resolved), Ok)
+            .map_err(|err| {
+                vec![CompileError::with_col(
+                    decl.line,
+                    decl.col,
+                    format!(
+                        "не удалось прочитать импортируемый модуль «{rel_spec}» ({}): {err}",
+                        resolved.display()
+                    ),
+                )]
+            })?;
 
         let tokens = lexer::lex_with_profile(&source, module_profile)
             .map_err(|err| vec![annotate_module_error(&resolved, err)])?;
@@ -279,12 +299,23 @@ fn make_module_rust_ident(id: usize, path: &Path) -> String {
     format!("__aoc_mod_{id}_{clean}")
 }
 
+pub fn module_path(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| {
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+            module_path(parent).join(name)
+        } else {
+            path.to_owned()
+        }
+    })
+}
+
 fn resolve_local_path(
     rel_spec: &str,
     decl: &ImportDecl,
     importer_dir: Option<&Path>,
     import_roots: &[PathBuf],
-) -> Result<PathBuf, CompileError> {
+    overlay: &mut dyn FnMut(&Path) -> Option<String>,
+) -> Result<(PathBuf, Option<String>), CompileError> {
     let mut search_bases = Vec::new();
     if let Some(dir) = importer_dir {
         search_bases.push(dir.to_path_buf());
@@ -306,7 +337,6 @@ fn resolve_local_path(
     }
 
     let rel_path = Path::new(rel_spec);
-    let mut checked = Vec::new();
     for base in &search_bases {
         let joined = base.join(rel_path);
         let mut candidates = Vec::new();
@@ -317,10 +347,11 @@ fn resolve_local_path(
             candidates.push(joined.join("mod.aoc"));
         }
         for cand in candidates {
-            if cand.is_file() {
-                return Ok(std::fs::canonicalize(&cand).unwrap_or(cand));
+            let path = module_path(&cand);
+            let buffer = overlay(&path);
+            if buffer.is_some() || path.is_file() {
+                return Ok((path, buffer));
             }
-            checked.push(cand);
         }
     }
 
@@ -404,17 +435,7 @@ pub fn eval_when_cond(cond: &WhenCond, opts: &CompileOptions) -> bool {
             "family" => opts.target.family == *value,
             "env" => opts.target.env == *value,
             "pointer_width" => opts.target.pointer_width.to_string() == *value,
-            "endian" => {
-                let is_big = matches!(
-                    opts.target.arch.as_str(),
-                    "powerpc" | "powerpc64" | "s390x" | "sparc" | "sparc64"
-                );
-                if is_big {
-                    value == "big"
-                } else {
-                    value == "little"
-                }
-            }
+            "endian" => opts.target_endian == *value,
             "feature" => opts.target.features.iter().any(|f| f == value),
             "profile" => matches!(
                 (opts.profile, value.as_str()),
@@ -430,10 +451,7 @@ pub fn eval_when_cond(cond: &WhenCond, opts: &CompileOptions) -> bool {
             "no_std" => opts.profile == CompileProfile::NoStd,
             "alloc" => opts.alloc,
             "test" => opts.entry_mode == EntryMode::Tests,
-            "debug_assertions" => {
-                cfg!(debug_assertions)
-                    || opts.target.features.iter().any(|f| f == "debug_assertions")
-            }
+            "debug_assertions" => opts.debug_assertions,
             other => {
                 opts.target.features.iter().any(|f| f == other)
                     || opts.target.os == other
@@ -658,7 +676,10 @@ pub fn prune_when_program(program: &mut Program, opts: &CompileOptions) {
                     prune_expr(r, opts, in_ptr64, ptr64_ids);
                 }
             }
-            ExprKind::Unary { operand, .. }
+            ExprKind::TemplateArg {
+                ordinary: operand, ..
+            }
+            | ExprKind::Unary { operand, .. }
             | ExprKind::Not(operand)
             | ExprKind::Unwrap(operand)
             | ExprKind::Try(operand)

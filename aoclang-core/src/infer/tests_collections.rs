@@ -1755,7 +1755,7 @@ fn sequences_counters_grid_and_string_template_methods() {
 
     // ошибки: не-литеральный шаблон, плохой шаблон, не-опциональный filter_map, словарь не из чисел в most_common
     assert_eq!(
-        messages("part1:\n    tpl = \"{int}\"\n    print(\"1\".parse(tpl))\n"),
+        messages("part1:\n    tpl = '{int}'\n    print(\"1\".parse(tpl))\n"),
         vec![(
             3,
             "аргумент «parse» должен быть строковым литералом-шаблоном".to_string()
@@ -2340,5 +2340,26 @@ fn readable_type_mismatch_and_pipe_map_hints() {
             3,
             "«parse» — метод элемента Str, а слева от «|>» список List<Str>: используйте поэлементный конвейер «|>>»".to_string()
         )]
+    );
+}
+
+#[test]
+fn string_interpolation_preserves_typed_patterns() {
+    let a = analyze_src(
+        r#"part1:
+    row = 2
+    column = "D"
+    print("Данные!{column}{row}".matches("{ident}!{char}{int}"))
+    print("42".parse("{int}"), "ab".scan("{char}"))
+"#,
+    )
+    .unwrap();
+    assert_eq!(a.parsed_templates.len(), 3);
+    assert!(a.needs_aoc_runtime);
+    let diagnostics = messages("part1:\n    print(\"{missing_column}\")\n");
+    assert!(
+        diagnostics
+            .iter()
+            .any(|(line, msg)| *line == 2 && msg.contains("missing_column"))
     );
 }

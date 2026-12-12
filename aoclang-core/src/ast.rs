@@ -54,6 +54,12 @@ pub enum ExprKind {
     },
     Float(f64),
     Str(String),
+    /// A braced argument can denote a template only after receiver resolution.
+    TemplateArg {
+        literal: Box<Expr>,
+        ordinary: Box<Expr>,
+        error: Option<Box<crate::diag::CompileError>>,
+    },
     Bool(bool),
     Null,
     Name(String),
@@ -207,6 +213,12 @@ pub enum ExprKind {
 impl ExprKind {
     pub(crate) fn for_each_child(&self, visit: &mut impl FnMut(&Expr)) {
         match self {
+            ExprKind::TemplateArg {
+                literal, ordinary, ..
+            } => {
+                visit(literal);
+                visit(ordinary);
+            }
             ExprKind::Unary { operand, .. }
             | ExprKind::Not(operand)
             | ExprKind::Unwrap(operand)
@@ -1115,3 +1127,6 @@ impl Program {
         (next_expr, next_stmt)
     }
 }
+
+/// Internal call target that cannot be spelled by a source identifier.
+pub(crate) const INTERPOLATION_STR: &str = "<interpolation:str>";

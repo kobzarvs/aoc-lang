@@ -421,6 +421,15 @@ pub(super) fn replace_pipe_it(expr: &Expr, var_name: &str) -> Expr {
             internal: pb.internal.clone(),
             body: pb.body.clone(),
         })),
+        ExprKind::TemplateArg {
+            literal,
+            ordinary,
+            error,
+        } => ExprKind::TemplateArg {
+            literal: literal.clone(),
+            ordinary: Box::new(replace_pipe_it(ordinary, var_name)),
+            error: error.clone(),
+        },
         ExprKind::Unary { op, operand } => ExprKind::Unary {
             op: *op,
             operand: Box::new(replace_pipe_it(operand, var_name)),

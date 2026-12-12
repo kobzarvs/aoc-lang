@@ -34,6 +34,7 @@ const BTREE_MAP_ENTRY_BYTES: usize = 64;
 
 #[derive(Clone, Debug)]
 struct FnDefEntry {
+    execution_error: Option<&'static str>,
     owner_section: SectionKind,
     module_id: Option<usize>,
     analysis_key: (Scope, String),
@@ -67,6 +68,12 @@ impl FnDefEntry {
             .and_then(|ms| ms.get(idx).copied())
             .is_some_and(|m| m == ParamMode::Mutate)
     }
+}
+
+// Drop receiver/argument temporaries before entering a user callback.
+enum PreparedMethod {
+    Immediate(Value),
+    ListCallback(Rc<Vec<Value>>, Vec<Value>),
 }
 
 #[derive(Clone, Debug)]
@@ -225,6 +232,9 @@ pub struct RunOutcome {
 }
 
 pub struct Evaluator<'a> {
+    loop_depth: usize,
+    host: Option<&'a dyn crate::HostModule>,
+    host_modules: HashSet<usize>,
     analysis: &'a Analysis,
     has_lowered: bool,
     profile: CompileProfile,
@@ -304,6 +314,8 @@ impl<'a> Evaluator<'a> {
             part_filter,
             max_steps,
             overflow,
+            None,
+            HashSet::new(),
             now_ms,
         )
     }
@@ -319,11 +331,16 @@ impl<'a> Evaluator<'a> {
         part_filter: Option<u8>,
         max_steps: u32,
         overflow: OverflowPolicy,
+        host: Option<&'a dyn crate::HostModule>,
+        host_modules: HashSet<usize>,
         now_ms: impl Fn() -> f64,
     ) -> RunOutcome {
         let input_text = input_text.strip_prefix('\u{feff}').unwrap_or(input_text);
         let profile = analysis.profile;
         let mut ev = Evaluator {
+            loop_depth: 0,
+            host,
+            host_modules,
             analysis,
             has_lowered: !analysis.lowered.is_empty(),
             profile,
@@ -373,13 +390,16 @@ impl<'a> Evaluator<'a> {
         }
 
         let register_module_program =
-            |ev: &mut Evaluator<'a>, mod_id: usize, prog: &'a Program, is_root: bool| {
+            |ev: &mut Evaluator<'a>, mod_id: usize, prog: &'a Program, path: Option<&str>| {
+                let is_root = mod_id == ROOT_MODULE_ID;
                 for item in &prog.items {
                     match item {
                         TopItem::Fn { stmt, .. } => {
                             if let StmtKind::FnDef { name, params, body } = &stmt.kind {
                                 let scope_key = (Scope::Module(mod_id), name.clone());
                                 let entry = Rc::new(FnDefEntry {
+                                    execution_error: host
+                                        .and_then(|h| h.execution_error(path, name)),
                                     owner_section: SectionKind::Common,
                                     module_id: Some(mod_id),
                                     analysis_key: scope_key.clone(),
@@ -415,6 +435,8 @@ impl<'a> Evaluator<'a> {
                                         .map(|(_, k)| k.clone())
                                         .unwrap_or_else(|| (Scope::Module(mod_id), name.clone()));
                                     let entry = Rc::new(FnDefEntry {
+                                        execution_error: host
+                                            .and_then(|h| h.execution_error(path, name)),
                                         owner_section: SectionKind::Common,
                                         module_id: Some(mod_id),
                                         analysis_key: matched_key.clone(),
@@ -436,9 +458,9 @@ impl<'a> Evaluator<'a> {
             };
 
         for m in modules {
-            register_module_program(&mut ev, m.id, &m.program, false);
+            register_module_program(&mut ev, m.id, &m.program, m.path.to_str());
         }
-        register_module_program(&mut ev, ROOT_MODULE_ID, program, true);
+        register_module_program(&mut ev, ROOT_MODULE_ID, program, None);
 
         for &tid in analysis.struct_defs.keys().chain(analysis.enum_defs.keys()) {
             if let Some((_, fn_key, _)) = aoclang_core::infer::find_custom_show_method(
@@ -478,6 +500,7 @@ impl<'a> Evaluator<'a> {
                         name.clone(),
                     );
                     let entry = Rc::new(FnDefEntry {
+                        execution_error: host.and_then(|h| h.execution_error(None, name)),
                         owner_section: section.kind,
                         module_id: None,
                         analysis_key: scope_key.clone(),
@@ -554,7 +577,7 @@ impl<'a> Evaluator<'a> {
             let main_key = (Scope::Module(ROOT_MODULE_ID), "main".to_string());
             let exec_res: EvalResult<()> =
                 if let Some(main_def) = ev.scoped_fns.get(&main_key).cloned() {
-                    ev.call_user_fn(main_def, &[], 1).map(|_| ())
+                    ev.call_user_fn(main_def, None, &[], 1).map(|_| ())
                 } else {
                     // Optional `test "...": ...` execution when `fn main()` is absent.
                     let mut test_res = Ok(());
@@ -794,6 +817,13 @@ impl<'a> Evaluator<'a> {
 
     #[inline]
     fn tick_n(&mut self, n: u32) -> EvalResult<()> {
+        // An explicitly unmetered worker still yields to the embedding application's controls.
+        if self.max_steps == u32::MAX {
+            if let Some(host) = self.host {
+                host.checkpoint();
+            }
+            return Ok(());
+        }
         self.steps = self.steps.saturating_add(n);
         if self.steps > self.max_steps {
             return Err(EvalError::StepLimit {
@@ -1037,7 +1067,10 @@ impl<'a> Evaluator<'a> {
                     free_names.push(name.clone());
                 }
             }
-            ExprKind::Unary { operand, .. }
+            ExprKind::TemplateArg {
+                ordinary: operand, ..
+            }
+            | ExprKind::Unary { operand, .. }
             | ExprKind::Not(operand)
             | ExprKind::Unwrap(operand)
             | ExprKind::Attr { recv: operand, .. } => {
@@ -1856,7 +1889,7 @@ impl<'a> Evaluator<'a> {
             let mut new_dict_entry = false;
             self.with_place_mut(&parent, |container| match container {
                 Value::List(rc) => {
-                    let pos = stdlib::usize_at(rc.len(), idx.as_int(line)?, line)?;
+                    let pos = stdlib::usize_at(rc.len(), idx.as_index(line)?, line)?;
                     Rc::make_mut(rc)[pos] = value;
                     Ok(())
                 }
@@ -1880,7 +1913,7 @@ impl<'a> Evaluator<'a> {
                     Ok(())
                 }
                 Value::Bytes(rc) => {
-                    let pos = stdlib::bytes_at(rc.len(), idx.as_int(line)?, line)?;
+                    let pos = stdlib::bytes_at(rc.len(), idx.as_index(line)?, line)?;
                     let byte = match &value {
                         Value::SizedInt(s) => s.to_i128_lossy() as u8,
                         Value::Int(n) => *n as u8,
@@ -2275,9 +2308,9 @@ impl<'a> Evaluator<'a> {
                     inclusive,
                 } = &rhs.kind
                 {
-                    let a = self.eval_expr(start)?.as_int(line)?;
-                    let b = self.eval_expr(stop)?.as_int(line)?;
-                    let x = item.as_int(line)?;
+                    let a = ordinal(&self.eval_expr(start)?, line)?;
+                    let b = ordinal(&self.eval_expr(stop)?, line)?;
+                    let x = ordinal(&item, line)?;
                     let inside = stdlib::in_range(x, a, b, *inclusive);
                     let ok = if negated { !inside } else { inside };
                     if !ok {
@@ -2331,6 +2364,17 @@ impl<'a> Evaluator<'a> {
     }
 
     fn assign_target(&mut self, target: &Expr, value: Value, line: u32) -> EvalResult<()> {
+        if let ExprKind::Attr { recv, name } = &target.kind
+            && let Some(host) = self.host
+            && let Type::Struct { id, .. } = self.effective_type(recv)
+            && let Some(&(module, _)) = self.struct_names.get(&id)
+            && self.host_modules.contains(&module)
+        {
+            let receiver = self.eval_expr(recv)?;
+            host.call_in(module, &format!("set:{name}"), &[receiver, value])
+                .map_err(|e| EvalError::runtime(line, e))?;
+            return Ok(());
+        }
         match &target.kind {
             ExprKind::Name(name) => {
                 self.assign_var(name, value);
@@ -2519,9 +2563,18 @@ impl<'a> Evaluator<'a> {
             .get(&stmt.id)
             .cloned()
             .unwrap_or_default();
-        self.with_rect_loop(stmt.id, body, &[iter], iter_names, |ev| {
+        self.loop_depth += 1;
+        let result = self.with_rect_loop(stmt.id, body, &[iter], iter_names, |ev| {
             ev.exec_for_inner(stmt, pattern, iter, body)
-        })
+        });
+        self.loop_depth -= 1;
+        if self.loop_depth == 0
+            && self.max_steps == u32::MAX
+            && let Some(host) = self.host
+        {
+            host.loop_progress(0, 0);
+        }
+        result
     }
 
     fn exec_for_inner(
@@ -2532,11 +2585,28 @@ impl<'a> Evaluator<'a> {
         body: &[Stmt],
     ) -> EvalResult<Control> {
         // Fast path: range `a..b`, `a..=b`, `range(n)`, `range(a, b[, step])`
-        if let Some((start, stop, step, inclusive)) = self.try_eval_range_iter(iter)? {
+        if let Some(LoopRange {
+            start,
+            stop,
+            step,
+            inclusive,
+            chars,
+        }) = self.try_eval_range_iter(iter)?
+        {
             let mut idx: i64 = 0;
             let mut cur = i128::from(start);
             let stop128 = i128::from(stop);
             let step128 = i128::from(step);
+            let progress = self
+                .host
+                .filter(|_| self.loop_depth == 1 && self.max_steps == u32::MAX);
+            let span = start.abs_diff(stop);
+            let stride = step.unsigned_abs().max(1);
+            let total = if inclusive {
+                (span / stride).saturating_add(1)
+            } else {
+                span.div_ceil(stride)
+            };
             let two_names =
                 matches!(pattern, Pattern::Tuple { parts, paren: false } if parts.len() == 2);
             loop {
@@ -2550,16 +2620,29 @@ impl<'a> Evaluator<'a> {
                 if !cond {
                     break;
                 }
+                if let Some(host) = progress {
+                    host.loop_progress(idx as u64, total);
+                }
                 self.tick()?;
                 let cur_i64 = cur as i64;
                 let mut scope = HashMap::new();
                 if two_names {
                     if let Pattern::Tuple { parts, .. } = pattern {
                         bind_simple_pattern(&parts[0], Value::Int(idx), &mut scope, stmt.line)?;
-                        bind_simple_pattern(&parts[1], Value::Int(cur_i64), &mut scope, stmt.line)?;
+                        bind_simple_pattern(
+                            &parts[1],
+                            range_item(cur_i64, chars),
+                            &mut scope,
+                            stmt.line,
+                        )?;
                     }
                 } else {
-                    bind_simple_pattern(pattern, Value::Int(cur_i64), &mut scope, stmt.line)?;
+                    bind_simple_pattern(
+                        pattern,
+                        range_item(cur_i64, chars),
+                        &mut scope,
+                        stmt.line,
+                    )?;
                 }
                 self.frames.last_mut().unwrap().scopes.push(scope);
                 let ctrl = Self::catch_loop_signal(self.exec_stmts(body));
@@ -2727,52 +2810,56 @@ impl<'a> Evaluator<'a> {
         Ok(Control::None)
     }
 
-    fn try_eval_range_iter(&mut self, iter: &Expr) -> EvalResult<Option<(i64, i64, i64, bool)>> {
-        match &iter.kind {
+    fn try_eval_range_iter(&mut self, iter: &Expr) -> EvalResult<Option<LoopRange>> {
+        let line = iter.line;
+        let (start, stop, step, inclusive) = match &iter.kind {
             ExprKind::Range {
                 start,
                 stop,
                 inclusive,
-            } => {
-                let a = self.eval_expr(start)?.as_int(iter.line)?;
-                let b = self.eval_expr(stop)?.as_int(iter.line)?;
-                Ok(Some((a, b, 1, *inclusive)))
-            }
+            } => (self.eval_expr(start)?, self.eval_expr(stop)?, 1, *inclusive),
             ExprKind::Call { func, args }
-                if matches!(&func.kind, ExprKind::Name(n) if n == "range")
+                if matches!(&func.kind,ExprKind::Name(n) if n=="range")
                     && !self.analysis.names.contains_key(&func.id)
                     && self.resolve_user_fn("range").is_none() =>
             {
-                let (a, b, step) = match args.as_slice() {
-                    [stop] => (0, self.eval_expr(&stop.value)?.as_int(iter.line)?, 1),
+                let (start, stop, step) = match args.as_slice() {
+                    [stop] => (Value::Int(0), self.eval_expr(&stop.value)?, 1),
                     [start, stop] => (
-                        self.eval_expr(&start.value)?.as_int(iter.line)?,
-                        self.eval_expr(&stop.value)?.as_int(iter.line)?,
+                        self.eval_expr(&start.value)?,
+                        self.eval_expr(&stop.value)?,
                         1,
                     ),
-                    [start, stop, step] => {
-                        let a = self.eval_expr(&start.value)?.as_int(iter.line)?;
-                        let b = self.eval_expr(&stop.value)?.as_int(iter.line)?;
-                        let st = self.eval_expr(&step.value)?.as_int(iter.line)?;
-                        if st == 0 {
-                            return Err(EvalError::runtime(
-                                iter.line,
-                                "range: шаг не может быть равен нулю",
-                            ));
-                        }
-                        (a, b, st)
-                    }
+                    [start, stop, step] => (
+                        self.eval_expr(&start.value)?,
+                        self.eval_expr(&stop.value)?,
+                        self.eval_expr(&step.value)?.as_int(line)?,
+                    ),
                     _ => {
                         return Err(EvalError::runtime(
-                            iter.line,
+                            line,
                             "range принимает от 1 до 3 аргументов",
                         ));
                     }
                 };
-                Ok(Some((a, b, step, false)))
+                if step == 0 {
+                    return Err(EvalError::runtime(
+                        line,
+                        "range: шаг не может быть равен нулю",
+                    ));
+                }
+                (start, stop, step, false)
             }
-            _ => Ok(None),
-        }
+            _ => return Ok(None),
+        };
+        let chars = matches!(start, Value::Char(_));
+        Ok(Some(LoopRange {
+            start: ordinal(&start, line)?,
+            stop: ordinal(&stop, line)?,
+            step,
+            inclusive,
+            chars,
+        }))
     }
 
     // -----------------------------------------------------------------------
@@ -2979,6 +3066,10 @@ impl<'a> Evaluator<'a> {
     fn eval_expr_complex(&mut self, expr: &Expr) -> EvalResult<Value> {
         let line = expr.line;
         match &expr.kind {
+            ExprKind::TemplateArg { ordinary, .. } => {
+                let value = self.analysis.lowered.get(&expr.id).unwrap_or(ordinary);
+                self.eval_expr(value)
+            }
             ExprKind::Str(s) => {
                 let ty = self.expr_type(expr);
                 if matches!(ty, Type::Char)
@@ -2995,6 +3086,14 @@ impl<'a> Evaluator<'a> {
             }
             ExprKind::Attr { recv, name } => {
                 let r = self.eval_expr(recv)?;
+                if let Value::Struct(obj) = &r
+                    && let Some(host) = self.host
+                    && self.host_modules.contains(&obj.module_id)
+                {
+                    return host
+                        .call_in(obj.module_id, &format!("get:{name}"), &[r])
+                        .map_err(|e| EvalError::runtime(line, e));
+                }
                 match (&r, name.as_str()) {
                     (Value::Grid(g), "w") => Ok(Value::Int(g.w as i64)),
                     (Value::Grid(g), "h") => Ok(Value::Int(g.h as i64)),
@@ -3130,9 +3229,15 @@ impl<'a> Evaluator<'a> {
                 stop,
                 inclusive,
             } => {
-                let a = self.eval_expr(start)?.as_int(line)?;
-                let b = self.eval_expr(stop)?.as_int(line)?;
-                self.materialize_range(a, b, *inclusive, line)
+                let a = self.eval_expr(start)?;
+                let b = self.eval_expr(stop)?;
+                self.materialize_range(
+                    ordinal(&a, line)?,
+                    ordinal(&b, line)?,
+                    *inclusive,
+                    matches!(a, Value::Char(_)),
+                    line,
+                )
             }
             ExprKind::IndexDefault {
                 recv,
@@ -3728,6 +3833,7 @@ impl<'a> Evaluator<'a> {
         a: i64,
         b: i64,
         inclusive: bool,
+        chars: bool,
         line: u32,
     ) -> EvalResult<Value> {
         let len_128 = if inclusive {
@@ -3750,7 +3856,7 @@ impl<'a> Evaluator<'a> {
             let mut x = a;
             while x <= b {
                 self.tick()?;
-                out.push(Value::Int(x));
+                out.push(range_item(x, chars));
                 if x == i64::MAX {
                     break;
                 }
@@ -3760,7 +3866,7 @@ impl<'a> Evaluator<'a> {
             let mut x = a;
             while x < b {
                 self.tick()?;
-                out.push(Value::Int(x));
+                out.push(range_item(x, chars));
                 x += 1;
             }
         }
@@ -3824,7 +3930,14 @@ impl<'a> Evaluator<'a> {
             .map(|(_, t)| t.clone())
             .unwrap_or(Type::Unit);
 
-        if let Some((start, stop, step, inclusive)) = self.try_eval_range_iter(&clause.iter)? {
+        if let Some(LoopRange {
+            start,
+            stop,
+            step,
+            inclusive,
+            chars,
+        }) = self.try_eval_range_iter(&clause.iter)?
+        {
             let two_names = matches!(&clause.pattern, Pattern::Tuple { parts, paren: false } if parts.len() == 2);
             let mut idx: i64 = 0;
             let mut cur = i128::from(start);
@@ -3854,7 +3967,7 @@ impl<'a> Evaluator<'a> {
                         )?;
                         bind_simple_pattern(
                             &parts[1],
-                            Value::Int(cur_i64),
+                            range_item(cur_i64, chars),
                             &mut scope,
                             clause.iter.line,
                         )?;
@@ -3862,7 +3975,7 @@ impl<'a> Evaluator<'a> {
                 } else {
                     bind_simple_pattern(
                         &clause.pattern,
-                        Value::Int(cur_i64),
+                        range_item(cur_i64, chars),
                         &mut scope,
                         clause.iter.line,
                     )?;
@@ -4404,7 +4517,7 @@ impl<'a> Evaluator<'a> {
                 stdlib::sized_int_binop_with_policy(op, &a, &b, self.overflow, line)
             }
             (Value::SizedInt(a), Value::Int(b)) if matches!(op, BinOp::Shl | BinOp::Shr) => {
-                stdlib::sized_int_shift_by_i64(op, &a, b, line)
+                stdlib::sized_int_shift_by_i64(op, &a, b, self.overflow, line)
             }
             (Value::Int(a), Value::SizedInt(b)) if matches!(op, BinOp::Shl | BinOp::Shr) => {
                 let shift = match b.as_ref() {
@@ -4488,8 +4601,15 @@ impl<'a> Evaluator<'a> {
         if let [(op, rhs)] = rest {
             if matches!(op, CmpOp::In | CmpOp::NotIn) {
                 let item = self.eval_expr(first)?;
-                let inside = if let Some((a, b, step, inclusive)) = self.try_eval_range_iter(rhs)? {
-                    in_step_range(item.as_int(line)?, a, b, step, inclusive)
+                let inside = if let Some(LoopRange {
+                    start: a,
+                    stop: b,
+                    step,
+                    inclusive,
+                    ..
+                }) = self.try_eval_range_iter(rhs)?
+                {
+                    in_step_range(ordinal(&item, line)?, a, b, step, inclusive)
                 } else {
                     let container = self.eval_expr(rhs)?;
                     self.eval_contains(&item, &container, line)?
@@ -4566,9 +4686,15 @@ impl<'a> Evaluator<'a> {
         for (i, (op, rhs)) in rest.iter().enumerate() {
             if matches!(op, CmpOp::In | CmpOp::NotIn) {
                 let inside = if i + 1 == rest.len()
-                    && let Some((a, b, step, inclusive)) = self.try_eval_range_iter(rhs)?
+                    && let Some(LoopRange {
+                        start: a,
+                        stop: b,
+                        step,
+                        inclusive,
+                        ..
+                    }) = self.try_eval_range_iter(rhs)?
                 {
-                    in_step_range(prev.as_int(line)?, a, b, step, inclusive)
+                    in_step_range(ordinal(&prev, line)?, a, b, step, inclusive)
                 } else {
                     let container = self.eval_expr(rhs)?;
                     let ok = self.eval_contains(&prev, &container, line)?;
@@ -4636,8 +4762,8 @@ impl<'a> Evaluator<'a> {
     fn eval_index(&self, recv: Value, index: Value, line: u32) -> EvalResult<Value> {
         match recv {
             Value::List(xs) => match index {
-                Value::Int(i) => {
-                    let pos = stdlib::usize_at(xs.len(), i, line)?;
+                Value::Int(_) | Value::SizedInt(_) => {
+                    let pos = stdlib::usize_at(xs.len(), index.as_index(line)?, line)?;
                     Ok(xs[pos].clone())
                 }
                 Value::List(mask) => {
@@ -4661,9 +4787,13 @@ impl<'a> Evaluator<'a> {
                 }
                 _ => Err(EvalError::runtime(line, "недопустимый индекс списка")),
             },
-            Value::Str(s) => Ok(Value::Char(stdlib::char_at(&s, index.as_int(line)?, line)?)),
+            Value::Str(s) => Ok(Value::Char(stdlib::char_at(
+                &s,
+                index.as_index(line)?,
+                line,
+            )?)),
             Value::Bytes(bs) => {
-                let pos = stdlib::bytes_at(bs.len(), index.as_int(line)?, line)?;
+                let pos = stdlib::bytes_at(bs.len(), index.as_index(line)?, line)?;
                 Ok(Value::sized_int(SizedIntVal::Unsigned(
                     SizedIntKind::U8,
                     u128::from(bs[pos]),
@@ -4683,7 +4813,7 @@ impl<'a> Evaluator<'a> {
                 Ok(Value::Char(g.get(x, y, line)?))
             }
             Value::Tuple(items) => {
-                let pos = stdlib::usize_at(items.len(), index.as_int(line)?, line)?;
+                let pos = stdlib::usize_at(items.len(), index.as_index(line)?, line)?;
                 Ok(items[pos].clone())
             }
             _ => Err(EvalError::runtime(line, "индексация не поддерживается")),
@@ -4956,6 +5086,11 @@ impl<'a> Evaluator<'a> {
         self.call_depth += 1;
         let raw_res = self.eval_expr(&closure.body);
         self.call_depth -= 1;
+        self.finish_closure(is_stored, raw_res)
+    }
+
+    #[inline(never)]
+    fn finish_closure(&mut self, is_stored: bool, raw_res: EvalResult<Value>) -> EvalResult<Value> {
         let popped = if is_stored {
             self.frames.pop().and_then(|mut f| f.scopes.pop())
         } else {
@@ -4994,8 +5129,9 @@ impl<'a> Evaluator<'a> {
     fn prepare_user_fn_frame(
         &mut self,
         def: &FnDefEntry,
+        recv: Option<&Expr>,
         args: &[Arg],
-    ) -> EvalResult<(CallFrame, Vec<(String, ResolvedPlace)>)> {
+    ) -> EvalResult<Vec<(String, ResolvedPlace)>> {
         enum PreparedArg {
             Value(Value),
             MutatePlace(ResolvedPlace),
@@ -5007,9 +5143,13 @@ impl<'a> Evaluator<'a> {
         let mut prepared = Vec::with_capacity(args.len());
         let mut writebacks: Vec<(String, ResolvedPlace)> = Vec::new();
 
-        for (i, arg) in args.iter().enumerate() {
+        for (i, arg) in recv
+            .into_iter()
+            .chain(args.iter().map(|a| &a.value))
+            .enumerate()
+        {
             if def.is_param_mutate(self.analysis, i)
-                && let Some(place) = self.resolve_place(&arg.value)?
+                && let Some(place) = self.resolve_place(arg)?
             {
                 if let Some(pname) = def.params.get(i) {
                     writebacks.push((pname.clone(), place.clone()));
@@ -5017,7 +5157,11 @@ impl<'a> Evaluator<'a> {
                 prepared.push(PreparedArg::MutatePlace(place));
                 continue;
             }
-            prepared.push(PreparedArg::Value(self.eval_arg_expr(&arg.value)?));
+            prepared.push(PreparedArg::Value(if i == 0 && recv.is_some() {
+                self.eval_expr(arg)?
+            } else {
+                self.eval_arg_expr(arg)?
+            }));
         }
 
         // Pass 2: read resolved mutate places after all argument expressions finish.
@@ -5073,7 +5217,8 @@ impl<'a> Evaluator<'a> {
             captured_locals: None,
             captured_common: inherited_common,
         };
-        Ok((frame, writebacks))
+        self.frames.push(frame);
+        Ok(writebacks)
     }
 
     fn fn_returns_value(&self, def: &FnDefEntry) -> bool {
@@ -5093,10 +5238,10 @@ impl<'a> Evaluator<'a> {
     fn finish_user_fn_call(
         &mut self,
         def: &FnDefEntry,
-        popped: CallFrame,
         writebacks: Vec<(String, ResolvedPlace)>,
         exec_res: EvalResult<Control>,
     ) -> EvalResult<Value> {
+        let popped = self.frames.pop().expect("pushed frame");
         let exec_res = match exec_res {
             Err(EvalError::ReturnSignal) => {
                 let (value, line) = self.pending_return.take().unwrap_or((None, 0));
@@ -5155,122 +5300,55 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn call_user_fn(&mut self, def: Rc<FnDefEntry>, args: &[Arg], line: u32) -> EvalResult<Value> {
+    #[inline(never)]
+    fn check_call(&mut self, def: &FnDefEntry, line: u32) -> EvalResult<()> {
         self.tick()?;
+        if let Some(reason) = def.execution_error {
+            return Err(EvalError::runtime(line, format!("{}: {reason}", def.name)));
+        }
         if self.call_depth >= MAX_CALL_DEPTH {
             return Err(EvalError::runtime(
                 line,
                 format!("превышена максимальная глубина вызовов ({MAX_CALL_DEPTH})"),
             ));
         }
-        let (frame, writebacks) = self.prepare_user_fn_frame(&def, args)?;
-        self.call_depth += 1;
-        self.frames.push(frame);
-        let exec_res = self.exec_stmts(&def.body);
-        let popped = self.frames.pop().expect("pushed frame");
-        self.call_depth -= 1;
-        self.finish_user_fn_call(&def, popped, writebacks, exec_res)
+        Ok(())
     }
 
     #[inline(never)]
-    fn call_user_method(
+    fn host_call(&mut self, def: &FnDefEntry, args: &[Arg], line: u32) -> EvalResult<Value> {
+        let values = args
+            .iter()
+            .map(|a| self.eval_arg_expr(&a.value))
+            .collect::<EvalResult<Vec<_>>>()?;
+        self.host
+            .expect("host")
+            .call_in(def.module_id.expect("host module"), &def.name, &values)
+            .map_err(|e| EvalError::runtime(line, e))
+    }
+
+    #[inline(never)]
+    fn call_user_fn(
         &mut self,
         def: Rc<FnDefEntry>,
-        recv: &Expr,
+        recv: Option<&Expr>,
         args: &[Arg],
         line: u32,
     ) -> EvalResult<Value> {
-        self.tick()?;
-        if self.call_depth >= MAX_CALL_DEPTH {
-            return Err(EvalError::runtime(
-                line,
-                format!("превышена максимальная глубина вызовов ({MAX_CALL_DEPTH})"),
-            ));
-        }
-        enum PreparedArg {
-            Value(Value),
-            MutatePlace(ResolvedPlace),
-        }
-
-        let mut prepared = Vec::with_capacity(args.len() + 1);
-        let mut writebacks: Vec<(String, ResolvedPlace)> = Vec::new();
-
-        if def.is_param_mutate(self.analysis, 0)
-            && let Some(place) = self.resolve_place(recv)?
+        self.check_call(&def, line)?;
+        if recv.is_none()
+            && self.host.is_some()
+            && def
+                .module_id
+                .is_some_and(|id| self.host_modules.contains(&id))
         {
-            if let Some(pname) = def.params.first() {
-                writebacks.push((pname.clone(), place.clone()));
-            }
-            prepared.push(PreparedArg::MutatePlace(place));
-        } else {
-            prepared.push(PreparedArg::Value(self.eval_expr(recv)?));
+            return self.host_call(&def, args, line);
         }
-
-        for (i, arg) in args.iter().enumerate() {
-            if def.is_param_mutate(self.analysis, i + 1)
-                && let Some(place) = self.resolve_place(&arg.value)?
-            {
-                if let Some(pname) = def.params.get(i + 1) {
-                    writebacks.push((pname.clone(), place.clone()));
-                }
-                prepared.push(PreparedArg::MutatePlace(place));
-                continue;
-            }
-            prepared.push(PreparedArg::Value(self.eval_arg_expr(&arg.value)?));
-        }
-
-        let mut arg_vals = Vec::with_capacity(prepared.len());
-        for item in prepared {
-            match item {
-                PreparedArg::Value(v) => arg_vals.push(v),
-                PreparedArg::MutatePlace(place) => arg_vals.push(self.read_place(&place)?),
-            }
-        }
-
-        let scope = self.take_pooled_scope(&def.params, &arg_vals);
-
-        for (_, place) in &writebacks {
-            if place.steps.is_empty()
-                && let PlaceRoot::FrameScope {
-                    frame_idx,
-                    scope_idx,
-                    name,
-                } = &place.root
-            {
-                let count = writebacks
-                    .iter()
-                    .filter(|(_, p)| p.steps.is_empty() && p.root == place.root)
-                    .count();
-                if count == 1
-                    && let Some(slot) = self.frames[*frame_idx].scopes[*scope_idx].get_mut(name)
-                {
-                    *slot = Value::Unit;
-                }
-            }
-        }
-
-        let inherited_common = if matches!(def.module_id, None | Some(ROOT_MODULE_ID)) {
-            self.frames
-                .last()
-                .filter(|f| Self::frame_is_root(f))
-                .and_then(|f| f.captured_common.as_ref().map(Rc::clone))
-        } else {
-            None
-        };
-        let frame = CallFrame {
-            owner_section: def.owner_section,
-            module_id: def.module_id,
-            is_function: true,
-            scopes: vec![scope],
-            captured_locals: None,
-            captured_common: inherited_common,
-        };
+        let writebacks = self.prepare_user_fn_frame(&def, recv, args)?;
         self.call_depth += 1;
-        self.frames.push(frame);
-        let exec_res = self.exec_stmts(&def.body);
-        let popped = self.frames.pop().expect("pushed frame");
+        let result = self.exec_stmts(&def.body);
         self.call_depth -= 1;
-        self.finish_user_fn_call(&def, popped, writebacks, exec_res)
+        self.finish_user_fn_call(&def, writebacks, result)
     }
 
     #[inline(never)]
@@ -5281,13 +5359,7 @@ impl<'a> Evaluator<'a> {
         pos: Vec<Value>,
         line: u32,
     ) -> EvalResult<Value> {
-        self.tick()?;
-        if self.call_depth >= MAX_CALL_DEPTH {
-            return Err(EvalError::runtime(
-                line,
-                format!("превышена максимальная глубина вызовов ({MAX_CALL_DEPTH})"),
-            ));
-        }
+        self.check_call(&def, line)?;
         let mut all_vals = Vec::with_capacity(pos.len() + 1);
         all_vals.push(recv_val);
         all_vals.extend(pos);
@@ -5311,9 +5383,8 @@ impl<'a> Evaluator<'a> {
         self.call_depth += 1;
         self.frames.push(frame);
         let exec_res = self.exec_stmts(&def.body);
-        let popped = self.frames.pop().expect("pushed frame");
         self.call_depth -= 1;
-        self.finish_user_fn_call(&def, popped, Vec::new(), exec_res)
+        self.finish_user_fn_call(&def, Vec::new(), exec_res)
     }
 
     // -----------------------------------------------------------------------
@@ -5338,7 +5409,7 @@ impl<'a> Evaluator<'a> {
 
     fn eval_call(&mut self, expr: &Expr, func: &Expr, args: &[Arg]) -> EvalResult<Value> {
         if let Some(def) = self.resolve_direct_call_fn(func) {
-            return self.call_user_fn(def, args, expr.line);
+            return self.call_user_fn(def, None, args, expr.line);
         }
         self.eval_non_user_call(expr, func, args)
     }
@@ -5391,7 +5462,7 @@ impl<'a> Evaluator<'a> {
                         .get(&(mod_id, tname, mname.clone()))
                         .cloned()
                 {
-                    return self.call_user_fn(def, args, line);
+                    return self.call_user_fn(def, None, args, line);
                 }
             }
             _ => {}
@@ -5400,7 +5471,7 @@ impl<'a> Evaluator<'a> {
             let callee = self.eval_expr(func)?;
             let mut vals = Vec::with_capacity(args.len());
             for a in args {
-                vals.push(self.eval_expr(&a.value)?);
+                vals.push(self.eval_arg_expr(&a.value)?);
             }
             return match callee {
                 Value::Closure(cl) => self.call_closure(&cl, &vals, line),
@@ -5413,7 +5484,7 @@ impl<'a> Evaluator<'a> {
             let callee = self.lookup_var(name, line)?;
             let mut vals = Vec::with_capacity(args.len());
             for a in args {
-                vals.push(self.eval_expr(&a.value)?);
+                vals.push(self.eval_arg_expr(&a.value)?);
             }
             return match callee {
                 Value::Closure(cl) => self.call_closure(&cl, &vals, line),
@@ -5828,10 +5899,14 @@ impl<'a> Evaluator<'a> {
                 )),
             },
             "range" => match pos.as_slice() {
-                [stop] => self.materialize_range(0, stop.as_int(line)?, false, line),
-                [start, stop] => {
-                    self.materialize_range(start.as_int(line)?, stop.as_int(line)?, false, line)
-                }
+                [stop] => self.materialize_range(0, stop.as_int(line)?, false, false, line),
+                [start, stop] => self.materialize_range(
+                    ordinal(start, line)?,
+                    ordinal(stop, line)?,
+                    false,
+                    matches!(start, Value::Char(_)),
+                    line,
+                ),
                 [start, stop, step] => self.materialize_step_range(
                     start.as_int(line)?,
                     stop.as_int(line)?,
@@ -5861,7 +5936,7 @@ impl<'a> Evaluator<'a> {
                 _ => Err(EvalError::runtime(line, "len не поддерживается")),
             },
             "abs" | "sign" | "sqrt" | "floor" | "ceil" | "round" => {
-                self.eval_math_unary(name, &pos[0], line)
+                self.eval_math_unary(name, &pos[0], line, None)
             }
             "sum" => {
                 let ty = self.expr_type(expr);
@@ -8061,15 +8136,40 @@ impl<'a> Evaluator<'a> {
                     idx += 1;
                 }
             }
-            other => Err(EvalError::runtime(
-                line,
-                format!("неизвестная функция «{other}»"),
-            )),
+            other => {
+                let f = aoclang_core::math::resolve(other, pos.len()).ok_or_else(|| {
+                    EvalError::runtime(line, format!("неизвестная функция «{other}»"))
+                })?;
+                if pos.len() != f.arity {
+                    return Err(EvalError::runtime(
+                        line,
+                        format!("ожидалось {}", f.signature),
+                    ));
+                }
+                if f.arity == 1 {
+                    self.eval_math_unary(f.name, &pos[0], line, Some(f))
+                } else {
+                    let mut args = [0.0; 3];
+                    for (dst, src) in args.iter_mut().zip(&pos) {
+                        *dst = src.as_float(line)?;
+                    }
+                    Ok(math_result((f.eval)(args)))
+                }
+            }
         }
     }
 
-    fn eval_math_unary(&mut self, name: &str, val: &Value, line: u32) -> EvalResult<Value> {
+    fn eval_math_unary(
+        &mut self,
+        name: &str,
+        val: &Value,
+        line: u32,
+        math: Option<&aoclang_core::math::Function>,
+    ) -> EvalResult<Value> {
         let apply_scalar = |v: &Value| -> EvalResult<Value> {
+            if let Some(f) = math {
+                return Ok(math_result((f.eval)([v.as_float(line)?, 0.0, 0.0])));
+            }
             match (name, v) {
                 ("abs", Value::Int(n)) => Ok(Value::Int(stdlib::int_abs(*n, line)?)),
                 ("abs", Value::SizedInt(s)) => stdlib::sized_int_abs(s, line),
@@ -8115,27 +8215,34 @@ impl<'a> Evaluator<'a> {
                 )),
             }
         };
+        let apply_item = |v: &Value| -> EvalResult<Value> {
+            let result = apply_scalar(v)?;
+            if matches!(name, "sign" | "floor" | "ceil" | "round")
+                && let Value::SizedInt(n) = &result
+            {
+                return Ok(Value::Int(n.to_i128_lossy() as i64));
+            }
+            Ok(result)
+        };
         match val {
             Value::List(xs) => {
                 self.reserve_bytes(xs.len().saturating_mul(size_of::<Value>()), name, line)?;
                 Ok(Value::list(
-                    xs.iter()
-                        .map(apply_scalar)
-                        .collect::<EvalResult<Vec<_>>>()?,
+                    xs.iter().map(apply_item).collect::<EvalResult<Vec<_>>>()?,
                 ))
             }
             Value::Set(s) => {
-                if name == "sqrt" {
+                if name == "sqrt" || math.is_some() {
                     self.reserve_bytes(s.len().saturating_mul(size_of::<Value>()), name, line)?;
                     Ok(Value::list(
                         s.iter()
-                            .map(|o| apply_scalar(&o.0))
+                            .map(|o| apply_item(&o.0))
                             .collect::<EvalResult<Vec<_>>>()?,
                     ))
                 } else {
                     let mut out = BTreeSet::new();
                     for o in s.iter() {
-                        out.insert(OrdValue(apply_scalar(&o.0)?));
+                        out.insert(OrdValue(apply_item(&o.0)?));
                     }
                     self.reserve_bytes(
                         out.len().saturating_mul(BTREE_SET_ENTRY_BYTES),
@@ -8341,8 +8448,48 @@ impl<'a> Evaluator<'a> {
         {
             return self.eval_expr(low);
         }
+        if let Some(target_key) = self.analysis.resolved_call_targets.get(&expr.id)
+            && let Some(def) = self.scoped_fns.get(target_key).cloned()
+            && !def
+                .module_id
+                .is_some_and(|id| self.host_modules.contains(&id))
+        {
+            return self.call_user_fn(def, Some(recv), args, line);
+        }
+        match self.prepare_method(expr, recv, name, args)? {
+            PreparedMethod::Immediate(value) => Ok(value),
+            PreparedMethod::ListCallback(xs, pos) => self.eval_list_hof_method(xs, name, pos, line),
+        }
+    }
+
+    #[inline(never)]
+    fn prepare_method(
+        &mut self,
+        expr: &Expr,
+        recv: &Expr,
+        name: &str,
+        args: &[Arg],
+    ) -> EvalResult<PreparedMethod> {
+        let line = expr.line;
+        if let Some(host) = self.host
+            && let Type::Struct { id, .. } = self.effective_type(recv)
+            && let Some(&(module, _)) = self.struct_names.get(&id)
+            && self.host_modules.contains(&module)
+        {
+            self.tick()?;
+            let mut values = vec![self.eval_expr(recv)?];
+            for arg in args {
+                values.push(self.eval_arg_expr(&arg.value)?);
+            }
+            return host
+                .call_in(module, name, &values)
+                .map(PreparedMethod::Immediate)
+                .map_err(|e| EvalError::runtime(line, e));
+        }
         if self.effective_type(recv) == Type::VisScene {
-            return self.eval_vis_op(expr, name, Some(recv), args);
+            return self
+                .eval_vis_op(expr, name, Some(recv), args)
+                .map(PreparedMethod::Immediate);
         }
         if let ExprKind::Name(rname) = &recv.kind
             && rname == "Ray"
@@ -8352,12 +8499,8 @@ impl<'a> Evaluator<'a> {
         {
             let a = self.eval_expr(&args[0].value)?;
             let b = self.eval_expr(&args[1].value)?;
-            return crate::geom::eval_ray_through_values(&a, &b, line);
-        }
-        if let Some(target_key) = self.analysis.resolved_call_targets.get(&expr.id)
-            && let Some(def) = self.scoped_fns.get(target_key).cloned()
-        {
-            return self.call_user_method(def, recv, args, line);
+            return crate::geom::eval_ray_through_values(&a, &b, line)
+                .map(PreparedMethod::Immediate);
         }
         if matches!(
             name,
@@ -8379,7 +8522,9 @@ impl<'a> Evaluator<'a> {
                 | "rotate_to!"
                 | "roll_to!"
         ) {
-            return self.eval_mut_method_call(recv, name, args, line);
+            return self
+                .eval_mut_method_call(recv, name, args, line)
+                .map(PreparedMethod::Immediate);
         }
 
         let r = self.eval_expr(recv)?;
@@ -8409,7 +8554,7 @@ impl<'a> Evaluator<'a> {
                 }
             }
             let Value::List(xs) = r else { unreachable!() };
-            return self.eval_list_hof_method(xs, name, pos, line);
+            return Ok(PreparedMethod::ListCallback(xs, pos));
         }
         let mut pos = Vec::with_capacity(args.len());
         let mut named: HashMap<String, Value> = HashMap::new();
@@ -8423,6 +8568,7 @@ impl<'a> Evaluator<'a> {
             }
         }
         self.eval_non_hof_method(expr, r, name, pos, named, line)
+            .map(PreparedMethod::Immediate)
     }
 
     #[inline(never)]
@@ -12033,6 +12179,14 @@ fn type_to_sized_int_kind(ty: &Type) -> Option<SizedIntKind> {
     }
 }
 
+fn math_result(result: aoclang_core::math::ResultValue) -> Value {
+    use aoclang_core::math::ResultValue;
+    match result {
+        ResultValue::Number(v) => Value::Float(v),
+        ResultValue::Predicate(v) => Value::Bool(v),
+    }
+}
+
 fn builtin_const(name: &str) -> Option<Value> {
     match name {
         "NORTH" => Some(pair_val(0, -1)),
@@ -12058,6 +12212,33 @@ fn expect_list_ref(v: &Value, line: u32) -> EvalResult<&[Value]> {
     }
 }
 
+struct LoopRange {
+    start: i64,
+    stop: i64,
+    step: i64,
+    inclusive: bool,
+    chars: bool,
+}
+// A dense index counts Unicode scalar values, not UTF-8 bytes or UTF-16 code units.
+fn ordinal(value: &Value, line: u32) -> EvalResult<i64> {
+    if let Value::Char(c) = value {
+        let code = i64::from(*c as u32);
+        Ok(if code >= 0xe000 { code - 0x800 } else { code })
+    } else {
+        value.as_int(line)
+    }
+}
+fn range_item(index: i64, chars: bool) -> Value {
+    if chars {
+        let n = index as u32;
+        Value::Char(
+            char::from_u32(if n >= 0xd800 { n + 0x800 } else { n })
+                .expect("valid Unicode scalar bounds"),
+        )
+    } else {
+        Value::Int(index)
+    }
+}
 fn in_step_range(x: i64, start: i64, stop: i64, step: i64, inclusive: bool) -> bool {
     if step == 1 {
         return stdlib::in_range(x, start, stop, inclusive);
@@ -12297,6 +12478,8 @@ fn main():
             None,
             100_000,
             opts.overflow,
+            None,
+            HashSet::new(),
             || 0.0,
         );
         assert!(

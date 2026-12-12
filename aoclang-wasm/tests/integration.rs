@@ -1580,113 +1580,101 @@ fn spec_md_code_blocks_compile() {
     }
 
     assert!(open.is_none(), "SPEC.md contains an unclosed code fence");
-    assert_eq!(blocks.len(), 8, "expected 8 fenced code blocks in SPEC.md");
-
-    // #1: directory tree snippet
-    assert!(blocks[0].2.contains("Cargo.toml"));
-
-    // #2: full Rust `aoc! { day01 { ... } }` example
-    let chk2 = check_program_result("spec_day01", &blocks[1].2);
-    assert!(
-        chk2.ok,
-        "SPEC.md block #2 (line {}) failed: {:?}",
-        blocks[1].1, chk2.diagnostics
-    );
-
-    // #3: `match line:` statement snippet wrapped in a minimal valid part1 section
-    let wrapped3 = format!(
-        "part1:\n    pts = set()\n    folds = []\n    line = \"\"\n{}",
-        indent_block(&blocks[2].2, 4)
-    );
-    let chk3 = check_program_result("spec_match", &wrapped3);
-    assert!(
-        chk3.ok,
-        "SPEC.md block #3 (line {}) failed: {:?}",
-        blocks[2].1, chk3.diagnostics
-    );
-
-    // #4: `start = g.find("S")` flow-narrowing snippet wrapped with a Grid
-    let wrapped4 = format!(
-        "part1:\n    g = Grid(\"S\")\n{}",
-        indent_block(&blocks[3].2, 4)
-    );
-    let chk4 = check_program_result("spec_opt", &wrapped4);
-    assert!(
-        chk4.ok,
-        "SPEC.md block #4 (line {}) failed: {:?}",
-        blocks[3].1, chk4.diagnostics
-    );
-
-    // #5: self-contained negative flow-typing block (while resets Opt check)
-    let chk5 = check_program_result("spec_while_opt", &blocks[4].2);
-    assert!(
-        !chk5.ok && !chk5.diagnostics.is_empty(),
-        "SPEC.md block #5 (line {}) unexpectedly compiled",
-        blocks[4].1
-    );
-    let diag5 = chk5
-        .diagnostics
-        .iter()
-        .map(|d| d.message.as_str())
-        .collect::<Vec<_>>()
-        .join(" | ");
-    assert!(
-        diag5.contains("значение может оказаться null"),
-        "SPEC.md block #5 unexpected diagnostics: {diag5:?}"
-    );
-    assert!(
-        !diag5.contains("ожидается секция") && !diag5.contains("неизвестн"),
-        "SPEC.md block #5 failed accidentally: {diag5:?}"
-    );
-
-    // #6: self-contained negative stored-lambda Opt block
-    let chk6 = check_program_result("spec_lambda_opt", &blocks[5].2);
-    assert!(
-        !chk6.ok && !chk6.diagnostics.is_empty(),
-        "SPEC.md block #6 (line {}) unexpectedly compiled",
-        blocks[5].1
-    );
-    let diag6 = chk6
-        .diagnostics
-        .iter()
-        .map(|d| d.message.as_str())
-        .collect::<Vec<_>>()
-        .join(" | ");
-    assert!(
-        diag6.contains("стрелочная функция «g» использует «p», которое здесь может оказаться null"),
-        "SPEC.md block #6 unexpected diagnostics: {diag6:?}"
-    );
-    assert!(
-        !diag6.contains("ожидается секция") && !diag6.contains("неизвестн"),
-        "SPEC.md block #6 failed accidentally: {diag6:?}"
-    );
-
-    // #7: Octave dataset snippet wrapped in part1
-    let wrapped7 = format!("part1:\n{}", indent_block(&blocks[6].2, 4));
-    let chk7 = check_program_result("spec_octave", &wrapped7);
-    assert!(
-        chk7.ok,
-        "SPEC.md block #7 (line {}) failed: {:?}",
-        blocks[6].1, chk7.diagnostics
-    );
-
-    // #8: standalone `part1:` Bits example
-    let chk8 = check_program_result("spec_bits", &blocks[7].2);
-    assert!(
-        chk8.ok,
-        "SPEC.md block #8 (line {}) failed: {:?}",
-        blocks[7].1, chk8.diagnostics
-    );
-    let run8 = run_program_result("spec_bits", &blocks[7].2, "", 500_000);
-    assert!(
-        run8.ok && run8.runtime_error.is_none(),
-        "SPEC.md block #8 runtime failed: {:?}",
-        run8.runtime_error
-    );
-    assert_eq!(
-        run8.part1.as_ref().map(|p| p.output.as_str()),
-        Some("false 3 true 6020 6070\n")
-    );
+    let mut verified = HashSet::new();
+    for (lang, line, src) in blocks {
+        let snippet = src.trim();
+        let wrap = |pre: &str| format!("part1:\n{pre}{}", indent_block(&src, 4));
+        let (name, program, expected_error, expected_output) = if snippet.contains("Cargo.toml")
+            && snippet.contains("src/main.rs")
+        {
+            verified.insert("tree");
+            continue;
+        } else if lang == "rust" && snippet.contains("aoc!") {
+            ("day01", src.clone(), None, None)
+        } else if snippet.starts_with("match line:") {
+            (
+                "match",
+                wrap("    pts = set()\n    folds = []\n    line = \"\"\n"),
+                None,
+                None,
+            )
+        } else if snippet.starts_with("start = g.find(") {
+            ("opt", wrap("    g = Grid(\"S\")\n"), None, None)
+        } else if snippet.contains("while p > 0:") {
+            (
+                "while_opt",
+                src.clone(),
+                Some("значение может оказаться null"),
+                None,
+            )
+        } else if snippet.contains("g = x => p + x") {
+            (
+                "lambda_opt",
+                src.clone(),
+                Some("стрелочная функция «g» использует «p», которое здесь может оказаться null"),
+                None,
+            )
+        } else if snippet.contains("Bits([0, 3, 600])") {
+            ("bits", src.clone(), None, Some("false 3 true 6020 6070\n"))
+        } else if snippet.contains("Данные!{column}") {
+            (
+                "interpolation",
+                wrap(""),
+                None,
+                Some("Данные!D2\nДанные!D3\n{row}\n{row}\n"),
+            )
+        } else if snippet.contains("xs[xs > 2]") {
+            ("octave", wrap(""), None, None)
+        } else if matches!(lang.as_str(), "aoc" | "aoclang" | "rust" | "") {
+            ("example", src.clone(), None, None)
+        } else {
+            continue;
+        };
+        verified.insert(name);
+        let chk = check_program_result(name, &program);
+        let diag = chk
+            .diagnostics
+            .iter()
+            .map(|d| d.message.as_str())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        if let Some(expected) = expected_error {
+            assert!(
+                !chk.ok
+                    && diag.contains(expected)
+                    && !diag.contains("ожидается секция")
+                    && !diag.contains("неизвестн"),
+                "SPEC.md:{line} {name}: {diag}"
+            );
+            continue;
+        }
+        assert!(chk.ok, "SPEC.md:{line} {name}: {diag}");
+        if let Some(out) = expected_output {
+            let run = run_program_result(name, &program, "", 500000);
+            assert!(
+                run.ok && run.runtime_error.is_none(),
+                "SPEC.md:{line}: {:?}",
+                run.runtime_error
+            );
+            assert_eq!(run.part1.unwrap().output, out, "SPEC.md:{line}");
+        }
+    }
+    for required in [
+        "tree",
+        "day01",
+        "match",
+        "opt",
+        "while_opt",
+        "lambda_opt",
+        "octave",
+        "bits",
+        "interpolation",
+    ] {
+        assert!(
+            verified.contains(required),
+            "SPEC.md: missing {required} example"
+        );
+    }
 }
 
 #[test]
@@ -2105,4 +2093,212 @@ part1:
             "{name}: expected {expected_sub:?}, got {err:?}"
         );
     }
+}
+
+#[test]
+fn interpolation_core_and_aoc() {
+    let body = r#"
+    column = "D"
+    row = 2
+    print("Данные!{column}{row}")
+    print("Данные!{column}{row + 1}")
+    print("{{row}}", '{row}', "{row}", "a{row}x")
+    print("42".matches("{int}"), "{row * 2}", "{[1, 2][0]}", "{'тест'.upper()}")
+    print("{}" + "{}", "{row}\n{row}", "{{{row}}}", "{'}'}")
+    print("{dbg(row)}{dbg(row + 1)}")
+"#;
+    let expected =
+        "Данные!D2\nДанные!D3\n{row} {row} 2 a2x\ntrue 4 1 ТЕСТ\n{}{} 2\n2 {2} }\n2323\n";
+    for run in [
+        run_project_result(
+            "main.aoc",
+            &format!("fn main():{body}"),
+            "{}",
+            "",
+            500_000,
+            Some("core"),
+        ),
+        run_program_result("interpolation", &format!("part1:{body}"), "", 500_000),
+    ] {
+        assert!(run.ok, "{:?} {:?}", run.diagnostics, run.runtime_error);
+        assert_eq!(run.part1.unwrap().output, expected);
+    }
+}
+
+#[test]
+fn scientific_prelude_accepts_scalar_and_vector_inputs() {
+    use aoclang_core::math;
+    let mut source = String::from("fn main():\n");
+    for name in math::NAMES {
+        let f = math::lookup(name).unwrap();
+        let args = match f.arity {
+            0 => "",
+            1 => "1",
+            2 => "1,2",
+            3 => "1,2,3",
+            _ => unreachable!(),
+        };
+        source.push_str(&format!("    print({name}({args}))\n"));
+        if f.arity == 1 {
+            source.push_str(&format!("    print({name}([1,1]))\n"));
+        }
+    }
+    let run = run_project_result("math.aoc", &source, "{}", "", 300_000, Some("core"));
+    assert!(run.ok, "{:?} {:?}", run.diagnostics, run.runtime_error);
+    assert_eq!(
+        run.part1.unwrap().output.lines().count(),
+        source.lines().count() - 1
+    );
+}
+
+#[test]
+fn directives_preserve_source_lines_and_module_scope() {
+    let source = "#define VALUE false\n#ifdef VALUE\nimport ./helper as h\n#endif\nfn main():\n    #if VALUE\n    syntax !!!\n    #else\n    print(log2(h::size()), \"VALUE\")\n    #endif\n";
+    let files = r##"{"helper.aoc":"#ifndef VALUE\n#define SIZE 1024\npub fn size() -> int:\n    return SIZE\n#endif\n"}"##;
+    let run = run_project_result("main.aoc", source, files, "", 300_000, Some("core"));
+    assert!(run.ok, "{:?} {:?}", run.diagnostics, run.runtime_error);
+    assert_eq!(run.part1.unwrap().output.trim(), "10.0 VALUE");
+    let bad = check_project_result(
+        "main.aoc",
+        &source.replace("log2(h::size())", "log2()"),
+        files,
+        Some("core"),
+    );
+    assert_eq!(bad.diagnostics[0].line, 9);
+}
+
+#[test]
+fn interpreter_parity() {
+    let cases: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../../tests/parity.json")).unwrap();
+    let mut failures = Vec::new();
+    for case in cases {
+        let policy = case["policy"].as_str().unwrap();
+        let files = if policy.is_empty() {
+            "{}".into()
+        } else {
+            serde_json::json!({"aoclang.toml":format!("[codegen]\noverflow=\"{policy}\"\n")})
+                .to_string()
+        };
+        let run = run_project_result(
+            "main.aoc",
+            case["code"].as_str().unwrap(),
+            &files,
+            "",
+            500000,
+            case["profile"].as_str(),
+        );
+        let expected = case["output"].as_str().unwrap();
+        let ok = if let Some(line) = case["line"].as_u64() {
+            !run.ok
+                && run
+                    .runtime_error
+                    .as_ref()
+                    .is_some_and(|s| s.contains(expected))
+                && run.runtime_error_line == Some(line as u32)
+        } else {
+            run.ok && run.part1.as_ref().is_some_and(|p| p.output == expected)
+        };
+        if !ok {
+            failures.push(format!(
+                "{}: {:?} {:?} {:?} {:?}",
+                case["name"],
+                run.diagnostics,
+                run.runtime_error,
+                run.runtime_error_line,
+                run.part1.map(|p| p.output)
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn interpolation_resolves_template_receivers_and_shadowing() {
+    for (src, want) in [
+        (
+            r#"fn parse(s: str) -> str:
+    return s
+fn main():
+    x = 20
+    print(parse("{x}"))
+"#,
+            "20\n",
+        ),
+        (
+            r#"struct Foo:
+    n: int
+impl Foo:
+    fn scan(self,s: str) -> str:
+        return s
+fn main():
+    f = Foo { n: 9 }
+    print(f.scan("{f.n}"))
+"#,
+            "9\n",
+        ),
+        (
+            r#"fn main():
+    print("42".matches((("{int}"))))
+    n = "42" |> parse(("{int}"))!
+    print(n)
+"#,
+            "true\n42\n",
+        ),
+        (
+            r#"fn main():
+    str = 1
+    print("{42}")
+"#,
+            "42\n",
+        ),
+    ] {
+        let run = run_project_result("main", src, "{}", "", 100000, Some("core"));
+        assert!(
+            run.ok,
+            "{src} {:?} {:?}",
+            run.diagnostics, run.runtime_error
+        );
+        assert_eq!(run.part1.unwrap().output, want, "{src}");
+    }
+}
+
+#[test]
+fn bounded_stack() {
+    const CHILD: &str = "AOCLANG_STACK_REGRESSION_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .args(["--exact", "bounded_stack", "--nocapture"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "{status}");
+        return;
+    }
+    let worker = std::thread::Builder::new().stack_size(2 * 1024 * 1024);
+    worker.spawn(|| {
+        for depth in [450, 500, 600] {
+            let function = format!("part1:\n    fn down(n):\n        if n == 0:\n            return 0\n        return 1 + down(n - 1)\n    print(down({depth}))\n");
+            let method = format!("struct Counter:\n    base: int\npart1:\n    impl Counter:\n        fn down(self,n: int) -> int:\n            if n == 0:\n                return self.base\n            return 1 + self.down(n - 1)\n    c = Counter {{ base: 0 }}\n    print(c.down({depth}))\n");
+            let closure = function.replace("print(down(", "f = x => down(x)\n    print(f(");
+            // Each map iteration enters a function and an immediate closure.
+            let callback = format!("part1:\n    fn bounce(n):\n        if n == 0:\n            return 0\n        return [1].map(_ => bounce(n - 1))[0]\n    print(bounce({}))\n", depth / 2);
+            for (name, src, want) in [
+                ("function", function, "450\n"),
+                ("method", method, "450\n"),
+                ("closure", closure, "450\n"),
+                ("callback", callback, "0\n"),
+            ] {
+                eprintln!("{name} {depth}");
+                let r = run_program_result(name, &src, "", 500000);
+                assert!(r.diagnostics.is_empty(), "{:?}",r.diagnostics);
+                if depth == 450 {
+                    assert!(r.ok, "{:?}", r.runtime_error);
+                    assert_eq!(r.part1.unwrap().output, want);
+                } else {
+                    assert!(r.runtime_error.as_deref().is_some_and(|s|s.contains("глубина вызовов (500)")), "{:?}", r.runtime_error);
+                }
+            }
+        }
+    }).unwrap().join().unwrap();
 }

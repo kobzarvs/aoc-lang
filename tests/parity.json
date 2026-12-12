@@ -1,0 +1,122 @@
+[
+  {
+    "name": "fixed",
+    "code": "fn main():\n    x: u32 = 6\n    y: i8 = 2\n    z: f32 = f32(4.0)\n    print(abs(x), abs([x])[0], ([x] / [x])[0], ([y] + y)[0], ([z] / z)[0] == f32(1.0))\n    print(sign([x])[0] + 1, round([x])[0] + 1, ceil([x])[0] + 1, floor([x])[0] + 1)\n",
+    "output": "6 6 1 4 true\n2 7 7 7\n",
+    "policy": "",
+    "line": null,
+    "profile": "core"
+  },
+  {
+    "name": "signed",
+    "code": "fn main():\n    x: i32 = -2147483648\n    print(abs([x]))\n",
+    "output": "переполн",
+    "policy": "",
+    "line": 3,
+    "profile": "core"
+  },
+  {
+    "name": "indices",
+    "code": "fn main():\n    xs = [3, 5]\n    i: u32 = 1\n    j: i8 = -1\n    xs[i] = 8\n    xs[j] += 1\n    print(xs[i], xs[j], \"ab\"[j])\n",
+    "output": "9 9 b\n",
+    "policy": "",
+    "line": null,
+    "profile": "core"
+  },
+  {
+    "name": "too_large",
+    "code": "fn main():\n    xs = [3, 5]\n    i: u128 = 340282366920938463463374607431768211455\n    print(xs[i])\n",
+    "output": "индекс",
+    "policy": "",
+    "line": 4,
+    "profile": "core"
+  },
+  {
+    "name": "width",
+    "code": "fn main():\n    xs = [3, 5]\n    i: u64 = 4294967296\n    print(xs[i])\n",
+    "output": "индекс",
+    "policy": "",
+    "line": 4,
+    "profile": "core"
+  },
+  {
+    "name": "shift",
+    "code": "fn main():\n    x: u32 = 1\n    k = 32\n    print(x << k)\n",
+    "output": "1\n",
+    "policy": "wrapping",
+    "line": null,
+    "profile": "core"
+  },
+  {
+    "name": "shift_checked",
+    "code": "fn main():\n    x: u32 = 1\n    k = 32\n    print(x << k)\n",
+    "output": "сдвиг",
+    "policy": "checked",
+    "line": 4,
+    "profile": "core"
+  },
+  {
+    "name": "saturating",
+    "code": "fn main():\n    x: i8 = 127\n    y: i8 = 1\n    print(([x] + y)[0], ([x] + [y])[0], x + y)\n",
+    "output": "127 127 127\n",
+    "policy": "saturating",
+    "line": null,
+    "profile": "core"
+  },
+  {
+    "name": "wrapping",
+    "code": "fn main():\n    x: i8 = 127\n    y: i8 = 1\n    print(([x] + y)[0], ([x] + [y])[0], x + y)\n",
+    "output": "-128 -128 -128\n",
+    "policy": "wrapping",
+    "line": null,
+    "profile": "core"
+  },
+  {
+    "name": "checked",
+    "code": "fn main():\n    x: i8 = 127\n    y: i8 = 1\n    print(([x] + y)[0], ([x] + [y])[0], x + y)\n",
+    "output": "переполн",
+    "policy": "checked",
+    "line": 4,
+    "profile": "core"
+  },
+  {
+    "name": "default",
+    "code": "part1:\n    a = 9223372036854775807\n    b = 1\n    print(a+b)\n",
+    "output": "-9223372036854775808\n",
+    "policy": "",
+    "line": null,
+    "profile": "aoc"
+  },
+  {
+    "name": "unicode",
+    "code": "fn main():\n    print(len('퟿'..=''))\n",
+    "output": "2\n",
+    "policy": "",
+    "line": null,
+    "profile": "core"
+  },
+  {
+    "name": "closure_template",
+    "code": "fn main():\n    x = 33\n    parse = s => s + \"!\"\n    print(parse(\"{x}\"))\n",
+    "output": "33!\n",
+    "profile": "core",
+    "policy": "",
+    "line": null
+  },
+  {
+    "name": "int_widths",
+    "code": "fn main():\n    ai8: i8 = 6\n    bi8: i8 = 3\n    print(([ai8] / [bi8])[0], (ai8 + [bi8])[0], abs(ai8))\n    ai16: i16 = 6\n    bi16: i16 = 3\n    print(([ai16] / [bi16])[0], (ai16 + [bi16])[0], abs(ai16))\n    ai32: i32 = 6\n    bi32: i32 = 3\n    print(([ai32] / [bi32])[0], (ai32 + [bi32])[0], abs(ai32))\n    ai64: i64 = 6\n    bi64: i64 = 3\n    print(([ai64] / [bi64])[0], (ai64 + [bi64])[0], abs(ai64))\n    ai128: i128 = 6\n    bi128: i128 = 3\n    print(([ai128] / [bi128])[0], (ai128 + [bi128])[0], abs(ai128))\n    aisize: isize = 6\n    bisize: isize = 3\n    print(([aisize] / [bisize])[0], (aisize + [bisize])[0], abs(aisize))\n    au8: u8 = 6\n    bu8: u8 = 3\n    print(([au8] / [bu8])[0], (au8 + [bu8])[0], abs(au8))\n    au16: u16 = 6\n    bu16: u16 = 3\n    print(([au16] / [bu16])[0], (au16 + [bu16])[0], abs(au16))\n    au32: u32 = 6\n    bu32: u32 = 3\n    print(([au32] / [bu32])[0], (au32 + [bu32])[0], abs(au32))\n    au64: u64 = 6\n    bu64: u64 = 3\n    print(([au64] / [bu64])[0], (au64 + [bu64])[0], abs(au64))\n    au128: u128 = 6\n    bu128: u128 = 3\n    print(([au128] / [bu128])[0], (au128 + [bu128])[0], abs(au128))\n    ausize: usize = 6\n    busize: usize = 3\n    print(([ausize] / [busize])[0], (ausize + [busize])[0], abs(ausize))\n",
+    "output": "2 9 6\n2 9 6\n2 9 6\n2 9 6\n2 9 6\n2 9 6\n2 9 6\n2 9 6\n2 9 6\n2 9 6\n2 9 6\n2 9 6\n",
+    "profile": "core",
+    "policy": "",
+    "line": null
+  },
+  {
+    "name": "nested_directive",
+    "code": "fn main():\n    x = 3\n    print(\"42\".matches(((\"{int}\"))), \"{x + 1}\")\n",
+    "output": "true 4\n",
+    "profile": "core",
+    "policy": "",
+    "line": null
+  }
+]

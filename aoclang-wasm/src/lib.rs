@@ -9,6 +9,49 @@ mod template;
 mod value;
 pub mod vis;
 
+/// An opt-in module supplied by the embedding application for a single run.
+/// Only calls resolved by the compiler to that module are dispatched to the host.
+pub trait HostModule {
+    /// Allow a background host to suspend a long computation, including pure loops.
+    fn checkpoint(&self) {}
+    fn loop_progress(&self, _done: u64, _total: u64) {}
+    /// A host can reject calls whose placement conflicts with the current process.
+    fn execution_error(&self, _file: Option<&str>, _name: &str) -> Option<&'static str> {
+        None
+    }
+    fn module_file(&self) -> &str;
+    fn call(&self, name: &str, args: &[HostValue]) -> Result<HostValue, String>;
+    fn call_in(&self, _module: usize, name: &str, args: &[HostValue]) -> Result<HostValue, String> {
+        self.call(name, args)
+    }
+}
+pub use value::Value as HostValue;
+pub const SHEETS_MODULE: &str = include_str!("sheets.aoc");
+
+/// Mount the typed sheets interface next to each importer in a project VFS.
+/// Explicit local modules take precedence over the host module.
+pub fn with_sheets_module(entry: &str, files: &str) -> String {
+    let (Ok(mut map), Ok(entry)) = (parse_vfs_files(files), entry_path(entry)) else {
+        // Keep invalid input intact for compile_project_pipeline to diagnose.
+        return files.to_owned();
+    };
+    let paths = map
+        .keys()
+        .cloned()
+        .chain(std::iter::once(entry.to_owned()))
+        .collect::<Vec<_>>();
+    for file in paths {
+        let path = match file.rsplit_once('/') {
+            Some((dir, _)) => format!("{dir}/sheets.aoc"),
+            None => "sheets.aoc".into(),
+        };
+        if path != entry {
+            map.entry(path).or_insert_with(|| SHEETS_MODULE.to_owned());
+        }
+    }
+    serde_json::to_string(&map).expect("string map")
+}
+
 use aoclang_core::{
     CompileOptions, CompileProfile, CrateKind, EntryMode, OverflowPolicy, RuntimePolicy, codegen,
     hir, infer, lexer, module_graph, parser,
@@ -596,6 +639,7 @@ fn scope_label(scope: &infer::Scope) -> String {
         infer::Scope::Part(SectionKind::Part1) => "part1".to_string(),
         infer::Scope::Part(SectionKind::Part2) => "part2".to_string(),
         infer::Scope::Fn { name, .. } | infer::Scope::ModFn { name, .. } => format!("fn {name}"),
+        infer::Scope::Module(id) if *id != infer::ROOT_MODULE_ID => format!("module #{id}"),
         infer::Scope::Module(_) => "module".to_string(),
         infer::Scope::Test(id) => format!("test #{id}"),
     }
@@ -1172,7 +1216,10 @@ fn check_ffi_expr_children(
 ) {
     use aoclang_core::ast::ExprKind;
     match kind {
-        ExprKind::Unary { operand, .. }
+        ExprKind::TemplateArg {
+            ordinary: operand, ..
+        }
+        | ExprKind::Unary { operand, .. }
         | ExprKind::Not(operand)
         | ExprKind::Unwrap(operand)
         | ExprKind::Try(operand)
@@ -1815,6 +1862,27 @@ fn join_vfs_path(base_dir: &str, rel: &str) -> Result<String, String> {
     }
 }
 
+fn vfs_error(message: String) -> Diagnostic {
+    Diagnostic {
+        line: 0,
+        col: None,
+        stage: Some("vfs".into()),
+        file: None,
+        message,
+    }
+}
+
+fn entry_path(name: &str) -> Result<String, String> {
+    let path = normalize_vfs_path(name)?;
+    Ok(if path.is_empty() {
+        "main.aoc".into()
+    } else if path.ends_with(".aoc") {
+        path
+    } else {
+        format!("{path}.aoc")
+    })
+}
+
 fn parse_vfs_files(files_json: &str) -> Result<BTreeMap<String, String>, Diagnostic> {
     let trimmed = files_json.trim();
     if trimmed.is_empty() {
@@ -1829,15 +1897,11 @@ fn parse_vfs_files(files_json: &str) -> Result<BTreeMap<String, String>, Diagnos
     })?;
     let mut normalized = BTreeMap::new();
     for (k, v) in raw {
-        let norm = normalize_vfs_path(&k).map_err(|msg| Diagnostic {
-            line: 0,
-            col: None,
-            stage: Some("vfs".to_string()),
-            file: None,
-            message: msg,
-        })?;
-        if !norm.is_empty() {
-            normalized.insert(norm, v);
+        let norm = normalize_vfs_path(&k).map_err(vfs_error)?;
+        if norm.is_empty() || normalized.insert(norm.clone(), v).is_some() {
+            return Err(vfs_error(format!(
+                "пустой или повторяющийся путь виртуального файла «{k}» ({norm})"
+            )));
         }
     }
     Ok(normalized)
@@ -1971,6 +2035,7 @@ fn resolve_project_options(
     };
 
     let mut opts = CompileOptions::for_profile(compile_profile);
+    opts.debug_assertions = false;
     if let Some(mf) = manifest {
         let eff_entry = mf
             .package
@@ -2175,6 +2240,12 @@ impl<'a> VfsGraphBuilder<'a> {
         use aoclang_core::ast::ExprKind;
         e.id += expr_off;
         match &mut e.kind {
+            ExprKind::TemplateArg {
+                literal, ordinary, ..
+            } => {
+                Self::shift_expr(literal, expr_off, stmt_off);
+                Self::shift_expr(ordinary, expr_off, stmt_off);
+            }
             ExprKind::Int { .. }
             | ExprKind::Float(_)
             | ExprKind::Str(_)
@@ -2669,27 +2740,16 @@ fn analyze_project_pipeline(
         (fallback_name.clone(), stripped.to_string(), 0)
     };
 
-    let entry_vfs = {
-        let norm = normalize_vfs_path(entry_name).map_err(|msg| {
-            (
-                block_name.clone(),
-                vec![Diagnostic {
-                    line: 0,
-                    col: None,
-                    stage: Some("vfs".to_string()),
-                    file: None,
-                    message: msg,
-                }],
-            )
-        })?;
-        if norm.is_empty() {
-            "main.aoc".to_string()
-        } else if norm.ends_with(".aoc") {
-            norm
-        } else {
-            format!("{norm}.aoc")
-        }
-    };
+    let entry_vfs =
+        entry_path(entry_name).map_err(|msg| (block_name.clone(), vec![vfs_error(msg)]))?;
+    if vfs.contains_key(&entry_vfs) {
+        return Err((
+            block_name,
+            vec![vfs_error(format!(
+                "путь модуля совпадает с входным файлом «{entry_vfs}»"
+            ))],
+        ));
+    }
     vfs.insert(entry_vfs.clone(), body.clone());
 
     let map_err = |stage: &str, e: aoclang_core::diag::CompileError| Diagnostic {
@@ -2746,20 +2806,49 @@ fn analyze_project_pipeline(
     let module_graph = build_vfs_module_graph(&mut program, &opts, &entry_vfs, line_offset, &vfs)
         .map_err(|diags| (block_name.clone(), diags))?;
 
-    let analysis = infer::analyze_with_options(&program, &opts, &module_graph).map_err(|errs| {
-        (
-            block_name.clone(),
-            errs.into_iter()
-                .map(|e| Diagnostic {
-                    line: if e.line > 0 { e.line + line_offset } else { 0 },
-                    col: e.col,
-                    stage: Some("type".to_string()),
-                    file: None,
-                    message: e.message,
-                })
-                .collect::<Vec<_>>(),
-        )
-    })?;
+    let mut properties = Vec::new();
+    for m in &module_graph.modules {
+        if m.path.file_name().and_then(|f| f.to_str()) == Some("sheets.aoc")
+            && vfs
+                .get(m.path.to_string_lossy().as_ref())
+                .is_some_and(|s| s == SHEETS_MODULE)
+        {
+            for (object, field) in [
+                ("Worksheet", "name"),
+                ("Range", "value"),
+                ("Range", "formula"),
+                ("Range", "fill"),
+                ("Range", "number_format"),
+                ("Range", "align"),
+                ("Range", "border"),
+                ("Font", "bold"),
+                ("Font", "italic"),
+                ("Font", "color"),
+            ] {
+                properties.push(infer::HostProperty {
+                    module_id: m.id,
+                    object,
+                    field,
+                    scalar: field == "value",
+                });
+            }
+        }
+    }
+    let analysis = infer::analyze_with_host_properties(&program, &opts, &module_graph, &properties)
+        .map_err(|errs| {
+            (
+                block_name.clone(),
+                errs.into_iter()
+                    .map(|e| Diagnostic {
+                        line: if e.line > 0 { e.line + line_offset } else { 0 },
+                        col: e.col,
+                        stage: Some("type".to_string()),
+                        file: None,
+                        message: e.message,
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })?;
 
     let type_ffi_diags = check_analysis_native_ffi(&analysis, line_offset);
     if !type_ffi_diags.is_empty() {
@@ -2801,13 +2890,12 @@ fn compile_project_pipeline(
     let (block_name, line_offset, opts, program, module_graph, analysis) =
         analyze_project_pipeline(entry_name, source, files_json, profile)
             .map_err(|(_, diags)| diags)?;
-    let (generated_rust, _map) = codegen::generate_with_options_and_map(
+    let generated_rust = codegen::generate_with_options(
         &block_name,
         &program,
         &analysis,
         &opts,
         &module_graph.modules,
-        "src/main.rs",
     );
     Ok((
         block_name,
@@ -2875,8 +2963,54 @@ pub fn run_project_part_result(
     max_steps: u32,
     profile: Option<&str>,
 ) -> RunResult {
+    run_project_with_host(
+        entry_name,
+        source,
+        files_json,
+        input_text,
+        part_filter,
+        max_steps,
+        profile,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_project_with_host(
+    entry_name: &str,
+    source: &str,
+    files_json: &str,
+    input_text: &str,
+    part_filter: Option<u8>,
+    max_steps: u32,
+    profile: Option<&str>,
+    host: Option<&dyn HostModule>,
+) -> RunResult {
+    let sheets = host.is_some_and(|h| h.module_file() == "sheets.aoc");
+    let files = sheets.then(|| with_sheets_module(entry_name, files_json));
+    let files_json = files.as_deref().unwrap_or(files_json);
     match compile_project_pipeline(entry_name, source, files_json, profile) {
         Ok((block_name, line_offset, opts, program, module_graph, analysis, generated_rust)) => {
+            let modules = if sheets {
+                analysis.host_modules.clone()
+            } else {
+                module_graph
+                    .modules
+                    .iter()
+                    .filter(|m| {
+                        host.is_some_and(|h| {
+                            m.path.file_name().and_then(|f| f.to_str()) == Some(h.module_file())
+                        })
+                    })
+                    .map(|m| m.id)
+                    .collect::<HashSet<_>>()
+            };
+            // Only sheets has a typed external module declaration in Rust previews.
+            let generated_rust = if sheets || modules.is_empty() {
+                generated_rust
+            } else {
+                String::new()
+            };
             let outcome = eval::Evaluator::execute_project_with_overflow(
                 &program,
                 &module_graph.modules,
@@ -2887,6 +3021,8 @@ pub fn run_project_part_result(
                 part_filter,
                 max_steps,
                 opts.overflow,
+                host,
+                modules,
                 now_ms,
             );
             let warnings = map_warnings(&analysis, line_offset);
@@ -4288,5 +4424,138 @@ part1:
             "{:?}",
             chk_h07.diagnostics
         );
+    }
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+    #[test]
+    fn character_ranges() {
+        let code = r#"fn main():
+    for i in range('A', 'G'):
+        print(i)
+    for i in 'a'..'z':
+        print(i)
+    print("".join([c for c in range('я', 'щ', -2)]))
+    print("".join('X'..='Z'))
+    print('Ж' in 'А'..='Я')
+    assert 'z' in 'a'..='z'
+"#;
+        let r = run_project_with_host("main.aoc", code, "{}", "", None, 10000, Some("core"), None);
+        assert!(r.ok, "{:?}", r.diagnostics);
+        assert_eq!(
+            r.part1
+                .unwrap()
+                .output
+                .split_whitespace()
+                .collect::<String>(),
+            "ABCDEFabcdefghijklmnopqrstuvwxyяэыXYZtrue"
+        );
+        for bad in [
+            "range('A', 3)",
+            "'AA'..'Z'",
+            "range('A','G','x')",
+            "range('A')",
+        ] {
+            let code = format!("fn main():\n    for i in {bad}:\n        print(i)\n");
+            assert!(
+                !check_project_result("main.aoc", &code, "{}", Some("core")).ok,
+                "{bad}"
+            );
+        }
+    }
+    struct Example;
+    impl HostModule for Example {
+        fn module_file(&self) -> &str {
+            "sheets.aoc"
+        }
+        fn call(&self, name: &str, _: &[HostValue]) -> Result<HostValue, String> {
+            assert_eq!(name, "sheet_count");
+            Ok(HostValue::Int(7))
+        }
+    }
+    #[test]
+    fn sheets_preview_uses_external_module_instead_of_interface_bodies() {
+        let code = r#"import ./sheets as sh
+fn main():
+    for row in 1..=100_000:
+        for col in 'A'..'E':
+            sh::set_value("{col}{row}", "{col}:{row}")
+"#;
+        let entry = "reports/sales.aoc";
+        let files = with_sheets_module(entry, "{}");
+        let check = check_project_result(entry, code, &files, Some("core"));
+        assert!(check.ok, "{:?}", check.diagnostics);
+        let rust = check.generated_rust;
+        assert!(
+            rust.contains("fn main()") && rust.contains("::set_value("),
+            "{rust}"
+        );
+        assert!(
+            rust.lines()
+                .any(|line| line.starts_with("pub mod ") && line.ends_with(';'))
+        );
+        assert!(!rust.contains("fn set_value(") && !rust.contains("Workbook host required"));
+    }
+
+    #[test]
+    fn normalized_sheets_paths_and_duplicates() {
+        let code = "import ./sheets as s\nfn main():\n    print(s::sheet_count())\n";
+        for (files, out) in [
+            (
+                r#"{"./sub//sheets.aoc":"pub fn sheet_count() -> int:\n    return 3\n"}"#,
+                "3\n",
+            ),
+            ("{}", "7\n"),
+        ] {
+            let r = run_project_with_host(
+                "sub/./main.aoc",
+                code,
+                files,
+                "",
+                None,
+                10000,
+                Some("core"),
+                Some(&Example),
+            );
+            assert!(r.ok, "{:?}", r.diagnostics);
+            assert_eq!(r.part1.unwrap().output, out);
+        }
+        for files in [r#"{"a.aoc":"","./a.aoc":"x"}"#, r#"{"./main.aoc":"x"}"#] {
+            let result =
+                check_project_result("main", "fn main():\n    pass\n", files, Some("core"));
+            assert!(!result.ok && result.diagnostics[0].stage.as_deref() == Some("vfs"));
+        }
+    }
+
+    #[test]
+    fn host_is_scoped_and_respects_user_modules() {
+        let code = "import ./sheets\nfn main():\n    print(sheets::sheet_count())\n";
+        for (files, expected) in [
+            ("{}", "7"),
+            (
+                r#"{"sheets.aoc":"pub fn sheet_count() -> int:\n    return 3\n"}"#,
+                "3",
+            ),
+        ] {
+            let r = run_project_with_host(
+                "main.aoc",
+                code,
+                files,
+                "",
+                None,
+                10000,
+                Some("core"),
+                Some(&Example),
+            );
+            assert!(r.ok, "{:?}", r.diagnostics);
+            assert_eq!(r.part1.unwrap().output.trim(), expected);
+            assert!(r.generated_rust.contains("::sheet_count("));
+            assert_eq!(
+                r.generated_rust.contains("fn sheet_count("),
+                expected == "3"
+            );
+        }
     }
 }

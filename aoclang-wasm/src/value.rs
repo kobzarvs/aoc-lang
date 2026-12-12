@@ -1229,11 +1229,19 @@ impl Value {
         }
     }
 
+    pub fn as_index(&self, line: u32) -> EvalResult<i64> {
+        self.as_int(line)
+            .map_err(|_| EvalError::runtime(line, "индекс за пределами диапазона"))
+    }
+
     pub fn as_int(&self, line: u32) -> EvalResult<i64> {
         match self {
             Value::Int(n) => Ok(*n),
-            Value::SizedInt(s) => i64::try_from(s.to_i128_lossy())
-                .map_err(|_| EvalError::runtime(line, "целое число не помещается в i64")),
+            Value::SizedInt(s) => match s.as_ref() {
+                SizedIntVal::Signed(_, v) => i64::try_from(*v),
+                SizedIntVal::Unsigned(_, v) => i64::try_from(*v),
+            }
+            .map_err(|_| EvalError::runtime(line, "целое число не помещается в i64")),
             _ => Err(EvalError::runtime(line, "ожидалось целое число")),
         }
     }

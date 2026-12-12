@@ -1,0 +1,243 @@
+// ExelGrid host module. The in-process interpreter supplies the implementations.
+/// Возвращает число листов книги.
+pub fn sheet_count() -> int:
+    return 0
+/// Возвращает имя листа по номеру. Первый лист имеет номер 1.
+pub fn sheet_name(index: int) -> str:
+    return ""
+/// Возвращает имя активного листа.
+pub fn active_sheet() -> str:
+    return ""
+/// Возвращает адрес в формате A1. Нумерация начинается с 1.
+pub fn address(row: int, column: int) -> str:
+    return ""
+/// Возвращает адрес таблицы вместе с заголовками.
+pub fn table(sheet: str, name: str) -> str:
+    return ""
+/// Читает значение первой ячейки диапазона как текст.
+pub fn value(addr: str) -> str:
+    return ""
+/// Читает число из первой ячейки диапазона.
+pub fn number(addr: str) -> float:
+    return 0.0
+/// Возвращает исходную формулу или текст ячейки.
+pub fn formula(addr: str) -> str:
+    return ""
+/// Читает диапазон в виде строк с разделителями табуляции.
+pub fn values(addr: str) -> str:
+    return ""
+/// Записывает текст в ячейку или диапазон. Сохраняет ведущие нули.
+pub fn set_value(addr: str, text: str) -> int:
+    return 0
+/// Записывает число в ячейку или диапазон.
+pub fn set_number(addr: str, number: float) -> int:
+    return 0
+/// Записывает формулу, начинающуюся со знака =.
+pub fn set_formula(addr: str, formula: str) -> int:
+    return 0
+/// Очищает содержимое ячейки или диапазона.
+pub fn clear(addr: str) -> int:
+    return 0
+/// Включает или выключает полужирное начертание.
+pub fn bold(addr: str, enabled: bool) -> int:
+    return 0
+/// Возвращает адрес с именем листа. Нумерация начинается с 1.
+pub fn cells(sheet: str, row: int, column: int) -> str:
+    return ""
+/// Возвращает число таблиц на листе.
+pub fn table_count(sheet: str) -> int:
+    return 0
+/// Возвращает имя таблицы по номеру, начиная с 1.
+pub fn table_name(sheet: str, index: int) -> str:
+    return ""
+/// Записывает true или false в ячейку или диапазон.
+pub fn set_bool(addr: str, state: bool) -> int:
+    return 0
+/// Включает или выключает курсив.
+pub fn italic(addr: str, enabled: bool) -> int:
+    return 0
+
+// Reference objects are supplied by the workbook host at runtime.
+/// Возвращает текущую книгу.
+pub fn active_workbook() -> Workbook:
+    return fail("Workbook host required")
+
+pub struct Workbook:
+    token: str
+    pub name: str
+    pub sheet_count: int
+
+pub struct Worksheet:
+    token: str
+    pub name: str
+    pub table_count: int
+
+pub struct Font:
+    token: str
+    pub bold: bool
+    pub italic: bool
+    pub color: str
+
+pub struct Range:
+    token: str
+    pub value: str
+    pub formula: str
+    pub font: Font
+    pub fill: str
+    pub border: bool
+    pub number_format: str
+    pub align: str
+    pub address: str
+    pub row: int
+    pub column: int
+    pub rows: int
+    pub columns: int
+
+pub struct Table:
+    token: str
+    pub name: str
+    pub range: Range
+    pub data: Range
+    pub headers: Range
+    pub row_count: int
+
+pub struct View:
+    token: str
+    pub name: str
+    pub kind: str
+
+impl Workbook:
+    pub fn sheet(self, name: str) -> Worksheet:
+        return fail("Workbook host required")
+    pub fn sheet_at(self, index: int) -> Worksheet:
+        return fail("Workbook host required")
+    pub fn active_sheet(self) -> Worksheet:
+        return fail("Workbook host required")
+    pub fn add_sheet(self, name: str) -> Worksheet:
+        return fail("Workbook host required")
+    pub fn delete_sheet(self, name: str) -> int:
+        return fail("Workbook host required")
+
+impl Worksheet:
+    pub fn clear_charts(self) -> int:
+        return fail("Workbook host required")
+    pub fn range(self, addr: str) -> Range:
+        return fail("Workbook host required")
+    pub fn cells(self, row: int, column: int) -> Range:
+        return fail("Workbook host required")
+    pub fn used_range(self) -> Range:
+        return fail("Workbook host required")
+    pub fn table(self, name: str) -> Table:
+        return fail("Workbook host required")
+    pub fn table_at(self, index: int) -> Table:
+        return fail("Workbook host required")
+    pub fn add_table(self, name: str, addr: str) -> Table:
+        return fail("Workbook host required")
+    pub fn rename(self, name: str) -> int:
+        return fail("Workbook host required")
+    pub fn insert_rows(self, start: int, count: int) -> int:
+        return fail("Workbook host required")
+    pub fn delete_rows(self, start: int, count: int) -> int:
+        return fail("Workbook host required")
+    pub fn insert_columns(self, start: int, count: int) -> int:
+        return fail("Workbook host required")
+    pub fn delete_columns(self, start: int, count: int) -> int:
+        return fail("Workbook host required")
+    pub fn set_column_type(self, column: int, kind: str) -> int:
+        return fail("Workbook host required")
+    pub fn column_type(self, column: int) -> str:
+        return fail("Workbook host required")
+    pub fn grid(self, name: str) -> View:
+        return fail("Workbook host required")
+    pub fn kanban(self, name: str, group_column: int, title_column: int) -> View:
+        return fail("Workbook host required")
+    pub fn view(self, name: str) -> View:
+        return fail("Workbook host required")
+    pub fn view_at(self, index: int) -> View:
+        return fail("Workbook host required")
+    pub fn view_count(self) -> int:
+        return fail("Workbook host required")
+    pub fn column_width(self, column: int, pixels: int) -> int:
+        return fail("Workbook host required")
+    pub fn row_height(self, row: int, pixels: int) -> int:
+        return fail("Workbook host required")
+
+impl Range:
+    pub fn column_chart(self, title: str, anchor: str) -> int:
+        return fail("Workbook host required")
+    pub fn number(self) -> float:
+        return fail("Workbook host required")
+    pub fn values(self) -> str:
+        return fail("Workbook host required")
+    pub fn offset(self, rows: int, columns: int) -> Range:
+        return fail("Workbook host required")
+    pub fn resize(self, rows: int, columns: int) -> Range:
+        return fail("Workbook host required")
+    pub fn cells(self, row: int, column: int) -> Range:
+        return fail("Workbook host required")
+    pub fn clear(self) -> int:
+        return fail("Workbook host required")
+    pub fn clear_formats(self) -> int:
+        return fail("Workbook host required")
+    pub fn copy_to(self, target: Range) -> int:
+        return fail("Workbook host required")
+    pub fn copy_values_to(self, target: Range) -> int:
+        return fail("Workbook host required")
+    pub fn move_to(self, target: Range) -> int:
+        return fail("Workbook host required")
+    pub fn sum(self) -> float:
+        return fail("Workbook host required")
+    pub fn average(self) -> float:
+        return fail("Workbook host required")
+    pub fn min(self) -> float:
+        return fail("Workbook host required")
+    pub fn max(self) -> float:
+        return fail("Workbook host required")
+    pub fn count(self) -> int:
+        return fail("Workbook host required")
+    pub fn sort(self, column: int, ascending: bool) -> int:
+        return fail("Workbook host required")
+    pub fn set_number(self, number: float) -> int:
+        return fail("Workbook host required")
+    pub fn set_formula(self, formula: str) -> int:
+        return fail("Workbook host required")
+    pub fn set_value(self, text: str) -> int:
+        return fail("Workbook host required")
+    pub fn set_bool(self, state: bool) -> int:
+        return fail("Workbook host required")
+
+impl Table:
+    pub fn find(self, column: str, value: str) -> Range:
+        return fail("Workbook host required")
+    pub fn link(self, column: str, key: Range, field: str, target: Range) -> Range:
+        return fail("Workbook host required")
+    pub fn summarize(self, group: str, field: str, target: Range) -> Range:
+        return fail("Workbook host required")
+    pub fn add_row(self) -> Range:
+        return fail("Workbook host required")
+    pub fn row(self, index: int) -> Range:
+        return fail("Workbook host required")
+    pub fn column(self, name: str) -> Range:
+        return fail("Workbook host required")
+    pub fn delete_row(self, index: int) -> int:
+        return fail("Workbook host required")
+    pub fn sort(self, column: str, ascending: bool) -> int:
+        return fail("Workbook host required")
+    pub fn filter(self, column: str, value: str) -> View:
+        return fail("Workbook host required")
+    pub fn clear_filter(self) -> int:
+        return fail("Workbook host required")
+    pub fn delete(self) -> int:
+        return fail("Workbook host required")
+
+impl View:
+    pub fn activate(self) -> int:
+        return fail("Workbook host required")
+    pub fn filter(self, column: int, op: str, value: str) -> int:
+        return fail("Workbook host required")
+    pub fn clear_filter(self) -> int:
+        return fail("Workbook host required")
+    pub fn sort(self, column: int, ascending: bool) -> int:
+        return fail("Workbook host required")
+    pub fn delete(self) -> int:
+        return fail("Workbook host required")

@@ -132,6 +132,11 @@ jobs:
           python3 -m unittest discover -s editors/helix
           git diff --exit-code devtools/src/adapters/wasm-pkg/aoclang_wasm.d.ts devtools/src/adapters/wasm-pkg/aoclang_wasm.js devtools/public/wasm/aoclang_wasm.js devtools/public/wasm/aoclang_wasm.src-sha256 devtools/public/wasm/aoclang_wasm_bg.wasm
 
+      # visEditor.spec.ts imports docs/src/data/highlight.ts through the Astro tsconfig.
+      - name: Install docs dependencies
+        working-directory: docs
+        run: npm ci
+
       - name: Install, typecheck, test, and build DevTools Studio
         working-directory: devtools
         run: |
@@ -139,10 +144,6 @@ jobs:
           npm run typecheck
           npm run test
           npm run build
-
-      - name: Install docs dependencies
-        working-directory: docs
-        run: npm ci
 
       - name: Type-check Astro & TypeScript
         working-directory: docs

@@ -178,11 +178,11 @@ ci:
 	node devtools/scripts/test-wasm.mjs
 	node editors/vscode/test-run.cjs
 	$(PYTHON) -m unittest discover -s editors/helix
+	@if [ ! -d docs/node_modules ]; then $(NPM) --prefix docs ci; fi
 	@if [ ! -d devtools/node_modules ]; then $(NPM) --prefix devtools ci; fi
 	$(NPM) --prefix devtools run typecheck
 	$(NPM) --prefix devtools run test
 	$(NPM) --prefix devtools run build
-	@if [ ! -d docs/node_modules ]; then $(NPM) --prefix docs ci; fi
 	$(NPM) --prefix docs run check
 	$(NPM) --prefix docs run build:pages
 

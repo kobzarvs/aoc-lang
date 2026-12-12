@@ -31,6 +31,9 @@ pub fn active_builtins(opts: &CompileOptions) -> Vec<BuiltinEntry> {
     }
     if opts.profile != CompileProfile::NoStd {
         names.extend_from_slice(STD_PRELUDE);
+        if !opts.fpu_forbid {
+            names.extend_from_slice(aoclang_core::math::NAMES);
+        }
     }
     if opts.profile == CompileProfile::Aoc {
         names.extend_from_slice(AOC_PRELUDE);
@@ -39,6 +42,12 @@ pub fn active_builtins(opts: &CompileOptions) -> Vec<BuiltinEntry> {
 }
 
 pub fn lookup_builtin(name: &str, opts: &CompileOptions) -> Option<BuiltinEntry> {
+    if opts.profile != CompileProfile::NoStd
+        && !opts.fpu_forbid
+        && let Some(f) = aoclang_core::math::lookup(name)
+    {
+        return Some(builtin_entry(f.name));
+    }
     let found = CORE_PRELUDE_ALWAYS
         .iter()
         .find(|&&b| b == name)
@@ -2125,7 +2134,9 @@ fn builtin_entry(name: &'static str) -> BuiltinEntry {
             "const Int",
             "Relative shift direction constant for `rotate`/`roll`.",
         ),
-        _ => ("builtin", "Built-in aoclang function or constant."),
+        _ => aoclang_core::math::lookup(name)
+            .map(|f| (f.signature, f.description))
+            .unwrap_or(("builtin", "Built-in aoclang function or constant.")),
     };
     BuiltinEntry {
         name,
@@ -2149,6 +2160,7 @@ mod parity_tests {
             CORE_PRELUDE_ALWAYS.len()
                 + CORE_PRELUDE_FPU.len()
                 + CORE_PRELUDE_ALLOC.len()
+                + aoclang_core::math::NAMES.len()
                 + STD_PRELUDE.len()
                 + AOC_PRELUDE.len()
         );

@@ -33,7 +33,10 @@ pub struct GoodSnapshot {
     pub analysis: Analysis,
 }
 
+pub(crate) type Buffers = HashMap<PathBuf, Arc<str>>;
 pub struct UnitAnalysis {
+    pub(crate) dependencies: BTreeSet<PathBuf>,
+    buffers: Buffers,
     pub source: String,
     pub opts: CompileOptions,
     pub entry_file: Option<PathBuf>,
@@ -231,6 +234,25 @@ pub fn analyze_unit(
     rust_crates: BTreeMap<String, (RustCrateMeta, Option<PathBuf>)>,
     prev_good: Option<Arc<GoodSnapshot>>,
 ) -> UnitAnalysis {
+    analyze_open_unit(
+        source,
+        opts,
+        entry_file,
+        rust_crates,
+        prev_good,
+        &Buffers::new(),
+    )
+}
+
+pub(crate) fn analyze_open_unit(
+    source: &str,
+    opts: CompileOptions,
+    entry_file: Option<PathBuf>,
+    rust_crates: BTreeMap<String, (RustCrateMeta, Option<PathBuf>)>,
+    prev_good: Option<Arc<GoodSnapshot>>,
+    buffers: &Buffers,
+) -> UnitAnalysis {
+    let mut dependencies = BTreeSet::new();
     let mut diagnostics = Vec::new();
     let mut latest_program = None;
     let mut latest_graph = None;
@@ -245,10 +267,14 @@ pub fn analyze_unit(
                 diagnostics.push(to_unit_diag(source, &err, false));
             }
             Ok(mut program) => {
-                let graph_res = module_graph::load_module_graph_with_options(
+                let graph_res = module_graph::load_module_graph_with_overlay(
                     &mut program,
                     &opts,
                     entry_file.as_deref(),
+                    &mut |path| {
+                        dependencies.insert(path.to_owned());
+                        buffers.get(path).map(|s| s.to_string())
+                    },
                 );
                 latest_program = Some(program.clone());
                 match graph_res {
@@ -296,6 +322,12 @@ pub fn analyze_unit(
     }
 
     UnitAnalysis {
+        buffers: buffers
+            .iter()
+            .filter(|(p, _)| dependencies.contains(*p))
+            .map(|(p, s)| (p.clone(), s.clone()))
+            .collect(),
+        dependencies,
         source: source.to_string(),
         opts,
         entry_file,
@@ -881,10 +913,11 @@ impl UnitAnalysis {
 
         let tokens = lexer::lex_with_profile(&patched, self.opts.profile).ok()?;
         let mut program = parser::parse_with_profile(&tokens, self.opts.profile).ok()?;
-        let graph = module_graph::load_module_graph_with_options(
+        let graph = module_graph::load_module_graph_with_overlay(
             &mut program,
             &self.opts,
             self.entry_file.as_deref(),
+            &mut |path| self.buffers.get(path).map(|s| s.to_string()),
         )
         .ok()?;
         let analysis = infer::analyze_with_options(&program, &self.opts, &graph).ok()?;

@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::analysis::{DocumentSymbolInfo, GoodSnapshot, UnitAnalysis, analyze_unit};
+use crate::analysis::{Buffers, DocumentSymbolInfo, GoodSnapshot, UnitAnalysis, analyze_open_unit};
 use crate::project::resolve_project_context;
 use crate::protocol::{
     char_col_to_utf16, line_slice_trimmed, path_to_uri, read_message, uri_to_path,
@@ -134,6 +134,7 @@ impl LspServer {
                         let version = td.get("version").and_then(Value::as_i64);
                         self.open_document(uri, lang_id, text, version);
                         self.publish_diagnostics(uri, &mut writer)?;
+                        self.refresh_importers(uri, &mut writer)?;
                     }
                 }
                 Some("textDocument/didChange") => {
@@ -149,6 +150,7 @@ impl LspServer {
                         {
                             self.apply_changes(uri, version, changes);
                             self.publish_diagnostics(uri, &mut writer)?;
+                            self.refresh_importers(uri, &mut writer)?;
                         }
                     }
                 }
@@ -167,6 +169,7 @@ impl LspServer {
                             self.reanalyze(uri);
                         }
                         self.publish_diagnostics(uri, &mut writer)?;
+                        self.refresh_importers(uri, &mut writer)?;
                     }
                 }
                 Some("textDocument/didClose") => {
@@ -184,6 +187,7 @@ impl LspServer {
                             }
                         });
                         write_message(&mut writer, &clear)?;
+                        self.refresh_importers(uri, &mut writer)?;
                     }
                 }
                 Some("textDocument/hover") => {
@@ -349,7 +353,47 @@ impl LspServer {
         }
     }
 
+    fn buffers(&self) -> Buffers {
+        self.documents
+            .values()
+            .filter(|d| d.kind == DocKind::Aoc)
+            .filter_map(|doc| {
+                Some((
+                    aoclang_core::module_graph::module_path(doc.path.as_deref()?),
+                    Arc::from(doc.text.as_str()),
+                ))
+            })
+            .collect()
+    }
+
+    fn refresh_importers<W: Write>(&mut self, uri: &str, writer: &mut W) -> io::Result<()> {
+        let Some(path) = uri_to_path(uri) else {
+            return Ok(());
+        };
+        let path = aoclang_core::module_graph::module_path(&path);
+        let affected = self
+            .documents
+            .values()
+            .filter(|d| {
+                d.uri != uri
+                    && match &d.analyzed {
+                        AnalyzedDoc::Aoc(unit) => unit.dependencies.contains(&path),
+                        AnalyzedDoc::Rust(units) => units
+                            .iter()
+                            .any(|(_, unit)| unit.dependencies.contains(&path)),
+                    }
+            })
+            .map(|d| d.uri.clone())
+            .collect::<Vec<_>>();
+        for other in affected {
+            self.reanalyze(&other);
+            self.publish_diagnostics(&other, writer)?;
+        }
+        Ok(())
+    }
+
     fn reanalyze(&mut self, uri: &str) {
+        let buffers = self.buffers();
         let root_path = self.root_path.clone();
         let Some(doc) = self.documents.get_mut(uri) else {
             return;
@@ -361,6 +405,7 @@ impl LspServer {
             &doc.text,
             &mut doc.prev_aoc_good,
             &mut doc.prev_rs_good,
+            &buffers,
         );
     }
 
@@ -379,6 +424,7 @@ impl LspServer {
             text,
             prev_aoc_good,
             prev_rs_good,
+            &self.buffers(),
         )
     }
 
@@ -851,16 +897,18 @@ fn analyze_doc_with_root(
     text: &str,
     prev_aoc_good: &mut Option<Arc<GoodSnapshot>>,
     prev_rs_good: &mut HashMap<String, Arc<GoodSnapshot>>,
+    buffers: &Buffers,
 ) -> AnalyzedDoc {
     match kind {
         DocKind::Aoc => {
             let ctx = resolve_project_context(path, root_path, text, None);
-            let unit = analyze_unit(
+            let unit = analyze_open_unit(
                 text,
                 ctx.compile_opts,
                 path.map(Path::to_path_buf),
                 ctx.rust_crates,
                 prev_aoc_good.take(),
+                buffers,
             );
             *prev_aoc_good = unit.good.clone();
             AnalyzedDoc::Aoc(Box::new(unit))
@@ -876,12 +924,13 @@ fn analyze_doc_with_root(
                     Some((block.kind.profile(), block.kind.entry_mode())),
                 );
                 let prev = prev_rs_good.remove(&block.name);
-                let unit = analyze_unit(
+                let unit = analyze_open_unit(
                     &block.body,
                     ctx.compile_opts,
                     path.map(Path::to_path_buf),
                     ctx.rust_crates,
                     prev,
+                    buffers,
                 );
                 if let Some(g) = &unit.good {
                     prev_rs_good.insert(block.name.clone(), g.clone());
@@ -943,4 +992,73 @@ pub fn run_stdio() -> i32 {
     let writer = BufWriter::new(stdout.lock());
     let mut server = LspServer::new();
     server.run(reader, writer).unwrap_or(1)
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+    #[test]
+    fn open_module_changes_reanalyze_importers() {
+        let dir = std::env::temp_dir().join(format!("aoc-lsp-overlay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("aoclang.toml"),
+            "profile=\"core\"\nentry=\"main.aoc\"\n",
+        )
+        .unwrap();
+        let util = dir.join("util.aoc");
+        let main = path_to_uri(&dir.join("main.aoc"));
+        let good = "pub fn get() -> int:\n    return 7\n";
+        let bad = "pub fn get(x: int) -> int:\n    return x\n";
+        std::fs::write(&util, good).unwrap();
+        let uri = path_to_uri(&util);
+        let mut input = Vec::new();
+        for (method, params) in [
+            (
+                "initialize",
+                json!({"rootUri":path_to_uri(&dir),"capabilities":{}}),
+            ),
+            (
+                "textDocument/didOpen",
+                json!({"textDocument":{"uri":main,"text":"import ./util\nfn main():\n    print(util::get())\n","languageId":"aoclang"}}),
+            ),
+            (
+                "textDocument/didOpen",
+                json!({"textDocument":{"uri":uri,"text":bad,"languageId":"aoclang"}}),
+            ),
+            (
+                "textDocument/didChange",
+                json!({"textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":good}]}),
+            ),
+            (
+                "textDocument/didSave",
+                json!({"textDocument":{"uri":uri},"text":bad}),
+            ),
+            ("textDocument/didClose", json!({"textDocument":{"uri":uri}})),
+            ("exit", json!({})),
+        ] {
+            let mut msg = json!({"jsonrpc":"2.0","method":method,"params":params});
+            if method == "initialize" {
+                msg["id"] = json!(1);
+            }
+            write_message(&mut input, &msg).unwrap();
+        }
+        let mut output = Vec::new();
+        LspServer::new().run(input.as_slice(), &mut output).unwrap();
+        let mut buf = output.as_slice();
+        let mut states = Vec::new();
+        while let Some(msg) = read_message(&mut buf).unwrap() {
+            if msg["params"]["uri"] == main {
+                states.push(
+                    msg["params"]["diagnostics"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|d| d["severity"] == 1),
+                );
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(states, [false, true, false, true, false]);
+    }
 }

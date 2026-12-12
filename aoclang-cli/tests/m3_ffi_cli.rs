@@ -250,6 +250,30 @@ fn main():
     )
     .unwrap();
 
+    let emit = Command::new(aoclangc_bin())
+        .current_dir(&proj)
+        .args(["emit"])
+        .output()
+        .unwrap();
+    assert!(
+        emit.status.success(),
+        "C FFI emit failed:\nstderr: {}",
+        String::from_utf8_lossy(&emit.stderr)
+    );
+    let emitted = String::from_utf8_lossy(&emit.stdout);
+    assert!(emitted.contains("#[repr(packed)]"), "{emitted}");
+    // A packed field is copied by value without borrowing an unaligned place.
+    assert!(emitted.contains("{ (v_p).value }"), "{emitted}");
+    assert!(
+        !emitted.contains("addr_of!") && !emitted.contains("read_unaligned()"),
+        "{emitted}"
+    );
+    assert!(
+        emitted.contains("extern \"C\" fn aoc_trampoline"),
+        "{emitted}"
+    );
+    assert!(emitted.contains("NonNull::new"), "{emitted}");
+
     let c_ffi_cached = aoclang_rustmeta::find_cached_crate_root("bindgen", &[]).is_some()
         && aoclang_rustmeta::find_cached_crate_root("cc", &[]).is_some();
 
@@ -286,25 +310,6 @@ fn main():
         assert!(gen_toml.contains("bindgen ="), "{gen_toml}");
         assert!(gen_toml.contains("cc ="), "{gen_toml}");
     } else {
-        let emit = Command::new(aoclangc_bin())
-            .current_dir(&proj)
-            .args(["emit"])
-            .output()
-            .unwrap();
-        assert!(
-            emit.status.success(),
-            "C FFI emit failed:\nstderr: {}",
-            String::from_utf8_lossy(&emit.stderr)
-        );
-        let emitted = String::from_utf8_lossy(&emit.stdout);
-        assert!(emitted.contains("#[repr(packed)]"), "{emitted}");
-        assert!(emitted.contains("read_unaligned()"), "{emitted}");
-        assert!(
-            emitted.contains("extern \"C\" fn aoc_trampoline"),
-            "{emitted}"
-        );
-        assert!(emitted.contains("NonNull::new"), "{emitted}");
-
         let mf = aoclang_cli::manifest::load_manifest(&proj.join("aoclang.toml")).unwrap();
         let entry = proj.join("src/main.aoc");
         let build_rs = render_build_rs(

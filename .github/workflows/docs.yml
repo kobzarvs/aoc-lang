@@ -20,6 +20,8 @@ on:
       - 'examples/**'
       - 'kb/**'
       - 'editors/**'
+      - 'shared/**'
+      - 'tests/parity.json'
       - 'SPEC.md'
       - 'Makefile'
       - '.devcontainer/**'
@@ -45,6 +47,8 @@ on:
       - 'examples/**'
       - 'kb/**'
       - 'editors/**'
+      - 'shared/**'
+      - 'tests/parity.json'
       - 'SPEC.md'
       - 'Makefile'
       - '.devcontainer/**'
@@ -122,6 +126,10 @@ jobs:
       - name: Verify devtools WASM bundle freshness and bindings parity
         run: |
           npm --prefix devtools run verify:wasm
+          node devtools/scripts/test-wasm.mjs --built
+          node devtools/scripts/test-wasm.mjs
+          node editors/vscode/test-run.cjs
+          python3 -m unittest discover -s editors/helix
           git diff --exit-code devtools/src/adapters/wasm-pkg/aoclang_wasm.d.ts devtools/src/adapters/wasm-pkg/aoclang_wasm.js devtools/public/wasm/aoclang_wasm.js devtools/public/wasm/aoclang_wasm.src-sha256 devtools/public/wasm/aoclang_wasm_bg.wasm
 
       - name: Install, typecheck, test, and build DevTools Studio

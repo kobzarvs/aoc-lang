@@ -174,6 +174,10 @@ ci:
 	$(PYTHON) editors/vscode/install.py --verify-only
 	$(MAKE) build-wasm-bundle
 	$(NPM) --prefix devtools run verify:wasm
+	node devtools/scripts/test-wasm.mjs --built
+	node devtools/scripts/test-wasm.mjs
+	node editors/vscode/test-run.cjs
+	$(PYTHON) -m unittest discover -s editors/helix
 	@if [ ! -d devtools/node_modules ]; then $(NPM) --prefix devtools ci; fi
 	$(NPM) --prefix devtools run typecheck
 	$(NPM) --prefix devtools run test

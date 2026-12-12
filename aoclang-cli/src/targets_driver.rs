@@ -102,6 +102,14 @@ pub fn driver_rustflags_for_triple(
 
 /// Генерирует секции `.cargo/config.toml` для драйверных/embedded целей.
 pub fn render_driver_cargo_config(manifest: &AocManifest, target_name: Option<&str>) -> String {
+    crate::targets_sys::render_blocks(driver_blocks(manifest, target_name, true))
+}
+
+pub(crate) fn driver_blocks(
+    manifest: &AocManifest,
+    target_name: Option<&str>,
+    with_user_flags: bool,
+) -> crate::targets_sys::TargetBlocks {
     let mut target_blocks: BTreeMap<String, (Option<String>, Vec<String>)> = BTreeMap::new();
 
     if let Some(tname) = target_name {
@@ -124,12 +132,10 @@ pub fn render_driver_cargo_config(manifest: &AocManifest, target_name: Option<&s
         for triple in triples {
             let mut flags =
                 driver_rustflags_for_triple(&triple, fpu_forbid, driver_model, linker_script);
-            if let Some(cfg) = target_cfg.as_ref() {
-                for extra in &cfg.rustflags {
-                    if !flags.contains(extra) {
-                        flags.push(extra.clone());
-                    }
-                }
+            if let Some(cfg) = target_cfg.as_ref()
+                && (with_user_flags || cfg.triples().is_empty())
+            {
+                flags.extend_from_slice(&cfg.rustflags);
             }
             let linker = target_cfg.as_ref().and_then(|c| c.linker.clone());
             target_blocks.insert(triple, (linker, flags));
@@ -166,10 +172,8 @@ pub fn render_driver_cargo_config(manifest: &AocManifest, target_name: Option<&s
             for triple in triples {
                 let mut flags =
                     driver_rustflags_for_triple(&triple, fpu_forbid, driver_model, linker_script);
-                for extra in &target_cfg.rustflags {
-                    if !flags.contains(extra) {
-                        flags.push(extra.clone());
-                    }
+                if with_user_flags || target_cfg.triples().is_empty() {
+                    flags.extend_from_slice(&target_cfg.rustflags);
                 }
                 target_blocks.insert(triple, (target_cfg.linker.clone(), flags));
             }
@@ -180,23 +184,7 @@ pub fn render_driver_cargo_config(manifest: &AocManifest, target_name: Option<&s
         }
     }
 
-    if target_blocks.is_empty() {
-        return String::new();
-    }
-
-    let mut out = String::new();
-    for (triple, (linker, flags)) in target_blocks {
-        out.push_str(&format!("[target.{triple}]\n"));
-        if let Some(l) = linker {
-            out.push_str(&format!("linker = {l:?}\n"));
-        }
-        if !flags.is_empty() {
-            let quoted: Vec<String> = flags.iter().map(|f| format!("{f:?}")).collect();
-            out.push_str(&format!("rustflags = [{}]\n", quoted.join(", ")));
-        }
-        out.push('\n');
-    }
-    out
+    target_blocks
 }
 
 /// Генерирует Linux Kernel `Kbuild` файл для сборки `.ko` из `staticlib` `.a`.

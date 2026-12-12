@@ -781,3 +781,229 @@ fn invalid_aoclang_offline_env_fails_with_exit_code_2() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn build_does_not_replace_user_files_or_follow_aliases() {
+    let dir = temp_dir("owned");
+    fs::write(dir.join("day.aoc"), "part1:\n    print(1)\n").unwrap();
+    let files = [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".gitignore",
+        "build.rs",
+        ".cargo/config.toml",
+        "src/bin/day.rs",
+    ];
+    for target in [dir.clone(), dir.join("other")] {
+        fs::create_dir_all(target.join(".cargo")).unwrap();
+        fs::create_dir_all(target.join("src/bin")).unwrap();
+        for f in files {
+            fs::write(target.join(f), "# original\n").unwrap();
+        }
+        let mut paths = vec![target.clone()];
+        #[cfg(unix)]
+        {
+            let alias = target.with_extension("alias");
+            std::os::unix::fs::symlink(&target, &alias).unwrap();
+            paths.push(alias);
+        }
+        for path in paths {
+            let out = Command::new(aoc_bin())
+                .current_dir(&dir)
+                .env("AOC_BUILD_DIR", &path)
+                .args(["build", "day.aoc"])
+                .output()
+                .unwrap();
+            assert!(!out.status.success());
+            for f in files {
+                assert_eq!(fs::read(target.join(f)).unwrap(), b"# original\n", "{f}");
+            }
+            assert!(!target.join(".aoclang-build").exists());
+            if path != target {
+                fs::remove_file(path).unwrap();
+            }
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cargo_reports_current_artifact_and_profile() {
+    let dir = temp_dir("current");
+    fs::write(
+        dir.join("aoclang.toml"),
+        "[package]\nname=\"current\"\nprofile=\"core\"\nentry=\"main.aoc\"\n",
+    )
+    .unwrap();
+    fs::write(dir.join("main.aoc"),"fn main():\n    when target(debug_assertions):\n        print(1)\n    else:\n        print(2)\n").unwrap();
+    for (target, args, expected) in [
+        ("one", vec!["run"], "1"),
+        ("two", vec!["run", "--verbose"], "1"),
+        ("two", vec!["run", "-r"], "2"),
+        ("two", vec!["run", "--verbose-rustc"], "1"),
+    ] {
+        let out = Command::new(aoclangc_bin())
+            .current_dir(&dir)
+            .env("CARGO_TARGET_DIR", target)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+    }
+    let out = Command::new(aoclangc_bin())
+        .current_dir(&dir)
+        .env("CARGO_TARGET_DIR", "two")
+        .args(["build", "-o", "copy"])
+        .output()
+        .unwrap();
+    assert!(out.status.success() && dir.join("copy").is_file());
+    let host = Command::new("rustc").arg("-vV").output().unwrap();
+    let host = String::from_utf8(host.stdout).unwrap();
+    let triple = host
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .unwrap();
+    fs::write(dir.join("aoclang.toml"),format!("[package]\nname=\"current\"\nprofile=\"core\"\nentry=\"main.aoc\"\n[targets.{triple}]\nlinker=\"missing-aoc-linker\"\n")).unwrap();
+    let out = Command::new(aoclangc_bin())
+        .current_dir(&dir)
+        .args(["build", "--verbose"])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("missing-aoc-linker"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn native_parity() {
+    let dir = temp_dir("parity");
+    let cases: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../../tests/parity.json")).unwrap();
+    let mut failures = Vec::new();
+    for case in cases {
+        let policy = case["policy"].as_str().unwrap();
+        let profile = case["profile"].as_str().unwrap();
+        let mut manifest =
+            format!("[package]\nname=\"parity\"\nprofile=\"{profile}\"\nentry=\"main.aoc\"\n");
+        if !policy.is_empty() {
+            manifest.push_str(&format!("[codegen]\noverflow=\"{policy}\"\n"));
+        }
+        fs::write(dir.join("aoclang.toml"), manifest).unwrap();
+        fs::write(dir.join("main.aoc"), case["code"].as_str().unwrap()).unwrap();
+        let mut cmd = Command::new(aoclangc_bin());
+        cmd.current_dir(&dir).arg("run");
+        if profile == "aoc" {
+            cmd.args(["-r", "-p", "1"]);
+        }
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let expected = case["output"].as_str().unwrap();
+        let ok = if let Some(line) = case["line"].as_u64() {
+            !out.status.success() && stderr.contains(expected) && stderr.contains(&line.to_string())
+        } else {
+            out.status.success() && stdout == expected
+        };
+        if !ok {
+            failures.push(format!("{}: {stdout} {stderr}", case["name"]));
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn no_alloc_steps_and_signed_pointer_offset() {
+    let dir = temp_dir("noalloc");
+    fs::write(dir.join("aoclang.toml"),"[package]\nname=\"count\"\nprofile=\"no_std\"\nlib=\"lib.aoc\"\nalloc=false\npanic=\"abort\"\n[codegen]\ncrate_type=\"rlib\"\n").unwrap();
+    fs::write(dir.join("lib.aoc"),"pub fn count() -> int:\n    n = 0\n    for i in range(0,8,2):\n        n = n.wrapping_add(1)\n    for c in range('A','E',2):\n        n = n.wrapping_add(1)\n    return n\n\npub unsafe fn prev(p: *const u8) -> *const u8:\n    return p.offset(-1)\n").unwrap();
+    let out = Command::new(aoclangc_bin())
+        .current_dir(&dir)
+        .args(["build", "-o", "out.rlib"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success() && dir.join("out.rlib").is_file(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn char_range_observes_actual_allocation_limit() {
+    let dir = temp_dir("chars");
+    fs::write(dir.join("aoclang.toml"),"[package]\nname=\"chars\"\nprofile=\"core\"\nentry=\"main.aoc\"\n[codegen]\nmax_single_alloc_bytes=8\n").unwrap();
+    fs::write(
+        dir.join("main.aoc"),
+        "fn main():\n    cs = 'A'..='C'\n    print(cs)\n",
+    )
+    .unwrap();
+    let out = Command::new(aoclangc_bin())
+        .current_dir(&dir)
+        .arg("run")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && err.contains("8 байт") && err.contains("range"),
+        "{err}"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn fullstack_dry_run_checks_frontend_resolver_before_writing_server() {
+    let dir = temp_dir("nested_resolver");
+    fs::write(
+        dir.join("aoclang.toml"),
+        r#"[package]
+name = "app"
+profile = "core"
+[targets.server]
+entry = "server.aoc"
+[targets.frontend]
+entry = "frontend.aoc"
+triple = "wasm32-unknown-unknown"
+crate-type = "cdylib"
+[targets.frontend.rust-dependencies]
+probe = "=1.0.0"
+"#,
+    )
+    .unwrap();
+    fs::write(dir.join("server.aoc"), "fn main():\n    print(1)\n").unwrap();
+    fs::write(
+        dir.join("frontend.aoc"),
+        "pub fn ping() -> i64:\n    return 1\n",
+    )
+    .unwrap();
+    let root = dir.join(".aocbuild");
+    let helper = root.join("client/rustmeta-resolve");
+    fs::create_dir_all(&helper).unwrap();
+    fs::write(helper.join("Cargo.lock"), "manual").unwrap();
+    let result = Command::new(aoclangc_bin())
+        .current_dir(&dir)
+        .env_remove("AOC_BUILD_DIR")
+        .args(["dev", "--fullstack", "--dry-run"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        !result.status.success() && err.contains("Cargo.lock"),
+        "{err}"
+    );
+    assert_eq!(fs::read(helper.join("Cargo.lock")).unwrap(), b"manual");
+    assert!(!root.join("server").exists());
+    assert!(!root.join(".aoclang-build").exists());
+    assert!(!root.join("client/.aoclang-build").exists());
+    fs::remove_dir_all(dir).unwrap();
+}

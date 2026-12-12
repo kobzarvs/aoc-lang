@@ -280,14 +280,18 @@ pub fn resolve_extern_crates(
 }
 
 fn cfg_context_for_opts(opts: &CompileOptions, features: Option<BTreeSet<String>>) -> CfgContext {
-    CfgContext::from_target_parts(
+    let mut cfg = CfgContext::from_target_parts(
         &opts.target.os,
         &opts.target.arch,
         &opts.target.family,
         &opts.target.env,
         opts.target.pointer_width,
         features,
-    )
+    );
+    cfg.target_endian.clone_from(&opts.target_endian);
+    cfg.triple.clone_from(&opts.target_triple);
+    cfg.debug_assertions = opts.debug_assertions;
+    cfg
 }
 
 fn resolve_extern_crates_with_cfg(
@@ -570,6 +574,7 @@ pub(crate) fn populate_manifest_extern_crates(
         return Ok(());
     }
 
+    crate::build_dir::prepare(project_root, build_dir, &["rustmeta-resolve"])?;
     let resolve_dir = build_dir.join("rustmeta-resolve");
     let cargo_toml = resolve_dir.join("Cargo.toml");
     let stub_manifest = format!(

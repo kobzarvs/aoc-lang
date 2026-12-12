@@ -82,6 +82,8 @@ pub struct RustTraitMeta {
 pub struct RustCrateMeta {
     pub crate_name: String,
     pub source_hash: String,
+    #[serde(default)]
+    pub source_files: Vec<PathBuf>,
     pub fns: Vec<RustFnMeta>,
     pub structs: Vec<RustStructMeta>,
     pub enums: Vec<RustEnumMeta>,
@@ -104,6 +106,8 @@ pub struct CfgContext {
     pub target_pointer_width: String,
     pub target_endian: String,
     pub target_vendor: String,
+    pub triple: Option<String>,
+    pub debug_assertions: bool,
     pub test: bool,
     pub doc: bool,
     pub features: Option<BTreeSet<String>>,
@@ -166,6 +170,8 @@ impl CfgContext {
             target_pointer_width: target_pointer_width.to_string(),
             target_endian: target_endian.to_string(),
             target_vendor: target_vendor.to_string(),
+            triple: None,
+            debug_assertions: true,
             test: false,
             doc: false,
             features: None,
@@ -203,6 +209,8 @@ impl CfgContext {
             target_pointer_width: pointer_width.to_string(),
             target_endian: target_endian.to_string(),
             target_vendor: target_vendor.to_string(),
+            triple: None,
+            debug_assertions: true,
             test: false,
             doc: false,
             features,
@@ -219,7 +227,9 @@ impl CfgContext {
             *h ^= 0xff;
             *h = h.wrapping_mul(0x100000001b3);
         };
-        mix(&mut h, b"cfg-v1");
+        mix(&mut h, b"cfg-v2");
+        mix(&mut h, self.triple.as_deref().unwrap_or("").as_bytes());
+        mix(&mut h, &[u8::from(self.debug_assertions)]);
         mix(&mut h, self.target_os.as_bytes());
         mix(&mut h, self.target_arch.as_bytes());
         for fam in &self.target_family {
@@ -351,6 +361,7 @@ fn eval_cfg_expr(expr: &CfgExpr, ctx: &CfgContext) -> CfgVal {
         CfgExpr::Ident(name) => match name.as_str() {
             "unix" => CfgVal::from_bool(ctx.target_family.iter().any(|f| f == "unix")),
             "windows" => CfgVal::from_bool(ctx.target_family.iter().any(|f| f == "windows")),
+            "debug_assertions" => CfgVal::from_bool(ctx.debug_assertions),
             "test" => CfgVal::from_bool(ctx.test),
             "doc" => CfgVal::from_bool(ctx.doc),
             "proc_macro" => CfgVal::False,
@@ -693,6 +704,10 @@ pub fn hash_crate_dir(src_dir: &Path) -> String {
     let mut files = Vec::new();
     collect_rs_files(src_dir, &mut files);
     files.sort();
+    hash_sources(&files)
+}
+
+fn hash_sources(files: &[PathBuf]) -> String {
     let mut h: u64 = 0xcbf29ce484222325;
     let mix = |h: &mut u64, bytes: &[u8]| {
         for &b in bytes {
@@ -700,9 +715,10 @@ pub fn hash_crate_dir(src_dir: &Path) -> String {
             *h = h.wrapping_mul(0x100000001b3);
         }
     };
-    for p in &files {
+    for p in files {
         mix(&mut h, p.to_string_lossy().as_bytes());
         if let Ok(text) = fs::read(p) {
+            mix(&mut h, &text.len().to_le_bytes());
             mix(&mut h, &text);
         }
     }
@@ -747,38 +763,28 @@ pub fn extract_with_cache_for_cfg(
     } else {
         crate_root.to_path_buf()
     };
-    let src_hash = hash_crate_dir(&src_dir);
+    let entry = lib_entry
+        .map(Path::to_owned)
+        .unwrap_or_else(|| src_dir.join("lib.rs"));
     let cfg_hash = cfg.cache_fingerprint();
-    let entry_tag = lib_entry
-        .map(|p| {
-            let mut h: u64 = 0xcbf29ce484222325;
-            for &b in p.to_string_lossy().as_bytes() {
-                h ^= u64::from(b);
-                h = h.wrapping_mul(0x100000001b3);
-            }
-            format!("-{h:08x}")
-        })
-        .unwrap_or_default();
-    let hash = format!("{src_hash}-{cfg_hash}{entry_tag}");
+    let hash = |files: &[PathBuf]| format!("{}-{cfg_hash}", hash_sources(files));
     let norm = crate_name.replace('-', "_");
-    if let Some(cdir) = cache_dir {
-        let cache_file = cdir.join(format!("{norm}-{hash}.json"));
-        if let Ok(cached_text) = fs::read_to_string(&cache_file)
-            && let Ok(meta) = RustCrateMeta::from_json(&cached_text)
-        {
-            return Ok(meta);
-        }
-        let mut meta = extract_from_src_dir_for_cfg(&norm, &src_dir, cfg, lib_entry)?;
-        meta.source_hash = hash;
-        let _ = fs::create_dir_all(cdir);
-        let json = meta.to_json_pretty()?;
-        let _ = fs::write(cache_file, json);
-        Ok(meta)
-    } else {
-        let mut meta = extract_from_src_dir_for_cfg(&norm, &src_dir, cfg, lib_entry)?;
-        meta.source_hash = hash;
-        Ok(meta)
+    let file = cache_dir.map(|dir| dir.join(format!("{norm}-{}.json", hash(&[entry]))));
+    if let Some(path) = &file
+        && let Ok(text) = fs::read_to_string(path)
+        && let Ok(meta) = RustCrateMeta::from_json(&text)
+        && !meta.source_files.is_empty()
+        && meta.source_hash == hash(&meta.source_files)
+    {
+        return Ok(meta);
     }
+    let mut meta = extract_from_src_dir_for_cfg(&norm, &src_dir, cfg, lib_entry)?;
+    meta.source_hash = hash(&meta.source_files);
+    if let (Some(dir), Some(file)) = (cache_dir, file) {
+        let _ = fs::create_dir_all(dir);
+        let _ = fs::write(file, meta.to_json_pretty()?);
+    }
+    Ok(meta)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -945,6 +951,8 @@ pub fn extract_from_src_dir_for_cfg(
         active_glob_mods: &mut active_glob_mods,
     };
     extract_module_file(&lib_rs, &root_mod, false, &mut state)?;
+    meta.source_files.sort();
+    meta.source_files.dedup();
 
     for (target_name, methods) in pending_impls {
         if let Some(&idx) = struct_idx.get(&target_name) {
@@ -1209,6 +1217,7 @@ fn extract_module_file(
     cfg_out_only: bool,
     state: &mut ExtractState<'_>,
 ) -> Result<(), String> {
+    state.meta.source_files.push(file_path.to_owned());
     let canon = fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
     let seen = if cfg_out_only {
         &mut *state.visited_cfg_out
@@ -1230,7 +1239,7 @@ fn extract_module_file(
 
     let base_dir = file_path.parent().unwrap_or_else(|| Path::new("."));
     let mod_stem = file_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-    let sub_dir = if mod_stem == "lib" || mod_stem == "mod" {
+    let sub_dir = if mod_path == state.meta.crate_name || mod_stem == "lib" || mod_stem == "mod" {
         base_dir.to_path_buf()
     } else {
         base_dir.join(mod_stem)
@@ -1521,6 +1530,7 @@ fn extract_items(
                     } else {
                         let direct = sub_dir.join(format!("{}.rs", m.ident));
                         let nested = sub_dir.join(m.ident.to_string()).join("mod.rs");
+                        state.meta.source_files.push(direct.clone());
                         if direct.is_file() { direct } else { nested }
                     };
                     extract_module_file(&target_file, &next_path, mod_cfg_out, state)?;
@@ -1536,6 +1546,33 @@ fn extract_items(
 mod tests {
     use super::*;
 
+    #[test]
+    fn cache_tracks_custom_root_and_external_module() {
+        let tmp = std::env::temp_dir().join(format!("aoc-meta-root-{}", std::process::id()));
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        let entry = tmp.join("custom.rs");
+        let module = tmp.join("external.rs");
+        let cache = tmp.join("cache");
+        fs::write(&entry, "pub mod external;").unwrap();
+        fs::write(&module, "pub fn test(_:i32) {}").unwrap();
+        let get = || {
+            extract_with_cache_for_cfg(
+                "demo",
+                &tmp,
+                Some(&cache),
+                &CfgContext::host(),
+                Some(&entry),
+            )
+            .unwrap()
+        };
+        let first = get();
+        assert_eq!(first.fns.len(), 1);
+        fs::write(&module, "pub fn test(_:i32,_:i32) {}").unwrap();
+        assert_eq!(get().fns[0].params.len(), 2);
+        fs::write(&entry, "pub fn changed() {}").unwrap();
+        assert_eq!(get().fns[0].name, "changed");
+        fs::remove_dir_all(tmp).unwrap();
+    }
     #[test]
     fn extracts_serde_json_from_offline_cache_and_writes_rustmeta_cache() {
         let Some(root) = find_cached_crate_root("serde_json", &[]) else {

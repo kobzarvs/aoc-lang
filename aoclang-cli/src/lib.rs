@@ -4,6 +4,7 @@
 //! (с лёгким рантаймом `aoclang` без процедурных макросов) и запускает нативный бинарник.
 
 pub mod aocmap;
+mod build_dir;
 pub mod bundle_desktop;
 pub mod ffi_build;
 pub mod fullstack;
@@ -994,6 +995,12 @@ pub(crate) fn should_pass_cargo_offline(
 }
 
 pub(crate) fn write_if_changed(path: &Path, content: &str) -> Result<(), String> {
+    if path.is_symlink() {
+        return Err(format!(
+            "выходной файл {} является символической ссылкой",
+            path.display()
+        ));
+    }
     if let Ok(existing) = fs::read_to_string(path)
         && existing == content
     {
@@ -1066,6 +1073,7 @@ fn resolve_target_and_options(
 
 struct BuiltArtifact {
     bin_path: Option<PathBuf>,
+    library: Option<PathBuf>,
     manifest_path: PathBuf,
     bin_name: String,
     is_lib: bool,
@@ -1086,14 +1094,14 @@ pub(crate) fn resolve_build_dir(
     } else if let Ok(env_dir) = env::var("AOC_BUILD_DIR")
         && !env_dir.trim().is_empty()
     {
-        PathBuf::from(env_dir)
+        cwd.join(env_dir)
     } else {
         project_root.join(".aocbuild")
     }
 }
 
 struct PreparedBuild {
-    build_dir: PathBuf,
+    package: String,
     manifest_path: PathBuf,
     name: String,
     is_lib: bool,
@@ -1119,7 +1127,8 @@ fn prepare_build_crate(
     if let Some(raw_target) = target_triple
         && let Some(mf) = resolved.manifest.as_ref()
     {
-        if let Some((_, tcfg)) = mf.find_target_config(raw_target)
+        if let Some((key, tcfg)) = mf.find_target_config(raw_target)
+            && key == raw_target
             && let Some(primary) = tcfg.primary_triple()
         {
             effective_triple = Some(primary.to_string());
@@ -1131,8 +1140,10 @@ fn prepare_build_crate(
             triple,
             resolved.manifest.as_ref(),
             &mut resolved.compile_opts,
-        );
+        )
+        .map_err(|e| (ExitCode::from(2), e))?;
     }
+    resolved.compile_opts.debug_assertions = !is_release;
     if force_tests_mode {
         resolved.compile_opts.entry_mode = EntryMode::Tests;
     }
@@ -1146,6 +1157,7 @@ fn prepare_build_crate(
         .and_then(|p| p.parent().map(PathBuf::from))
         .unwrap_or_else(|| infer_project_root(cwd, &resolved.file_path));
     let build_dir = resolve_build_dir(cwd, build_dir_opt, &project_root);
+    build_dir::prepare(&project_root, &build_dir, &[]).map_err(|e| (ExitCode::from(2), e))?;
 
     let runtime_path = resolve_runtime_path().map_err(|e| (ExitCode::from(2), e))?;
     let runtime_toml = escape_toml_string(&runtime_path.to_string_lossy());
@@ -1329,22 +1341,7 @@ fn prepare_build_crate(
     );
     let base_cfg = ffi_build::render_cargo_config(&cargo_cfg_inputs);
     let sys_cfg = targets_sys::render_sys_target_configs(resolved.manifest.as_ref());
-    let mut extra_target_cfg = sys_cfg;
     if let Some(manifest) = resolved.manifest.as_ref() {
-        let drv_cfg = targets_driver::render_driver_cargo_config(manifest, None);
-        if !drv_cfg.trim().is_empty() {
-            if !extra_target_cfg.is_empty() {
-                extra_target_cfg.push('\n');
-            }
-            extra_target_cfg.push_str(&drv_cfg);
-        }
-        let mob_cfg = mobile_bundle::render_mobile_cargo_config(manifest, None);
-        if !mob_cfg.trim().is_empty() {
-            if !extra_target_cfg.is_empty() {
-                extra_target_cfg.push('\n');
-            }
-            extra_target_cfg.push_str(&mob_cfg);
-        }
         for (tname, tcfg) in manifest.all_target_configs() {
             if tcfg.driver_model.is_some() || targets_driver::is_fpu_isolated(manifest, Some(&tcfg))
             {
@@ -1358,10 +1355,10 @@ fn prepare_build_crate(
         }
     }
     let cargo_cfg_path = build_dir.join(".cargo").join("config.toml");
-    if let Some(cfg_text) = targets_sys::merge_cargo_config(base_cfg, &extra_target_cfg) {
+    if let Some(cfg_text) = targets_sys::merge_cargo_config(base_cfg, &sys_cfg) {
         write_if_changed(&cargo_cfg_path, &cfg_text).map_err(|e| (ExitCode::from(2), e))?;
     } else if cargo_cfg_path.is_file() {
-        let _ = fs::remove_file(&cargo_cfg_path);
+        crate::build_dir::remove_config(&cargo_cfg_path).map_err(|e| (ExitCode::from(2), e))?;
     }
 
     let parsed_aocmap = if let Some(raw_map) = &artifact.aocmap {
@@ -1439,7 +1436,7 @@ fn prepare_build_crate(
     };
 
     Ok(PreparedBuild {
-        build_dir,
+        package: pkg_name,
         manifest_path,
         name,
         is_lib,
@@ -1449,6 +1446,13 @@ fn prepare_build_crate(
         resolved_triple: effective_triple,
         cargo_offline,
     })
+}
+
+fn cargo_config(cmd: &mut Command, manifest: &Path) {
+    let path = manifest.with_file_name(".cargo").join("config.toml");
+    if path.is_file() {
+        cmd.arg("--config").arg(path);
+    }
 }
 
 fn compile_and_build(
@@ -1461,7 +1465,7 @@ fn compile_and_build(
     verbose_rustc: bool,
 ) -> Result<BuiltArtifact, (ExitCode, String)> {
     let PreparedBuild {
-        build_dir,
+        package,
         manifest_path,
         name,
         is_lib,
@@ -1487,6 +1491,7 @@ fn compile_and_build(
         cmd.arg("--offline");
     }
     cmd.arg("--manifest-path").arg(&manifest_path);
+    cargo_config(&mut cmd, &manifest_path);
     if let Some(ref triple) = resolved_triple {
         cmd.arg("--target").arg(triple);
     }
@@ -1499,71 +1504,97 @@ fn compile_and_build(
         cmd.arg("--release");
     }
 
-    if verbose || verbose_rustc {
-        let status = cmd.status().map_err(|err| {
-            (
-                ExitCode::from(2),
-                format!("не удалось запустить `{cargo}`: {err}"),
-            )
-        })?;
-        if !status.success() {
-            return Err((
-                ExitCode::from(1),
-                format!("сборка Rust-кода для {label} завершилась с ошибкой"),
-            ));
-        }
-    } else {
-        cmd.arg("--message-format=json")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let output = cmd.output().map_err(|err| {
-            (
-                ExitCode::from(2),
-                format!("не удалось запустить `{cargo}`: {err}"),
-            )
-        })?;
-        if !output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            if let Some(ref map) = aocmap
-                && let Some(mapped) = aocmap::map_cargo_json_errors(map, &label, &stdout)
-            {
-                return Err((ExitCode::from(1), mapped));
+    let verbose = verbose || verbose_rustc;
+    cmd.arg("--message-format=json");
+    if verbose {
+        cmd.stderr(Stdio::inherit());
+    }
+    let output = cmd.output().map_err(|e| {
+        (
+            ExitCode::from(2),
+            format!("не удалось запустить `{cargo}`: {e}"),
+        )
+    })?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut bin_path = None;
+    let mut library = None;
+    let expected_manifest = manifest_path
+        .canonicalize()
+        .map_err(|e| (ExitCode::from(2), e.to_string()))?;
+    let lib_name = package.replace('-', "_");
+    let mut rendered = String::new();
+    for line in stdout.lines() {
+        let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if let Some(text) = message["message"]["rendered"].as_str() {
+            if verbose {
+                eprint!("{text}");
             }
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let msg = if stderr.trim().is_empty() {
-                format!("внутренняя ошибка сборки Rust-кода для {label}")
-            } else {
-                format!("внутренняя ошибка сборки Rust-кода для {label}:\n{stderr}")
-            };
-            return Err((ExitCode::from(1), msg));
+            rendered.push_str(text);
+        }
+        if message["reason"] != "compiler-artifact"
+            || message["profile"]["test"] == true
+            || message["manifest_path"]
+                .as_str()
+                .and_then(|path| Path::new(path).canonicalize().ok())
+                .as_ref()
+                != Some(&expected_manifest)
+        {
+            continue;
+        }
+        let target = &message["target"];
+        if !is_lib && target["name"] == name && target["kind"][0] == "bin" {
+            bin_path = message["executable"].as_str().map(PathBuf::from);
+        } else if is_lib
+            && target["name"] == lib_name
+            && let Some(kind) = target["kind"][0].as_str()
+        {
+            library = message["filenames"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|f| f.as_str())
+                .map(PathBuf::from)
+                .find(|path| {
+                    matches!(
+                        (kind, path.extension().and_then(|x| x.to_str())),
+                        ("staticlib", Some("a" | "lib"))
+                            | ("cdylib", Some("so" | "dylib" | "dll" | "wasm"))
+                            | ("rlib" | "lib", Some("rlib"))
+                    )
+                });
         }
     }
-
-    let bin_path = if is_lib {
-        None
-    } else {
-        let profile = if release { "release" } else { "debug" };
-        let exe_suffix = match resolved_triple.as_deref() {
-            Some(t) if t.contains("windows") => ".exe",
-            _ => env::consts::EXE_SUFFIX,
-        };
-        let bin_name = format!("{name}{exe_suffix}");
-        let mut target_base = build_dir.join("target");
-        if let Some(ref triple) = resolved_triple {
-            target_base = target_base.join(triple);
+    if !output.status.success() {
+        if !verbose
+            && let Some(ref map) = aocmap
+            && let Some(mapped) = aocmap::map_cargo_json_errors(map, &label, &stdout)
+        {
+            return Err((ExitCode::from(1), mapped));
         }
-        let p = target_base.join(profile).join(bin_name);
-        if !p.is_file() {
-            return Err((
-                ExitCode::from(2),
-                format!("собранный бинарник не найден по пути {}", p.display()),
-            ));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if verbose {
+            rendered.clear();
         }
-        Some(p)
-    };
+        return Err((
+            ExitCode::from(1),
+            format!("сборка Rust-кода для {label} завершилась с ошибкой\n{rendered}{stderr}"),
+        ));
+    }
+    if !is_lib && !bin_path.as_ref().is_some_and(|p| p.is_file()) {
+        return Err((
+            ExitCode::from(2),
+            format!(
+                "Cargo не сообщил исполняемый файл {name} для {}",
+                manifest_path.display()
+            ),
+        ));
+    }
 
     Ok(BuiltArtifact {
         bin_path,
+        library,
         manifest_path,
         bin_name: name,
         is_lib,
@@ -1628,7 +1659,7 @@ fn cmd_init(cwd: &Path, opts: &InitOpts) -> ExitCode {
 
 fn cmd_test(cwd: &Path, opts: &TestOpts) -> ExitCode {
     let PreparedBuild {
-        build_dir: _build_dir,
+        package: _,
         manifest_path,
         name,
         is_lib,
@@ -1660,6 +1691,7 @@ fn cmd_test(cwd: &Path, opts: &TestOpts) -> ExitCode {
         cmd.arg("--offline");
     }
     cmd.arg("--manifest-path").arg(&manifest_path);
+    cargo_config(&mut cmd, &manifest_path);
     if is_lib {
         cmd.arg("--lib");
     } else {
@@ -1680,6 +1712,7 @@ fn cmd_test(cwd: &Path, opts: &TestOpts) -> ExitCode {
             {
                 let mut diag_cmd = Command::new(&cargo);
                 diag_cmd.args(["test", "--no-run"]);
+                cargo_config(&mut diag_cmd, &manifest_path);
                 if cargo_offline {
                     diag_cmd.arg("--offline");
                 }
@@ -1749,6 +1782,10 @@ fn cmd_emit(cwd: &Path, opts: &EmitOpts) -> ExitCode {
         .and_then(|p| p.parent().map(PathBuf::from))
         .unwrap_or_else(|| infer_project_root(cwd, &resolved.file_path));
     let build_dir = resolve_build_dir(cwd, None, &project_root);
+    if let Err(err) = build_dir::validate(&project_root, &build_dir) {
+        eprintln!("ошибка: {err}");
+        return ExitCode::from(2);
+    }
     if let Some(mf) = resolved.manifest.as_ref() {
         if let Err(err) = rustmeta::populate_manifest_extern_crates(
             &source,
@@ -1865,6 +1902,10 @@ fn cmd_check(cwd: &Path, opts: &CheckOpts) -> ExitCode {
     } else {
         resolve_build_dir(cwd, None, &project_root)
     };
+    if let Err(err) = build_dir::validate(&project_root, &check_build_dir) {
+        eprintln!("ошибка: {err}");
+        return ExitCode::from(2);
+    }
     if let Some(mf) = manifest.as_ref() {
         if let Err(err) = rustmeta::populate_manifest_extern_crates(
             &source,
@@ -2036,8 +2077,8 @@ fn cmd_build(cwd: &Path, opts: &BuildOpts) -> ExitCode {
 
     let _ = (&artifact.manifest_path, &artifact.bin_name, artifact.is_lib);
     if let Some(dest) = &opts.out {
-        let Some(ref bin_path) = artifact.bin_path else {
-            eprintln!("ошибка: цель является библиотекой и не имеет бинарника для --out");
+        let Some(bin_path) = artifact.bin_path.as_ref().or(artifact.library.as_ref()) else {
+            eprintln!("ошибка: Cargo не сообщил артефакт для --out");
             return ExitCode::from(2);
         };
         let dest_abs = if dest.is_absolute() {
@@ -2054,6 +2095,10 @@ fn cmd_build(cwd: &Path, opts: &BuildOpts) -> ExitCode {
                 parent.display()
             );
             return ExitCode::from(2);
+        }
+        if dest_abs.is_file() && bin_path.canonicalize().ok() == dest_abs.canonicalize().ok() {
+            println!("{}", dest_abs.display());
+            return ExitCode::SUCCESS;
         }
         if let Err(err) = fs::copy(bin_path, &dest_abs) {
             eprintln!(

@@ -50,8 +50,26 @@ pub fn render_release_profile_spec(spec: &ReleaseProfileSpec) -> String {
     }
 }
 
-fn is_target_triple_key(key: &str) -> bool {
-    key.contains("-linux-") || key.contains("-windows-") || key.contains("-apple-")
+pub(crate) type TargetBlocks = std::collections::BTreeMap<String, (Option<String>, Vec<String>)>;
+
+pub(crate) fn render_blocks(target_blocks: TargetBlocks) -> String {
+    if target_blocks.is_empty() {
+        return String::new();
+    }
+
+    let mut out = String::new();
+    for (triple, (linker, flags)) in target_blocks {
+        out.push_str(&format!("[target.{triple}]\n"));
+        if let Some(l) = linker {
+            out.push_str(&format!("linker = {l:?}\n"));
+        }
+        if !flags.is_empty() {
+            let quoted: Vec<String> = flags.iter().map(|f| format!("{f:?}")).collect();
+            out.push_str(&format!("rustflags = [{}]\n", quoted.join(", ")));
+        }
+        out.push('\n');
+    }
+    out
 }
 
 /// Генерирует `[target.<triple>]` (и `[env]` для статических `musl`-сборок) из `[targets.<triple>]`.
@@ -59,52 +77,40 @@ pub fn render_sys_target_configs(manifest: Option<&AocManifest>) -> String {
     let Some(mf) = manifest else {
         return String::new();
     };
-    let mut sections = Vec::new();
+    let mut blocks = crate::targets_driver::driver_blocks(mf, None, false);
+    for (triple, (linker, flags)) in crate::mobile_bundle::mobile_blocks(mf, None, false) {
+        let block = blocks.entry(triple).or_default();
+        if linker.is_some() {
+            block.0 = linker;
+        }
+        block.1.extend(flags);
+    }
     let mut has_static_musl = false;
-
     for (key, cfg) in mf.all_target_configs() {
-        let triples: Vec<String> = if is_target_triple_key(&key) {
-            vec![key.clone()]
-        } else {
-            match &cfg.triple {
-                Some(toml::Value::String(s)) if is_target_triple_key(s) => vec![s.clone()],
-                Some(toml::Value::Array(arr)) => arr
-                    .iter()
-                    .filter_map(toml::Value::as_str)
-                    .filter(|s| is_target_triple_key(s))
-                    .map(str::to_string)
-                    .collect(),
-                _ => Vec::new(),
-            }
-        };
-
+        let mut triples = cfg.triples();
+        if triples.is_empty() && key.matches('-').count() >= 2 {
+            triples.push(&key);
+        }
         for triple in triples {
-            let block = render_one_sys_target(&triple, &cfg, mf.codegen.crt.as_deref());
-            if triple.contains("musl")
-                && cfg.crt.as_deref().or(mf.codegen.crt.as_deref()) != Some("dynamic")
-            {
-                has_static_musl = true;
+            let block = blocks.entry(triple.into()).or_default();
+            if cfg.linker.is_some() {
+                block.0.clone_from(&cfg.linker);
             }
-            if !block.is_empty() {
-                sections.push(block);
-            }
+            block.1.extend_from_slice(&cfg.rustflags);
+            add_crt(triple, &cfg, mf.codegen.crt.as_deref(), &mut block.1);
+            has_static_musl |= triple.contains("musl")
+                && cfg.crt.as_deref().or(mf.codegen.crt.as_deref()) != Some("dynamic");
         }
     }
-
+    blocks.retain(|_, (linker, flags)| linker.is_some() || !flags.is_empty());
+    let mut text = render_blocks(blocks);
     if has_static_musl {
-        sections.push("[env]\nPKG_CONFIG_ALL_STATIC = \"1\"\n".to_string());
+        text.push_str("[env]\nPKG_CONFIG_ALL_STATIC = \"1\"\n");
     }
-
-    sections.join("\n")
+    text
 }
 
-fn render_one_sys_target(triple: &str, cfg: &TargetConfig, global_crt: Option<&str>) -> String {
-    let mut lines = Vec::new();
-    if let Some(linker) = &cfg.linker {
-        lines.push(format!("linker = {linker:?}"));
-    }
-
-    let mut flags: Vec<String> = cfg.rustflags.clone();
+fn add_crt(triple: &str, cfg: &TargetConfig, global_crt: Option<&str>, flags: &mut Vec<String>) {
     let effective_crt = cfg.crt.as_deref().or(global_crt);
     let crt_flag = match (
         triple.contains("musl"),
@@ -124,17 +130,6 @@ fn render_one_sys_target(triple: &str, cfg: &TargetConfig, global_crt: Option<&s
     {
         flags.push("-C".to_string());
         flags.push(cf.to_string());
-    }
-
-    if !flags.is_empty() {
-        let quoted: Vec<String> = flags.iter().map(|f| format!("{f:?}")).collect();
-        lines.push(format!("rustflags = [{}]", quoted.join(", ")));
-    }
-
-    if lines.is_empty() {
-        String::new()
-    } else {
-        format!("[target.{triple}]\n{}\n", lines.join("\n"))
     }
 }
 
@@ -156,57 +151,58 @@ pub fn apply_triple_to_compile_options(
     triple: &str,
     manifest: Option<&AocManifest>,
     opts: &mut CompileOptions,
-) {
-    let parts: Vec<&str> = triple.split('-').collect();
-    let arch = parts.first().copied().unwrap_or("x86_64");
-    let os = if triple.contains("windows") {
-        "windows"
-    } else if triple.contains("apple-darwin") {
-        "macos"
-    } else if triple.contains("apple-ios") {
-        "ios"
-    } else if triple.contains("android") {
-        "android"
-    } else if triple.contains("linux") {
-        "linux"
-    } else if triple.contains("freebsd") {
-        "freebsd"
-    } else {
-        "unknown"
+) -> Result<(), String> {
+    use std::{
+        collections::BTreeMap,
+        sync::{Mutex, OnceLock},
     };
-    let family = if os == "windows" {
-        "windows"
-    } else if arch == "wasm32" || arch == "wasm64" {
-        "wasm"
-    } else {
-        "unix"
-    };
-    let env = if triple.contains("musl") {
-        "musl"
-    } else if triple.contains("msvc") {
-        "msvc"
-    } else if triple.contains("gnu") {
-        "gnu"
-    } else {
-        ""
-    };
-    let pointer_width = if matches!(arch, "wasm32" | "armv7" | "thumbv7em" | "i686") {
-        32
-    } else {
-        64
-    };
-    let features = opts.target.features.clone();
-    opts.target = TargetSpec {
-        os: os.to_string(),
-        arch: arch.to_string(),
-        family: family.to_string(),
-        env: env.to_string(),
-        pointer_width,
-        features,
-    };
+    static TARGETS: OnceLock<Mutex<BTreeMap<String, (TargetSpec, String)>>> = OnceLock::new();
+    let mut cache = TARGETS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !cache.contains_key(triple) {
+        let out =
+            std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+                .args(["--print", "cfg", "--target", triple])
+                .output()
+                .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let cfg = stdout
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(key, value)| (key, value.trim_matches('"')))
+            .collect::<BTreeMap<_, _>>();
+        let field = |key: &str| {
+            cfg.get(key)
+                .copied()
+                .map(str::to_owned)
+                .ok_or_else(|| format!("rustc: отсутствует {key} для {triple}"))
+        };
+        let target = TargetSpec {
+            arch: field("target_arch")?,
+            os: field("target_os")?,
+            family: cfg.get("target_family").copied().unwrap_or("").to_string(),
+            env: field("target_env")?,
+            pointer_width: field("target_pointer_width")?
+                .parse()
+                .map_err(|_| format!("rustc: неверный target_pointer_width для {triple}"))?,
+            features: Vec::new(),
+        };
+        cache.insert(triple.to_owned(), (target, field("target_endian")?));
+    }
+    let (mut target, endian) = cache[triple].clone();
+    target.features = std::mem::take(&mut opts.target.features);
+    opts.target = target;
+    opts.target_endian = endian;
+    opts.target_triple = Some(triple.to_owned());
     if let Some(mf) = manifest {
         mf.apply_target_overrides(triple, opts);
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -298,8 +294,8 @@ subsystem = \"native\"
 ";
         let mf: AocManifest = toml::from_str(toml_src).unwrap();
         let mut opts = CompileOptions::nostd_default();
-        apply_triple_to_compile_options("thumbv7em-none-eabihf", Some(&mf), &mut opts);
-        assert_eq!(opts.target.arch, "thumbv7em");
+        apply_triple_to_compile_options("thumbv7em-none-eabihf", Some(&mf), &mut opts).unwrap();
+        assert_eq!(opts.target.arch, "arm");
         assert_eq!(opts.target.pointer_width, 32);
         assert!(!opts.alloc);
         assert!(opts.forbid_implicit_panics);
@@ -307,5 +303,49 @@ subsystem = \"native\"
         assert!(opts.fpu_forbid);
         assert!(opts.target.features.contains(&"thumb2".to_string()));
         assert_eq!(opts.windows_subsystem.as_deref(), Some("native"));
+    }
+
+    #[test]
+    fn rustc_layout_and_combined_cargo_config() {
+        let mut opts = CompileOptions::core_default();
+        for (triple, arch, family) in [
+            ("thumbv6m-none-eabi", "arm", ""),
+            ("wasm32-unknown-unknown", "wasm32", "wasm"),
+        ] {
+            apply_triple_to_compile_options(triple, None, &mut opts).unwrap();
+            assert_eq!(opts.target.arch, arch);
+            assert_eq!(opts.target.family, family);
+            assert_eq!(opts.target.pointer_width, 32);
+        }
+        let mf: AocManifest = toml::from_str(
+            r#"[targets.android]
+triple = "aarch64-linux-android"
+linker = "clang"
+rustflags = ["-C","debuginfo=1","-C","opt-level=z"]
+[targets.driver]
+triple = "x86_64-pc-windows-msvc"
+driver_model = "wdk"
+rustflags = ["-C","debuginfo=1","-C","opt-level=z"]
+"#,
+        )
+        .unwrap();
+        let text = render_sys_target_configs(Some(&mf));
+        let cfg: toml::Table = toml::from_str(&text).unwrap();
+        for key in ["aarch64-linux-android", "x86_64-pc-windows-msvc"] {
+            let flags = cfg["target"][key]["rustflags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f.as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                flags
+                    .windows(4)
+                    .filter(|a| *a == ["-C", "debuginfo=1", "-C", "opt-level=z"])
+                    .count(),
+                1
+            );
+        }
+        assert!(text.contains("max-page-size"));
     }
 }

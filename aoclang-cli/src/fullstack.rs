@@ -1,5 +1,4 @@
 use std::env;
-use std::fs;
 use std::io::ErrorKind;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -76,6 +75,21 @@ pub fn prepare_fullstack_plan(
     let server_entry = resolve_side_entry(&project_root, &manifest, &server_cfg, "server")?;
     let frontend_entry = resolve_side_entry(&project_root, &manifest, &frontend_cfg, "frontend")?;
 
+    // Dry runs resolve dependencies through separate Cargo projects. Check both
+    // of them before writing even the first side's marker or project lock.
+    let mut roots = vec!["server", "client"];
+    if opts.dry_run {
+        for (cfg, resolver) in [
+            (&server_cfg, "server/rustmeta-resolve"),
+            (&frontend_cfg, "client/rustmeta-resolve"),
+        ] {
+            if !manifest.rust_dependencies.is_empty() || !cfg.rust_dependencies.is_empty() {
+                roots.push(resolver);
+            }
+        }
+    }
+    crate::build_dir::prepare(&project_root, &build_dir, &roots)
+        .map_err(|e| (ExitCode::from(2), e))?;
     let server_side = prepare_side_crate(
         cwd,
         &project_root,
@@ -229,6 +243,7 @@ fn run_fullstack_dev(cwd: &Path, opts: &DevOpts) -> Result<(), (ExitCode, String
 
     let mut run_cmd = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     run_cmd.arg("run");
+    crate::cargo_config(&mut run_cmd, &plan.server.crate_dir.join("Cargo.toml"));
     if plan.server.cargo_offline {
         run_cmd.arg("--offline");
     }
@@ -268,6 +283,7 @@ fn run_cargo_step(
 ) -> Result<(), (ExitCode, String)> {
     let mut cmd = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     cmd.arg(subcmd);
+    crate::cargo_config(&mut cmd, &crate_dir.join("Cargo.toml"));
     if cargo_offline {
         cmd.arg("--offline");
     }
@@ -409,7 +425,9 @@ fn prepare_side_crate(
         .unwrap_or(&default_triple)
         .to_string();
 
-    targets_sys::apply_triple_to_compile_options(&triple, Some(manifest), &mut opts);
+    opts.debug_assertions = !is_release;
+    targets_sys::apply_triple_to_compile_options(&triple, Some(manifest), &mut opts)
+        .map_err(|e| (ExitCode::from(2), e))?;
 
     let mut features = opts.target.features.clone();
     if !features.iter().any(|f| f == role) {
@@ -651,7 +669,7 @@ fn prepare_side_crate(
     if let Some(cfg_text) = targets_sys::merge_cargo_config(base_cfg, &sys_cfg) {
         crate::write_if_changed(&cargo_cfg_path, &cfg_text).map_err(|e| (ExitCode::from(2), e))?;
     } else if cargo_cfg_path.is_file() {
-        let _ = fs::remove_file(&cargo_cfg_path);
+        crate::build_dir::remove_config(&cargo_cfg_path).map_err(|e| (ExitCode::from(2), e))?;
     }
 
     let resolved_offline = match cargo_offline {

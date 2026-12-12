@@ -1,3 +1,4 @@
+import { MATH_FUNCTIONS } from '@/core/advisor/mathCatalog';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { CompletionContext } from '@codemirror/autocomplete';
@@ -1014,4 +1015,20 @@ describe('Context-aware aoc-lang completion, hover & WASM symbol recovery', () =
       resolveHoverInfo(implHoverDoc, implHoverDoc.indexOf('coords([])') + 2, [], 'core')?.signature,
     ).toBe('Pair.coords(other: List<List<U>>) -> (int, int)');
   });
+});
+
+it('suggests catalogue functions and infers Unicode character ranges', () => {
+  for (const profile of ['aoc','core'] as const) {
+    expect(optionLabels(completeAt('log2|',[],true,profile))).toContain('log2');
+  }
+  for(const expr of ["'а'..='я'", "range('A','Z',2)"]){
+    const src = `part1:\n    for c in ${expr}:\n        print(c)`;
+    expect(resolveHoverInfo(src,src.lastIndexOf('c'),[])?.signature).toBe('c: Char');
+  }
+});
+
+it('matches the compiler math catalogue',()=>{
+  const text = readFileSync(resolve(__dirname,'../../../aoclang-core/src/math.rs'),'utf8');
+  const entries = [...text.matchAll(/^\s*"(\w+)"\(([^)]*)\) -> (\w+) = .*?, "(.*?)";/gm)];
+  expect(MATH_FUNCTIONS).toEqual(entries.map(row=>row.slice(1)));
 });

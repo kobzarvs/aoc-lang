@@ -110,11 +110,11 @@ export const aoclangLanguage = StreamLanguage.define<AocLangState>({
         if (stream.eol()) state.inString = false;
         return 'escape';
       }
-      if (stream.match(/\{\{|\}\}/)) {
+      if (quote === '"' && stream.match(/\{\{|\}\}/)) {
         if (stream.eol()) state.inString = false;
         return 'escape';
       }
-      if (stream.match(/\{(?:int|uint|float|ident|word|char|rest|ws|_)\}/)) {
+      if (quote === '"' && stream.match(/\{[^{}"\n]+\}/)) {
         if (stream.eol()) state.inString = false;
         return 'meta';
       }
@@ -155,6 +155,7 @@ export const aoclangLanguage = StreamLanguage.define<AocLangState>({
       return 'string';
     }
 
+    if (stream.match(/^#(?:define|if|ifdef|ifndef|else|endif|undef)\b/i)) return 'meta';
     if (stream.match(/^@[A-Za-z_][A-Za-z0-9_]*/)) {
       return 'meta';
     }

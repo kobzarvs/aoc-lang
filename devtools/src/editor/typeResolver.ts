@@ -1,3 +1,4 @@
+import { MATH_FUNCTIONS } from '../core/advisor/mathCatalog';
 import {
   MEMBERS_BY_NAME,
   MEMBERS_BY_RECEIVER,
@@ -1784,6 +1785,10 @@ function listItemOf(ty: AocType): AocType {
   return T_UNKNOWN;
 }
 
+function rangeItem(raw: string, ty: AocType): AocType {
+  return ty.kind === 'Char' || /^(['"])(?:\\.|[^\\])\1$/u.test(raw.trim()) ? T_CHAR : T_INT;
+}
+
 function inferBuiltinCallReturnType(
   fname: string,
   argExprs: string[],
@@ -1804,7 +1809,16 @@ function inferBuiltinCallReturnType(
     return inferExprTypeInternal(eqMatch ? eqMatch[1]! : raw, env, fnEnv, depth + 1);
   };
 
+  const math = MATH_FUNCTIONS.find(([name]) => name === fname);
+  if (math) {
+    const out = math[2] === 'Bool' ? T_BOOL : T_FLOAT;
+    const first = unwrapOpt(argType(0)).type;
+    return argExprs.length === 1 && (first.kind === 'List' || first.kind === 'Set') ? tList(out) : out;
+  }
+
   switch (fname) {
+    case 'range':
+      return tList(rangeItem(argExprs[0] ?? '', argType(0)));
     case 'input':
     case 'str':
       return T_STR;
@@ -2746,7 +2760,8 @@ function inferExprTypeInternal(
   // Ranges `a..b` and `a..=b` bind tighter than binary arithmetic / set ops (`1..=len(s) -- it`)
   const rangeOp = findTopLevelBinaryOp(expr, ['..=', '..']);
   if (rangeOp) {
-    return tList(T_INT);
+    const start = expr.slice(0,rangeOp.idx);
+    return tList(rangeItem(start, inferExprTypeInternal(start,env,fnEnv,depth+1)));
   }
 
   // Unary minus `-v` on vector or number
@@ -3012,9 +3027,6 @@ function inferIterableType(
   depth: number,
 ): { kind: 'Range' } | { kind: 'Type'; ty: AocType } {
   const trimmed = rawIter.trim();
-  if (/^range\s*\(/.test(trimmed)) {
-    return { kind: 'Range' };
-  }
   const ty = unwrapOpt(inferExprTypeInternal(trimmed, env, fnEnv, depth)).type;
   if (ty.kind === 'Unknown' && splitTopLevel(trimmed, '..').length > 1) {
     return { kind: 'Range' };

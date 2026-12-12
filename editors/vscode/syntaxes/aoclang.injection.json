@@ -219,6 +219,7 @@
     },
     "aoc-comments": {
       "patterns": [
+        { "name": "keyword.control.directive.aoclang", "match": "^\\s*#(?:define|if|ifdef|ifndef|else|endif|undef)\\b" },
         {
           "name": "comment.line.double-slash.aoclang",
           "match": "//.*$"
@@ -243,7 +244,7 @@
           "end": "'",
           "patterns": [
             {
-              "include": "#aoc-string-escapes"
+              "name": "constant.character.escape.aoclang", "match": "\\\\."
             }
           ]
         }
@@ -261,7 +262,7 @@
         },
         {
           "name": "variable.parameter.placeholder.aoclang",
-          "match": "\\{(int|uint|float|ident|word|char|rest|ws|_)\\}"
+          "match": "\\{[^{}\"\\n]+\\}"
         }
       ]
     },

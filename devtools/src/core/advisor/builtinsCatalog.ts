@@ -1,3 +1,4 @@
+import { MATH_FUNCTIONS } from './mathCatalog';
 import type { BuiltinDoc, BuiltinProfile, MemberDoc, ReceiverKind } from '../domain/schemas';
 
 export interface VisFuncDoc {
@@ -690,6 +691,9 @@ export const MEMBERS_BY_NAME: ReadonlyMap<string, readonly MemberDoc[]> = (() =>
  * Pure receiver methods live in `AOCLANG_MEMBERS`.
  */
 export const AOCLANG_BUILTINS: BuiltinDoc[] = [
+  ...MATH_FUNCTIONS.map(([name,params,result,summaryRu]):BuiltinDoc=>({
+    name, kind:'fn',profile:'std',summaryRu, signature: `${name}(${params}) -> ${result}`,
+  })),
   // Core I/O, Conversions & Collections
   { name: 'input', kind: 'fn', signature: 'input([year], [file]) -> Str', summaryRu: 'Читает вход дня (в WASM автоматически подставляется активный тест или ваш input.txt).' },
   { name: 'print', kind: 'fn', signature: 'print(args...)', summaryRu: 'Печатает результат текущей части (последняя строка используется как ответ).' },

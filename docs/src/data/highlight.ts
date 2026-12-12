@@ -200,17 +200,18 @@ export function highlightAocLineRaw(line: string): string {
         else j += 1;
       }
       if (j < n) j += 1;
-      const rawStr = escapeHtml(line.slice(i, j)).replace(
-        /\{(int|uint|float|ident|word|char|rest|ws|_)\}/g,
-        '<span class="tok-ph">{$1}</span>'
-      );
+      const escaped = escapeHtml(line.slice(i,j));
+      const rawStr = quote === '"' ? escaped.replace(
+        /\{\{|\}\}|\{[^{}]+\}/g,
+        token => token === '{{' || token === '}}' ? token : `<span class="tok-ph">${token}</span>`
+      ) : escaped;
       out += `<span class="tok-str">${rawStr}</span>`;
       i = j;
       continue;
     }
 
     // Attributes like @repr(C), @derive(Clone)
-    if (line[i] === '@') {
+    if (line[i] === '@' || line[i] === '#') {
       let j = i + 1;
       while (j < n && /[A-Za-z0-9_]/.test(line[j]!)) j += 1;
       out += `<span class="tok-sec">${escapeHtml(line.slice(i, j))}</span>`;

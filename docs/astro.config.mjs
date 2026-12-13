@@ -109,6 +109,7 @@ export default defineConfig({
           items: [
             { label: 'Синтаксис и выражения', slug: 'reference/syntax' },
             { label: 'Модули, профили и FFI', slug: 'reference/modules-and-ffi' },
+            { label: 'Встроенные имена и математика', slug: 'reference/builtins' },
             { label: 'Коллекции и сетки', slug: 'reference/collections' },
             { label: 'Векторные маски (Octave)', slug: 'reference/datasets-octave' },
             { label: 'Ввод и разбор текста', slug: 'reference/io-and-parsing' },

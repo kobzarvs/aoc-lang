@@ -14,6 +14,12 @@ import IdeLauncher from '../../../components/IdeLauncher.astro';
 
 ---
 
+## Helix и языковой сервер
+
+В корне репозитория выполните `make install-helix`. Установщик собирает грамматику Tree-sitter, копирует запросы подсветки и обновляет `languages.toml`. Для запуска LSP добавьте каталог с `aoclang-lsp` в `PATH` перед запуском Helix. Проверьте конфигурацию командой `hx --health aoclang`.
+
+Для редакторов с поддержкой LSP выполните `make build-rust` и укажите `target/release/aoclang-lsp` как команду запуска сервера для файлов `.aoc`.
+
 ## Настройка рабочей среды
 
 <Tabs>

@@ -1,6 +1,6 @@
 ---
 title: Модули, профили и FFI
-description: Манифест aoclang.toml, локальный import, границы pub и .aocmeta, разделение стандартной библиотеки (22 + 33 + 91), Rust/C/C++ FFI, no_std и 5 прикладных профилей.
+description: Манифест aoclang.toml, локальный import, границы pub и .aocmeta, разделение стандартной библиотеки, Rust/C/C++ FFI, no_std и 5 прикладных профилей.
 sidebar:
   order: 2
 ---
@@ -27,8 +27,78 @@ import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
 | `aoclangc run` | Сборка и запуск приложения (или обеих частей в профиле `AoC`) |
 | `aoclangc test` | Запуск встроенных блоков `test "имя":` |
 | `aoclangc emit` | Вывод сгенерированного Rust-кода без сборки |
-| `aoclangc bundle` | Синтез пакетов для десктопа/мобильных (`.app`/`.msi`/`.AppImage`, `.xcframework`/JNI) |
-| `aoclangc dev --fullstack` | Оркестратор сервера (`axum`) и клиента (`wasm-bindgen`) для профиля `4D` |
+| `aoclangc bundle` | Готовит файлы для последующей упаковки средствами целевой платформы |
+| `aoclangc dev --fullstack` | Собирает сервер и клиент для wasm32, запускает сервер |
+
+`--profile` выбирает профиль при `init`. Для существующего проекта измените `profile` в `aoclang.toml`. В профиле Core используйте `fn main()`. Для `common:` и `part1:` выберите AoC.
+
+<details>
+<summary>Все команды и опции из справки CLI</summary>
+
+{/* BEGIN generated */}
+
+```text
+aoc / aoclangc — компилятор и раннер для .aoc-файлов (aoclang)
+
+Использование:
+  aoclangc init [каталог] [--profile core|aoc|no_std]  Создать проект с aoclang.toml
+  aoc run [файл|имя] [опции]      Собрать и запустить .aoc-файл или проект
+  aoc build [файл|имя] [опции]    Собрать нативный бинарник или библиотеку
+  aoclangc test [файл|имя] [фильтр] [опции] Собрать и запустить тесты (`test "...":`)
+  aoclangc bundle [каталог|aoclang.toml] [опции] Подготовить файлы и сценарии упаковки (desktop/mobile)
+  aoclangc dev --fullstack [каталог|aoclang.toml] [опции] Собрать фронтенд (wasm32) и запустить сервер
+  aoc check [файл|имя] [опции]    Быстро проверить синтаксис и типы без rustc
+  aoc emit [файл|имя]             Вывести сгенерированный Rust-код в stdout
+  aoc <файл|имя> [опции]          Сокращение для `aoc run`
+
+Опции `run`:
+  -r, --release                   Сборка с оптимизациями (--release)
+  -p, --part <1|2>                Запустить только указанную часть (AOC_PART)
+  -i, --input <файл>              Указать файл ввода (AOC_INPUT)
+      --build-dir <каталог>       Каталог кэша сборки (по умолчанию .aocbuild)
+  -v, --verbose                   Показать вывод cargo build
+      --verbose-rustc             Показать сырой вывод rustc без .aocmap
+
+Опции `build`:
+      --target <трипл|имя>        Целевой трипл или имя цели из [targets.*]
+  -r, --release                   Сборка с оптимизациями (--release)
+  -o, --out <путь>                Скопировать собранный бинарник в указанный путь
+      --build-dir <каталог>       Каталог кэша сборки (по умолчанию .aocbuild)
+  -v, --verbose                   Показать вывод cargo build
+      --verbose-rustc             Показать сырой вывод rustc без .aocmap
+
+Опции `test`:
+      --filter <строка>           Фильтр имён тестов (или второй позиционный аргумент)
+      --build-dir <каталог>       Каталог кэша сборки (по умолчанию .aocbuild)
+  -v, --verbose                   Показать вывод cargo test
+      --verbose-rustc             Показать сырой вывод rustc без .aocmap
+
+Опции `bundle`:
+      --target <цель>             Платформа: macos, windows, linux, all, ios, android, mobile
+  -o, --out <каталог>             Каталог вывода артефактов (по умолчанию dist)
+
+Опции `dev`:
+      --fullstack                 Включить режим full-stack (обязательный флаг)
+      --addr <хост:порт>          Адрес dev-сервера (по умолчанию AOC_DEV_ADDR или 127.0.0.1:3000)
+      --check-only                Проверить сборку фронтенда и сервера без запуска
+      --dry-run                   Сформировать план и исходники без вызова cargo
+  -r, --release                   Сборка с оптимизациями (--release)
+      --build-dir <каталог>       Каталог кэша сборки (по умолчанию .aocbuild)
+  -v, --verbose                   Показать вывод cargo
+      --verbose-rustc             Показать сырой вывод rustc
+
+Опции `check`:
+      --json                      Вывести диагностики в формате JSON (для IDE)
+      --stdin                     Прочитать исходный код из stdin
+
+Общие опции:
+  -h, --help                      Показать эту справку
+  -V, --version                   Показать версию
+```
+
+{/* END generated */}
+
+</details>
 
 При сборке CLI сначала проверяет, сможет ли Cargo разрешить зависимости проекта из локального кэша. Если проверка прошла, сборка идёт с `--offline`. Если нужны недостающие зависимости, Cargo использует свои настройки сети. Переменная `AOCLANG_OFFLINE=1` включает обязательную сборку без сети и для обычных проектов, и для обеих частей `dev --fullstack`.
 
@@ -46,7 +116,7 @@ alloc = true                    # false отключает кучу в no_std
 panic = "unwind"                # "unwind" | "abort" | "trap"
 
 [codegen]
-overflow = "checked"            # Core: "checked", AoC: "cargo-default", NoStd: "wrapping"
+overflow = "checked"            # Core: "checked", AoC: "cargo_default", NoStd: "wrapping"
 forbid_implicit_panics = false
 fpu = "enabled"                 # в драйверах: "forbid"
 forbid_unsafe_in_app = false
@@ -88,15 +158,9 @@ import std::aoc::*                 // подключение AoC-библиот�
 
 ---
 
-## Разделение стандартной библиотеки (`22 + 33 + 91 = 146`)
+## Стандартная библиотека
 
-Все 146 встроенных функций чётко разделены на три уровня в зависимости от профиля:
-
-| Уровень | Кол-во | Где доступен | Примеры и ограничения |
-|---|---:|---|---|
-| **`core::prelude`** | 22 | Все профили (`NoStd`, `Core`, `AoC`) | `int`, `abs`, `min`, `max`, `sign`, `isqrt`, `divmod`, `gcd`, `lcm`, `clamp`, `len`, `fail` *(запрещён при `forbid_implicit_panics`)*; float-математика (`float`, `sqrt`, `floor`, `ceil`, `round` — скрыты при `fpu = "forbid"`); аллоцирующие (`str`, `list`, `set`, `range`, `repeat` — скрыты при `alloc = false`) |
-| **`std::prelude`** | 33 | `Core` и `AoC` | `print`, `dbg`, `tap`, агрегаты и последовательности (`sum`, `prod`, `sorted`, `sorted!`, `reversed`, `zip`, `pairs`, `triples`, `count_by`, `group_by`, `unique`, `transpose`, `flatten`, `find`, `all`, `any`, `mean`, `median`, `cumsum`, `diff`, `bsearch`, `windows`, `chunks`, `take`, `drop`, `enumerate`, `rle`, `count`, `most_common`, `least_common`) |
-| **`aoc::prelude`** | 91 | Автоматически в `AoC` (или `import std::aoc::*` в `Core`) | `input`, геометрия (`Grid`, `Rectangle`, `Segment`, `Ray`, `Line`, `Circle`, `manhattan`, `shoelace2`, ...), направления (`DIRS4`, `DIRS8`, `NORTH..WEST`, `turn_left`, ...), графы и комбинаторика (`bfs`, `dijkstra`, `astar`, `toposort`, `count_paths`, `max_clique`, `crt`, `solve`, `cycle`, `fixpoint`, `permutations`, `combinations`, ...) |
+В справочнике [«Встроенные имена и математика»](../builtins/) перечислены имена для каждого профиля, ограничения `alloc` и `fpu` и сигнатуры математических функций.
 
 ---
 
@@ -184,13 +248,13 @@ fn main():
   <TabItem label="4B · Десктоп-приложения">
     - **Оконная подсистема:** `[targets.<win>] subsystem = "windows"` добавляет `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`.
     - **Реентерабельные коллбэки (MVU):** замыкания `LocalFuncN` в `Core` не используют `RefCell`, поэтому обработчики событий UI безопасно вызывают друг друга повторно.
-    - **Упаковка:** `aoclangc bundle` формирует метаданные и пакеты `.app`/`.dmg` (`Info.plist`), `.msi`/`.rc` и `.AppImage`/`.desktop`.
+    - **Упаковка.** `bundle` готовит структуру `.app` и сценарий `package_dmg.sh` для macOS, ресурсы и шаблон WiX для Windows, `AppDir` для Linux. Чтобы получить установщик или образ, выполните упаковку отдельно на целевой платформе.
   </TabItem>
 
   <TabItem label="4D · Full-Stack Веб">
     - **Единая кодовая база с изоляцией секретов:** ветви `when target(feature = "server")` и `when target(feature = "frontend")` отсекаются до кодогенерации.
     - **Анализ утечек (`E_CROSS_BOUNDARY_LEAK`):** компилятор не позволит вызвать `@server_only`-функцию или серверный крейт из клиентского кода под `wasm32`.
-    - **JSON и DOM:** `json_i64 = "string"` / `JsInt` (безопасный диапазон `i53` в JS) и RAII-обёртки DOM `EventListenerGuard` в `aoclang-rt-std` (`web` feature). `aoclangc dev --fullstack` запускает сервер `axum` и клиент `wasm-bindgen`.
+    - **JSON и DOM:** `json_i64 = "string"` / `JsInt` (безопасный диапазон `i53` в JS) и RAII-обёртки DOM `EventListenerGuard` в `aoclang-rt-std` (`web` feature). `aoclangc dev --fullstack` передаёт серверу `AOC_DEV_ADDR` и `AOC_FRONTEND_DIST`. Откройте клиент в браузере самостоятельно.
   </TabItem>
 
   <TabItem label="4A-drv · Драйверы (no_std)">
@@ -221,7 +285,7 @@ fn main():
   </TabItem>
 
   <TabItem label="4C · Мобильные (iOS / Android)">
-    - **iOS:** сборка `staticlib`, генерация `module.modulemap`, `xcframework`, Swift `throws`-обёрток и вывод логов в `os_log`.
-    - **Android:** сборка `cdylib` с выравниванием страниц ELF 16 КБ (`-Wl,-z,max-page-size=16384`), упаковкой `libc++_shared.so`, шаблонами JNI (`OnceLock<JavaVM>`, `GlobalRef`, `with_local_frame`) и логгером `__android_log_write`, а также безопасной 32-битной конвертацией индексов `usize::try_from`.
+    - **iOS.** `bundle` создаёт `module.modulemap`, обёртки Swift и сценарий `build_xcframework.sh` для сборки XCFramework.
+    - **Android.** `bundle` готовит шаблоны JNI и сценарий `build_android_cdylib.sh`. Для сборки библиотеки потребуется Android NDK.
   </TabItem>
 </Tabs>

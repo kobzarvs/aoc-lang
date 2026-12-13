@@ -21,7 +21,7 @@ import { withBase } from '../../../data/paths';
 | Целые по умолчанию | `Int` (`i64`) и `Float` (`f64`) | `Int` (`i64`) + явные `i8..i128`, `u8..u128`, `isize`, `usize`, `f32`, `Bytes` |
 | Переполнение целых | По умолчанию как в Cargo (`wrapping` в `release`) | По умолчанию **`checked`** (безопасная остановка при переполнении) |
 | Ошибки | `Opt<T>` (`null`, `!`, `??`) | `Opt<T>` для отсутствия + `Result<T, E>` (`Ok`, `Err`, `?`) для ошибок |
-| Стандартная библиотека | `core` + `std` + все 91 алгоритмов AoC (`Grid`, `bfs`, ...) | `core` + `std` (алгоритмы AoC подключаются через `import std::aoc::*`) |
+| Стандартная библиотека | `core` + `std` + [набор AoC](../../reference/builtins/) (`Grid`, `bfs`, ...) | `core` + `std` (алгоритмы AoC подключаются через `import std::aoc::*`) |
 | Ключевые слова | 21 общее слово (`import`/`use` в прологе; `struct`/`enum`/`type`/`impl` и `pub` на уровне файла и в теле секции) | +15 слов: `import`, `pub`, `struct`, `enum`, `impl`, `unsafe`, `extern`, `when`, `type`, `as`, `let`, `mut`, `async`, `await`, `test` |
 
 <Aside type="tip" title="Собственный профиль не ломает старые AoC-решения">

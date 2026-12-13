@@ -6,7 +6,8 @@ description: >-
   (aoclang-wasm), Chrome MV3 DevTools Studio extension (devtools/), VS Code
   grammar (editors/vscode/), and Astro Starlight documentation portal (docs/).
   Use whenever modifying language semantics, fixing compiler or WASM interpreter
-  bugs, adding stdlib/algorithm features, updating editor tooling, or building
+  bugs, adding stdlib/algorithm features, changing CLI flags or manifest defaults,
+  updating language documentation or editor tooling, or building
   and verifying the docs site or Chrome extension.
 ---
 
@@ -54,13 +55,22 @@ npm --prefix devtools run build
 (Remind the user to click **Reload** in `chrome://extensions` AND close/reopen the Chrome DevTools window so `WasmWorkerRunner` drops its cached in-memory `WebAssembly.Module`.)
 
 ### Docs Portal (`https://kobzarvs.github.io/aoc-lang/`)
+For every language, runtime, CLI or editor change, identify the observable difference before editing. Ship the affected Russian docs and a regression in the same patch. For internal-only changes, record why public behavior is unchanged in the review summary.
+- Check actual defaults and error paths in the implementation. Search `SPEC.md` and `docs/src/content/docs` for old names, aliases, counts and contradictory claims. Update the relevant guide, reference, examples and diagnostic advice. Check `docs/astro.config.mjs` navigation for new pages.
+- Compare AoC, Core and no_std availability, native debug/release and browser support. Use a minimal runnable example in its actual profile and assert its output or diagnostic. Check both the inline runner and the IDE when changing profile selection. Never mark a broken complete example as `snippet`.
+- For prelude, math or CLI changes regenerate the marked regions in `reference/builtins.mdx` and `reference/modules-and-ffi.mdx` with `UPDATE_AOC_DOCS=1 cargo test --locked -p aoclang-cli --test docs_reference`. Review the diff against CLI parsing and code generation. Update surrounding prose and sample manifests separately. Generated names and help cannot validate semantics.
+- Run the applicable checks below with current WASM artifacts. The normal CI run must check generated content without the update flag. Inspect actual browser screenshots for changed UI and record paths and results.
+
 The site deploys under subpath `DOCS_BASE=/aoc-lang`:
 - Every internal link in `.mdx` and `.astro` components must use relative paths (`./...`, `../...`) or `withBase(...)` from `docs/src/data/paths.ts` — never hardcoded root `/...`.
 - Every unmarked ```` ```aoclang ```` / ```` ```aoc ```` code block in `docs/src/content/docs/` and every preset in `docs/src/data/presets.json` (`presets.ts`) must compile cleanly through `aoclang_core`. Mark intentional sectionless/partial fragments with ```` ```aoclang snippet ```` and intentional negative examples with ```` ```aoclang compile-error ```` (preserving Shiki TextMate highlighting via Expressive Code meta options).
 
 ```bash
+cargo test --locked -p aoclang-cli --test docs_reference
+cargo test --locked --manifest-path aoclang-wasm/Cargo.toml --test integration docs_
 npm --prefix docs run check
 npm --prefix docs run build:pages
+(cd devtools && npx playwright test -c playwright.docs.config.ts)
 ```
 
 When verifying UI changes in headless Chrome, mount `docs/dist` at `/aoc-lang/` and check:

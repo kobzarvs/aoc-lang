@@ -111,8 +111,8 @@ aoc / aoclangc — компилятор и раннер для .aoc-файлов
   aoc run [файл|имя] [опции]      Собрать и запустить .aoc-файл или проект
   aoc build [файл|имя] [опции]    Собрать нативный бинарник или библиотеку
   aoclangc test [файл|имя] [фильтр] [опции] Собрать и запустить тесты (`test \"...\":`)
-  aoclangc bundle [каталог|aoclang.toml] [опции] Сформировать пакеты ОС (desktop/mobile)
-  aoclangc dev --fullstack [каталог|aoclang.toml] [опции] Запустить сервер и фронтенд (wasm32)
+  aoclangc bundle [каталог|aoclang.toml] [опции] Подготовить файлы и сценарии упаковки (desktop/mobile)
+  aoclangc dev --fullstack [каталог|aoclang.toml] [опции] Собрать фронтенд (wasm32) и запустить сервер
   aoc check [файл|имя] [опции]    Быстро проверить синтаксис и типы без rustc
   aoc emit [файл|имя]             Вывести сгенерированный Rust-код в stdout
   aoc <файл|имя> [опции]          Сокращение для `aoc run`

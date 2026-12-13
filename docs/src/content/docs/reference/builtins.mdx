@@ -1,0 +1,119 @@
+---
+title: Встроенные имена и математика
+description: Какие имена доступны в AoC, Core и no_std, как подключить алгоритмы и вызвать математические функции.
+---
+
+import TryInPlayground from '../../../components/TryInPlayground.astro';
+
+## Как выбрать профиль
+
+В AoC функции для задач доступны сразу. В Core подключите нужное имя через `import std::aoc::input` или весь набор через `import std::aoc::*`. Импорт не меняет точку входа Core — программу по-прежнему запускает `fn main()`.
+
+В `no_std` нет стандартной библиотеки. Для работы с кучей включите `alloc = true` в [манифесте](../modules-and-ffi/). Параметр `fpu = "forbid"` в секции `[codegen]` исключает функции, требующие вычислений с плавающей точкой.
+
+## Пример вычислений в Core
+
+`hypot` вычисляет длину гипотенузы, а `round_ties_even` округляет половины к ближайшему чётному целому.
+
+```aoclang profile="core"
+fn main():
+    print(log2(1024), hypot(3, 4), isfinite(pi()))
+    print(round_ties_even(2.5), round_ties_even(3.5))
+```
+
+<TryInPlayground title="Логарифм, гипотенуза и округление" name="math-core" profile="core" code={`fn main():
+    print(log2(1024), hypot(3, 4), isfinite(pi()))
+    print(round_ties_even(2.5), round_ties_even(3.5))`} />
+
+Ожидаемый вывод
+
+```text
+10.0 5.0 true
+2.0 4.0
+```
+
+## Имена по группам
+
+Список включает функции, типы и константы. В нём нет методов отдельных типов и имён из модулей проекта.
+
+{/* BEGIN generated */}
+
+### Все профили (12)
+
+`int`, `abs`, `min`, `max`, `sign`, `isqrt`, `divmod`, `gcd`, `lcm`, `clamp`, `len`, `fail`
+
+### Все профили с поддержкой FPU (5)
+
+`float`, `sqrt`, `floor`, `ceil`, `round`
+
+### Все профили с alloc (5)
+
+`str`, `list`, `set`, `range`, `repeat`
+
+### Core и AoC (33)
+
+`print`, `dbg`, `tap`, `sum`, `prod`, `sorted`, `sorted!`, `reversed`, `zip`, `pairs`, `triples`, `count_by`, `group_by`, `unique`, `transpose`, `flatten`, `find`, `all`, `any`, `mean`, `median`, `cumsum`, `diff`, `bsearch`, `windows`, `chunks`, `take`, `drop`, `enumerate`, `rle`, `count`, `most_common`, `least_common`
+
+### AoC и явный импорт в Core (92)
+
+`input`, `Grid`, `RectIndex`, `Bits`, `in_rect`, `count_in_rect`, `dot`, `cross`, `ccw`, `perp`, `is_parallel`, `is_perp`, `unit_step`, `dist`, `dist2`, `Rectangle`, `Rect`, `Box`, `bbox`, `Segment`, `Ray`, `ray_through`, `Line`, `Circle`, `Sphere`, `intersects`, `intersect`, `bfs`, `dfs`, `path`, `dijkstra`, `components`, `toposort`, `fixpoint`, `cycle`, `crt`, `solve`, `extrapolate`, `DIRS4`, `DIRS8`, `NORTH`, `EAST`, `SOUTH`, `WEST`, `LEFT`, `RIGHT`, `FORWARD`, `BACK`, `rotate`, `roll`, `rotate!`, `roll!`, `rotate_to`, `roll_to`, `rotate_to!`, `roll_to!`, `repeat_to`, `period`, `period_len`, `divisors`, `permutations`, `combinations`, `comb_rep`, `product`, `choices`, `subsets`, `all_pairs`, `choose`, `factorial`, `bfs_multi`, `dijkstra_path`, `dijkstra_best`, `astar`, `graph`, `digraph`, `wgraph`, `wdigraph`, `count_paths`, `max_clique`, `merge_intervals`, `subtract_intervals`, `covered_len`, `turn_left`, `turn_right`, `turn_back`, `manhattan`, `mod_pow`, `mod_inv`, `digits`, `from_digits`, `shoelace`, `shoelace2`
+
+## Математические функции (51)
+
+Доступны в Core и AoC с поддержкой FPU. `log(x)` равнозначен `ln(x)`. Для другого основания используйте `log(x, base)`.
+
+| Вызов | Результат |
+|---|---|
+| `log2(x) -> Float` | Двоичный логарифм. log2(1024) = 10. |
+| `log10(x) -> Float` | Десятичный логарифм. |
+| `ln(x) -> Float` | Натуральный логарифм. |
+| `log(x, base) -> Float` | Логарифм по заданному основанию. Без основания вычисляется ln(x). |
+| `log1p(x) -> Float` | Точный ln(1 + x) для малых x. |
+| `ln_1p(x) -> Float` | Натуральный логарифм единицы плюс x. |
+| `exp(x) -> Float` | Число e в степени x. |
+| `exp2(x) -> Float` | Два в степени x. |
+| `exp10(x) -> Float` | Десять в степени x. |
+| `expm1(x) -> Float` | Точная разность exp(x) и единицы. |
+| `exp_m1(x) -> Float` | Значение exp(x) минус один. |
+| `pow(x, y) -> Float` | Возведение x в степень y. |
+| `cbrt(x) -> Float` | Кубический корень. |
+| `hypot(x, y) -> Float` | Длина гипотенузы с катетами x и y. |
+| `sin(x) -> Float` | Синус угла в радианах. |
+| `cos(x) -> Float` | Косинус угла в радианах. |
+| `tan(x) -> Float` | Тангенс угла в радианах. |
+| `cot(x) -> Float` | Котангенс угла в радианах. |
+| `sec(x) -> Float` | Секанс угла в радианах. |
+| `csc(x) -> Float` | Косеканс угла в радианах. |
+| `asin(x) -> Float` | Арксинус в радианах. |
+| `acos(x) -> Float` | Арккосинус в радианах. |
+| `atan(x) -> Float` | Арктангенс в радианах. |
+| `atan2(y, x) -> Float` | Угол вектора (x, y) с учётом четверти. |
+| `acot(x) -> Float` | Арккотангенс в радианах. |
+| `sinh(x) -> Float` | Гиперболический синус. |
+| `cosh(x) -> Float` | Гиперболический косинус. |
+| `tanh(x) -> Float` | Гиперболический тангенс. |
+| `asinh(x) -> Float` | Обратный гиперболический синус. |
+| `acosh(x) -> Float` | Обратный гиперболический косинус. |
+| `atanh(x) -> Float` | Обратный гиперболический тангенс. |
+| `degrees(x) -> Float` | Перевод радиан в градусы. |
+| `radians(x) -> Float` | Перевод градусов в радианы. |
+| `trunc(x) -> Float` | Целая часть с округлением к нулю. |
+| `fract(x) -> Float` | Дробная часть со знаком числа. |
+| `round_ties_even(x) -> Float` | Округление к ближайшему, при равенстве к чётному. |
+| `recip(x) -> Float` | Обратное число 1 / x. |
+| `fma(x, y, z) -> Float` | Произведение x и y плюс z с одним округлением. |
+| `copysign(x, y) -> Float` | Модуль x со знаком y. |
+| `fmod(x, y) -> Float` | Остаток со знаком делимого. |
+| `rem_euclid(x, y) -> Float` | Евклидов остаток от деления. |
+| `next_up(x) -> Float` | Следующее представимое число в сторону плюс бесконечности. |
+| `next_down(x) -> Float` | Следующее представимое число в сторону минус бесконечности. |
+| `isnan(x) -> Bool` | Проверяет, является ли значение NaN. |
+| `isinf(x) -> Bool` | Проверяет, бесконечно ли значение. |
+| `isfinite(x) -> Bool` | Проверяет, конечно ли значение. |
+| `isnormal(x) -> Bool` | Проверяет, нормализовано ли значение. |
+| `pi() -> Float` | Число π. |
+| `tau() -> Float` | Полный оборот в радианах, 2π. |
+| `euler() -> Float` | Основание натурального логарифма e. |
+| `epsilon() -> Float` | Разность между 1 и следующим числом Float. |
+
+{/* END generated */}

@@ -194,6 +194,26 @@ export interface PlaygroundPreset {
 
 ---
 
+## Как обновить справочник при изменении языка
+
+Сверьте описание с поведением программы в затронутых профилях. Для изменения синтаксиса или семантики обновите примеры и добавьте тест на результат или текст ошибки. Для изменения встроенных имён, математических функций или справки CLI пересоберите отмеченные разделы из корня репозитория.
+
+```bash
+UPDATE_AOC_DOCS=1 cargo test --locked -p aoclang-cli --test docs_reference
+```
+
+Проверьте изменения в [списке имён](../reference/builtins/) и [справке CLI](../reference/modules-and-ffi/). Пояснения и примеры за пределами отмеченных разделов обновляйте вручную.
+
+При наличии актуальной сборки WASM, зависимостей портала и DevTools и установленного Chromium для Playwright выполните проверки без флага обновления.
+
+```bash
+cargo test --locked -p aoclang-cli --test docs_reference
+cargo test --locked --manifest-path aoclang-wasm/Cargo.toml --test integration docs_
+npm --prefix docs run check
+npm --prefix docs run build:pages
+(cd devtools && npx playwright test -c playwright.docs.config.ts)
+```
+
 ## Чек-лист качества страницы
 
 <Aside type="tip" title="Правила, которые держит портал">

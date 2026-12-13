@@ -1416,7 +1416,7 @@ export function useStudioState() {
   }
 
   async function runExampleSuite(onlyCaseId?: string): Promise<void> {
-    if (isRunning.value) return;
+    if (switchingDepth > 0 || isRunning.value) return;
     const ctx = captureContext();
     const targets = onlyCaseId
       ? allTestCases.value.filter((tc) => tc.id === onlyCaseId)
@@ -1450,7 +1450,7 @@ export function useStudioState() {
     const capturedBlock = ctx?.blockName ?? blockName.value;
     const capturedCode = code.value;
     const projectOpts = currentProjectOptions();
-    const capturedExportRev = exportRevision;
+    const capturedSource = sourceRevision;
     const myRunId = ++runSeq;
     const isStillCurrent = () => myRunId === runSeq && (!ctx || isActiveContext(ctx));
 
@@ -1467,18 +1467,18 @@ export function useStudioState() {
         {
           ...(projectOpts ?? {}),
           onCompiled: (chk) => {
-            if (!isStillCurrent() || capturedExportRev !== exportRevision) return;
+            if (!isStillCurrent() || capturedSource !== sourceRevision) return;
             lintOk.value = chk.ok;
             diagnostics.value = chk.diagnostics;
             warnings.value = chk.warnings ?? [];
             generatedRust.value = chk.generated_rust;
           },
           onCaseStart: (caseId) => {
-            if (!isStillCurrent()) return;
+            if (!isStillCurrent() || capturedSource !== sourceRevision) return;
             activeRunningCaseId.value = caseId;
           },
           onCaseDone: (result) => {
-            if (!isStillCurrent()) return;
+            if (!isStillCurrent() || capturedSource !== sourceRevision) return;
             runResults.value = { ...runResults.value, [result.caseId]: result };
             if (hasVisScenes(result)) {
               suiteHadVis = true;
@@ -1495,7 +1495,7 @@ export function useStudioState() {
         },
       );
 
-      if (!isStillCurrent()) return;
+      if (!isStillCurrent() || capturedSource !== sourceRevision) return;
 
       if (cancelled) {
         if (onlyCaseId && !runResults.value[onlyCaseId]) {
@@ -1584,7 +1584,7 @@ export function useStudioState() {
   }
 
   async function runOnPersonalInput(): Promise<void> {
-    if (isRunning.value) return;
+    if (switchingDepth > 0 || isRunning.value) return;
     const ctx = captureContext();
     const snap = snapshot.value;
     if (!ctx || !snap || ctx.year === null || ctx.day === null) {
@@ -1605,7 +1605,7 @@ export function useStudioState() {
       const capturedSolved = { ...currentSnap.solvedAnswers };
       const capturedCode = code.value;
       const projectOpts = currentProjectOptions();
-      const capturedExportRev = exportRevision;
+      const capturedSource = sourceRevision;
 
       const suiteInputs: SuiteTestCaseInput[] = [
         {
@@ -1628,14 +1628,14 @@ export function useStudioState() {
           ...(projectOpts ?? {}),
           caseTimeoutMs: PERSONAL_CASE_TIMEOUT_MS,
           onCompiled: (chk) => {
-            if (!isStillCurrent() || capturedExportRev !== exportRevision) return;
+            if (!isStillCurrent() || capturedSource !== sourceRevision) return;
             lintOk.value = chk.ok;
             diagnostics.value = chk.diagnostics;
             warnings.value = chk.warnings ?? [];
             generatedRust.value = chk.generated_rust;
           },
           onCaseDone: (result) => {
-            if (!isStillCurrent()) return;
+            if (!isStillCurrent() || capturedSource !== sourceRevision) return;
             personalResult.value = result;
             if (hasVisScenes(result)) {
               inspectedTargetId.value = PERSONAL_INPUT_TARGET_ID;
@@ -1651,7 +1651,7 @@ export function useStudioState() {
           },
         },
       );
-      if (!isStillCurrent()) return;
+      if (!isStillCurrent() || capturedSource !== sourceRevision) return;
 
       if (cancelled) {
         showToast('Выполнение на личном вводе остановлено');
@@ -1972,8 +1972,12 @@ export function useStudioState() {
     }
   }
 
+  let sourceRevision = 0;
   let exportRevision = 0;
   watch([dayKey, code, profile, projectFiles], () => {
+    ++sourceRevision;
+    runResults.value = {};
+    personalResult.value = null;
     ++exportRevision;
     ++checkSeq;
     ++lintSeq;

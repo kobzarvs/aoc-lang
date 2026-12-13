@@ -845,7 +845,8 @@ describe('Milestone M6 Regressions', () => {
       },
     };
 
-    const { wrapper } = mountStudio({ vault, pageClient: mockClient });
+    const wasm = makeStubWasm();
+    const { wrapper } = mountStudio({ vault, pageClient: mockClient, wasmRunner: wasm });
     await flushPromises();
 
     // #214: setProfile failure sets saveError banner and retry saves it cleanly
@@ -863,6 +864,10 @@ describe('Milestone M6 Regressions', () => {
     await Promise.resolve();
     await Promise.resolve();
     await wrapper.get('[data-testid="layout-wide"] [data-testid="add-custom-test-btn"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-testid="layout-wide"] [data-testid="run-examples-btn"]').trigger('click');
+    await wrapper.get('[data-testid="layout-wide"] [data-testid="run-personal-btn"]').trigger('click');
+    expect(wasm.runSuite).not.toHaveBeenCalled();
     releaseDay2Custom();
     await flushPromises();
 
@@ -1022,6 +1027,15 @@ describe('Milestone M6 Regressions', () => {
     await flushPromises();
     await wrapper.get('[data-testid="tab-rust"]').trigger('click');
     expect(wrapper.get('[data-testid="playground-pane"]').text()).not.toContain('STALE_RUST');
+
+    capturedHandlers?.onCaseDone?.({
+      caseId: 'personal-input', label: 'old', kind: 'personal', partFilter: 0,
+      status: 'pass', setupMs: 0, setupOutput: null,
+      part1: { output: '8675309', answer: '8675309', ms: 0, interrupted: false },
+      part2: null, runtimeError: null, runtimeErrorLine: null,
+    });
+    await flushPromises();
+    expect(wrapper.text()).not.toContain('8675309');
 
     // #211: full suite without vis clears visMaximized/activeBottomTab when vis disappears
     await wrapper.get('[data-testid="layout-wide"] [data-testid="run-examples-btn"]').trigger('click');

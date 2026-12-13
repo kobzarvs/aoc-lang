@@ -954,16 +954,17 @@ impl Value {
         if !has_any_live_stateful_closure() {
             return self;
         }
-        let is_shared = match &self {
+        let is_shared_or_container = match &self {
             Value::Closure(rc) => Rc::strong_count(rc) > 1 && rc.is_stateful(),
-            Value::List(rc) | Value::Tuple(rc) => Rc::strong_count(rc) > 1,
-            Value::Dict(rc) => Rc::strong_count(rc) > 1,
-            Value::Result(rc) => Rc::strong_count(rc) > 1,
-            Value::Struct(rc) => Rc::strong_count(rc) > 1,
-            Value::Enum(rc) => Rc::strong_count(rc) > 1,
+            Value::List(_)
+            | Value::Tuple(_)
+            | Value::Dict(_)
+            | Value::Result(_)
+            | Value::Struct(_)
+            | Value::Enum(_) => true,
             _ => false,
         };
-        if !is_shared || !self.has_stateful_closure() {
+        if !is_shared_or_container || !self.has_stateful_closure() {
             return self;
         }
         fork_closures_iter(self)
@@ -1191,9 +1192,85 @@ impl Value {
                         ord => return Some(ord),
                     }
                 }
-                a.len().partial_cmp(&b.len())
+                Some(a.len().cmp(&b.len()))
             }
-            _ => aoc_partial_cmp_leaf(self, other, depth),
+            (Value::Result(a), Value::Result(b)) => match (a.as_ref(), b.as_ref()) {
+                (Ok(x), Ok(y)) | (Err(x), Err(y)) => x.aoc_partial_cmp_depth(y, depth + 1),
+                (Ok(_), Err(_)) => Some(Ordering::Less),
+                (Err(_), Ok(_)) => Some(Ordering::Greater),
+            },
+            (Value::Struct(a), Value::Struct(b)) => {
+                let ord = a
+                    .module_id
+                    .cmp(&b.module_id)
+                    .then_with(|| a.name.cmp(&b.name));
+                if !ord.is_eq() {
+                    return Some(ord);
+                }
+                for ((k1, v1), (k2, v2)) in a.fields.iter().zip(b.fields.iter()) {
+                    match k1.cmp(k2) {
+                        Ordering::Equal => match v1.aoc_partial_cmp_depth(v2, depth + 1)? {
+                            Ordering::Equal => continue,
+                            ord => return Some(ord),
+                        },
+                        ord => return Some(ord),
+                    }
+                }
+                Some(a.fields.len().cmp(&b.fields.len()))
+            }
+            (Value::Enum(a), Value::Enum(b)) => {
+                let ord = a
+                    .module_id
+                    .cmp(&b.module_id)
+                    .then_with(|| a.type_name.cmp(&b.type_name))
+                    .then_with(|| a.variant_idx.cmp(&b.variant_idx))
+                    .then_with(|| a.variant.cmp(&b.variant));
+                if !ord.is_eq() {
+                    return Some(ord);
+                }
+                for (x, y) in a.args.iter().zip(b.args.iter()) {
+                    match x.aoc_partial_cmp_depth(y, depth + 1)? {
+                        Ordering::Equal => continue,
+                        ord => return Some(ord),
+                    }
+                }
+                let args_len = a.args.len().cmp(&b.args.len());
+                if !args_len.is_eq() {
+                    return Some(args_len);
+                }
+                for ((k1, v1), (k2, v2)) in a.fields.iter().zip(b.fields.iter()) {
+                    match k1.cmp(k2) {
+                        Ordering::Equal => match v1.aoc_partial_cmp_depth(v2, depth + 1)? {
+                            Ordering::Equal => continue,
+                            ord => return Some(ord),
+                        },
+                        ord => return Some(ord),
+                    }
+                }
+                Some(a.fields.len().cmp(&b.fields.len()))
+            }
+            (Value::Dict(a), Value::Dict(b)) => {
+                for ((k1, v1), (k2, v2)) in a.iter().zip(b.iter()) {
+                    match k1.0.aoc_partial_cmp_depth(&k2.0, depth + 1)? {
+                        Ordering::Equal => match v1.aoc_partial_cmp_depth(v2, depth + 1)? {
+                            Ordering::Equal => continue,
+                            ord => return Some(ord),
+                        },
+                        ord => return Some(ord),
+                    }
+                }
+                Some(a.len().cmp(&b.len()))
+            }
+            (Value::Set(a), Value::Set(b)) => {
+                for (x, y) in a.iter().zip(b.iter()) {
+                    match x.0.aoc_partial_cmp_depth(&y.0, depth + 1)? {
+                        Ordering::Equal => continue,
+                        ord => return Some(ord),
+                    }
+                }
+                Some(a.len().cmp(&b.len()))
+            }
+            _ => aoc_partial_cmp_leaf(self, other),
         }
     }
 
@@ -2118,8 +2195,9 @@ fn aoc_eq_iter(root_a: &Value, root_b: &Value) -> bool {
     }
 }
 
-fn aoc_partial_cmp_leaf(lhs: &Value, rhs: &Value, depth: usize) -> Option<Ordering> {
+fn aoc_partial_cmp_leaf(lhs: &Value, rhs: &Value) -> Option<Ordering> {
     match (lhs, rhs) {
+        (Value::Null, Value::Null) => Some(Ordering::Equal),
         (Value::Int(a), Value::Int(b)) => a.partial_cmp(b),
         (Value::SizedInt(a), Value::SizedInt(b)) => Some(a.cmp_num(b)),
         (Value::SizedInt(a), Value::Int(b)) => {
@@ -2156,22 +2234,111 @@ fn aoc_partial_cmp_leaf(lhs: &Value, rhs: &Value, depth: usize) -> Option<Orderi
         (Value::RectIndex(a), Value::RectIndex(b)) => a.partial_cmp(b),
         (Value::Bits(a), Value::Bits(b)) => a.partial_cmp(b),
         (Value::Geom(a), Value::Geom(b)) => a.partial_cmp(b),
-        _ => Some(lhs.aoc_cmp_depth(rhs, depth)),
+        (Value::Closure(a), Value::Closure(b)) => Some(a.expr_id.cmp(&b.expr_id)),
+        (Value::VisScene(a), Value::VisScene(b)) => Some(a.cmp(b)),
+        (a, b) if a.tag() != b.tag() => Some(a.tag().cmp(&b.tag())),
+        _ => None,
     }
 }
 
 fn aoc_partial_cmp_iter(root_a: &Value, root_b: &Value) -> Option<Ordering> {
-    let mut stack: Vec<(&[Value], &[Value], usize)> = Vec::new();
+    enum PartialCmpCursor<'a> {
+        Slice {
+            a: &'a [Value],
+            b: &'a [Value],
+            idx: usize,
+        },
+        Fields {
+            a: &'a [(String, Value)],
+            b: &'a [(String, Value)],
+            idx: usize,
+        },
+        Set {
+            a: std::collections::btree_set::Iter<'a, OrdValue>,
+            b: std::collections::btree_set::Iter<'a, OrdValue>,
+            len_cmp: Ordering,
+        },
+        Dict {
+            a: std::collections::btree_map::Iter<'a, OrdValue, Value>,
+            b: std::collections::btree_map::Iter<'a, OrdValue, Value>,
+            pending_val: Option<(&'a Value, &'a Value)>,
+            len_cmp: Ordering,
+        },
+    }
+
+    let mut stack: Vec<PartialCmpCursor<'_>> = Vec::new();
     let mut cur = Some((root_a, root_b));
 
     loop {
         if let Some((lhs, rhs)) = cur.take() {
             match (lhs, rhs) {
                 (Value::Tuple(a), Value::Tuple(b)) | (Value::List(a), Value::List(b)) => {
-                    stack.push((a.as_slice(), b.as_slice(), 0));
+                    stack.push(PartialCmpCursor::Slice {
+                        a: a.as_slice(),
+                        b: b.as_slice(),
+                        idx: 0,
+                    });
+                }
+                (Value::Set(a), Value::Set(b)) => {
+                    stack.push(PartialCmpCursor::Set {
+                        a: a.iter(),
+                        b: b.iter(),
+                        len_cmp: a.len().cmp(&b.len()),
+                    });
+                }
+                (Value::Dict(a), Value::Dict(b)) => {
+                    stack.push(PartialCmpCursor::Dict {
+                        a: a.iter(),
+                        b: b.iter(),
+                        pending_val: None,
+                        len_cmp: a.len().cmp(&b.len()),
+                    });
+                }
+                (Value::Result(a), Value::Result(b)) => match (a.as_ref(), b.as_ref()) {
+                    (Ok(x), Ok(y)) | (Err(x), Err(y)) => {
+                        cur = Some((x, y));
+                        continue;
+                    }
+                    (Ok(_), Err(_)) => return Some(Ordering::Less),
+                    (Err(_), Ok(_)) => return Some(Ordering::Greater),
+                },
+                (Value::Struct(a), Value::Struct(b)) => {
+                    let ord = a
+                        .module_id
+                        .cmp(&b.module_id)
+                        .then_with(|| a.name.cmp(&b.name));
+                    if !ord.is_eq() {
+                        return Some(ord);
+                    }
+                    stack.push(PartialCmpCursor::Fields {
+                        a: &a.fields,
+                        b: &b.fields,
+                        idx: 0,
+                    });
+                }
+                (Value::Enum(a), Value::Enum(b)) => {
+                    let ord = a
+                        .module_id
+                        .cmp(&b.module_id)
+                        .then_with(|| a.type_name.cmp(&b.type_name))
+                        .then_with(|| a.variant_idx.cmp(&b.variant_idx))
+                        .then_with(|| a.variant.cmp(&b.variant));
+                    if !ord.is_eq() {
+                        return Some(ord);
+                    }
+                    stack.push(PartialCmpCursor::Fields {
+                        a: &a.fields,
+                        b: &b.fields,
+                        idx: 0,
+                    });
+                    stack.push(PartialCmpCursor::Slice {
+                        a: &a.args,
+                        b: &b.args,
+                        idx: 0,
+                    });
                 }
                 _ => {
-                    let ord = aoc_partial_cmp_leaf(lhs, rhs, CMP_FAST_DEPTH)?;
+                    let ord = aoc_partial_cmp_leaf(lhs, rhs)?;
                     if !ord.is_eq() {
                         return Some(ord);
                     }
@@ -2180,19 +2347,68 @@ fn aoc_partial_cmp_iter(root_a: &Value, root_b: &Value) -> Option<Ordering> {
             continue;
         }
 
-        let Some((a, b, idx)) = stack.last_mut() else {
+        let Some(frame) = stack.last_mut() else {
             return Some(Ordering::Equal);
         };
-        if *idx < a.len() && *idx < b.len() {
-            let i = *idx;
-            *idx += 1;
-            cur = Some((&a[i], &b[i]));
-        } else {
-            let ord = a.len().partial_cmp(&b.len())?;
-            if !ord.is_eq() {
-                return Some(ord);
+        match frame {
+            PartialCmpCursor::Slice { a, b, idx } => {
+                if *idx < a.len() && *idx < b.len() {
+                    let i = *idx;
+                    *idx += 1;
+                    cur = Some((&a[i], &b[i]));
+                } else {
+                    let ord = a.len().cmp(&b.len());
+                    if !ord.is_eq() {
+                        return Some(ord);
+                    }
+                    stack.pop();
+                }
             }
-            stack.pop();
+            PartialCmpCursor::Fields { a, b, idx } => {
+                if *idx < a.len() && *idx < b.len() {
+                    let i = *idx;
+                    *idx += 1;
+                    let kord = a[i].0.cmp(&b[i].0);
+                    if !kord.is_eq() {
+                        return Some(kord);
+                    }
+                    cur = Some((&a[i].1, &b[i].1));
+                } else {
+                    let ord = a.len().cmp(&b.len());
+                    if !ord.is_eq() {
+                        return Some(ord);
+                    }
+                    stack.pop();
+                }
+            }
+            PartialCmpCursor::Set { a, b, len_cmp } => {
+                if let (Some(x), Some(y)) = (a.next(), b.next()) {
+                    cur = Some((&x.0, &y.0));
+                } else {
+                    if !len_cmp.is_eq() {
+                        return Some(*len_cmp);
+                    }
+                    stack.pop();
+                }
+            }
+            PartialCmpCursor::Dict {
+                a,
+                b,
+                pending_val,
+                len_cmp,
+            } => {
+                if let Some((va, vb)) = pending_val.take() {
+                    cur = Some((va, vb));
+                } else if let (Some((ka, va)), Some((kb, vb))) = (a.next(), b.next()) {
+                    *pending_val = Some((va, vb));
+                    cur = Some((&ka.0, &kb.0));
+                } else {
+                    if !len_cmp.is_eq() {
+                        return Some(*len_cmp);
+                    }
+                    stack.pop();
+                }
+            }
         }
     }
 }

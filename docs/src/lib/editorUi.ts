@@ -195,7 +195,7 @@ export function handleEditorKeydown(
       codeInput.selectionStart = codeInput.selectionEnd = start + 4;
       mutated = true;
     } else {
-      const lineStart = val.lastIndexOf('\n', start - 1) + 1;
+      const lineStart = start === 0 ? 0 : val.lastIndexOf('\n', start - 1) + 1;
       const linePrefix = val.slice(lineStart, lineStart + 4);
       const spaces = linePrefix.match(/^ {1,4}/)?.[0].length || 0;
       if (spaces > 0) {
@@ -215,7 +215,7 @@ export function handleEditorKeydown(
     const start = codeInput.selectionStart;
     const end = codeInput.selectionEnd;
     const val = codeInput.value;
-    const lineStart = val.lastIndexOf('\n', start - 1) + 1;
+    const lineStart = start === 0 ? 0 : val.lastIndexOf('\n', start - 1) + 1;
     const currentLine = val.slice(lineStart, start);
     const baseIndent = currentLine.match(/^ */)?.[0] || '';
     const extra = currentLine.trimEnd().endsWith(':') ? '    ' : '';
@@ -253,8 +253,8 @@ export function renderPartOutputs(
   const commonLabelEl = els.commonBox.querySelector<HTMLElement>('[data-role="common-label"]');
   const coreDirectOutput = res.main_output ?? res.stdout ?? res.output ?? null;
 
-  if (profile === 'core' && !res.part1 && !res.part2) {
-    const text = coreDirectOutput ?? res.setup_output ?? '';
+  if (profile === 'core' && !res.part1 && !res.part2 && coreDirectOutput !== null) {
+    const text = coreDirectOutput;
     els.commonBox.hidden = false;
     els.commonBox.classList.remove('is-interrupted');
     if (commonLabelEl) commonLabelEl.textContent = 'main() · stdout';

@@ -119,12 +119,16 @@ pub fn turn(d: (i64, i64), right: bool) -> (i64, i64) {
 
 /// Клетки по лучу из `(x, y)` в направлении `d` до края сетки.
 pub fn ray(g: &Grid, p: (i64, i64), d: (i64, i64)) -> impl Iterator<Item = (i64, i64)> {
-    let mut cur = (p.0 + d.0, p.1 + d.1);
+    let mut cur = if d == (0, 0) {
+        None
+    } else {
+        p.0.checked_add(d.0).zip(p.1.checked_add(d.1))
+    };
     std::iter::from_fn(move || {
-        if g.in_bounds(cur.0, cur.1) {
-            let hit = cur;
-            cur = (cur.0 + d.0, cur.1 + d.1);
-            Some(hit)
+        let pos = cur?;
+        if g.in_bounds(pos.0, pos.1) {
+            cur = pos.0.checked_add(d.0).zip(pos.1.checked_add(d.1));
+            Some(pos)
         } else {
             None
         }
@@ -136,7 +140,12 @@ pub fn count_around(g: &Grid, p: (i64, i64), c: char, diag: bool) -> i64 {
     let dirs: &[(i64, i64)] = if diag { &DIRS8 } else { &DIRS4 };
     dirs.iter()
         .filter(|&&(dx, dy)| {
-            let (x, y) = (p.0 + dx, p.1 + dy);
+            let Some(x) = p.0.checked_add(dx) else {
+                return false;
+            };
+            let Some(y) = p.1.checked_add(dy) else {
+                return false;
+            };
             g.in_bounds(x, y) && g.get(x, y, ' ') == c
         })
         .count() as i64
@@ -239,17 +248,38 @@ pub fn line_cells(a: (i64, i64), b: (i64, i64)) -> Vec<(i64, i64)> {
 
 /// Точка пересечения отрезков `ab` и `cd` или `None` (параллельны или не пересекаются).
 pub fn intersect(a: (i64, i64), b: (i64, i64), c: (i64, i64), d: (i64, i64)) -> Option<(f64, f64)> {
-    let (r, s) = ((b.0 - a.0, b.1 - a.1), (d.0 - c.0, d.1 - c.1));
-    let cross =
-        |p: (i64, i64), q: (i64, i64)| p.0 as i128 * q.1 as i128 - p.1 as i128 * q.0 as i128;
+    let r = (
+        i128::from(b.0) - i128::from(a.0),
+        i128::from(b.1) - i128::from(a.1),
+    );
+    let s = (
+        i128::from(d.0) - i128::from(c.0),
+        i128::from(d.1) - i128::from(c.1),
+    );
+    let cross = |p: (i128, i128), q: (i128, i128)| -> i128 {
+        p.0.checked_mul(q.1)
+            .and_then(|lhs| p.1.checked_mul(q.0).and_then(|rhs| lhs.checked_sub(rhs)))
+            .expect("intersect: переполнение координат")
+    };
     let denom = cross(r, s);
     if denom == 0 {
         return None;
     }
-    let ac = (c.0 - a.0, c.1 - a.1);
-    let t = cross(ac, s) as f64 / denom as f64;
-    let u = cross(ac, r) as f64 / denom as f64;
-    if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
+    let ac = (
+        i128::from(c.0) - i128::from(a.0),
+        i128::from(c.1) - i128::from(a.1),
+    );
+    let t_num = cross(ac, s);
+    let u_num = cross(ac, r);
+    let in_unit = |num: i128| {
+        if denom > 0 {
+            (0..=denom).contains(&num)
+        } else {
+            (denom..=0).contains(&num)
+        }
+    };
+    if in_unit(t_num) && in_unit(u_num) {
+        let t = t_num as f64 / denom as f64;
         Some((a.0 as f64 + t * r.0 as f64, a.1 as f64 + t * r.1 as f64))
     } else {
         None
@@ -287,6 +317,17 @@ mod extra_tests {
         assert_eq!(intersect((0, 0), (1, 1), (2, 2), (3, 3)), None); // параллельны
         assert_eq!(intersect((0, 0), (1, 0), (3, 0), (4, 0)), None); // на одной прямой, не пересекаются
         assert_eq!(intersect((0, 0), (1, 0), (5, -1), (5, 1)), None); // вне отрезков
+        // #150: масштаб 10^8 не даёт ложного пересечения и i64::MIN..i64::MAX не паникует
+        assert_eq!(
+            intersect(
+                (0, 0),
+                (100_000_000, 0),
+                (100_000_000, -1),
+                (100_000_001, 999_999_999),
+            ),
+            None
+        );
+        assert!(intersect((i64::MIN, 0), (i64::MAX, 0), (0, -1), (0, 1)).is_some());
     }
 }
 
@@ -340,6 +381,9 @@ mod tests {
         assert_eq!(seen, vec![(1, 0), (2, 0)]);
         assert_eq!(ray(&g, (0, 0), (1, 1)).count(), 2);
         assert_eq!(ray(&g, (2, 2), (1, 1)).count(), 0);
+        assert_eq!(ray(&g, (0, 0), (0, 0)).take(5).count(), 0);
+        assert_eq!(ray(&g, (i64::MAX, 0), (1, 0)).count(), 0);
+        assert_eq!(count_around(&g, (i64::MAX, 0), '.', true), 0);
     }
 
     #[test]

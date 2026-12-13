@@ -34,9 +34,38 @@ pub(super) fn needs_json_i64_helpers(
             || modules.iter().any(|m| program_has_serde_derive(&m.program)))
 }
 
-pub(super) fn field_serde_with_attr(
+fn opt_inner_serde_attr(
+    inner: &TypeExpr,
+    is_imported_submod: bool,
+    with_default: bool,
+) -> Option<&'static str> {
+    let TypeExpr::Named { path, args } = inner else {
+        return None;
+    };
+    if !args.is_empty() {
+        return None;
+    }
+    match path.last().map(String::as_str) {
+        Some("i64" | "int") => Some(match (is_imported_submod, with_default) {
+            (true, true) => "#[serde(default, with = \"super::__aoc_serde_opt_i64_str\")]",
+            (false, true) => "#[serde(default, with = \"__aoc_serde_opt_i64_str\")]",
+            (true, false) => "#[serde(with = \"super::__aoc_serde_opt_i64_str\")]",
+            (false, false) => "#[serde(with = \"__aoc_serde_opt_i64_str\")]",
+        }),
+        Some("u64") => Some(match (is_imported_submod, with_default) {
+            (true, true) => "#[serde(default, with = \"super::__aoc_serde_opt_u64_str\")]",
+            (false, true) => "#[serde(default, with = \"__aoc_serde_opt_u64_str\")]",
+            (true, false) => "#[serde(with = \"super::__aoc_serde_opt_u64_str\")]",
+            (false, false) => "#[serde(with = \"__aoc_serde_opt_u64_str\")]",
+        }),
+        _ => None,
+    }
+}
+
+pub(super) fn field_serde_with_attr_for_named(
     ty: &TypeExpr,
     is_imported_submod: bool,
+    with_default: bool,
 ) -> Option<&'static str> {
     match ty {
         TypeExpr::Named { path, args } if args.is_empty() => {
@@ -54,26 +83,22 @@ pub(super) fn field_serde_with_attr(
                 _ => None,
             }
         }
-        TypeExpr::Opt(inner) => match inner.as_ref() {
-            TypeExpr::Named { path, args } if args.is_empty() => {
-                match path.last().map(String::as_str) {
-                    Some("i64" | "int") => Some(if is_imported_submod {
-                        "#[serde(with = \"super::__aoc_serde_opt_i64_str\")]"
-                    } else {
-                        "#[serde(with = \"__aoc_serde_opt_i64_str\")]"
-                    }),
-                    Some("u64") => Some(if is_imported_submod {
-                        "#[serde(with = \"super::__aoc_serde_opt_u64_str\")]"
-                    } else {
-                        "#[serde(with = \"__aoc_serde_opt_u64_str\")]"
-                    }),
-                    _ => None,
-                }
-            }
-            _ => None,
-        },
+        TypeExpr::Opt(inner) => opt_inner_serde_attr(inner, is_imported_submod, with_default),
+        TypeExpr::Named { path, args }
+            if args.len() == 1
+                && matches!(path.last().map(String::as_str), Some("Option" | "Opt")) =>
+        {
+            opt_inner_serde_attr(&args[0], is_imported_submod, with_default)
+        }
         _ => None,
     }
+}
+
+pub(super) fn field_serde_with_attr(
+    ty: &TypeExpr,
+    is_imported_submod: bool,
+) -> Option<&'static str> {
+    field_serde_with_attr_for_named(ty, is_imported_submod, true)
 }
 
 pub(super) fn json_i64_helper_lines() -> Vec<String> {

@@ -32,6 +32,10 @@ function recordStorageKey(ns: RecordNamespace, id: string): string {
   return `${ns}:${id}`;
 }
 
+function hasOwn(obj: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
 export class ChromeStorageVault implements IStorageVault {
   async get<K extends keyof VaultSchema>(key: K): Promise<VaultSchema[K] | undefined> {
     if (hasChromeStorage()) {
@@ -80,7 +84,7 @@ export class ChromeStorageVault implements IStorageVault {
     const legacyKey = LEGACY_MAP_KEY[ns];
     if (!legacyKey) return undefined;
     const legacyMap = (await this.get(legacyKey)) as Record<string, unknown> | undefined;
-    if (legacyMap && typeof legacyMap === 'object' && id in legacyMap) {
+    if (legacyMap && typeof legacyMap === 'object' && hasOwn(legacyMap, id)) {
       return legacyMap[id] as RecordVaultSchema[N] | undefined;
     }
     return undefined;
@@ -107,12 +111,37 @@ export class ChromeStorageVault implements IStorageVault {
       if (typeof chrome.storage.local.remove === 'function') {
         await chrome.storage.local.remove(key);
       }
-      return;
+    } else {
+      try {
+        globalThis.localStorage?.removeItem(`${LOCAL_PREFIX}${key}`);
+      } catch {
+        // Ignore storage access errors in restricted contexts
+      }
     }
-    try {
-      globalThis.localStorage?.removeItem(`${LOCAL_PREFIX}${key}`);
-    } catch {
-      // Ignore storage access errors in restricted contexts
+
+    const legacyKey = LEGACY_MAP_KEY[ns];
+    if (!legacyKey) return;
+    const legacyMap = (await this.get(legacyKey)) as Record<string, unknown> | undefined;
+    if (legacyMap && typeof legacyMap === 'object' && hasOwn(legacyMap, id)) {
+      const nextMap: Record<string, unknown> = { ...legacyMap };
+      delete nextMap[id];
+      if (Object.keys(nextMap).length === 0) {
+        if (hasChromeStorage()) {
+          if (typeof chrome.storage.local.remove === 'function') {
+            await chrome.storage.local.remove(String(legacyKey));
+          } else {
+            await this.set(legacyKey, nextMap as VaultSchema[typeof legacyKey]);
+          }
+        } else {
+          try {
+            globalThis.localStorage?.removeItem(`${LOCAL_PREFIX}${String(legacyKey)}`);
+          } catch {
+            // Ignore storage access errors in restricted contexts
+          }
+        }
+      } else {
+        await this.set(legacyKey, nextMap as VaultSchema[typeof legacyKey]);
+      }
     }
   }
 
@@ -169,7 +198,7 @@ export class InMemoryStorageVault implements IStorageVault {
     const legacyKey = LEGACY_MAP_KEY[ns];
     if (!legacyKey) return undefined;
     const legacyMap = this.store.get(String(legacyKey)) as Record<string, unknown> | undefined;
-    if (legacyMap && typeof legacyMap === 'object' && id in legacyMap) {
+    if (legacyMap && typeof legacyMap === 'object' && hasOwn(legacyMap, id)) {
       return toPlainJson(legacyMap[id]) as RecordVaultSchema[N];
     }
     return undefined;
@@ -185,6 +214,18 @@ export class InMemoryStorageVault implements IStorageVault {
 
   async removeRecord<N extends RecordNamespace>(ns: N, id: string): Promise<void> {
     this.store.delete(recordStorageKey(ns, id));
+    const legacyKey = LEGACY_MAP_KEY[ns];
+    if (!legacyKey) return;
+    const legacyMap = this.store.get(String(legacyKey)) as Record<string, unknown> | undefined;
+    if (legacyMap && typeof legacyMap === 'object' && hasOwn(legacyMap, id)) {
+      const nextMap: Record<string, unknown> = { ...legacyMap };
+      delete nextMap[id];
+      if (Object.keys(nextMap).length === 0) {
+        this.store.delete(String(legacyKey));
+      } else {
+        this.store.set(String(legacyKey), nextMap);
+      }
+    }
   }
 
   async listRecordIds<N extends RecordNamespace>(ns: N): Promise<string[]> {

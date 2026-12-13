@@ -99,11 +99,13 @@ export function normalizePayload(
       ? r.title
       : (fallback?.title ?? 'aoclang Studio');
   const filePath =
-    typeof r.filePath === 'string'
-      ? r.filePath
-      : typeof r.file_path === 'string'
-        ? r.file_path
-        : (fallback?.filePath ?? null);
+    r.filePath === null || r.file_path === null
+      ? null
+      : typeof r.filePath === 'string'
+        ? r.filePath
+        : typeof r.file_path === 'string'
+          ? r.file_path
+          : (fallback?.filePath ?? null);
 
   const generatedRust =
     typeof r.generatedRust === 'string'

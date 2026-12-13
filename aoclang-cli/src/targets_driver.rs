@@ -19,10 +19,104 @@ pub struct DriverArtifactReport {
 
 /// Нормализует имя пакета в идентификатор Rust/архива `lib<crate>.a`.
 fn rust_ident_name(pkg_name: &str) -> String {
-    pkg_name
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect()
+    crate::sanitize_c_rust_ident(pkg_name, "aoc_drv")
+}
+
+fn escape_c_string_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => {}
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn escape_inf_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\"\""),
+            '\n' | '\r' | '\0' => {}
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn validate_subcrate_name(raw: &str) -> Result<String, String> {
+    let clean = crate::manifest::validate_safe_path_component("fpu-subcrate", raw)?;
+    if matches!(
+        clean.as_str(),
+        "src" | ".cargo" | "include" | "rustmeta" | "target"
+    ) {
+        return Err(format!(
+            "некорректный fpu-subcrate «{clean}»: зарезервированное имя каталога сборки"
+        ));
+    }
+    Ok(clean)
+}
+
+/// Собирает и валидирует подкаталоги FPU-подкрейтов и имена linker-script из манифеста
+/// для предварительной проверки в `build_dir::prepare_with_artifacts`.
+pub(crate) fn collect_driver_build_targets(
+    manifest: &AocManifest,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let pkg_name = manifest.package_name().unwrap_or("aoc_drv");
+    crate::manifest::validate_safe_path_component("package.name", pkg_name)?;
+    let crate_ident = rust_ident_name(pkg_name);
+
+    let mut subcrates = Vec::new();
+    let mut linker_scripts = Vec::new();
+
+    for tcfg in manifest.all_target_configs().values() {
+        if let Some(ls) = tcfg
+            .linker_script
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let clean = crate::manifest::validate_safe_path_component("linker-script", ls)?;
+            if !linker_scripts.contains(&clean) {
+                linker_scripts.push(clean);
+            }
+        } else if matches!(tcfg.driver_model.as_deref(), Some("cortex-m" | "embedded"))
+            && !linker_scripts.iter().any(|s| s == "memory.x")
+        {
+            linker_scripts.push("memory.x".to_string());
+        }
+
+        if tcfg.driver_model.is_some() || is_fpu_isolated(manifest, Some(tcfg)) {
+            if is_fpu_isolated(manifest, Some(tcfg)) {
+                let sub = match tcfg.fpu_subcrate.as_deref() {
+                    Some(raw) => validate_subcrate_name(raw)?,
+                    None => format!("{crate_ident}_fpu"),
+                };
+                if !subcrates.contains(&sub) {
+                    subcrates.push(sub);
+                }
+            }
+        } else if let Some(raw) = tcfg.fpu_subcrate.as_deref() {
+            let sub = validate_subcrate_name(raw)?;
+            if !subcrates.contains(&sub) {
+                subcrates.push(sub);
+            }
+        }
+    }
+
+    if manifest.targets.is_empty() && is_fpu_isolated(manifest, None) {
+        subcrates.push(format!("{crate_ident}_fpu"));
+    }
+
+    Ok((subcrates, linker_scripts))
 }
 
 /// Определяет, запрещён ли FPU для цели / манифеста.
@@ -73,9 +167,10 @@ pub fn driver_rustflags_for_triple(
     } else if lower.starts_with("aarch64") && (fpu_forbid || lower.contains("none")) {
         flags.push("-C".to_string());
         flags.push("target-feature=-neon,-fp-armv8".to_string());
-    } else if fpu_forbid
-        && (lower.starts_with("arm") || lower.starts_with("thumb") || lower.starts_with("riscv"))
-    {
+    } else if fpu_forbid && lower.starts_with("riscv") {
+        flags.push("-C".to_string());
+        flags.push("target-feature=-f,-d".to_string());
+    } else if fpu_forbid && (lower.starts_with("arm") || lower.starts_with("thumb")) {
         flags.push("-C".to_string());
         flags.push("target-feature=+soft-float".to_string());
     }
@@ -121,6 +216,7 @@ pub(crate) fn driver_blocks(
             Some(cfg) if !cfg.triples().is_empty() => {
                 cfg.triples().into_iter().map(str::to_string).collect()
             }
+            _ if tname.matches('-').count() >= 2 => vec![tname.to_string()],
             _ => match driver_model {
                 Some("kbuild" | "linux") => vec!["x86_64-unknown-none".to_string()],
                 Some("wdk" | "windows") => vec!["x86_64-pc-windows-msvc".to_string()],
@@ -133,22 +229,28 @@ pub(crate) fn driver_blocks(
             let mut flags =
                 driver_rustflags_for_triple(&triple, fpu_forbid, driver_model, linker_script);
             if let Some(cfg) = target_cfg.as_ref()
-                && (with_user_flags || cfg.triples().is_empty())
+                && with_user_flags
             {
                 flags.extend_from_slice(&cfg.rustflags);
             }
             let linker = target_cfg.as_ref().and_then(|c| c.linker.clone());
-            target_blocks.insert(triple, (linker, flags));
+            let block = target_blocks.entry(triple).or_default();
+            if linker.is_some() {
+                block.0 = linker;
+            }
+            block.1.extend(flags);
         }
     } else {
         let all_targets = manifest.all_target_configs();
-        for target_cfg in all_targets.values() {
+        for (key, target_cfg) in &all_targets {
             let is_driver_target = target_cfg.driver_model.is_some()
                 || target_cfg.linker_script.is_some()
                 || target_cfg.fpu.is_some()
                 || target_cfg
                     .primary_triple()
-                    .is_some_and(|tr| tr.contains("none") || tr.contains("thumb"));
+                    .is_some_and(|tr| tr.contains("none") || tr.contains("thumb"))
+                || (target_cfg.triples().is_empty()
+                    && (key.contains("none") || key.contains("thumb")));
             if !is_driver_target {
                 continue;
             }
@@ -161,6 +263,8 @@ pub(crate) fn driver_blocks(
                     .into_iter()
                     .map(str::to_string)
                     .collect()
+            } else if key.matches('-').count() >= 2 {
+                vec![key.clone()]
             } else {
                 match driver_model {
                     Some("kbuild" | "linux") => vec!["x86_64-unknown-none".to_string()],
@@ -172,10 +276,14 @@ pub(crate) fn driver_blocks(
             for triple in triples {
                 let mut flags =
                     driver_rustflags_for_triple(&triple, fpu_forbid, driver_model, linker_script);
-                if with_user_flags || target_cfg.triples().is_empty() {
+                if with_user_flags {
                     flags.extend_from_slice(&target_cfg.rustflags);
                 }
-                target_blocks.insert(triple, (target_cfg.linker.clone(), flags));
+                let block = target_blocks.entry(triple).or_default();
+                if target_cfg.linker.is_some() {
+                    block.0.clone_from(&target_cfg.linker);
+                }
+                block.1.extend(flags);
             }
         }
         if target_blocks.is_empty() && is_fpu_forbidden(manifest, None) {
@@ -211,6 +319,7 @@ pub fn render_kbuild(pkg_name: &str, fpu_subcrate: Option<&str>) -> String {
 /// Генерирует минимальный C wrapper (`aoc_kmod_wrapper.c`) для Linux kernel module.
 pub fn render_kbuild_wrapper_c(pkg_name: &str) -> String {
     let crate_ident = rust_ident_name(pkg_name);
+    let desc = escape_c_string_literal(pkg_name);
     format!(
         "/* Автоматически сгенерировано aoclang (4A-drv Linux kernel wrapper) */\n\
          #include <linux/module.h>\n\
@@ -227,7 +336,7 @@ pub fn render_kbuild_wrapper_c(pkg_name: &str) -> String {
          module_init(aoc_drv_init);\n\
          module_exit(aoc_drv_exit);\n\
          MODULE_LICENSE(\"Dual MIT/GPL\");\n\
-         MODULE_DESCRIPTION(\"{pkg_name} aoclang kernel driver\");\n"
+         MODULE_DESCRIPTION(\"{desc} aoclang kernel driver\");\n"
     )
 }
 
@@ -248,6 +357,7 @@ pub fn render_wdk_sources(pkg_name: &str) -> String {
 /// Генерирует `.inf` файл установки для Windows WDK драйвера.
 pub fn render_wdk_inf(pkg_name: &str) -> String {
     let crate_ident = rust_ident_name(pkg_name);
+    let inf_pkg = escape_inf_string(pkg_name);
     format!(
         "; Автоматически сгенерировано aoclang (4A-drv WDK INF)\n\
          [Version]\n\
@@ -279,9 +389,9 @@ pub fn render_wdk_inf(pkg_name: &str) -> String {
          [Strings]\n\
          SPSVCINST_ASSOCSERVICE= 0x00000002\n\
          ManufacturerName=\"aoclang\"\n\
-         DiskName=\"{pkg_name} Installation Disk\"\n\
-         {crate_ident}.DeviceDesc=\"{pkg_name} Driver\"\n\
-         {crate_ident}.SVCDESC=\"{pkg_name} Kernel Service\"\n"
+         DiskName=\"{inf_pkg} Installation Disk\"\n\
+         {crate_ident}.DeviceDesc=\"{inf_pkg} Driver\"\n\
+         {crate_ident}.SVCDESC=\"{inf_pkg} Kernel Service\"\n"
     )
 }
 
@@ -307,9 +417,15 @@ pub fn render_cortex_m_memory_x(
 /// (используются только указатели `*const`/`*mut` и целые `u32`/`u64`/`i32`/`i64`/`usize`).
 pub fn render_fpu_subcrate_files(subcrate_name: &str) -> (String, String) {
     let lib_name = rust_ident_name(subcrate_name);
+    let safe_toml_name = crate::escape_toml_string(subcrate_name);
+    let safe_doc_name: String = subcrate_name
+        .chars()
+        .filter(|c| !matches!(c, '\n' | '\r' | '\0'))
+        .collect();
     let cargo_toml = format!(
-        "[package]\n\
-         name = \"{subcrate_name}\"\n\
+        "# AUTO-GENERATED BY aoclangc — DO NOT EDIT\n\
+         [package]\n\
+         name = \"{safe_toml_name}\"\n\
          version = \"0.1.0\"\n\
          edition = \"2024\"\n\n\
          [lib]\n\
@@ -320,8 +436,9 @@ pub fn render_fpu_subcrate_files(subcrate_name: &str) -> (String, String) {
          lto = true\n"
     );
     let lib_rs = format!(
-        "#![no_std]\n\
-         //! Изолированный FPU-подкрейт для `{subcrate_name}`.\n\
+        "// aoclang: FPU subcrate\n\
+         #![no_std]\n\
+         //! Изолированный FPU-подкрейт для `{safe_doc_name}`.\n\
          //! ВНИМАНИЕ: Вызывать только внутри `kernel_fpu_begin()` / `kernel_fpu_end()`.\n\
          //! ABI `extern \"C\"` принимает только указатели и целые числа.\n\n\
          /// Пример векторно-математической процедуры без `f32`/`f64` по значению в ABI.\n\
@@ -361,50 +478,59 @@ pub fn synthesize_driver_artifacts(
     let mut written_files = Vec::new();
 
     let driver_model = target_cfg.as_ref().and_then(|t| t.driver_model.as_deref());
-    let fpu_subcrate = target_cfg.as_ref().and_then(|t| t.fpu_subcrate.as_deref());
+    let fpu_subcrate = target_cfg
+        .as_ref()
+        .and_then(|t| t.fpu_subcrate.as_deref())
+        .map(validate_subcrate_name)
+        .transpose()?;
     let pkg_name = manifest.package_name().unwrap_or("aoc_drv");
+    crate::manifest::validate_safe_path_component("package.name", pkg_name)?;
     let crate_ident = rust_ident_name(pkg_name);
 
     match driver_model {
         Some("kbuild" | "linux") => {
             let kbuild_path = build_dir.join("Kbuild");
-            fs::write(&kbuild_path, render_kbuild(pkg_name, fpu_subcrate))
-                .map_err(|e| format!("не удалось записать {}: {e}", kbuild_path.display()))?;
+            crate::write_if_changed(
+                &kbuild_path,
+                &render_kbuild(pkg_name, fpu_subcrate.as_deref()),
+            )?;
             written_files.push(kbuild_path);
 
             let c_path = build_dir.join("aoc_kmod_wrapper.c");
-            fs::write(&c_path, render_kbuild_wrapper_c(pkg_name))
-                .map_err(|e| format!("не удалось записать {}: {e}", c_path.display()))?;
+            crate::write_if_changed(&c_path, &render_kbuild_wrapper_c(pkg_name))?;
             written_files.push(c_path);
         }
         Some("wdk" | "windows") => {
             let sources_path = build_dir.join("sources");
-            fs::write(&sources_path, render_wdk_sources(pkg_name))
-                .map_err(|e| format!("не удалось записать {}: {e}", sources_path.display()))?;
+            crate::write_if_changed(&sources_path, &render_wdk_sources(pkg_name))?;
             written_files.push(sources_path);
 
             let inf_path = build_dir.join(format!("{crate_ident}.inf"));
-            fs::write(&inf_path, render_wdk_inf(pkg_name))
-                .map_err(|e| format!("не удалось записать {}: {e}", inf_path.display()))?;
+            crate::write_if_changed(&inf_path, &render_wdk_inf(pkg_name))?;
             written_files.push(inf_path);
         }
         Some("cortex-m" | "embedded") => {
-            let mem_name = target_cfg
+            let mem_name = match target_cfg
                 .as_ref()
                 .and_then(|t| t.linker_script.as_deref())
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("memory.x");
-            let mem_path = build_dir.join(mem_name);
-            if let Some(parent) = mem_path.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("не удалось создать каталог {}: {e}", parent.display()))?;
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => crate::manifest::validate_safe_path_component("linker-script", raw)?,
+                None => "memory.x".to_string(),
+            };
+            let mem_path = build_dir.join(&mem_name);
+            if matches!(fs::symlink_metadata(&mem_path), Ok(m) if m.file_type().is_symlink()) {
+                return Err(format!(
+                    "выходной файл {} является символической ссылкой",
+                    mem_path.display()
+                ));
             }
             if !mem_path.exists() {
-                fs::write(
+                crate::write_if_changed(
                     &mem_path,
-                    render_cortex_m_memory_x("0x08000000", "256K", "0x20000000", "64K"),
-                )
-                .map_err(|e| format!("не удалось записать {}: {e}", mem_path.display()))?;
+                    &render_cortex_m_memory_x("0x08000000", "256K", "0x20000000", "64K"),
+                )?;
             }
             written_files.push(mem_path);
         }
@@ -412,9 +538,7 @@ pub fn synthesize_driver_artifacts(
     }
 
     if is_fpu_isolated(manifest, target_cfg.as_ref()) {
-        let sub_name = fpu_subcrate
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("{crate_ident}_fpu"));
+        let sub_name = fpu_subcrate.unwrap_or_else(|| format!("{crate_ident}_fpu"));
         let sub_dir = build_dir.join(&sub_name);
         let sub_src = sub_dir.join("src");
         fs::create_dir_all(&sub_src).map_err(|e| {
@@ -426,10 +550,8 @@ pub fn synthesize_driver_artifacts(
         let (sub_toml, sub_lib) = render_fpu_subcrate_files(&sub_name);
         let toml_path = sub_dir.join("Cargo.toml");
         let lib_path = sub_src.join("lib.rs");
-        fs::write(&toml_path, sub_toml)
-            .map_err(|e| format!("не удалось записать {}: {e}", toml_path.display()))?;
-        fs::write(&lib_path, sub_lib)
-            .map_err(|e| format!("не удалось записать {}: {e}", lib_path.display()))?;
+        crate::write_if_changed(&toml_path, &sub_toml)?;
+        crate::write_if_changed(&lib_path, &sub_lib)?;
         written_files.push(toml_path);
         written_files.push(lib_path);
     }

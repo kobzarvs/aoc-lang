@@ -47,9 +47,7 @@ pub struct MobileBundleReport {
 }
 
 fn rust_ident(name: &str) -> String {
-    name.chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect()
+    crate::sanitize_c_rust_ident(name, "aoc_mobile")
 }
 
 fn pascal_ident(name: &str) -> String {
@@ -66,9 +64,35 @@ fn pascal_ident(name: &str) -> String {
     }
     if out.is_empty() {
         "AocBridge".to_string()
+    } else if out.as_bytes()[0].is_ascii_digit() {
+        format!("Aoc{out}")
     } else {
         out
     }
+}
+
+fn is_java_ident(seg: &str) -> bool {
+    !seg.is_empty()
+        && (seg.as_bytes()[0].is_ascii_alphabetic() || seg.as_bytes()[0] == b'_')
+        && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn validate_jni_package(pkg: &str) -> Result<(), String> {
+    if pkg.is_empty() || !pkg.split('.').all(is_java_ident) {
+        return Err(format!(
+            "некорректный jni-package «{pkg}»: ожидаются разделённые точкой ASCII-идентификаторы"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_jni_class(cls: &str) -> Result<(), String> {
+    if !is_java_ident(cls) {
+        return Err(format!(
+            "некорректный jni-class «{cls}»: ожидается одиночный Java/Kotlin-идентификатор"
+        ));
+    }
+    Ok(())
 }
 
 /// Возвращает `true`, если для Android-сборки нужно упаковать `libc++_shared.so`.
@@ -131,7 +155,7 @@ pub(crate) fn mobile_blocks(
                 flags.push("link-arg=-Wl,-z,max-page-size=16384".to_string());
             }
             if let Some(c) = cfg.as_ref()
-                && (with_user_flags || c.triples().is_empty())
+                && with_user_flags
             {
                 flags.extend_from_slice(&c.rustflags);
             }
@@ -156,12 +180,14 @@ pub(crate) fn mobile_blocks(
             .and_then(|c| c.ios_deployment_target.as_deref())
             .unwrap_or("15.0");
         for triple in triples {
-            let mut flags = vec![
-                "-C".to_string(),
-                format!("link-arg=-mios-version-min={min_ios}"),
-            ];
+            let min_flag = if triple.contains("-sim") || triple == "x86_64-apple-ios" {
+                format!("link-arg=-mios-simulator-version-min={min_ios}")
+            } else {
+                format!("link-arg=-mios-version-min={min_ios}")
+            };
+            let mut flags = vec!["-C".to_string(), min_flag];
             if let Some(c) = cfg.as_ref()
-                && (with_user_flags || c.triples().is_empty())
+                && with_user_flags
             {
                 flags.extend_from_slice(&c.rustflags);
             }
@@ -208,6 +234,11 @@ pub fn render_ios_module_map(module_name: &str, header_name: &str) -> String {
 
 pub fn render_ios_default_header(crate_ident: &str, bundle_id: &str) -> String {
     let guard = format!("{}_H", crate_ident.to_ascii_uppercase());
+    let safe_bundle_id: String = bundle_id
+        .replace("*/", "* /")
+        .chars()
+        .filter(|c| !matches!(c, '\n' | '\r' | '\0'))
+        .collect();
     format!(
         "/* Автоматически сгенерировано aoclang (4C iOS C-ABI header) */\n\
          #ifndef {guard}\n\
@@ -218,7 +249,7 @@ pub fn render_ios_default_header(crate_ident: &str, bundle_id: &str) -> String {
          #ifdef __cplusplus\n\
          extern \"C\" {{\n\
          #endif\n\n\
-         /* Bundle ID: {bundle_id} */\n\
+         /* Bundle ID: {safe_bundle_id} */\n\
          typedef struct {crate_ident}_result_i64 {{\n\
              int32_t ok;\n\
              int64_t value;\n\
@@ -235,7 +266,48 @@ pub fn render_ios_default_header(crate_ident: &str, bundle_id: &str) -> String {
     )
 }
 
-pub fn render_xcframework_info_plist(module_name: &str) -> String {
+fn ios_xcframework_slice(triple: &str) -> (&'static str, &'static str, bool) {
+    if triple == "aarch64-apple-ios-sim" {
+        ("ios-arm64-simulator", "arm64", true)
+    } else if triple == "x86_64-apple-ios" {
+        ("ios-x86_64-simulator", "x86_64", true)
+    } else if triple.starts_with("x86_64") {
+        ("ios-x86_64", "x86_64", triple.contains("-sim"))
+    } else {
+        ("ios-arm64", "arm64", triple.contains("-sim"))
+    }
+}
+
+pub fn render_xcframework_info_plist(crate_ident: &str, config: Option<&TargetConfig>) -> String {
+    let mut targets = config.map(TargetConfig::triples).unwrap_or_default();
+    if targets.is_empty() {
+        targets = vec!["aarch64-apple-ios", "aarch64-apple-ios-sim"];
+    }
+    let mut libs = String::new();
+    for triple in targets {
+        let (lib_id, arch, is_sim) = ios_xcframework_slice(triple);
+        let variant_xml = if is_sim {
+            "                     <key>SupportedPlatformVariant</key>\n\
+             \x20                    <string>simulator</string>\n"
+        } else {
+            ""
+        };
+        libs.push_str(&format!(
+            "                 <dict>\n\
+             \x20                    <key>HeadersPath</key>\n\
+             \x20                    <string>Headers</string>\n\
+             \x20                    <key>LibraryIdentifier</key>\n\
+             \x20                    <string>{lib_id}</string>\n\
+             \x20                    <key>LibraryPath</key>\n\
+             \x20                    <string>lib{crate_ident}.a</string>\n\
+             \x20                    <key>SupportedArchitectures</key>\n\
+             \x20                    <array><string>{arch}</string></array>\n\
+             \x20                    <key>SupportedPlatform</key>\n\
+             \x20                    <string>ios</string>\n\
+             {variant_xml}\
+             \x20                </dict>\n"
+        ));
+    }
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
@@ -243,32 +315,7 @@ pub fn render_xcframework_info_plist(module_name: &str) -> String {
          <dict>\n\
              <key>AvailableLibraries</key>\n\
              <array>\n\
-                 <dict>\n\
-                     <key>HeadersPath</key>\n\
-                     <string>Headers</string>\n\
-                     <key>LibraryIdentifier</key>\n\
-                     <string>ios-arm64</string>\n\
-                     <key>LibraryPath</key>\n\
-                     <string>lib{module_name}.a</string>\n\
-                     <key>SupportedArchitectures</key>\n\
-                     <array><string>arm64</string></array>\n\
-                     <key>SupportedPlatform</key>\n\
-                     <string>ios</string>\n\
-                 </dict>\n\
-                 <dict>\n\
-                     <key>HeadersPath</key>\n\
-                     <string>Headers</string>\n\
-                     <key>LibraryIdentifier</key>\n\
-                     <string>ios-arm64-simulator</string>\n\
-                     <key>LibraryPath</key>\n\
-                     <string>lib{module_name}.a</string>\n\
-                     <key>SupportedArchitectures</key>\n\
-                     <array><string>arm64</string></array>\n\
-                     <key>SupportedPlatform</key>\n\
-                     <string>ios</string>\n\
-                     <key>SupportedPlatformVariant</key>\n\
-                     <string>simulator</string>\n\
-                 </dict>\n\
+         {libs}\
              </array>\n\
              <key>CFBundlePackageType</key>\n\
              <string>XFWK</string>\n\
@@ -529,6 +576,7 @@ fn render_android_build_script(
     abis: &[&str],
     cpp_shared: bool,
     ndk_home: Option<&str>,
+    min_sdk: u32,
 ) -> String {
     let mut out = script_header(project);
     out.push_str(&format!(
@@ -555,7 +603,7 @@ fn render_android_build_script(
             triple
         };
         out.push_str(&format!(r#"if [[ -n "$NDK" && -z "${{CARGO_TARGET_{env_key}_LINKER:-}}" ]]; then
-    for cc in "$NDK"/toolchains/llvm/prebuilt/*/bin/{clang_triple}"${{ANDROID_API_LEVEL:-21}}"-clang; do
+    for cc in "$NDK"/toolchains/llvm/prebuilt/*/bin/{clang_triple}"${{ANDROID_API_LEVEL:-{min_sdk}}}"-clang; do
         if [[ -x "$cc" ]]; then export CARGO_TARGET_{env_key}_LINKER="$cc"; break; fi
     done
 fi
@@ -608,6 +656,30 @@ pub fn bundle_mobile_project(
         .out
         .clone()
         .unwrap_or_else(|| manifest_dir.join("target").join("mobile-bundle"));
+    let ios_cfg = if matches!(opts.target, MobileTarget::Ios | MobileTarget::All) {
+        manifest.target_config("ios")
+    } else {
+        None
+    };
+    let and_cfg = if matches!(opts.target, MobileTarget::Android | MobileTarget::All) {
+        manifest.target_config("android")
+    } else {
+        None
+    };
+    let jni_pkg = and_cfg
+        .as_ref()
+        .and_then(|c| c.jni_package.as_deref())
+        .or_else(|| and_cfg.as_ref().and_then(|c| c.bundle_id.as_deref()))
+        .unwrap_or("org.aoclang.app");
+    let jni_cls = and_cfg
+        .as_ref()
+        .and_then(|c| c.jni_class.as_deref())
+        .unwrap_or("AocNativeBridge");
+    if matches!(opts.target, MobileTarget::Android | MobileTarget::All) {
+        validate_jni_package(jni_pkg)?;
+        validate_jni_class(jni_cls)?;
+    }
+
     fs::create_dir_all(&out_dir)
         .map_err(|e| format!("не удалось создать каталог {}: {e}", out_dir.display()))?;
 
@@ -615,7 +687,6 @@ pub fn bundle_mobile_project(
     let mut cpp_shared_bundled = false;
 
     if matches!(opts.target, MobileTarget::Ios | MobileTarget::All) {
-        let ios_cfg = manifest.target_config("ios");
         let bundle_id = ios_cfg
             .as_ref()
             .and_then(|c| c.bundle_id.as_deref())
@@ -628,17 +699,24 @@ pub fn bundle_mobile_project(
         let ios_dir = out_dir.join("ios");
         let inc_dir = ios_dir.join("include");
         let xcfw_dir = ios_dir.join(format!("{module_name}.xcframework"));
-        let dev_headers = xcfw_dir.join("ios-arm64/Headers");
-        let sim_headers = xcfw_dir.join("ios-arm64-simulator/Headers");
+        let mut ios_targets = ios_cfg
+            .as_ref()
+            .map(TargetConfig::triples)
+            .unwrap_or_default();
+        if ios_targets.is_empty() {
+            ios_targets = vec!["aarch64-apple-ios", "aarch64-apple-ios-sim"];
+        }
+        let mut header_dirs = vec![inc_dir.clone()];
+        for triple in &ios_targets {
+            let (lib_id, _, _) = ios_xcframework_slice(triple);
+            let hdir = xcfw_dir.join(lib_id).join("Headers");
+            if !header_dirs.contains(&hdir) {
+                header_dirs.push(hdir);
+            }
+        }
         let swift_dir = ios_dir.join("swift");
         let uniffi_dir = ios_dir.join("uniffi");
-        for dir in [
-            &inc_dir,
-            &dev_headers,
-            &sim_headers,
-            &swift_dir,
-            &uniffi_dir,
-        ] {
+        for dir in header_dirs.iter().chain([&swift_dir, &uniffi_dir]) {
             fs::create_dir_all(dir)
                 .map_err(|e| format!("не удалось создать {}: {e}", dir.display()))?;
         }
@@ -647,7 +725,7 @@ pub fn bundle_mobile_project(
         let header_txt = render_ios_default_header(&crate_ident, bundle_id);
         let mmap_txt = render_ios_module_map(&module_name, &header_name);
 
-        for dir in [&inc_dir, &dev_headers, &sim_headers] {
+        for dir in &header_dirs {
             let hp = dir.join(&header_name);
             let mp = dir.join("module.modulemap");
             fs::write(&hp, &header_txt)
@@ -659,8 +737,11 @@ pub fn bundle_mobile_project(
         }
 
         let plist_path = xcfw_dir.join("Info.plist");
-        fs::write(&plist_path, render_xcframework_info_plist(&module_name))
-            .map_err(|e| format!("не удалось записать {}: {e}", plist_path.display()))?;
+        fs::write(
+            &plist_path,
+            render_xcframework_info_plist(&crate_ident, ios_cfg.as_ref()),
+        )
+        .map_err(|e| format!("не удалось записать {}: {e}", plist_path.display()))?;
         generated_files.push(plist_path);
 
         let xcfw_sh = ios_dir.join("build_xcframework.sh");
@@ -700,17 +781,8 @@ pub fn bundle_mobile_project(
     }
 
     if matches!(opts.target, MobileTarget::Android | MobileTarget::All) {
-        let and_cfg = manifest.target_config("android");
         let needs_cpp = android_needs_cpp_shared(manifest, and_cfg.as_ref());
-        let jni_pkg = and_cfg
-            .as_ref()
-            .and_then(|c| c.jni_package.as_deref())
-            .or_else(|| and_cfg.as_ref().and_then(|c| c.bundle_id.as_deref()))
-            .unwrap_or("org.aoclang.app");
-        let jni_cls = and_cfg
-            .as_ref()
-            .and_then(|c| c.jni_class.as_deref())
-            .unwrap_or("AocNativeBridge");
+        let min_sdk = and_cfg.as_ref().and_then(|c| c.min_sdk).unwrap_or(21);
         let abis: Vec<&str> = match and_cfg.as_ref() {
             Some(c) if !c.triples().is_empty() => c
                 .triples()
@@ -786,6 +858,7 @@ pub fn bundle_mobile_project(
                 &abis,
                 needs_cpp,
                 ndk_path.as_deref(),
+                min_sdk,
             ),
         )
         .map_err(|e| format!("не удалось записать {}: {e}", script_path.display()))?;

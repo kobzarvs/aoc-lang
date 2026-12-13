@@ -11,6 +11,7 @@ import {
   computeFallbackAvailableDays,
   computeFallbackAvailableYears,
 } from '../core/extractor/domExtractor';
+import { isAllowedAocTabUrl } from '../core/messaging/mv3Policy';
 import type { IAocPageClient, IStorageVault } from '../core/ports';
 
 interface PanelRelayResponse<T = unknown> {
@@ -50,6 +51,7 @@ export class ChromeAocPageClient implements IAocPageClient {
   private navFallbackTimer: number | undefined;
   private reconnectTimer: number | undefined;
   private reconnectAttempts = 0;
+  private navSeq = 0;
   private disposed = false;
   private onNavigatedListener: ((url: string) => void) | null = null;
 
@@ -105,6 +107,7 @@ export class ChromeAocPageClient implements IAocPageClient {
             (msg as { snapshot?: unknown }).snapshot,
           );
           if (!parsed.success) return;
+          this.navSeq += 1;
           window.clearTimeout(this.navFallbackTimer);
           const snap = parsed.data;
           this.lastSnapshot = snap;
@@ -132,22 +135,23 @@ export class ChromeAocPageClient implements IAocPageClient {
     if (typeof chrome === 'undefined' || !chrome.devtools?.network?.onNavigated) return;
     this.onNavigatedListener = (url: string) => {
       if (this.disposed) return;
-      if (!url.startsWith('https://adventofcode.com')) return;
+      if (!isAllowedAocTabUrl(url)) return;
       this.ensurePortConnected();
       const targetKey = normalizeAocUrl(url);
       if (this.lastSnapshot && normalizeAocUrl(this.lastSnapshot.url) === targetKey) {
         return;
       }
 
+      const seq = ++this.navSeq;
       window.clearTimeout(this.navFallbackTimer);
       const attemptSync = (attempt: number) => {
-        if (this.disposed) return;
+        if (this.disposed || seq !== this.navSeq) return;
         if (this.lastSnapshot && normalizeAocUrl(this.lastSnapshot.url) === targetKey) {
           return;
         }
         this.getSnapshot()
           .then((snap) => {
-            if (this.disposed) return;
+            if (this.disposed || seq !== this.navSeq) return;
             if (normalizeAocUrl(snap.url) === targetKey || attempt >= 3) {
               for (const fn of this.listeners) fn(snap);
             } else {
@@ -155,7 +159,7 @@ export class ChromeAocPageClient implements IAocPageClient {
             }
           })
           .catch(() => {
-            if (!this.disposed && attempt < 4) {
+            if (!this.disposed && seq === this.navSeq && attempt < 4) {
               this.navFallbackTimer = window.setTimeout(() => attemptSync(attempt + 1), 400);
             }
           });
@@ -466,6 +470,7 @@ export class ChromeAocPageClient implements IAocPageClient {
 
   dispose(): void {
     this.disposed = true;
+    this.navSeq += 1;
     window.clearTimeout(this.navFallbackTimer);
     window.clearTimeout(this.reconnectTimer);
     if (this.onNavigatedListener && typeof chrome !== 'undefined') {

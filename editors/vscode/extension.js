@@ -15,12 +15,11 @@ const MACRO_BLOCK_RE = /(?:aoc|program|module|tests)!\s*[\{\(\[]/;
 const docStates = new Map();
 /** @type {vscode.DiagnosticCollection | null} */
 let diagnostics = null;
-/** @type {vscode.Terminal | null} */
-let runTerminal = null;
 let warnedMissingCli = false;
 
 /** @type {LspClient | null} */
 let lspClient = null;
+let lspInitGen = 0;
 /** @type {Set<string>} */
 const syncedLspUris = new Set();
 
@@ -217,6 +216,14 @@ class LspClient {
       return false;
     }
     this.proc = proc;
+
+    if (proc.stdin) {
+      proc.stdin.on("error", (err) => {
+        if (this.proc === proc) {
+          this.failAndDispose(err);
+        }
+      });
+    }
 
     proc.stdout.on("data", (chunk) => {
       this.onData(chunk);
@@ -427,11 +434,14 @@ class LspClient {
 }
 
 async function initLspOrFallback() {
-  if (lspClient) {
-    await lspClient.stop();
-    lspClient = null;
-  }
+  const myGen = ++lspInitGen;
+  const prev = lspClient;
+  lspClient = null;
   syncedLspUris.clear();
+  if (prev) {
+    await prev.stop();
+  }
+  if (myGen !== lspInitGen) return;
 
   if (!isLspEnabled()) {
     runFallbackForOpenDocs();
@@ -454,6 +464,13 @@ async function initLspOrFallback() {
   lspClient = client;
 
   const ok = await client.start();
+  if (myGen !== lspInitGen) {
+    if (lspClient === client) {
+      lspClient = null;
+    }
+    await client.stop();
+    return;
+  }
   if (ok && lspClient === client) {
     for (const doc of vscode.workspace.textDocuments) {
       syncDoc(doc, 0);
@@ -521,7 +538,7 @@ function syncDoc(doc, delayMs) {
 
     const sendSync = () => {
       if (!lspClient || !lspClient.ready) {
-        if (isAocDocument(doc)) runFallbackCheck(doc);
+        if (isAocDocument(doc)) scheduleFallbackCheck(doc, 0);
         return;
       }
       const text = doc.getText();
@@ -586,7 +603,7 @@ function scheduleFallbackCheck(doc, delayMs) {
 }
 
 function runFallbackCheck(doc) {
-  if (!diagnostics || !isAocDocument(doc)) return;
+  if (!diagnostics || !isAocDocument(doc) || !isDiagnosticsEnabled()) return;
   const uriKey = doc.uri.toString();
   const state = getState(uriKey);
 
@@ -691,13 +708,6 @@ function handleSpawnError(err, cli) {
   }
 }
 
-function shellQuote(arg) {
-  if (process.platform === "win32") {
-    return `"${String(arg).replace(/"/g, '\\"')}"`;
-  }
-  return `'${String(arg).replace(/'/g, "'\\''")}'`;
-}
-
 async function runAocFile(resourceUri, release) {
   let doc = null;
   if (resourceUri instanceof vscode.Uri) {
@@ -725,12 +735,16 @@ async function runAocFile(resourceUri, release) {
   if (release) args.push("--release");
   args.push(doc.fileName);
 
-  const cmd = [cli, ...args].map(shellQuote).join(" ");
-  if (!runTerminal || runTerminal.exitStatus !== undefined) {
-    runTerminal = vscode.window.createTerminal({ name: "aoclang" });
-  }
-  runTerminal.show(true);
-  runTerminal.sendText(cmd, true);
+  const cwd = path.dirname(doc.fileName);
+  const execution = new vscode.ProcessExecution(cli, args, { cwd });
+  const task = new vscode.Task(
+    { type: "aoclang" },
+    vscode.TaskScope.Workspace,
+    "Run aoclang",
+    "aoclang",
+    execution
+  );
+  await vscode.tasks.executeTask(task);
 }
 
 function activate(context) {
@@ -871,11 +885,6 @@ function activate(context) {
         }
       }
     }),
-    vscode.window.onDidCloseTerminal((term) => {
-      if (term === runTerminal) {
-        runTerminal = null;
-      }
-    }),
     vscode.commands.registerCommand("aoclang.runFile", (uri) =>
       runAocFile(uri, false)
     ),
@@ -888,6 +897,7 @@ function activate(context) {
 }
 
 async function deactivate() {
+  ++lspInitGen;
   for (const uriKey of docStates.keys()) {
     cancelPending(uriKey);
   }

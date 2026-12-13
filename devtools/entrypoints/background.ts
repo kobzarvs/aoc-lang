@@ -23,7 +23,7 @@ export default defineBackground(() => {
 
   chrome.runtime.onConnect.addListener((port) => {
     if (port.name !== 'aoc-studio-panel') return;
-    if (port.sender?.id && !isTrustedExtensionSender(port.sender.id, chrome.runtime.id)) {
+    if (!isTrustedExtensionSender(port.sender?.id, chrome.runtime.id)) {
       port.disconnect();
       return;
     }

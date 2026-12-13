@@ -55,20 +55,64 @@ fn valid_name(s: &str) -> bool {
     s.starts_with(|c: char| c == '_' || c.is_alphabetic())
         && s.chars().all(|c| c == '_' || c.is_alphanumeric())
 }
+fn is_vba_rem(s: &str) -> bool {
+    let trimmed = s.trim_start();
+    trimmed
+        .get(..3)
+        .is_some_and(|p| p.eq_ignore_ascii_case("rem"))
+        && trimmed[3..].chars().next().is_none_or(char::is_whitespace)
+}
+
 fn procedure(line: &str, vba: bool) -> Option<String> {
     let mut parts = line.split_whitespace();
-    for token in parts.by_ref() {
-        let key = if vba {
-            token.to_ascii_lowercase()
-        } else {
-            token.into()
-        };
-        match key.as_str() {
-            "public" | "private" | "friend" | "static" if vba => continue,
-            "pub" | "async" | "unsafe" if !vba => continue,
-            "fn" if !vba => break,
-            "sub" | "function" if vba => break,
-            _ => return None,
+    if vba {
+        let mut saw_proc = false;
+        while let Some(token) = parts.next() {
+            let key = token.to_ascii_lowercase();
+            match key.as_str() {
+                "public" | "private" | "friend" | "static" => continue,
+                "sub" | "function" => {
+                    saw_proc = true;
+                    break;
+                }
+                "property" => {
+                    let kind = parts.next()?.to_ascii_lowercase();
+                    if matches!(kind.as_str(), "get" | "let" | "set") {
+                        saw_proc = true;
+                        break;
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+        if !saw_proc {
+            return None;
+        }
+    } else {
+        let mut saw_extern = false;
+        let mut saw_fn = false;
+        for token in parts.by_ref() {
+            if saw_extern && token.starts_with('"') && token.ends_with('"') && token.len() >= 2 {
+                saw_extern = false;
+                continue;
+            }
+            saw_extern = false;
+            match token {
+                "pub" | "async" | "unsafe" => continue,
+                "extern" => {
+                    saw_extern = true;
+                    continue;
+                }
+                "fn" => {
+                    saw_fn = true;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+        if !saw_fn {
+            return None;
         }
     }
     let raw = parts
@@ -114,13 +158,7 @@ fn definition_value(value: &str, vba: bool) -> Option<&str> {
 }
 
 fn expand(line: &str, vba: bool, defines: &HashMap<String, String>, out: &mut String) {
-    if defines.is_empty()
-        || (vba
-            && line
-                .trim_start()
-                .get(..4)
-                .is_some_and(|s| s.eq_ignore_ascii_case("rem ")))
-    {
+    if defines.is_empty() || (vba && is_vba_rem(line)) {
         out.push_str(line);
         return;
     }
@@ -262,10 +300,13 @@ pub fn prepare(source: &str, lang: Language) -> Result<Prepared<'_>, CompileErro
                         .outer;
                 }
                 "define" if active => {
-                    let (key, value) = body.split_once(char::is_whitespace).unwrap_or((body, ""));
-                    let key = ident(key)?;
-                    let value = definition_value(value.trim(), vba)
+                    let clean_body = definition_value(body, vba)
                         .ok_or_else(|| err("Незакрытая строка в #define"))?;
+                    let (key, value) = clean_body
+                        .split_once(char::is_whitespace)
+                        .unwrap_or((clean_body, ""));
+                    let key = ident(key)?;
+                    let value = value.trim();
                     defines.insert(
                         key,
                         if value.is_empty() {
@@ -321,8 +362,9 @@ pub fn prepare(source: &str, lang: Language) -> Result<Prepared<'_>, CompileErro
         let start = output.len();
         expand(line, vba, &defines, &mut output);
         let text = output[start..].trim();
-        let comment =
-            text.is_empty() || (vba && text.starts_with('\'')) || (!vba && text.starts_with("//"));
+        let comment = text.is_empty()
+            || (vba && (text.starts_with('\'') || is_vba_rem(text)))
+            || (!vba && text.starts_with("//"));
         if !comment && !text.starts_with('@') {
             if let Some((at, target)) = pending.take() {
                 if let Some(name) = procedure(text, vba) {

@@ -8,12 +8,13 @@ use std::collections::{HashMap, HashSet};
 
 use crate::CompileOptions;
 use crate::ast::{
-    Attr, Cond, Expr, ExprKind, ImportDecl, ImportRoot, ImportSpec, Program, Stmt, StmtKind,
-    TopItem, TypeExpr,
+    Attr, Cond, EnumVariantKind, Expr, ExprKind, ImportDecl, ImportRoot, ImportSpec, Program, Stmt,
+    StmtKind, TopItem, TypeExpr,
 };
 use crate::diag::CompileError;
-use crate::infer::{ROOT_MODULE_ID, ResolvedRef, Scope};
+use crate::infer::{Analysis, EnumDefInfo, ROOT_MODULE_ID, ResolvedRef, Scope, StructDefInfo};
 use crate::module_graph::LoadedModule;
+use crate::types::TypeId;
 
 const SERVER_ONLY_CRATE_PREFIXES: &[&str] = &[
     "sqlx",
@@ -86,15 +87,58 @@ fn has_server_only_attr(attrs: &[Attr]) -> bool {
     attrs.iter().any(|a| a.name == "server_only")
 }
 
-fn type_expr_is_server_only(te: &TypeExpr) -> Option<String> {
+fn resolve_impl_fn_key(
+    module_id: usize,
+    target: &str,
+    fn_name: &str,
+    struct_defs: &HashMap<TypeId, StructDefInfo>,
+    enum_defs: &HashMap<TypeId, EnumDefInfo>,
+) -> String {
+    let tid = struct_defs
+        .values()
+        .find(|s| s.module_id == module_id && s.name == target)
+        .map(|s| s.id)
+        .or_else(|| {
+            enum_defs
+                .values()
+                .find(|e| e.module_id == module_id && e.name == target)
+                .map(|e| e.id)
+        });
+    match tid {
+        Some(id) => format!("__impl_{id}_{fn_name}"),
+        None => format!("{target}::{fn_name}"),
+    }
+}
+
+fn type_expr_is_server_only(te: &TypeExpr, module_id: usize, state: &TaintState) -> Option<String> {
     match te {
         TypeExpr::Named { path, args } => {
             let joined = path.join("::");
             if is_server_only_rust_path(&joined) {
                 return Some(joined);
             }
+            if let Some(first) = path.first()
+                && let Some(base) = state.rust_aliases.get(&(module_id, first.clone()))
+            {
+                let full = if path.len() > 1 {
+                    format!("{base}::{}", path[1..].join("::"))
+                } else {
+                    base.clone()
+                };
+                if is_server_only_rust_path(&full) {
+                    return Some(full);
+                }
+            }
+            if state.extern_server_symbols.contains_key(&joined) {
+                return Some(joined);
+            }
+            if let Some(last) = path.last()
+                && state.tainted_types.contains_key(&(module_id, last.clone()))
+            {
+                return Some(joined);
+            }
             for a in args {
-                if let Some(reason) = type_expr_is_server_only(a) {
+                if let Some(reason) = type_expr_is_server_only(a, module_id, state) {
                     return Some(reason);
                 }
             }
@@ -103,12 +147,17 @@ fn type_expr_is_server_only(te: &TypeExpr) -> Option<String> {
         TypeExpr::Opt(inner)
         | TypeExpr::Slice { elem: inner, .. }
         | TypeExpr::Array { elem: inner, .. }
-        | TypeExpr::Ptr { inner, .. } => type_expr_is_server_only(inner),
-        TypeExpr::Tuple(items) => items.iter().find_map(type_expr_is_server_only),
+        | TypeExpr::Ptr { inner, .. } => type_expr_is_server_only(inner, module_id, state),
+        TypeExpr::Tuple(items) => items
+            .iter()
+            .find_map(|t| type_expr_is_server_only(t, module_id, state)),
         TypeExpr::FnPtr { params, ret, .. } => params
             .iter()
-            .find_map(type_expr_is_server_only)
-            .or_else(|| ret.as_deref().and_then(type_expr_is_server_only)),
+            .find_map(|t| type_expr_is_server_only(t, module_id, state))
+            .or_else(|| {
+                ret.as_deref()
+                    .and_then(|t| type_expr_is_server_only(t, module_id, state))
+            }),
         TypeExpr::StrSlice | TypeExpr::Unit => None,
     }
 }
@@ -183,11 +232,36 @@ impl FnMetaPathExt for crate::meta::PubFnMeta {
     }
 }
 
-fn import_full_rust_path(decl: &ImportDecl) -> Option<String> {
+fn import_rust_paths(decl: &ImportDecl) -> Vec<String> {
     match &decl.root {
-        ImportRoot::Package(pkg) if pkg == "rust" => Some(decl.sub_path.join("::")),
-        _ => None,
+        ImportRoot::Package(pkg) if pkg == "rust" => {
+            let base = decl.sub_path.join("::");
+            match &decl.spec {
+                ImportSpec::Module { .. } | ImportSpec::Glob => vec![base],
+                ImportSpec::Items(items) => items
+                    .iter()
+                    .map(|it| {
+                        let tail = it.path.join("::");
+                        if base.is_empty() {
+                            tail
+                        } else {
+                            format!("{base}::{tail}")
+                        }
+                    })
+                    .collect(),
+            }
+        }
+        _ => Vec::new(),
     }
+}
+
+fn program_has_server_import(program: &Program) -> bool {
+    program.imports.iter().any(|d| {
+        matches!(&d.root, ImportRoot::Package(p) if p == "c" || p == "cpp")
+            || import_rust_paths(d)
+                .into_iter()
+                .any(|p| is_server_only_rust_path(&p))
+    })
 }
 
 fn register_module_imports(
@@ -292,18 +366,19 @@ fn register_module_imports(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn seed_direct_taints(
     module_id: usize,
     program: &Program,
     state: &mut TaintState,
     resolved_refs: &HashMap<usize, ResolvedRef>,
+    lowered: &HashMap<usize, Expr>,
+    struct_defs: &HashMap<TypeId, StructDefInfo>,
+    enum_defs: &HashMap<TypeId, EnumDefInfo>,
     emit_errors: bool,
     errors: &mut Vec<CompileError>,
 ) {
-    let mod_has_server_import = program.imports.iter().any(|d| {
-        import_full_rust_path(d).is_some_and(|p| is_server_only_rust_path(&p))
-            || matches!(&d.root, ImportRoot::Package(p) if p == "c" || p == "cpp")
-    });
+    let mod_has_server_import = program_has_server_import(program);
 
     for item in &program.items {
         match item {
@@ -319,7 +394,7 @@ fn seed_direct_taints(
                             reason = Some(format!("поле секрета «{}» ({m})", f.name));
                             break;
                         }
-                        if let Some(r) = type_expr_is_server_only(&f.ty) {
+                        if let Some(r) = type_expr_is_server_only(&f.ty, module_id, state) {
                             reason = Some(format!("серверный тип «{r}» в поле «{}»", f.name));
                             break;
                         }
@@ -340,8 +415,51 @@ fn seed_direct_taints(
                 }
             }
             TopItem::Enum(e) => {
-                if has_server_only_attr(&e.attrs) {
-                    let r = format!("перечисление «{}» помечено @server_only", e.name);
+                let mut reason = if has_server_only_attr(&e.attrs) {
+                    Some(format!("перечисление «{}» помечено @server_only", e.name))
+                } else {
+                    None
+                };
+                if reason.is_none() {
+                    'variants: for v in &e.variants {
+                        match &v.kind {
+                            EnumVariantKind::Unit => {}
+                            EnumVariantKind::Tuple(tys) => {
+                                for ty in tys {
+                                    if let Some(r) = type_expr_is_server_only(ty, module_id, state)
+                                    {
+                                        reason = Some(format!(
+                                            "серверный тип «{r}» в варианте «{}::{}»",
+                                            e.name, v.name
+                                        ));
+                                        break 'variants;
+                                    }
+                                }
+                            }
+                            EnumVariantKind::Struct(fields) => {
+                                for f in fields {
+                                    if let Some(m) = is_secret_ident(&f.name) {
+                                        reason = Some(format!(
+                                            "поле секрета «{}» ({m}) в варианте «{}::{}»",
+                                            f.name, e.name, v.name
+                                        ));
+                                        break 'variants;
+                                    }
+                                    if let Some(r) =
+                                        type_expr_is_server_only(&f.ty, module_id, state)
+                                    {
+                                        reason = Some(format!(
+                                            "серверный тип «{r}» в поле «{}» варианта «{}::{}»",
+                                            f.name, e.name, v.name
+                                        ));
+                                        break 'variants;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(r) = reason {
                     state
                         .tainted_types
                         .insert((module_id, e.name.clone()), r.clone());
@@ -359,7 +477,17 @@ fn seed_direct_taints(
                 let mut reason = is_secret_ident(&c.name)
                     .map(|m| format!("константа секрета «{}» ({m})", c.name));
                 if reason.is_none() {
-                    reason = expr_direct_taint_reason(&c.value, module_id, state, resolved_refs);
+                    let mut visited = HashSet::new();
+                    reason = expr_direct_taint_reason(
+                        &c.value,
+                        module_id,
+                        state,
+                        resolved_refs,
+                        lowered,
+                        struct_defs,
+                        enum_defs,
+                        &mut visited,
+                    );
                 }
                 if let Some(r) = reason {
                     state
@@ -383,10 +511,20 @@ fn seed_direct_taints(
                         .fn_sigs
                         .get(&stmt.id)
                         .is_some_and(|sig| has_server_only_attr(&sig.attrs));
+                    let mut visited = HashSet::new();
                     let mut reason = if is_annotated {
                         Some(format!("функция «{name}» помечена @server_only"))
                     } else {
-                        stmts_direct_taint_reason(body, module_id, state, resolved_refs)
+                        stmts_direct_taint_reason(
+                            body,
+                            module_id,
+                            state,
+                            resolved_refs,
+                            lowered,
+                            struct_defs,
+                            enum_defs,
+                            &mut visited,
+                        )
                     };
                     if reason.is_none() && mod_has_server_import && is_annotated {
                         reason = Some(format!("функция «{name}» в серверном модуле"));
@@ -407,29 +545,63 @@ fn seed_direct_taints(
             TopItem::Impl(imp) => {
                 for (_, m_stmt) in &imp.methods {
                     if let StmtKind::FnDef { name, body, .. } = &m_stmt.kind {
-                        let m_name = format!("{}::{name}", imp.target);
+                        let m_name = resolve_impl_fn_key(
+                            module_id,
+                            &imp.target,
+                            name,
+                            struct_defs,
+                            enum_defs,
+                        );
                         let key = (Scope::Module(module_id), m_name);
                         let is_annotated = program
                             .fn_sigs
                             .get(&m_stmt.id)
                             .is_some_and(|sig| has_server_only_attr(&sig.attrs));
+                        let mut visited = HashSet::new();
                         let reason = if is_annotated {
                             Some(format!(
                                 "метод «{}::{name}» помечен @server_only",
                                 imp.target
                             ))
                         } else {
-                            stmts_direct_taint_reason(body, module_id, state, resolved_refs)
+                            stmts_direct_taint_reason(
+                                body,
+                                module_id,
+                                state,
+                                resolved_refs,
+                                lowered,
+                                struct_defs,
+                                enum_defs,
+                                &mut visited,
+                            )
                         };
                         if let Some(r) = reason {
                             state.tainted_fns.insert(key, r);
+                            if emit_errors && is_annotated {
+                                errors.push(CompileError::new(
+                                    m_stmt.line,
+                                    format!(
+                                        "E_CROSS_BOUNDARY_LEAK: метод «{}::{name}» с @server_only недопустим в клиентском/wasm32-коде",
+                                        imp.target
+                                    ),
+                                ));
+                            }
                         }
                     }
                 }
             }
             TopItem::Test(t) => {
-                if let Some(r) = stmts_direct_taint_reason(&t.body, module_id, state, resolved_refs)
-                    && emit_errors
+                let mut visited = HashSet::new();
+                if let Some(r) = stmts_direct_taint_reason(
+                    &t.body,
+                    module_id,
+                    state,
+                    resolved_refs,
+                    lowered,
+                    struct_defs,
+                    enum_defs,
+                    &mut visited,
+                ) && emit_errors
                 {
                     errors.push(CompileError::new(
                         t.line,
@@ -445,11 +617,30 @@ fn seed_direct_taints(
     }
 }
 
+fn resolve_rust_alias_path(
+    segs: &[String],
+    module_id: usize,
+    state: &TaintState,
+) -> Option<String> {
+    let first = segs.first()?;
+    let base = state.rust_aliases.get(&(module_id, first.clone()))?;
+    if segs.len() > 1 {
+        Some(format!("{base}::{}", segs[1..].join("::")))
+    } else {
+        Some(base.clone())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn expr_direct_taint_reason(
     expr: &Expr,
     module_id: usize,
     state: &TaintState,
     resolved_refs: &HashMap<usize, ResolvedRef>,
+    lowered: &HashMap<usize, Expr>,
+    struct_defs: &HashMap<TypeId, StructDefInfo>,
+    enum_defs: &HashMap<TypeId, EnumDefInfo>,
+    visited: &mut HashSet<usize>,
 ) -> Option<String> {
     if let Some(ResolvedRef::ExternalPath(full)) = resolved_refs.get(&expr.id) {
         if is_server_only_rust_path(full) {
@@ -464,6 +655,18 @@ fn expr_direct_taint_reason(
     }
     if let Some(ResolvedRef::CppFfiFn(name)) = resolved_refs.get(&expr.id) {
         return Some(format!("C++ FFI вызов «{name}»"));
+    }
+    if let Some(ResolvedRef::StructCtor { type_id }) = resolved_refs.get(&expr.id)
+        && let Some(def) = struct_defs.get(type_id)
+        && let Some(reason) = state.tainted_types.get(&(def.module_id, def.name.clone()))
+    {
+        return Some(format!("серверная структура «{}» ({reason})", def.name));
+    }
+    if let Some(ResolvedRef::EnumVariant { type_id, .. }) = resolved_refs.get(&expr.id)
+        && let Some(def) = enum_defs.get(type_id)
+        && let Some(reason) = state.tainted_types.get(&(def.module_id, def.name.clone()))
+    {
+        return Some(format!("серверное перечисление «{}» ({reason})", def.name));
     }
     match &expr.kind {
         ExprKind::Str(s) => {
@@ -489,17 +692,10 @@ fn expr_direct_taint_reason(
             if is_server_only_rust_path(&joined) {
                 return Some(format!("серверный API «{joined}»"));
             }
-            if let Some(first) = segs.first()
-                && let Some(base) = state.rust_aliases.get(&(module_id, first.clone()))
+            if let Some(full) = resolve_rust_alias_path(segs, module_id, state)
+                && is_server_only_rust_path(&full)
             {
-                let full = if segs.len() > 1 {
-                    format!("{base}::{}", segs[1..].join("::"))
-                } else {
-                    base.clone()
-                };
-                if is_server_only_rust_path(&full) {
-                    return Some(format!("серверный API «{full}»"));
-                }
+                return Some(format!("серверный API «{full}»"));
             }
             if let Some(src_mod) = state.extern_server_symbols.get(&joined) {
                 return Some(format!("серверный символ «{joined}» из {src_mod}.aocmeta"));
@@ -510,23 +706,131 @@ fn expr_direct_taint_reason(
             if is_server_only_rust_path(&joined) {
                 return Some(format!("серверная структура «{joined}»"));
             }
+            if let Some(full) = resolve_rust_alias_path(path, module_id, state)
+                && is_server_only_rust_path(&full)
+            {
+                return Some(format!("серверная структура «{full}»"));
+            }
+            if let Some(src_mod) = state.extern_server_symbols.get(&joined) {
+                return Some(format!(
+                    "серверная структура «{joined}» из {src_mod}.aocmeta"
+                ));
+            }
+            if let Some(last) = path.last()
+                && let Some(reason) = state.tainted_types.get(&(module_id, last.clone()))
+            {
+                return Some(format!("серверная структура «{last}» ({reason})"));
+            }
+        }
+        ExprKind::MacroCall { path, raw_args } => {
+            let joined = path.join("::");
+            if is_server_only_rust_path(&joined) {
+                return Some(format!("серверный макрос «{joined}!»"));
+            }
+            if let Some(full) = resolve_rust_alias_path(path, module_id, state)
+                && is_server_only_rust_path(&full)
+            {
+                return Some(format!("серверный макрос «{full}!»"));
+            }
+            if let Some(src_mod) = state.extern_server_symbols.get(&joined) {
+                return Some(format!("серверный макрос «{joined}!» из {src_mod}.aocmeta"));
+            }
+            if let Some(marker) = secret_marker_in_text(raw_args) {
+                return Some(format!("секретный маркер «{marker}» в макросе «{joined}!»"));
+            }
+            for tok in
+                raw_args.split(|c: char| !c.is_alphanumeric() && c != '_' && c != ':' && c != '-')
+            {
+                if tok.is_empty() {
+                    continue;
+                }
+                if is_server_only_rust_path(tok) {
+                    return Some(format!("серверный API «{tok}» в макросе «{joined}!»"));
+                }
+                let segs: Vec<String> = tok.split("::").map(str::to_string).collect();
+                if let Some(full) = resolve_rust_alias_path(&segs, module_id, state)
+                    && is_server_only_rust_path(&full)
+                {
+                    return Some(format!("серверный API «{full}» в макросе «{joined}!»"));
+                }
+            }
+        }
+        ExprKind::DoBlock { stmts, result }
+        | ExprKind::UnsafeBlock { stmts, result }
+        | ExprKind::AsyncBlock { stmts, result, .. } => {
+            if let Some(r) = stmts_direct_taint_reason(
+                stmts,
+                module_id,
+                state,
+                resolved_refs,
+                lowered,
+                struct_defs,
+                enum_defs,
+                visited,
+            ) {
+                return Some(r);
+            }
+            if let Some(res) = result
+                && let Some(r) = expr_direct_taint_reason(
+                    res,
+                    module_id,
+                    state,
+                    resolved_refs,
+                    lowered,
+                    struct_defs,
+                    enum_defs,
+                    visited,
+                )
+            {
+                return Some(r);
+            }
         }
         _ => {}
+    }
+    if let Some(low) = lowered.get(&expr.id)
+        && visited.insert(expr.id)
+    {
+        let res = expr_direct_taint_reason(
+            low,
+            module_id,
+            state,
+            resolved_refs,
+            lowered,
+            struct_defs,
+            enum_defs,
+            visited,
+        );
+        visited.remove(&expr.id);
+        return res;
     }
     let mut found = None;
     expr.kind.for_each_child(&mut |child| {
         if found.is_none() {
-            found = expr_direct_taint_reason(child, module_id, state, resolved_refs);
+            found = expr_direct_taint_reason(
+                child,
+                module_id,
+                state,
+                resolved_refs,
+                lowered,
+                struct_defs,
+                enum_defs,
+                visited,
+            );
         }
     });
     found
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stmts_direct_taint_reason(
     stmts: &[Stmt],
     module_id: usize,
     state: &TaintState,
     resolved_refs: &HashMap<usize, ResolvedRef>,
+    lowered: &HashMap<usize, Expr>,
+    struct_defs: &HashMap<TypeId, StructDefInfo>,
+    enum_defs: &HashMap<TypeId, EnumDefInfo>,
+    visited: &mut HashSet<usize>,
 ) -> Option<String> {
     for s in stmts {
         if let StmtKind::Assign { targets, .. } = &s.kind {
@@ -537,15 +841,29 @@ fn stmts_direct_taint_reason(
                     return Some(format!("переменная секрета «{n}» ({marker})"));
                 }
             }
-        } else if let StmtKind::TypedAssign { name, .. } = &s.kind
-            && let Some(marker) = is_secret_ident(name)
-        {
-            return Some(format!("переменная секрета «{name}» ({marker})"));
+        } else if let StmtKind::TypedAssign { name, ty, .. } = &s.kind {
+            if let Some(marker) = is_secret_ident(name) {
+                return Some(format!("переменная секрета «{name}» ({marker})"));
+            }
+            if let Some(t) = ty
+                && let Some(r) = type_expr_is_server_only(t, module_id, state)
+            {
+                return Some(format!("серверный тип «{r}» в переменной «{name}»"));
+            }
         }
         let mut found = None;
         s.for_each_expr(&mut |e| {
             if found.is_none() {
-                found = expr_direct_taint_reason(e, module_id, state, resolved_refs);
+                found = expr_direct_taint_reason(
+                    e,
+                    module_id,
+                    state,
+                    resolved_refs,
+                    lowered,
+                    struct_defs,
+                    enum_defs,
+                    visited,
+                );
             }
         });
         if found.is_some() {
@@ -554,24 +872,46 @@ fn stmts_direct_taint_reason(
         match &s.kind {
             StmtKind::If { arms, otherwise } => {
                 for (_, body) in arms {
-                    if let Some(r) =
-                        stmts_direct_taint_reason(body, module_id, state, resolved_refs)
-                    {
+                    if let Some(r) = stmts_direct_taint_reason(
+                        body,
+                        module_id,
+                        state,
+                        resolved_refs,
+                        lowered,
+                        struct_defs,
+                        enum_defs,
+                        visited,
+                    ) {
                         return Some(r);
                     }
                 }
                 if let Some(body) = otherwise
-                    && let Some(r) =
-                        stmts_direct_taint_reason(body, module_id, state, resolved_refs)
+                    && let Some(r) = stmts_direct_taint_reason(
+                        body,
+                        module_id,
+                        state,
+                        resolved_refs,
+                        lowered,
+                        struct_defs,
+                        enum_defs,
+                        visited,
+                    )
                 {
                     return Some(r);
                 }
             }
             StmtKind::Match { arms, .. } => {
                 for arm in arms {
-                    if let Some(r) =
-                        stmts_direct_taint_reason(&arm.body, module_id, state, resolved_refs)
-                    {
+                    if let Some(r) = stmts_direct_taint_reason(
+                        &arm.body,
+                        module_id,
+                        state,
+                        resolved_refs,
+                        lowered,
+                        struct_defs,
+                        enum_defs,
+                        visited,
+                    ) {
                         return Some(r);
                     }
                 }
@@ -580,19 +920,45 @@ fn stmts_direct_taint_reason(
             | StmtKind::For { body, .. }
             | StmtKind::FnDef { body, .. }
             | StmtKind::Unsafe { body } => {
-                if let Some(r) = stmts_direct_taint_reason(body, module_id, state, resolved_refs) {
+                if let Some(r) = stmts_direct_taint_reason(
+                    body,
+                    module_id,
+                    state,
+                    resolved_refs,
+                    lowered,
+                    struct_defs,
+                    enum_defs,
+                    visited,
+                ) {
                     return Some(r);
                 }
             }
             StmtKind::When {
                 body, otherwise, ..
             } => {
-                if let Some(r) = stmts_direct_taint_reason(body, module_id, state, resolved_refs) {
+                if let Some(r) = stmts_direct_taint_reason(
+                    body,
+                    module_id,
+                    state,
+                    resolved_refs,
+                    lowered,
+                    struct_defs,
+                    enum_defs,
+                    visited,
+                ) {
                     return Some(r);
                 }
                 if let Some(body) = otherwise
-                    && let Some(r) =
-                        stmts_direct_taint_reason(body, module_id, state, resolved_refs)
+                    && let Some(r) = stmts_direct_taint_reason(
+                        body,
+                        module_id,
+                        state,
+                        resolved_refs,
+                        lowered,
+                        struct_defs,
+                        enum_defs,
+                        visited,
+                    )
                 {
                     return Some(r);
                 }
@@ -603,12 +969,17 @@ fn stmts_direct_taint_reason(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expr_transitive_taint_reason(
     expr: &Expr,
     module_id: usize,
     state: &TaintState,
     resolved_refs: &HashMap<usize, ResolvedRef>,
     resolved_call_targets: &HashMap<usize, (Scope, String)>,
+    lowered: &HashMap<usize, Expr>,
+    struct_defs: &HashMap<TypeId, StructDefInfo>,
+    enum_defs: &HashMap<TypeId, EnumDefInfo>,
+    visited: &mut HashSet<usize>,
 ) -> Option<(u32, Option<u32>, String)> {
     if let Some((target_scope, target_fn)) = resolved_call_targets.get(&expr.id)
         && let Some(reason) = state
@@ -654,6 +1025,30 @@ fn expr_transitive_taint_reason(
                     ));
                 }
             }
+            ResolvedRef::StructCtor { type_id } => {
+                if let Some(def) = struct_defs.get(type_id)
+                    && let Some(reason) =
+                        state.tainted_types.get(&(def.module_id, def.name.clone()))
+                {
+                    return Some((
+                        expr.line,
+                        (expr.col > 0).then_some(expr.col),
+                        format!("использование серверного типа «{}» ({reason})", def.name),
+                    ));
+                }
+            }
+            ResolvedRef::EnumVariant { type_id, .. } => {
+                if let Some(def) = enum_defs.get(type_id)
+                    && let Some(reason) =
+                        state.tainted_types.get(&(def.module_id, def.name.clone()))
+                {
+                    return Some((
+                        expr.line,
+                        (expr.col > 0).then_some(expr.col),
+                        format!("использование серверного типа «{}» ({reason})", def.name),
+                    ));
+                }
+            }
             ResolvedRef::ExternalPath(full) => {
                 if is_server_only_rust_path(full) {
                     return Some((
@@ -681,6 +1076,7 @@ fn expr_transitive_taint_reason(
         }
     }
 
+    let mut skip_children = false;
     match &expr.kind {
         ExprKind::Call { func, args } => {
             if let Some(hit) = expr_transitive_taint_reason(
@@ -689,6 +1085,10 @@ fn expr_transitive_taint_reason(
                 state,
                 resolved_refs,
                 resolved_call_targets,
+                lowered,
+                struct_defs,
+                enum_defs,
+                visited,
             ) {
                 return Some(hit);
             }
@@ -710,11 +1110,15 @@ fn expr_transitive_taint_reason(
                     state,
                     resolved_refs,
                     resolved_call_targets,
+                    lowered,
+                    struct_defs,
+                    enum_defs,
+                    visited,
                 ) {
                     return Some(hit);
                 }
             }
-            return None;
+            skip_children = true;
         }
         ExprKind::Name(name) => {
             if let Some(reason) = state.tainted_consts.get(&(module_id, name.clone())) {
@@ -752,40 +1156,113 @@ fn expr_transitive_taint_reason(
                     state,
                     resolved_refs,
                     resolved_call_targets,
+                    lowered,
+                    struct_defs,
+                    enum_defs,
+                    visited,
                 ) {
                     return Some(hit);
                 }
             }
-            return None;
         }
-        _ => {}
-    }
-
-    if let Some(direct) = expr_direct_taint_reason(expr, module_id, state, resolved_refs) {
-        return Some((expr.line, (expr.col > 0).then_some(expr.col), direct));
-    }
-
-    let mut found = None;
-    expr.kind.for_each_child(&mut |child| {
-        if found.is_none() {
-            found = expr_transitive_taint_reason(
-                child,
+        ExprKind::DoBlock { stmts, result }
+        | ExprKind::UnsafeBlock { stmts, result }
+        | ExprKind::AsyncBlock { stmts, result, .. } => {
+            if let Some(hit) = stmts_first_transitive_taint(
+                stmts,
                 module_id,
                 state,
                 resolved_refs,
                 resolved_call_targets,
-            );
+                lowered,
+                struct_defs,
+                enum_defs,
+                visited,
+            ) {
+                return Some(hit);
+            }
+            if let Some(res) = result
+                && let Some(hit) = expr_transitive_taint_reason(
+                    res,
+                    module_id,
+                    state,
+                    resolved_refs,
+                    resolved_call_targets,
+                    lowered,
+                    struct_defs,
+                    enum_defs,
+                    visited,
+                )
+            {
+                return Some(hit);
+            }
         }
-    });
+        _ => {}
+    }
+
+    if let Some(direct) = expr_direct_taint_reason(
+        expr,
+        module_id,
+        state,
+        resolved_refs,
+        lowered,
+        struct_defs,
+        enum_defs,
+        visited,
+    ) {
+        return Some((expr.line, (expr.col > 0).then_some(expr.col), direct));
+    }
+
+    if let Some(low) = lowered.get(&expr.id)
+        && visited.insert(expr.id)
+    {
+        let res = expr_transitive_taint_reason(
+            low,
+            module_id,
+            state,
+            resolved_refs,
+            resolved_call_targets,
+            lowered,
+            struct_defs,
+            enum_defs,
+            visited,
+        );
+        visited.remove(&expr.id);
+        return res;
+    }
+
+    let mut found = None;
+    if !skip_children {
+        expr.kind.for_each_child(&mut |child| {
+            if found.is_none() {
+                found = expr_transitive_taint_reason(
+                    child,
+                    module_id,
+                    state,
+                    resolved_refs,
+                    resolved_call_targets,
+                    lowered,
+                    struct_defs,
+                    enum_defs,
+                    visited,
+                );
+            }
+        });
+    }
     found
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stmts_first_transitive_taint(
     stmts: &[Stmt],
     module_id: usize,
     state: &TaintState,
     resolved_refs: &HashMap<usize, ResolvedRef>,
     resolved_call_targets: &HashMap<usize, (Scope, String)>,
+    lowered: &HashMap<usize, Expr>,
+    struct_defs: &HashMap<TypeId, StructDefInfo>,
+    enum_defs: &HashMap<TypeId, EnumDefInfo>,
+    visited: &mut HashSet<usize>,
 ) -> Option<(u32, Option<u32>, String)> {
     for s in stmts {
         let hit = match &s.kind {
@@ -798,6 +1275,10 @@ fn stmts_first_transitive_taint(
                         state,
                         resolved_refs,
                         resolved_call_targets,
+                        lowered,
+                        struct_defs,
+                        enum_defs,
+                        visited,
                     )
                 })
                 .or_else(|| {
@@ -807,16 +1288,54 @@ fn stmts_first_transitive_taint(
                         state,
                         resolved_refs,
                         resolved_call_targets,
+                        lowered,
+                        struct_defs,
+                        enum_defs,
+                        visited,
                     )
                 }),
-            StmtKind::TypedAssign { value, .. }
-            | StmtKind::Expr(value)
-            | StmtKind::Assert(value) => expr_transitive_taint_reason(
+            StmtKind::TypedAssign {
+                name, ty, value, ..
+            } => {
+                if let Some(marker) = is_secret_ident(name) {
+                    Some((
+                        s.line,
+                        None,
+                        format!("переменная секрета «{name}» ({marker})"),
+                    ))
+                } else if let Some(r) = ty
+                    .as_ref()
+                    .and_then(|t| type_expr_is_server_only(t, module_id, state))
+                {
+                    Some((
+                        s.line,
+                        None,
+                        format!("серверный тип «{r}» в переменной «{name}»"),
+                    ))
+                } else {
+                    expr_transitive_taint_reason(
+                        value,
+                        module_id,
+                        state,
+                        resolved_refs,
+                        resolved_call_targets,
+                        lowered,
+                        struct_defs,
+                        enum_defs,
+                        visited,
+                    )
+                }
+            }
+            StmtKind::Expr(value) | StmtKind::Assert(value) => expr_transitive_taint_reason(
                 value,
                 module_id,
                 state,
                 resolved_refs,
                 resolved_call_targets,
+                lowered,
+                struct_defs,
+                enum_defs,
+                visited,
             ),
             StmtKind::AugAssign { target, value, .. } => expr_transitive_taint_reason(
                 target,
@@ -824,6 +1343,10 @@ fn stmts_first_transitive_taint(
                 state,
                 resolved_refs,
                 resolved_call_targets,
+                lowered,
+                struct_defs,
+                enum_defs,
+                visited,
             )
             .or_else(|| {
                 expr_transitive_taint_reason(
@@ -832,6 +1355,10 @@ fn stmts_first_transitive_taint(
                     state,
                     resolved_refs,
                     resolved_call_targets,
+                    lowered,
+                    struct_defs,
+                    enum_defs,
+                    visited,
                 )
             }),
             StmtKind::Return(Some(e)) => expr_transitive_taint_reason(
@@ -840,6 +1367,10 @@ fn stmts_first_transitive_taint(
                 state,
                 resolved_refs,
                 resolved_call_targets,
+                lowered,
+                struct_defs,
+                enum_defs,
+                visited,
             ),
             StmtKind::If { arms, otherwise } => {
                 let mut res = None;
@@ -853,6 +1384,10 @@ fn stmts_first_transitive_taint(
                         state,
                         resolved_refs,
                         resolved_call_targets,
+                        lowered,
+                        struct_defs,
+                        enum_defs,
+                        visited,
                     )
                     .or_else(|| {
                         stmts_first_transitive_taint(
@@ -861,6 +1396,10 @@ fn stmts_first_transitive_taint(
                             state,
                             resolved_refs,
                             resolved_call_targets,
+                            lowered,
+                            struct_defs,
+                            enum_defs,
+                            visited,
                         )
                     });
                     if res.is_some() {
@@ -875,6 +1414,10 @@ fn stmts_first_transitive_taint(
                             state,
                             resolved_refs,
                             resolved_call_targets,
+                            lowered,
+                            struct_defs,
+                            enum_defs,
+                            visited,
                         )
                     })
                 })
@@ -885,6 +1428,10 @@ fn stmts_first_transitive_taint(
                 state,
                 resolved_refs,
                 resolved_call_targets,
+                lowered,
+                struct_defs,
+                enum_defs,
+                visited,
             )
             .or_else(|| {
                 arms.iter().find_map(|arm| {
@@ -897,6 +1444,10 @@ fn stmts_first_transitive_taint(
                                 state,
                                 resolved_refs,
                                 resolved_call_targets,
+                                lowered,
+                                struct_defs,
+                                enum_defs,
+                                visited,
                             )
                         })
                         .or_else(|| {
@@ -906,6 +1457,10 @@ fn stmts_first_transitive_taint(
                                 state,
                                 resolved_refs,
                                 resolved_call_targets,
+                                lowered,
+                                struct_defs,
+                                enum_defs,
+                                visited,
                             )
                         })
                 })
@@ -920,6 +1475,10 @@ fn stmts_first_transitive_taint(
                     state,
                     resolved_refs,
                     resolved_call_targets,
+                    lowered,
+                    struct_defs,
+                    enum_defs,
+                    visited,
                 )
                 .or_else(|| {
                     stmts_first_transitive_taint(
@@ -928,6 +1487,10 @@ fn stmts_first_transitive_taint(
                         state,
                         resolved_refs,
                         resolved_call_targets,
+                        lowered,
+                        struct_defs,
+                        enum_defs,
+                        visited,
                     )
                 })
             }
@@ -937,6 +1500,10 @@ fn stmts_first_transitive_taint(
                 state,
                 resolved_refs,
                 resolved_call_targets,
+                lowered,
+                struct_defs,
+                enum_defs,
+                visited,
             )
             .or_else(|| {
                 stmts_first_transitive_taint(
@@ -945,6 +1512,10 @@ fn stmts_first_transitive_taint(
                     state,
                     resolved_refs,
                     resolved_call_targets,
+                    lowered,
+                    struct_defs,
+                    enum_defs,
+                    visited,
                 )
             }),
             StmtKind::FnDef { body, .. } | StmtKind::Unsafe { body } => {
@@ -954,6 +1525,10 @@ fn stmts_first_transitive_taint(
                     state,
                     resolved_refs,
                     resolved_call_targets,
+                    lowered,
+                    struct_defs,
+                    enum_defs,
+                    visited,
                 )
             }
             StmtKind::When {
@@ -964,6 +1539,10 @@ fn stmts_first_transitive_taint(
                 state,
                 resolved_refs,
                 resolved_call_targets,
+                lowered,
+                struct_defs,
+                enum_defs,
+                visited,
             )
             .or_else(|| {
                 otherwise.as_deref().and_then(|b| {
@@ -973,6 +1552,10 @@ fn stmts_first_transitive_taint(
                         state,
                         resolved_refs,
                         resolved_call_targets,
+                        lowered,
+                        struct_defs,
+                        enum_defs,
+                        visited,
                     )
                 })
             }),
@@ -985,12 +1568,16 @@ fn stmts_first_transitive_taint(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn propagate_taints(
     program: &Program,
     modules: &[LoadedModule],
     state: &mut TaintState,
     resolved_refs: &HashMap<usize, ResolvedRef>,
     resolved_call_targets: &HashMap<usize, (Scope, String)>,
+    lowered: &HashMap<usize, Expr>,
+    struct_defs: &HashMap<TypeId, StructDefInfo>,
+    enum_defs: &HashMap<TypeId, EnumDefInfo>,
 ) {
     loop {
         let mut changed = false;
@@ -1005,34 +1592,45 @@ fn propagate_taints(
                     && let StmtKind::FnDef { name, body, .. } = &stmt.kind
                 {
                     let key = (Scope::Module(mid), name.clone());
-                    if !state.tainted_fns.contains_key(&key)
-                        && let Some((_, _, reason)) = stmts_first_transitive_taint(
+                    if !state.tainted_fns.contains_key(&key) {
+                        let mut visited = HashSet::new();
+                        if let Some((_, _, reason)) = stmts_first_transitive_taint(
                             body,
                             mid,
                             state,
                             resolved_refs,
                             resolved_call_targets,
-                        )
-                    {
-                        state.tainted_fns.insert(key, reason);
-                        changed = true;
+                            lowered,
+                            struct_defs,
+                            enum_defs,
+                            &mut visited,
+                        ) {
+                            state.tainted_fns.insert(key, reason);
+                            changed = true;
+                        }
                     }
                 } else if let TopItem::Impl(imp) = item {
                     for (_, m_stmt) in &imp.methods {
                         if let StmtKind::FnDef { name, body, .. } = &m_stmt.kind {
-                            let m_name = format!("{}::{name}", imp.target);
+                            let m_name =
+                                resolve_impl_fn_key(mid, &imp.target, name, struct_defs, enum_defs);
                             let key = (Scope::Module(mid), m_name);
-                            if !state.tainted_fns.contains_key(&key)
-                                && let Some((_, _, reason)) = stmts_first_transitive_taint(
+                            if !state.tainted_fns.contains_key(&key) {
+                                let mut visited = HashSet::new();
+                                if let Some((_, _, reason)) = stmts_first_transitive_taint(
                                     body,
                                     mid,
                                     state,
                                     resolved_refs,
                                     resolved_call_targets,
-                                )
-                            {
-                                state.tainted_fns.insert(key, reason);
-                                changed = true;
+                                    lowered,
+                                    struct_defs,
+                                    enum_defs,
+                                    &mut visited,
+                                ) {
+                                    state.tainted_fns.insert(key, reason);
+                                    changed = true;
+                                }
                             }
                         }
                     }
@@ -1046,12 +1644,17 @@ fn propagate_taints(
 }
 
 /// Вычисляет, содержит ли программа серверно-ограниченные символы (`@server_only`, `sqlx`, `std::fs`, `std::env`, секреты).
+#[allow(clippy::too_many_arguments)]
 pub fn compute_server_only(
     program: &Program,
     modules: &[LoadedModule],
     opts: &CompileOptions,
+    root_local_imports: &HashMap<usize, usize>,
     resolved_refs: &HashMap<usize, ResolvedRef>,
     resolved_call_targets: &HashMap<usize, (Scope, String)>,
+    lowered: &HashMap<usize, Expr>,
+    struct_defs: &HashMap<TypeId, StructDefInfo>,
+    enum_defs: &HashMap<TypeId, EnumDefInfo>,
 ) -> bool {
     let mut state = TaintState::from_options(opts);
     let mut dummy_errors = Vec::new();
@@ -1075,6 +1678,9 @@ pub fn compute_server_only(
             &m.program,
             &mut state,
             resolved_refs,
+            lowered,
+            struct_defs,
+            enum_defs,
             false,
             &mut dummy_errors,
         );
@@ -1082,7 +1688,7 @@ pub fn compute_server_only(
     register_module_imports(
         ROOT_MODULE_ID,
         program,
-        &HashMap::new(),
+        root_local_imports,
         &mut state,
         opts,
         &mut dummy_errors,
@@ -1093,6 +1699,9 @@ pub fn compute_server_only(
         program,
         &mut state,
         resolved_refs,
+        lowered,
+        struct_defs,
+        enum_defs,
         false,
         &mut dummy_errors,
     );
@@ -1102,15 +1711,19 @@ pub fn compute_server_only(
         &mut state,
         resolved_refs,
         resolved_call_targets,
+        lowered,
+        struct_defs,
+        enum_defs,
     );
 
     !state.tainted_fns.is_empty()
         || !state.tainted_consts.is_empty()
         || !state.tainted_types.is_empty()
-        || program
-            .imports
+        || !state.server_only_local_mods.is_empty()
+        || program_has_server_import(program)
+        || modules
             .iter()
-            .any(|d| import_full_rust_path(d).is_some_and(|p| is_server_only_rust_path(&p)))
+            .any(|m| program_has_server_import(&m.program))
 }
 
 /// Проверяет границу `server` ↔ `frontend`/`wasm32` и возвращает ошибки `E_CROSS_BOUNDARY_LEAK`.
@@ -1119,12 +1732,17 @@ pub fn check_cross_boundary_leaks(
     modules: &[LoadedModule],
     opts: &CompileOptions,
     root_local_imports: &HashMap<usize, usize>,
-    resolved_refs: &HashMap<usize, ResolvedRef>,
-    resolved_call_targets: &HashMap<usize, (Scope, String)>,
+    analysis: &Analysis,
 ) -> Vec<CompileError> {
     if !is_frontend_target(opts) {
         return Vec::new();
     }
+
+    let resolved_refs = &analysis.resolved_refs;
+    let resolved_call_targets = &analysis.resolved_call_targets;
+    let lowered = &analysis.lowered;
+    let struct_defs = &analysis.struct_defs;
+    let enum_defs = &analysis.enum_defs;
 
     let mut errors = Vec::new();
     let mut state = TaintState::from_options(opts);
@@ -1149,6 +1767,9 @@ pub fn check_cross_boundary_leaks(
             &m.program,
             &mut state,
             resolved_refs,
+            lowered,
+            struct_defs,
+            enum_defs,
             true,
             &mut errors,
         );
@@ -1167,6 +1788,9 @@ pub fn check_cross_boundary_leaks(
         program,
         &mut state,
         resolved_refs,
+        lowered,
+        struct_defs,
+        enum_defs,
         true,
         &mut errors,
     );
@@ -1176,59 +1800,100 @@ pub fn check_cross_boundary_leaks(
         &mut state,
         resolved_refs,
         resolved_call_targets,
+        lowered,
+        struct_defs,
+        enum_defs,
     );
 
     // Проверяем все активные функции корневого модуля и тесты на утечку через вызов/ссылку
     for item in &program.items {
         if let TopItem::Fn { stmt, .. } = item
             && let StmtKind::FnDef { name, body, .. } = &stmt.kind
-            && let Some((line, col, reason)) = stmts_first_transitive_taint(
+        {
+            let mut visited = HashSet::new();
+            if let Some((line, col, reason)) = stmts_first_transitive_taint(
                 body,
                 ROOT_MODULE_ID,
                 &state,
                 resolved_refs,
                 resolved_call_targets,
-            )
-        {
-            let msg = format!(
-                "E_CROSS_BOUNDARY_LEAK: клиентская/wasm32-функция «{name}» обращается к серверному коду: {reason}"
-            );
-            errors.push(match col {
-                Some(c) => CompileError::with_col(line, c, msg),
-                None => CompileError::new(line, msg),
-            });
+                lowered,
+                struct_defs,
+                enum_defs,
+                &mut visited,
+            ) {
+                let msg = format!(
+                    "E_CROSS_BOUNDARY_LEAK: клиентская/wasm32-функция «{name}» обращается к серверному коду: {reason}"
+                );
+                errors.push(match col {
+                    Some(c) => CompileError::with_col(line, c, msg),
+                    None => CompileError::new(line, msg),
+                });
+            }
         } else if let TopItem::Impl(imp) = item {
             for (_, m_stmt) in &imp.methods {
-                if let StmtKind::FnDef { name, body, .. } = &m_stmt.kind
-                    && let Some((line, col, reason)) = stmts_first_transitive_taint(
+                if let StmtKind::FnDef { name, body, .. } = &m_stmt.kind {
+                    let mut visited = HashSet::new();
+                    if let Some((line, col, reason)) = stmts_first_transitive_taint(
                         body,
                         ROOT_MODULE_ID,
                         &state,
                         resolved_refs,
                         resolved_call_targets,
-                    )
-                {
-                    let msg = format!(
-                        "E_CROSS_BOUNDARY_LEAK: метод «{}::{name}» обращается к серверному коду: {reason}",
-                        imp.target
-                    );
-                    errors.push(match col {
-                        Some(c) => CompileError::with_col(line, c, msg),
-                        None => CompileError::new(line, msg),
-                    });
+                        lowered,
+                        struct_defs,
+                        enum_defs,
+                        &mut visited,
+                    ) {
+                        let msg = format!(
+                            "E_CROSS_BOUNDARY_LEAK: метод «{}::{name}» обращается к серверному коду: {reason}",
+                            imp.target
+                        );
+                        errors.push(match col {
+                            Some(c) => CompileError::with_col(line, c, msg),
+                            None => CompileError::new(line, msg),
+                        });
+                    }
                 }
+            }
+        } else if let TopItem::Test(t) = item {
+            let mut visited = HashSet::new();
+            if let Some((line, col, reason)) = stmts_first_transitive_taint(
+                &t.body,
+                ROOT_MODULE_ID,
+                &state,
+                resolved_refs,
+                resolved_call_targets,
+                lowered,
+                struct_defs,
+                enum_defs,
+                &mut visited,
+            ) {
+                let msg = format!(
+                    "E_CROSS_BOUNDARY_LEAK: тест «{}» обращается к серверному коду: {reason}",
+                    t.desc
+                );
+                errors.push(match col {
+                    Some(c) => CompileError::with_col(line, c, msg),
+                    None => CompileError::new(line, msg),
+                });
             }
         }
     }
 
     // Проверяем также AoC-секции, если вдруг использованы с frontend/wasm32
     for sec in &program.sections {
+        let mut visited = HashSet::new();
         if let Some((line, col, reason)) = stmts_first_transitive_taint(
             &sec.body,
             ROOT_MODULE_ID,
             &state,
             resolved_refs,
             resolved_call_targets,
+            lowered,
+            struct_defs,
+            enum_defs,
+            &mut visited,
         ) {
             let msg =
                 format!("E_CROSS_BOUNDARY_LEAK: секция обращается к серверному коду: {reason}");

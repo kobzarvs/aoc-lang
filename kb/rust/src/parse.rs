@@ -91,7 +91,7 @@ pub fn words(line: &str) -> Vec<&str> {
 /// поменять числа в `prec` — приём для задач с «неправильной» математикой.
 pub fn eval_math(src: &str) -> i64 {
     fn skip_spaces(b: &[u8], pos: &mut usize) {
-        while *pos < b.len() && b[*pos] == b' ' {
+        while *pos < b.len() && b[*pos].is_ascii_whitespace() {
             *pos += 1;
         }
     }
@@ -112,12 +112,16 @@ pub fn eval_math(src: &str) -> i64 {
     }
     fn atom(b: &[u8], pos: &mut usize) -> i64 {
         skip_spaces(b, pos);
+        assert!(*pos < b.len(), "eval_math: неожиданный конец выражения");
         match b[*pos] {
             b'(' => {
                 *pos += 1;
                 let v = expr(b, pos, 0);
                 skip_spaces(b, pos);
-                assert_eq!(b[*pos], b')');
+                assert!(
+                    *pos < b.len() && b[*pos] == b')',
+                    "eval_math: ожидалась ')'"
+                );
                 *pos += 1;
                 v
             }
@@ -130,6 +134,7 @@ pub fn eval_math(src: &str) -> i64 {
                 while *pos < b.len() && b[*pos].is_ascii_digit() {
                     *pos += 1;
                 }
+                assert!(*pos > start, "eval_math: ожидалось число");
                 std::str::from_utf8(&b[start..*pos])
                     .unwrap()
                     .parse()
@@ -156,7 +161,12 @@ pub fn eval_math(src: &str) -> i64 {
         }
         lhs
     }
-    expr(src.as_bytes(), &mut 0, 0)
+    let b = src.as_bytes();
+    let mut pos = 0;
+    let res = expr(b, &mut pos, 0);
+    skip_spaces(b, &mut pos);
+    assert_eq!(pos, b.len(), "eval_math: лишний ввод в позиции {pos}");
+    res
 }
 
 #[cfg(test)]
@@ -179,6 +189,10 @@ mod extra_tests {
         assert_eq!(eval_math("8 / 2 / 2"), 2);
         assert_eq!(eval_math("-3 + 5"), 2);
         assert_eq!(eval_math("((7))"), 7);
+        assert_eq!(eval_math("1\t+\n2 "), 3);
+        assert!(std::panic::catch_unwind(|| eval_math("1 + 2 ) garbage")).is_err());
+        assert!(std::panic::catch_unwind(|| eval_math("1 + ")).is_err());
+        assert!(std::panic::catch_unwind(|| eval_math("(1 + 2")).is_err());
     }
 }
 

@@ -15,6 +15,14 @@
       "members": [
         {
           "type": "SYMBOL",
+          "name": "directive"
+        },
+        {
+          "type": "SYMBOL",
+          "name": "attribute"
+        },
+        {
+          "type": "SYMBOL",
           "name": "section_header"
         },
         {
@@ -149,6 +157,20 @@
             "value": "[^\\n]*"
           }
         ]
+      }
+    },
+    "directive": {
+      "type": "TOKEN",
+      "content": {
+        "type": "PATTERN",
+        "value": "#[ \\t]*[A-Za-z_][A-Za-z0-9_]*"
+      }
+    },
+    "attribute": {
+      "type": "TOKEN",
+      "content": {
+        "type": "PATTERN",
+        "value": "@[A-Za-z_][A-Za-z0-9_]*"
       }
     },
     "section_header": {
@@ -497,11 +519,15 @@
               },
               {
                 "type": "PATTERN",
-                "value": "[^\"\\\\{\\n]+"
+                "value": "[^\"\\\\{}\\n]+"
               },
               {
                 "type": "STRING",
                 "value": "{"
+              },
+              {
+                "type": "STRING",
+                "value": "}"
               }
             ]
           }
@@ -529,20 +555,8 @@
                 "name": "escape_sequence"
               },
               {
-                "type": "SYMBOL",
-                "name": "escaped_brace"
-              },
-              {
-                "type": "SYMBOL",
-                "name": "template_placeholder"
-              },
-              {
                 "type": "PATTERN",
-                "value": "[^'\\\\{\\n]+"
-              },
-              {
-                "type": "STRING",
-                "value": "{"
+                "value": "[^'\\\\\\n]+"
               }
             ]
           }
@@ -588,58 +602,8 @@
     "template_placeholder": {
       "type": "IMMEDIATE_TOKEN",
       "content": {
-        "type": "SEQ",
-        "members": [
-          {
-            "type": "STRING",
-            "value": "{"
-          },
-          {
-            "type": "CHOICE",
-            "members": [
-              {
-                "type": "STRING",
-                "value": "int"
-              },
-              {
-                "type": "STRING",
-                "value": "uint"
-              },
-              {
-                "type": "STRING",
-                "value": "float"
-              },
-              {
-                "type": "STRING",
-                "value": "ident"
-              },
-              {
-                "type": "STRING",
-                "value": "word"
-              },
-              {
-                "type": "STRING",
-                "value": "char"
-              },
-              {
-                "type": "STRING",
-                "value": "rest"
-              },
-              {
-                "type": "STRING",
-                "value": "ws"
-              },
-              {
-                "type": "STRING",
-                "value": "_"
-              }
-            ]
-          },
-          {
-            "type": "STRING",
-            "value": "}"
-          }
-        ]
+        "type": "PATTERN",
+        "value": "\\{[^{}\"\\n]+\\}"
       }
     },
     "float": {
@@ -995,6 +959,10 @@
         {
           "type": "STRING",
           "value": "!"
+        },
+        {
+          "type": "STRING",
+          "value": "?"
         }
       ]
     },
@@ -1020,11 +988,25 @@
       ]
     },
     "mut_identifier": {
-      "type": "TOKEN",
-      "content": {
-        "type": "PATTERN",
-        "value": "[a-z_][A-Za-z0-9_]*!"
-      }
+      "type": "SEQ",
+      "members": [
+        {
+          "type": "ALIAS",
+          "content": {
+            "type": "SYMBOL",
+            "name": "identifier"
+          },
+          "named": false,
+          "value": "name"
+        },
+        {
+          "type": "IMMEDIATE_TOKEN",
+          "content": {
+            "type": "STRING",
+            "value": "!"
+          }
+        }
+      ]
     },
     "identifier": {
       "type": "PATTERN",

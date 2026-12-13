@@ -431,7 +431,10 @@ macro_rules! define_func_types {
 
             impl<$($T: 'static,)* R: 'static> Clone for $Struct<$($T,)* R> {
                 fn clone(&self) -> Self {
-                    Self(std::cell::RefCell::new(self.0.borrow().clone_box()))
+                    match self.0.try_borrow() {
+                        Ok(guard) => Self(std::cell::RefCell::new(guard.clone_box())),
+                        Err(_) => reentrant_borrow_fail(0),
+                    }
                 }
             }
 
@@ -762,5 +765,39 @@ mod tests {
         ];
         assert_eq!(kinds.len(), 13);
         assert_eq!(kinds[0], RuntimeErrorKind::DivByZero);
+    }
+
+    #[test]
+    fn reentrant_func_clone_routes_through_reentrant_borrow_fail() {
+        const CHILD_ENV: &str = "AOC_TEST_REENTRANT_FUNC_CLONE";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            use std::cell::RefCell;
+            use std::rc::Rc;
+            type FuncSlot = Rc<RefCell<Option<Rc<Func1<i64, i64>>>>>;
+            let slot: FuncSlot = Rc::new(RefCell::new(None));
+            let slot_cb = Rc::clone(&slot);
+            let f = Rc::new(Func1::new(move |x: &i64| {
+                let same = slot_cb.borrow().as_ref().unwrap().clone();
+                let _c = (*same).clone();
+                *x
+            }));
+            *slot.borrow_mut() = Some(Rc::clone(&f));
+            let _ = f.call(&1);
+            std::process::exit(0);
+        }
+        let output = std::process::Command::new(std::env::current_exe().expect("test exe"))
+            .args([
+                "--exact",
+                "rt::tests::reentrant_func_clone_routes_through_reentrant_borrow_fail",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("spawn child test");
+        assert_eq!(output.status.code(), Some(101));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("реентерабельный вызов замыкания"),
+            "{stderr}"
+        );
     }
 }

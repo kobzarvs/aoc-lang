@@ -109,42 +109,101 @@ pub fn write_message<W: Write>(writer: &mut W, msg: &Value) -> io::Result<()> {
 }
 
 pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
-    let raw = uri.strip_prefix("file://")?;
-    let rest = if let Some(after_host) = raw.strip_prefix("localhost/") {
-        format!("/{after_host}")
-    } else if raw.starts_with('/') {
-        raw.to_string()
-    } else {
-        return None;
-    };
-    let decoded = percent_decode(&rest);
-    #[cfg(windows)]
-    let decoded = {
-        let bytes = decoded.as_bytes();
-        if bytes.len() >= 3
-            && bytes[0] == b'/'
-            && bytes[1].is_ascii_alphabetic()
-            && bytes[2] == b':'
-        {
-            decoded[1..].to_string()
-        } else {
-            decoded
-        }
-    };
-    Some(PathBuf::from(decoded))
+    parse_file_uri_to_path_str(uri, cfg!(windows)).map(PathBuf::from)
 }
 
 pub fn path_to_uri(path: &Path) -> String {
     let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let s = abs.to_string_lossy().replace('\\', "/");
-    let with_slash = if s.starts_with('/') {
-        s
+    format_file_uri_from_path_str(&abs.to_string_lossy(), cfg!(windows))
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s.is_char_boundary(prefix.len()) {
+        let (head, tail) = s.split_at(prefix.len());
+        if head.eq_ignore_ascii_case(prefix) {
+            return Some(tail);
+        }
+    }
+    None
+}
+
+fn strip_win_drive_slash(s: &str) -> String {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+        s[1..].to_string()
     } else {
-        format!("/{s}")
+        s.to_string()
+    }
+}
+
+fn parse_file_uri_to_path_str(uri: &str, windows: bool) -> Option<String> {
+    let raw = uri.strip_prefix("file://")?;
+    if raw.is_empty() {
+        return None;
+    }
+    if !windows {
+        let rest = if let Some(after_host) = raw.strip_prefix("localhost/") {
+            format!("/{after_host}")
+        } else if raw.starts_with('/') {
+            raw.to_string()
+        } else {
+            return None;
+        };
+        return Some(percent_decode(&rest));
+    }
+
+    if let Some(after_host) = raw.strip_prefix("localhost/") {
+        let decoded = percent_decode(&format!("/{after_host}"));
+        return Some(strip_win_drive_slash(&decoded));
+    }
+    if let Some(after_slashes) = raw.strip_prefix("//") {
+        let decoded = percent_decode(raw);
+        if let Some(unc) = strip_prefix_ignore_ascii_case(&decoded, "//?/UNC/") {
+            return Some(format!(r"\\{}", unc.replace('/', r"\")));
+        }
+        if let Some(local) = decoded.strip_prefix("//?/") {
+            return Some(strip_win_drive_slash(local));
+        }
+        return Some(format!(
+            r"\\{}",
+            percent_decode(after_slashes).replace('/', r"\")
+        ));
+    }
+    if raw.starts_with('/') {
+        let decoded = percent_decode(raw);
+        return Some(strip_win_drive_slash(&decoded));
+    }
+    let decoded = percent_decode(raw);
+    Some(format!(r"\\{}", decoded.replace('/', r"\")))
+}
+
+fn format_file_uri_from_path_str(raw_path: &str, windows: bool) -> String {
+    let norm = raw_path.replace('\\', "/");
+    let (is_unc, body) = if windows {
+        if let Some(unc_tail) = strip_prefix_ignore_ascii_case(&norm, "//?/UNC/") {
+            (true, unc_tail.to_string())
+        } else if let Some(local_tail) = norm.strip_prefix("//?/") {
+            if local_tail.starts_with('/') {
+                (false, local_tail.to_string())
+            } else {
+                (false, format!("/{local_tail}"))
+            }
+        } else if let Some(unc_tail) = norm.strip_prefix("//") {
+            (true, unc_tail.to_string())
+        } else if norm.starts_with('/') {
+            (false, norm)
+        } else {
+            (false, format!("/{norm}"))
+        }
+    } else if norm.starts_with('/') {
+        (false, norm)
+    } else {
+        (false, format!("/{norm}"))
     };
-    let mut encoded = String::with_capacity(with_slash.len() + 8);
+    let _ = is_unc;
+    let mut encoded = String::with_capacity(body.len() + 8);
     encoded.push_str("file://");
-    for b in with_slash.bytes() {
+    for b in body.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
                 encoded.push(b as char);
@@ -255,6 +314,14 @@ pub fn compute_token_span(source: &str, line: u32, col: Option<u32>) -> (u32, u3
     }
 }
 
+fn is_bang_call_after(chars: &[char], bang_idx: usize) -> bool {
+    let mut j = bang_idx + 1;
+    while j < chars.len() && matches!(chars[j], ' ' | '\t') {
+        j += 1;
+    }
+    chars.get(j).is_some_and(|c| matches!(c, '(' | '[' | '{'))
+}
+
 fn token_char_len(rest: &[char]) -> usize {
     let Some(&first) = rest.first() else {
         return 1;
@@ -264,7 +331,7 @@ fn token_char_len(rest: &[char]) -> usize {
             .iter()
             .take_while(|c| c.is_alphanumeric() || **c == '_')
             .count();
-        if rest.get(len) == Some(&'!') {
+        if rest.get(len) == Some(&'!') && is_bang_call_after(rest, len) {
             len += 1;
         }
         return len.max(1);
@@ -299,4 +366,56 @@ fn token_char_len(rest: &[char]) -> usize {
         .iter()
         .find(|op| slice.starts_with(**op))
         .map_or(1, |op| op.chars().count())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_verbatim_and_unc_uri_roundtrip() {
+        let uri_local = format_file_uri_from_path_str(r"\\?\C:\proj\my file.aoc", true);
+        assert_eq!(uri_local, "file:///C:/proj/my%20file.aoc");
+        assert_eq!(
+            parse_file_uri_to_path_str(&uri_local, true).as_deref(),
+            Some("C:/proj/my file.aoc")
+        );
+
+        let uri_unc_verbatim =
+            format_file_uri_from_path_str(r"\\?\UNC\server\share\dir\m.aoc", true);
+        assert_eq!(uri_unc_verbatim, "file://server/share/dir/m.aoc");
+        assert_eq!(
+            parse_file_uri_to_path_str(&uri_unc_verbatim, true).as_deref(),
+            Some(r"\\server\share\dir\m.aoc")
+        );
+
+        let uri_unc_plain = format_file_uri_from_path_str(r"\\server\share\dir\m.aoc", true);
+        assert_eq!(uri_unc_plain, "file://server/share/dir/m.aoc");
+
+        assert_eq!(
+            parse_file_uri_to_path_str("file:////server/share/dir/m.aoc", true).as_deref(),
+            Some(r"\\server\share\dir\m.aoc")
+        );
+        assert_eq!(
+            parse_file_uri_to_path_str("file:////%3F/C:/proj/m.aoc", true).as_deref(),
+            Some("C:/proj/m.aoc")
+        );
+        assert_eq!(
+            parse_file_uri_to_path_str("file:////%3F/UNC/server/share/m.aoc", true).as_deref(),
+            Some(r"\\server\share\m.aoc")
+        );
+        assert_eq!(
+            parse_file_uri_to_path_str("file://localhost/C%3A/proj/m.aoc", true).as_deref(),
+            Some("C:/proj/m.aoc")
+        );
+    }
+
+    #[test]
+    fn token_span_does_not_absorb_bang_before_equals_or_dot() {
+        assert_eq!(compute_token_span("x!=0", 1, Some(1)), (1, 1, 2));
+        assert_eq!(compute_token_span("opt!.len()", 1, Some(1)), (1, 1, 4));
+        assert_eq!(compute_token_span("sorted!(xs)", 1, Some(1)), (1, 1, 8));
+        assert_eq!(compute_token_span("aoc! { d { } }", 1, Some(1)), (1, 1, 5));
+        assert_eq!(compute_token_span("vec![1]", 1, Some(1)), (1, 1, 5));
+    }
 }

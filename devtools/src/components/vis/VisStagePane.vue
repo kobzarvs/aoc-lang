@@ -236,6 +236,9 @@ function onStageKeyDown(event: KeyboardEvent): void {
 
   switch (event.key) {
     case ' ':
+      if (target?.closest('button, a, [role="button"], [role="tab"]')) {
+        return;
+      }
       if (totalSteps.value > 0) {
         event.preventDefault();
         togglePlay();

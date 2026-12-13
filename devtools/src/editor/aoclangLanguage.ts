@@ -155,7 +155,7 @@ export const aoclangLanguage = StreamLanguage.define<AocLangState>({
       return 'string';
     }
 
-    if (stream.match(/^#(?:define|if|ifdef|ifndef|else|endif|undef)\b/i)) return 'meta';
+    if (stream.match(/^#\s*(?:define|if|ifdef|ifndef|else|endif|undef)\b/i)) return 'meta';
     if (stream.match(/^@[A-Za-z_][A-Za-z0-9_]*/)) {
       return 'meta';
     }
@@ -180,7 +180,7 @@ export const aoclangLanguage = StreamLanguage.define<AocLangState>({
       return 'punctuation';
     }
 
-    if (stream.match(/^[A-Za-z_][A-Za-z0-9_]*!?/)) {
+    if (stream.match(/^[A-Za-z_][A-Za-z0-9_]*(?:!(?!=))?/)) {
       const word = stream.current();
       if (word === 'aoc!' || word === 'program!' || word === 'module!' || word === 'tests!') {
         return 'meta';

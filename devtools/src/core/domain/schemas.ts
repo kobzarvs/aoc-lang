@@ -252,6 +252,8 @@ export type ProjectFilesMap = Record<string, string>;
 
 export const ReceiverKindSchema = z.enum([
   'List',
+  'Slice',
+  'Array',
   'Str',
   'str',
   'Bytes',

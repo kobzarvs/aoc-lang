@@ -66,6 +66,7 @@ pub enum ReprTargetKind {
     Union,
     Bitfield,
     Enum,
+    UnitEnum,
 }
 
 /// Выравнивание из аргументов `repr`, используемое и метаданными, и C-заголовком.
@@ -132,7 +133,7 @@ pub fn validate_repr(
                 "Rust" => has_rust = true,
                 "transparent" => has_transparent = true,
                 "packed" => {
-                    if kind == ReprTargetKind::Enum {
+                    if matches!(kind, ReprTargetKind::Enum | ReprTargetKind::UnitEnum) {
                         errors.push((
                             attr.line,
                             "@repr(packed) недопустим для перечисления (enum)".to_string(),
@@ -143,7 +144,7 @@ pub fn validate_repr(
                 }
                 "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64"
                 | "i128" | "isize" => {
-                    if kind != ReprTargetKind::Enum {
+                    if !matches!(kind, ReprTargetKind::Enum | ReprTargetKind::UnitEnum) {
                         errors.push((
                             attr.line,
                             format!(
@@ -165,7 +166,7 @@ pub fn validate_repr(
                 }
                 _ => {
                     if let Some(res) = parse_repr_alignment_arg(part, "packed(") {
-                        if kind == ReprTargetKind::Enum {
+                        if matches!(kind, ReprTargetKind::Enum | ReprTargetKind::UnitEnum) {
                             errors.push((
                                 attr.line,
                                 "@repr(packed) недопустим для перечисления (enum)".to_string(),
@@ -234,6 +235,12 @@ pub fn validate_repr(
         errors.push((
             last_repr_line,
             "конфликтующие атрибуты @repr: Rust и целочисленное представление нельзя указывать вместе".to_string(),
+        ));
+    }
+    if kind == ReprTargetKind::UnitEnum && has_c && int_repr.is_some() {
+        errors.push((
+            last_repr_line,
+            "конфликтующие атрибуты @repr: для перечисления без полей нельзя сочетать C и целочисленное представление (E0566)".to_string(),
         ));
     }
 
@@ -502,21 +509,28 @@ pub fn canonical_type_str(ty: &Type, type_names: &HashMap<TypeId, String>) -> St
 }
 
 pub fn estimated_primitive_layout(ty: &Type) -> Option<(usize, usize)> {
+    estimated_primitive_layout_for_pointer_width(ty, 8)
+}
+
+pub fn estimated_primitive_layout_for_pointer_width(
+    ty: &Type,
+    pointer_width_bytes: usize,
+) -> Option<(usize, usize)> {
+    let ptr = pointer_width_bytes.max(1);
     match ty {
         Type::Unit => Some((0, 1)),
         Type::Bool | Type::I8 | Type::U8 => Some((1, 1)),
         Type::I16 | Type::U16 => Some((2, 2)),
         Type::I32 | Type::U32 | Type::F32 | Type::Char => Some((4, 4)),
-        Type::Int | Type::Isize | Type::U64 | Type::Usize | Type::Float | Type::StrSlice => {
-            Some((8, 8))
-        }
+        Type::Int | Type::U64 | Type::Float => Some((8, 8)),
+        Type::Isize | Type::Usize | Type::Ptr { .. } | Type::NonNull(_) => Some((ptr, ptr)),
+        Type::StrSlice => Some((ptr.saturating_mul(2), ptr)),
         Type::I128 | Type::U128 => Some((16, 16)),
         Type::Array { elem, len } => {
-            let (s, a) = estimated_primitive_layout(elem)?;
+            let (s, a) = estimated_primitive_layout_for_pointer_width(elem, ptr)?;
             let stride = if s == 0 { 0 } else { s.div_ceil(a) * a };
             Some((stride.saturating_mul(*len), a))
         }
-        Type::Ptr { .. } | Type::NonNull(_) => Some((8, 8)),
         _ => None,
     }
 }
@@ -752,6 +766,7 @@ impl AocMeta {
         let mut p = JsonParser {
             bytes: text.as_bytes(),
             pos: 0,
+            depth: 0,
         };
         let root = p.parse_value()?;
         p.skip_ws();
@@ -1040,9 +1055,12 @@ impl JsonVal {
     }
 }
 
+const MAX_JSON_DEPTH: usize = 64;
+
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -1100,6 +1118,19 @@ impl<'a> JsonParser<'a> {
         s.parse::<u64>().map_err(|e| e.to_string())
     }
 
+    fn hex_unit(&mut self) -> Result<u16, String> {
+        let hex = self
+            .bytes
+            .get(self.pos..self.pos + 4)
+            .ok_or("short \\u escape")?;
+        self.pos += 4;
+        if !hex.iter().all(u8::is_ascii_hexdigit) {
+            return Err("invalid unicode escape".to_string());
+        }
+        u16::from_str_radix(core::str::from_utf8(hex).map_err(|e| e.to_string())?, 16)
+            .map_err(|e| e.to_string())
+    }
+
     fn parse_str(&mut self) -> Result<String, String> {
         self.pos += 1; // '"'
         let mut out = String::new();
@@ -1119,20 +1150,25 @@ impl<'a> JsonParser<'a> {
                     b'"' => out.push('"'),
                     b'\\' => out.push('\\'),
                     b'/' => out.push('/'),
+                    b'b' => out.push('\x08'),
+                    b'f' => out.push('\x0c'),
                     b'n' => out.push('\n'),
                     b'r' => out.push('\r'),
                     b't' => out.push('\t'),
                     b'u' => {
-                        let hex = self
-                            .bytes
-                            .get(self.pos..self.pos + 4)
-                            .ok_or("short \\u escape")?;
-                        self.pos += 4;
-                        let code = u32::from_str_radix(
-                            core::str::from_utf8(hex).map_err(|e| e.to_string())?,
-                            16,
-                        )
-                        .map_err(|e| e.to_string())?;
+                        let head = self.hex_unit()?;
+                        let mut code = u32::from(head);
+                        if (0xd800..=0xdbff).contains(&head) {
+                            if !self.bytes[self.pos..].starts_with(br"\u") {
+                                return Err("unpaired high surrogate in .aocmeta".to_string());
+                            }
+                            self.pos += 2;
+                            let tail = self.hex_unit()?;
+                            if !(0xdc00..=0xdfff).contains(&tail) {
+                                return Err("invalid low surrogate in .aocmeta".to_string());
+                            }
+                            code = 0x10000 + ((code - 0xd800) << 10) + u32::from(tail - 0xdc00);
+                        }
                         let ch = char::from_u32(code).ok_or("invalid unicode escape")?;
                         out.push(ch);
                     }
@@ -1155,6 +1191,16 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_arr(&mut self) -> Result<JsonVal, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeded in .aocmeta".to_string());
+        }
+        self.depth += 1;
+        let res = self.parse_arr_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_arr_inner(&mut self) -> Result<JsonVal, String> {
         self.pos += 1; // '['
         let mut out = Vec::new();
         if self.peek()? == b']' {
@@ -1175,6 +1221,16 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_obj(&mut self) -> Result<JsonVal, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeded in .aocmeta".to_string());
+        }
+        self.depth += 1;
+        let res = self.parse_obj_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_obj_inner(&mut self) -> Result<JsonVal, String> {
         self.pos += 1; // '{'
         let mut map = BTreeMap::new();
         if self.peek()? == b'}' {

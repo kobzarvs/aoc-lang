@@ -11,6 +11,7 @@ import type {
   SubmittedAnswerRecord,
   TestCase,
 } from '@/core/domain/schemas';
+import { copyTextToClipboard } from '@/core/extractor/briefMarkdown';
 import AsciiGridView from './AsciiGridView.vue';
 
 const props = withDefaults(
@@ -126,11 +127,7 @@ function statusBadgeText(res: CaseExecutionResult | undefined, isRunning: boolea
 }
 
 async function copyText(val: string): Promise<void> {
-  try {
-    await navigator.clipboard.writeText(val);
-  } catch {
-    // Fallback ignored in headless
-  }
+  await copyTextToClipboard(val);
 }
 </script>
 

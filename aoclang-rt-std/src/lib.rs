@@ -98,13 +98,30 @@ thread_local! {
     static THREAD_SINK: RefCell<Option<Arc<dyn RuntimeSink>>> = const { RefCell::new(None) };
 }
 
+fn core_exit101_hook(line: u32, message: &str) -> ! {
+    fail_with_policy(
+        RuntimePolicy::Exit101,
+        RuntimeErrorKind::UserFail,
+        line,
+        "core",
+        message,
+    )
+}
+
+/// Регистрирует обработчик `RuntimePolicy::Exit101` в `#![no_std]` ядре `aoclang_rt_core`.
+pub fn init_core_runtime() {
+    aoclang_rt_core::register_exit101_hook(core_exit101_hook);
+}
+
 /// Устанавливает глобальный приёмник вывода (используется десктопными/мобильными раннерами).
 pub fn set_global_runtime_sink(sink: Arc<dyn RuntimeSink>) -> Result<(), Arc<dyn RuntimeSink>> {
+    init_core_runtime();
     GLOBAL_SINK.set(sink)
 }
 
 /// Выполняет замыкание с потоко-локальным приёмником вывода (удобно для параллельных тестов).
 pub fn with_runtime_sink<R>(sink: Arc<dyn RuntimeSink>, f: impl FnOnce() -> R) -> R {
+    init_core_runtime();
     let prev = THREAD_SINK.with(|slot| slot.borrow_mut().replace(sink));
     struct Guard(Option<Arc<dyn RuntimeSink>>);
     impl Drop for Guard {
@@ -575,5 +592,79 @@ mod tests {
         let _ = std::fs::remove_file(&trace_path);
         assert!(json.contains("\"label\":\"before\""), "{json}");
         assert!(json.contains("\"caption\":\"кадр 1\""), "{json}");
+    }
+
+    #[test]
+    fn init_core_runtime_routes_exit101_through_sink_vis_and_exit_code() {
+        const CHILD_ENV: &str = "AOC_TEST_CORE_EXIT101_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            init_core_runtime();
+            vis::set_section("part1");
+            let sc = vis::scene("s", "plane", None, "auto", true, true, "");
+            vis::point(
+                Some(sc),
+                (3i64, 4i64),
+                "core-pt",
+                "",
+                "",
+                None,
+                false,
+                false,
+                None,
+                "",
+                false,
+                false,
+            );
+            vis::step(Some(sc), "core step", None, None);
+            aoclang_rt_core::fail_core(
+                RuntimePolicy::Exit101,
+                RuntimeErrorKind::IndexOutOfBounds,
+                9,
+                "core fail",
+            );
+        }
+        let trace_path =
+            std::env::temp_dir().join(format!("aoclang-core-exit101-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&trace_path);
+        let output = std::process::Command::new(std::env::current_exe().expect("test exe"))
+            .args([
+                "--exact",
+                "tests::init_core_runtime_routes_exit101_through_sink_vis_and_exit_code",
+            ])
+            .env(CHILD_ENV, "1")
+            .env("AOC_VIS_OUT", &trace_path)
+            .output()
+            .expect("spawn child test");
+        assert_eq!(output.status.code(), Some(101));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("aoc! core, строка 9: core fail"),
+            "{stderr}"
+        );
+        let json = std::fs::read_to_string(&trace_path).expect("vis trace written");
+        let _ = std::fs::remove_file(&trace_path);
+        assert!(json.contains("\"label\":\"core-pt\""), "{json}");
+    }
+
+    #[test]
+    fn trap_abort_cannot_be_caught_by_catch_unwind() {
+        const CHILD_ENV: &str = "AOC_TEST_TRAP_ABORT_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let _ = std::panic::catch_unwind(|| aoclang_rt_core::trap_abort());
+            std::process::exit(0);
+        }
+        let output = std::process::Command::new(std::env::current_exe().expect("test exe"))
+            .args([
+                "--exact",
+                "tests::trap_abort_cannot_be_caught_by_catch_unwind",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("spawn child test");
+        assert!(
+            !output.status.success(),
+            "trap_abort не должен перехватываться catch_unwind: {:?}",
+            output.status
+        );
     }
 }

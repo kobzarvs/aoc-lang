@@ -1220,9 +1220,7 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
         virtualFiles = { ...(parsed.files || {}) };
         activeCodeFile = '__entry__';
         codeInput.value = entryCode;
-        if (parsed.input !== null) {
-          puzzleInput.value = parsed.input;
-        }
+        puzzleInput.value = parsed.input ?? '';
         currentBlockName = parsed.blockName;
         presetSelect.value = '__custom__';
         syncPresetTreeSelection('__custom__');
@@ -1380,6 +1378,7 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
       onCodeMutated();
     });
 
+    let shareCopyTimer: number | null = null;
     shareBtn.addEventListener('click', async () => {
       syncActiveBufferToState();
       const shareUrl = buildShareUrl(playgroundUrl, {
@@ -1396,24 +1395,31 @@ const serializedPresetsJson = JSON.stringify(PLAYGROUND_PRESETS)
       }
       try {
         await navigator.clipboard.writeText(shareUrl);
-        const prev = shareBtn.textContent;
+        const origLabel = shareBtn.dataset.origLabel ?? (shareBtn.textContent || 'Поделиться');
+        shareBtn.dataset.origLabel = origLabel;
+        if (shareCopyTimer !== null) window.clearTimeout(shareCopyTimer);
         shareBtn.textContent = 'Скопировано ✓';
-        setTimeout(() => {
-          shareBtn.textContent = prev || 'Поделиться';
+        shareCopyTimer = window.setTimeout(() => {
+          shareBtn.textContent = origLabel;
+          shareCopyTimer = null;
         }, 1800);
       } catch {
         window.prompt('Скопируйте ссылку:', shareUrl);
       }
     });
 
+    let rustCopyTimer: number | null = null;
     copyRustBtn.addEventListener('click', async () => {
       if (copyRustBtn.disabled) return;
       try {
         await navigator.clipboard.writeText(rustOutput.textContent || '');
-        const prev = copyRustBtn.textContent;
+        const origLabel = copyRustBtn.dataset.origLabel ?? (copyRustBtn.textContent || 'Копировать Rust');
+        copyRustBtn.dataset.origLabel = origLabel;
+        if (rustCopyTimer !== null) window.clearTimeout(rustCopyTimer);
         copyRustBtn.textContent = 'Скопировано ✓';
-        setTimeout(() => {
-          copyRustBtn.textContent = prev || 'Копировать Rust';
+        rustCopyTimer = window.setTimeout(() => {
+          copyRustBtn.textContent = origLabel;
+          rustCopyTimer = null;
         }, 1600);
       } catch {
         // ignore

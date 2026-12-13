@@ -248,10 +248,11 @@ const isVisMaximized = computed<boolean>(() => {
 });
 
 function selectBottomTab(tab: StudioBottomTab): void {
+  const wasCollapsed = props.outputCollapsed;
   localBottomTab.value = tab;
   visBridge?.setActiveBottomTab(tab);
   emit('update:activeBottomTab', tab);
-  if (props.outputCollapsed) {
+  if (wasCollapsed && !visBridge) {
     emit('toggleOutputCollapse');
   }
 }
@@ -276,11 +277,48 @@ const hasOutputPanel = computed(
   () => resolvedTestCase.value !== null || activeVisTrace.value !== null,
 );
 
+let rustRefreshTimer: number | undefined;
+
+function requestGeneratedRust(immediate = false): void {
+  window.clearTimeout(rustRefreshTimer);
+  if (activeTab.value !== 'rust' || !props.wasmReady) return;
+  if (immediate) {
+    emit('openGeneratedRust');
+    return;
+  }
+  rustRefreshTimer = window.setTimeout(() => {
+    if (activeTab.value === 'rust' && props.wasmReady) {
+      emit('openGeneratedRust');
+    }
+  }, 120);
+}
+
 watch(activeTab, (tab) => {
   if (tab === 'rust') {
-    emit('openGeneratedRust');
+    requestGeneratedRust(true);
+  } else {
+    window.clearTimeout(rustRefreshTimer);
   }
 });
+
+watch(
+  () => props.wasmReady,
+  (ready) => {
+    if (ready && activeTab.value === 'rust' && !props.generatedRust) {
+      requestGeneratedRust(true);
+    }
+  },
+);
+
+watch(
+  [() => props.dayKey, () => props.profile, () => props.code, () => props.projectFiles],
+  () => {
+    if (activeTab.value === 'rust' && props.wasmReady) {
+      requestGeneratedRust(false);
+    }
+  },
+  { deep: true },
+);
 
 function computeClampedOutputPct(candidatePct: number, usableHeight: number): number {
   const minPct =
@@ -408,9 +446,29 @@ async function jumpToDiagnostic(line: number, file?: string): Promise<void> {
   editorRef.value?.jumpToLine(line);
 }
 
+type EditorTabTarget = { kind: 'aoc' } | { kind: 'vfs'; file: string } | { kind: 'rust' };
+
+const editorTabOrder = computed<EditorTabTarget[]>(() => [
+  { kind: 'aoc' },
+  ...sortedProjectFileNames.value.map((file): EditorTabTarget => ({ kind: 'vfs', file })),
+  { kind: 'rust' },
+]);
+
+function getActiveEditorTabIndex(tabs: readonly EditorTabTarget[]): number {
+  if (activeTab.value === 'rust') {
+    return tabs.length - 1;
+  }
+  if (props.activeFile) {
+    const idx = tabs.findIndex((t) => t.kind === 'vfs' && t.file === props.activeFile);
+    if (idx >= 0) return idx;
+  }
+  return 0;
+}
+
 function onEditorTabKeyDown(event: KeyboardEvent): void {
-  const tabs: Array<'aoc' | 'rust'> = ['aoc', 'rust'];
-  const curIdx = tabs.indexOf(activeTab.value);
+  const tabs = editorTabOrder.value;
+  if (tabs.length === 0) return;
+  const curIdx = getActiveEditorTabIndex(tabs);
   let nextIdx = -1;
   if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
     nextIdx = (curIdx + 1) % tabs.length;
@@ -423,14 +481,22 @@ function onEditorTabKeyDown(event: KeyboardEvent): void {
   }
   if (nextIdx >= 0) {
     event.preventDefault();
-    activeTab.value = tabs[nextIdx]!;
-    const parent = (event.currentTarget as HTMLElement | null)?.parentElement;
-    const buttons = parent?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+    const target = tabs[nextIdx]!;
+    if (target.kind === 'aoc') {
+      selectMainAocTab();
+    } else if (target.kind === 'vfs') {
+      selectVfsModuleTab(target.file);
+    } else {
+      activeTab.value = 'rust';
+    }
+    const tablist = (event.currentTarget as HTMLElement | null)?.closest('[role="tablist"]');
+    const buttons = tablist?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
     buttons?.[nextIdx]?.focus();
   }
 }
 
 onBeforeUnmount(() => {
+  window.clearTimeout(rustRefreshTimer);
   draggingOutput.value = false;
   cleanupOutputDragListeners();
 });
@@ -469,6 +535,7 @@ defineExpose({ jumpToDiagnostic });
             :tabindex="activeTab === 'aoc' && activeFile === fname ? 0 : -1"
             :data-testid="`tab-vfs-${fname}`"
             @click="selectVfsModuleTab(fname)"
+            @keydown="onEditorTabKeyDown"
           >
             {{ fname }}
           </button>
@@ -834,7 +901,7 @@ defineExpose({ jumpToDiagnostic });
             @toggle-collapse="emit('toggleOutputCollapse')"
             @close="emit('closeOutput')"
             @rerun="emit('rerunInspected')"
-            @jump-to-line="jumpToDiagnostic($event)"
+            @jump-to-line="(line, file) => jumpToDiagnostic(line, file)"
           />
         </template>
       </div>
@@ -854,7 +921,7 @@ defineExpose({ jumpToDiagnostic });
         @toggle-collapse="emit('toggleOutputCollapse')"
         @close="emit('closeOutput')"
         @rerun="emit('rerunInspected')"
-        @jump-to-line="jumpToDiagnostic($event)"
+        @jump-to-line="(line, file) => jumpToDiagnostic(line, file)"
       />
     </div>
   </section>

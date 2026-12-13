@@ -179,7 +179,7 @@ pub fn js_safe_int_to_js_value(value: i64) -> Result<wasm_bindgen::JsValue, Prec
     Ok(wasm_bindgen::JsValue::from_f64(checked.as_f64()))
 }
 
-#[cfg(feature = "web")]
+#[cfg(all(feature = "web", target_arch = "wasm32"))]
 pub fn js_i64_string_value(value: i64) -> wasm_bindgen::JsValue {
     wasm_bindgen::JsValue::from_str(&json_i64_to_string(value))
 }

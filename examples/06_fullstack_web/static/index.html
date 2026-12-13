@@ -262,23 +262,16 @@
 
     async function loadWasm() {
       const statusEl = document.getElementById("wasm-status");
+      const badgeEl = document.getElementById("audit-badge");
+      const secretEl = document.getElementById("audit-secret");
       try {
         const resp = await fetch("/app.wasm");
+        if (!resp.ok) {
+          throw new Error("HTTP " + resp.status);
+        }
         const buf = await resp.arrayBuffer();
         const bytes = new Uint8Array(buf);
         document.getElementById("wasm-size").textContent = bytes.length + " байт";
-
-        const decoded = new TextDecoder("latin1").decode(bytes);
-        const hasBadge = decoded.includes("fullstack-board-wasm-ui-v1");
-        const hasSecret = decoded.includes("BOARD_SERVER_SIGNING_SECRET");
-
-        const badgeEl = document.getElementById("audit-badge");
-        badgeEl.textContent = hasBadge ? "НАЙДЕН в .wasm" : "не найден";
-        badgeEl.className = "pill " + (hasBadge ? "ok" : "err");
-
-        const secretEl = document.getElementById("audit-secret");
-        secretEl.textContent = hasSecret ? "УТЕЧКА ОБНАРУЖЕНА!" : "0 байт утечки (вырезан HIR)";
-        secretEl.className = "pill " + (hasSecret ? "err" : "ok");
 
         const mod = await WebAssembly.compile(bytes);
         const imports = {};
@@ -290,6 +283,17 @@
         if (typeof instance.exports.wasm_sla_score !== "function") {
           throw new Error("экспорт wasm_sla_score не найден");
         }
+
+        const decoded = new TextDecoder("latin1").decode(bytes);
+        const hasBadge = decoded.includes("fullstack-board-wasm-ui-v1");
+        const hasSecret = decoded.includes("BOARD_SERVER_SIGNING_SECRET");
+
+        badgeEl.textContent = hasBadge ? "НАЙДЕН в .wasm" : "не найден";
+        badgeEl.className = "pill " + (hasBadge ? "ok" : "err");
+
+        secretEl.textContent = hasSecret ? "УТЕЧКА ОБНАРУЖЕНА!" : "0 байт утечки (вырезан HIR)";
+        secretEl.className = "pill " + (hasSecret ? "err" : "ok");
+
         wasmSlaScore = instance.exports.wasm_sla_score;
         statusEl.textContent = "активен (wasm32)";
         statusEl.className = "pill ok";
@@ -298,6 +302,10 @@
       } catch (err) {
         statusEl.textContent = "ошибка: " + err.message;
         statusEl.className = "pill err";
+        badgeEl.textContent = "не проверен";
+        badgeEl.className = "pill err";
+        secretEl.textContent = "не проверен";
+        secretEl.className = "pill err";
       }
     }
 

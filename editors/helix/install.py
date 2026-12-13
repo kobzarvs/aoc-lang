@@ -259,13 +259,15 @@ def ensure_languages_toml() -> str:
         status = "updated"
 
     tomllib.loads(updated)
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=HELIX_CONFIG_DIR, delete=False) as tmp:
+    target_path = HELIX_LANGUAGES_TOML.resolve()
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target_path.parent, delete=False) as tmp:
         tmp.write(updated)
     pending = pathlib.Path(tmp.name)
     try:
-        if HELIX_LANGUAGES_TOML.exists():
-            shutil.copymode(HELIX_LANGUAGES_TOML, pending)
-        pending.replace(HELIX_LANGUAGES_TOML.resolve())
+        if target_path.exists():
+            shutil.copymode(target_path, pending)
+        pending.replace(target_path)
     finally:
         pending.unlink(missing_ok=True)
     return status

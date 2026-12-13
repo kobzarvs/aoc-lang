@@ -130,17 +130,17 @@ struct ResolvedPlace {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LiveLoopRoot {
-    Scope(usize),
-    CapturedCommon,
+enum WatcherRoot {
+    FrameScope { frame_idx: usize, scope_idx: usize },
+    CapturedLocal { frame_idx: usize },
+    CapturedCommon { frame_idx: usize },
     Common,
 }
 
 /// Active loop source watcher: if a variable being iterated over is reassigned inside the loop,
 /// we snapshot its pre-assignment container so the loop continues iterating the original container.
 struct LoopSourceWatcher {
-    frame_idx: usize,
-    scope_idx: Option<usize>, // None means Common
+    root: WatcherRoot,
     name: String,
     saved: Option<Value>,
 }
@@ -239,6 +239,7 @@ pub struct Evaluator<'a> {
     has_lowered: bool,
     profile: CompileProfile,
     overflow: OverflowPolicy,
+    forbid_implicit_panics: bool,
     input_text: &'a str,
     max_steps: u32,
     steps: u32,
@@ -303,8 +304,8 @@ impl<'a> Evaluator<'a> {
         max_steps: u32,
         now_ms: impl Fn() -> f64,
     ) -> RunOutcome {
-        let overflow = CompileOptions::for_profile(analysis.profile).overflow;
-        Self::execute_project_with_overflow(
+        let opts = CompileOptions::for_profile(analysis.profile);
+        Self::execute_project_with_options(
             program,
             modules,
             analysis,
@@ -313,14 +314,15 @@ impl<'a> Evaluator<'a> {
             input_text,
             part_filter,
             max_steps,
-            overflow,
+            opts.overflow,
+            opts.forbid_implicit_panics,
             None,
             HashSet::new(),
             now_ms,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn execute_project_with_overflow(
         program: &'a Program,
         modules: &'a [LoadedModule],
@@ -335,6 +337,39 @@ impl<'a> Evaluator<'a> {
         host_modules: HashSet<usize>,
         now_ms: impl Fn() -> f64,
     ) -> RunOutcome {
+        Self::execute_project_with_options(
+            program,
+            modules,
+            analysis,
+            prog_name,
+            line_offset,
+            input_text,
+            part_filter,
+            max_steps,
+            overflow,
+            false,
+            host,
+            host_modules,
+            now_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_project_with_options(
+        program: &'a Program,
+        modules: &'a [LoadedModule],
+        analysis: &'a Analysis,
+        prog_name: &str,
+        line_offset: u32,
+        input_text: &'a str,
+        part_filter: Option<u8>,
+        max_steps: u32,
+        overflow: OverflowPolicy,
+        forbid_implicit_panics: bool,
+        host: Option<&'a dyn crate::HostModule>,
+        host_modules: HashSet<usize>,
+        now_ms: impl Fn() -> f64,
+    ) -> RunOutcome {
         let input_text = input_text.strip_prefix('\u{feff}').unwrap_or(input_text);
         let profile = analysis.profile;
         let mut ev = Evaluator {
@@ -345,6 +380,7 @@ impl<'a> Evaluator<'a> {
             has_lowered: !analysis.lowered.is_empty(),
             profile,
             overflow,
+            forbid_implicit_panics,
             input_text,
             max_steps: if max_steps == 0 {
                 DEFAULT_MAX_STEPS
@@ -971,8 +1007,7 @@ impl<'a> Evaluator<'a> {
         ))
     }
 
-    fn try_lookup_non_const_var(&self, name: &str) -> Option<Value> {
-        let is_root = self.current_frame_is_root();
+    fn try_lookup_local_var(&self, name: &str) -> Option<Value> {
         if let Some(frame) = self.frames.last() {
             for scope in frame.scopes.iter().rev() {
                 if let Some(val) = scope.get(name) {
@@ -984,12 +1019,20 @@ impl<'a> Evaluator<'a> {
             {
                 return Some(val);
             }
-            if is_root && let Some(common_rc) = &frame.captured_common {
-                if let Some(val) = common_rc.borrow().get(name).cloned() {
-                    return Some(val);
-                }
-                return None;
-            }
+        }
+        None
+    }
+
+    fn try_lookup_non_const_var(&self, name: &str) -> Option<Value> {
+        if let Some(val) = self.try_lookup_local_var(name) {
+            return Some(val);
+        }
+        let is_root = self.current_frame_is_root();
+        if is_root
+            && let Some(frame) = self.frames.last()
+            && let Some(common_rc) = &frame.captured_common
+        {
+            return common_rc.borrow().get(name).cloned();
         }
         if is_root {
             self.common_vars.get(name).cloned()
@@ -1017,9 +1060,15 @@ impl<'a> Evaluator<'a> {
             &mut uses_common_fn,
         );
 
+        let capture_common = uses_common_fn && self.current_frame_is_root();
         let mut locals_map = HashMap::new();
         for var_name in free_names {
-            if let Some(val) = self.try_lookup_non_const_var(&var_name) {
+            let val_opt = if capture_common {
+                self.try_lookup_local_var(&var_name)
+            } else {
+                self.try_lookup_non_const_var(&var_name)
+            };
+            if let Some(val) = val_opt {
                 locals_map.insert(var_name, val.fork_closures());
             }
         }
@@ -1029,13 +1078,19 @@ impl<'a> Evaluator<'a> {
             Some(Rc::new(RefCell::new(locals_map)))
         };
 
-        let captured_common = if uses_common_fn && self.current_frame_is_root() {
-            let active_common = if let Some(frame) = self.frames.last()
+        let captured_common = if capture_common {
+            let active_common: HashMap<String, Value> = if let Some(frame) = self.frames.last()
                 && let Some(cc) = &frame.captured_common
             {
-                cc.borrow().clone()
+                cc.borrow()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone().fork_closures()))
+                    .collect()
             } else {
-                self.common_vars.clone()
+                self.common_vars
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone().fork_closures()))
+                    .collect()
             };
             if active_common.is_empty() {
                 None
@@ -1212,9 +1267,10 @@ impl<'a> Evaluator<'a> {
             }
             ExprKind::Match { subject, arms } => {
                 self.walk_free_captures(subject, owner_section, bound, free_names, uses_common_fn);
-                for arm in arms {
+                for (arm_idx, arm) in arms.iter().enumerate() {
                     let saved = bound.len();
-                    collect_match_pat_names(&arm.pat, bound);
+                    let arm_vars = self.analysis.match_expr_vars.get(&(expr.id, arm_idx));
+                    collect_match_pat_names(&arm.pat, arm_vars, bound);
                     if let Some(g) = &arm.guard {
                         self.walk_free_captures(
                             g,
@@ -1454,9 +1510,10 @@ impl<'a> Evaluator<'a> {
                         free_names,
                         uses_common_fn,
                     );
-                    for arm in arms {
+                    for (arm_idx, arm) in arms.iter().enumerate() {
                         let saved = bound.len();
-                        collect_match_pat_names(&arm.pat, bound);
+                        let arm_vars = self.analysis.match_stmt_vars.get(&(stmt.id, arm_idx));
+                        collect_match_pat_names(&arm.pat, arm_vars, bound);
                         if let Some(g) = &arm.guard {
                             self.walk_free_captures(
                                 g,
@@ -1548,19 +1605,72 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn notify_rebind(&mut self, frame_idx: usize, scope_idx: Option<usize>, name: &str) {
-        let old_val = match scope_idx {
-            Some(si) => self.frames[frame_idx].scopes[si].get(name).cloned(),
-            None => self.common_vars.get(name).cloned(),
+    fn watcher_roots_match(&self, w: WatcherRoot, target: WatcherRoot) -> bool {
+        match (w, target) {
+            (
+                WatcherRoot::FrameScope {
+                    frame_idx: f1,
+                    scope_idx: s1,
+                },
+                WatcherRoot::FrameScope {
+                    frame_idx: f2,
+                    scope_idx: s2,
+                },
+            ) => f1 == f2 && s1 == s2,
+            (
+                WatcherRoot::CapturedLocal { frame_idx: f1 },
+                WatcherRoot::CapturedLocal { frame_idx: f2 },
+            ) => {
+                f1 == f2
+                    || matches!(
+                        (
+                            &self.frames[f1].captured_locals,
+                            &self.frames[f2].captured_locals
+                        ),
+                        (Some(a), Some(b)) if Rc::ptr_eq(a, b)
+                    )
+            }
+            (
+                WatcherRoot::CapturedCommon { frame_idx: f1 },
+                WatcherRoot::CapturedCommon { frame_idx: f2 },
+            ) => {
+                f1 == f2
+                    || matches!(
+                        (
+                            &self.frames[f1].captured_common,
+                            &self.frames[f2].captured_common
+                        ),
+                        (Some(a), Some(b)) if Rc::ptr_eq(a, b)
+                    )
+            }
+            (WatcherRoot::Common, WatcherRoot::Common) => true,
+            _ => false,
+        }
+    }
+
+    fn notify_rebind(&mut self, root: WatcherRoot, name: &str) {
+        let old_val = match root {
+            WatcherRoot::FrameScope {
+                frame_idx,
+                scope_idx,
+            } => self.frames[frame_idx].scopes[scope_idx].get(name).cloned(),
+            WatcherRoot::CapturedLocal { frame_idx } => self.frames[frame_idx]
+                .captured_locals
+                .as_ref()
+                .and_then(|rc| rc.borrow().get(name).cloned()),
+            WatcherRoot::CapturedCommon { frame_idx } => self.frames[frame_idx]
+                .captured_common
+                .as_ref()
+                .and_then(|rc| rc.borrow().get(name).cloned()),
+            WatcherRoot::Common => self.common_vars.get(name).cloned(),
         };
         if let Some(val) = old_val {
-            for w in self.loop_watchers.iter_mut().rev() {
-                if w.saved.is_none()
-                    && w.name == name
-                    && w.scope_idx == scope_idx
-                    && (scope_idx.is_none() || w.frame_idx == frame_idx)
-                {
-                    w.saved = Some(val.clone());
+            for idx in (0..self.loop_watchers.len()).rev() {
+                let matches = self.loop_watchers[idx].saved.is_none()
+                    && self.loop_watchers[idx].name == name
+                    && self.watcher_roots_match(self.loop_watchers[idx].root, root);
+                if matches {
+                    self.loop_watchers[idx].saved = Some(val.clone());
                 }
             }
         }
@@ -1575,7 +1685,13 @@ impl<'a> Evaluator<'a> {
         // 1. Check inner lexical scopes (loop/match/comp/lambda/do-block) top-down.
         for si in (1..self.frames[frame_idx].scopes.len()).rev() {
             if self.frames[frame_idx].scopes[si].contains_key(name) {
-                self.notify_rebind(frame_idx, Some(si), name);
+                self.notify_rebind(
+                    WatcherRoot::FrameScope {
+                        frame_idx,
+                        scope_idx: si,
+                    },
+                    name,
+                );
                 self.frames[frame_idx].scopes[si].insert(name.to_string(), value);
                 return;
             }
@@ -1584,6 +1700,7 @@ impl<'a> Evaluator<'a> {
         if let Some(locals_rc) = self.frames[frame_idx].captured_locals.clone()
             && locals_rc.borrow().contains_key(name)
         {
+            self.notify_rebind(WatcherRoot::CapturedLocal { frame_idx }, name);
             locals_rc.borrow_mut().insert(name.to_string(), value);
             return;
         }
@@ -1598,13 +1715,66 @@ impl<'a> Evaluator<'a> {
                     && !self.frames[frame_idx].scopes[0].contains_key(name)
                     && self.common_vars.contains_key(name)))
         {
-            self.notify_rebind(frame_idx, None, name);
+            self.notify_rebind(WatcherRoot::Common, name);
             self.common_vars.insert(name.to_string(), value);
             return;
         }
         // 3. Otherwise write into frame's base scope (scopes[0]).
-        self.notify_rebind(frame_idx, Some(0), name);
+        self.notify_rebind(
+            WatcherRoot::FrameScope {
+                frame_idx,
+                scope_idx: 0,
+            },
+            name,
+        );
         self.frames[frame_idx].scopes[0].insert(name.to_string(), value);
+    }
+
+    fn define_let_var(&mut self, name: &str, value: Value) {
+        if name == "_" {
+            return;
+        }
+        let value = value.fork_if_shared();
+        let frame_idx = self.frames.len() - 1;
+        let scopes_len = self.frames[frame_idx].scopes.len();
+        if scopes_len == 1
+            && Self::frame_is_root(&self.frames[frame_idx])
+            && !self.frames[frame_idx].is_function
+            && self.frames[frame_idx].owner_section == SectionKind::Common
+        {
+            if self.common_vars.contains_key(name) {
+                self.notify_rebind(WatcherRoot::Common, name);
+            }
+            self.common_vars.insert(name.to_string(), value);
+            return;
+        }
+        let scope_idx = scopes_len - 1;
+        if self.frames[frame_idx].scopes[scope_idx].contains_key(name) {
+            self.notify_rebind(
+                WatcherRoot::FrameScope {
+                    frame_idx,
+                    scope_idx,
+                },
+                name,
+            );
+        }
+        self.frames[frame_idx].scopes[scope_idx].insert(name.to_string(), value);
+    }
+
+    fn take_empty_scope(&mut self) -> HashMap<String, Value> {
+        let mut scope = self.scope_pool.pop().unwrap_or_default();
+        scope.clear();
+        scope
+    }
+
+    fn push_block_scope(&mut self, scope: HashMap<String, Value>) {
+        self.frames.last_mut().unwrap().scopes.push(scope);
+    }
+
+    fn pop_block_scope(&mut self) {
+        if let Some(popped) = self.frames.last_mut().unwrap().scopes.pop() {
+            self.recycle_scope(popped);
+        }
     }
 
     /// Write target for compound assignments (`+=`, `-=`, etc.): updates the existing binding
@@ -1617,7 +1787,13 @@ impl<'a> Evaluator<'a> {
         let frame_idx = self.frames.len() - 1;
         for si in (0..self.frames[frame_idx].scopes.len()).rev() {
             if self.frames[frame_idx].scopes[si].contains_key(name) {
-                self.notify_rebind(frame_idx, Some(si), name);
+                self.notify_rebind(
+                    WatcherRoot::FrameScope {
+                        frame_idx,
+                        scope_idx: si,
+                    },
+                    name,
+                );
                 self.frames[frame_idx].scopes[si].insert(name.to_string(), value);
                 return;
             }
@@ -1625,6 +1801,7 @@ impl<'a> Evaluator<'a> {
         if let Some(locals_rc) = self.frames[frame_idx].captured_locals.clone()
             && locals_rc.borrow().contains_key(name)
         {
+            self.notify_rebind(WatcherRoot::CapturedLocal { frame_idx }, name);
             locals_rc.borrow_mut().insert(name.to_string(), value);
             return;
         }
@@ -1632,11 +1809,12 @@ impl<'a> Evaluator<'a> {
             if let Some(common_rc) = self.frames[frame_idx].captured_common.clone()
                 && common_rc.borrow().contains_key(name)
             {
+                self.notify_rebind(WatcherRoot::CapturedCommon { frame_idx }, name);
                 common_rc.borrow_mut().insert(name.to_string(), value);
                 return;
             }
             if self.common_vars.contains_key(name) {
-                self.notify_rebind(frame_idx, None, name);
+                self.notify_rebind(WatcherRoot::Common, name);
                 self.common_vars.insert(name.to_string(), value);
                 return;
             }
@@ -1730,7 +1908,7 @@ impl<'a> Evaluator<'a> {
     }
 
     /// Non-mutating read of a resolved place (never triggers `Rc::make_mut` CoW clones).
-    fn read_place(&self, place: &ResolvedPlace) -> EvalResult<Value> {
+    fn read_place(&mut self, place: &ResolvedPlace) -> EvalResult<Value> {
         let mut cur: Value = match &place.root {
             PlaceRoot::FrameScope {
                 frame_idx,
@@ -1769,21 +1947,41 @@ impl<'a> Evaluator<'a> {
                 }
                 PlaceStep::Attr(field, line, _) => match cur {
                     Value::Struct(s) => {
-                        cur = s
-                            .fields
-                            .iter()
-                            .find(|(k, _)| k == field)
-                            .map(|(_, v)| v.clone())
-                            .ok_or_else(|| {
-                                EvalError::runtime(*line, format!("неизвестное поле «{field}»"))
-                            })?;
+                        if let Some(host) = self.host
+                            && self.host_modules.contains(&s.module_id)
+                        {
+                            cur = host
+                                .call_in(s.module_id, &format!("get:{field}"), &[Value::Struct(s)])
+                                .map_err(|e| EvalError::runtime(*line, e))?;
+                        } else {
+                            cur = s
+                                .fields
+                                .iter()
+                                .find(|(k, _)| k == field)
+                                .map(|(_, v)| v.clone())
+                                .ok_or_else(|| {
+                                    EvalError::runtime(*line, format!("неизвестное поле «{field}»"))
+                                })?;
+                        }
                     }
                     Value::Grid(g) => {
                         cur = match field.as_str() {
                             "w" => Value::Int(g.w as i64),
                             "h" => Value::Int(g.h as i64),
-                            "rows" => Value::list(g.rows().into_iter().map(Value::str).collect()),
-                            "cols" => Value::list(g.cols().into_iter().map(Value::str).collect()),
+                            "rows" => {
+                                let bytes =
+                                    g.h.saturating_mul(size_of::<Value>().saturating_add(g.w));
+                                check_single_alloc(bytes, "rows", *line)?;
+                                self.reserve_bytes(bytes, "rows", *line)?;
+                                Value::list(g.rows().into_iter().map(Value::str).collect())
+                            }
+                            "cols" => {
+                                let bytes =
+                                    g.w.saturating_mul(size_of::<Value>().saturating_add(g.h));
+                                check_single_alloc(bytes, "cols", *line)?;
+                                self.reserve_bytes(bytes, "cols", *line)?;
+                                Value::list(g.cols().into_iter().map(Value::str).collect())
+                            }
                             _ => {
                                 return Err(EvalError::runtime(
                                     *line,
@@ -1943,6 +2141,16 @@ impl<'a> Evaluator<'a> {
             if let Some(bits) = bits {
                 narrow_bitfield(&mut value, *bits);
             }
+            if let Some(host) = self.host {
+                let parent_val = self.read_place(&parent)?;
+                if let Value::Struct(obj) = &parent_val
+                    && self.host_modules.contains(&obj.module_id)
+                {
+                    host.call_in(obj.module_id, &format!("set:{field}"), &[parent_val, value])
+                        .map_err(|e| EvalError::runtime(line, e))?;
+                    return Ok(());
+                }
+            }
             return self.with_place_mut(&parent, |container| match container {
                 Value::Struct(rc) => {
                     let sv = Rc::make_mut(rc);
@@ -2011,9 +2219,18 @@ impl<'a> Evaluator<'a> {
             }),
             StmtKind::Expr(expr) => self.eval_expr(expr).map(|_| Control::None),
             StmtKind::Assign { targets, value } => self.exec_assign(targets, value, stmt.line),
-            StmtKind::TypedAssign { name, value, .. } => {
+            StmtKind::TypedAssign {
+                name,
+                is_let,
+                value,
+                ..
+            } => {
                 let val = self.eval_expr(value)?;
-                self.assign_var(name, val);
+                if *is_let {
+                    self.define_let_var(name, val);
+                } else {
+                    self.assign_var(name, val);
+                }
                 Ok(Control::None)
             }
             StmtKind::AugAssign { target, op, value } => self
@@ -2026,7 +2243,9 @@ impl<'a> Evaluator<'a> {
                 iter,
                 body,
             } => self.exec_for(stmt, pattern, iter, body),
-            StmtKind::Match { subject, arms } => self.exec_match_stmt(stmt.line, subject, arms),
+            StmtKind::Match { subject, arms } => {
+                self.exec_match_stmt(stmt.id, stmt.line, subject, arms)
+            }
             StmtKind::Assert(expr) => self.exec_assert(expr, stmt.line).map(|_| Control::None),
             StmtKind::Unsafe { .. } => Self::exec_unsafe_err(stmt.line),
             StmtKind::When {
@@ -2084,29 +2303,32 @@ impl<'a> Evaluator<'a> {
             match cond {
                 Cond::Expr(expr) => {
                     if self.eval_truth(expr)? {
-                        return self.exec_stmts(body);
+                        let scope = self.take_empty_scope();
+                        self.push_block_scope(scope);
+                        let res = self.exec_stmts(body);
+                        self.pop_block_scope();
+                        return res;
                     }
                 }
                 Cond::Let { pattern, value } => {
                     let val = self.eval_expr(value)?;
                     if !matches!(val, Value::Null) {
-                        let mut scope = HashMap::new();
+                        let mut scope = self.take_empty_scope();
                         bind_simple_pattern(pattern, val.fork_if_shared(), &mut scope, value.line)?;
-                        let pushed = !scope.is_empty();
-                        if pushed {
-                            self.frames.last_mut().unwrap().scopes.push(scope);
-                        }
+                        self.push_block_scope(scope);
                         let res = self.exec_stmts(body);
-                        if pushed {
-                            self.frames.last_mut().unwrap().scopes.pop();
-                        }
+                        self.pop_block_scope();
                         return res;
                     }
                 }
             }
         }
         if let Some(body) = otherwise {
-            return self.exec_stmts(body);
+            let scope = self.take_empty_scope();
+            self.push_block_scope(scope);
+            let res = self.exec_stmts(body);
+            self.pop_block_scope();
+            return res;
         }
         Ok(Control::None)
     }
@@ -2213,7 +2435,11 @@ impl<'a> Evaluator<'a> {
             Cond::Expr(expr) => {
                 while ev.eval_truth(expr)? {
                     ev.tick()?;
-                    match Self::catch_loop_signal(ev.exec_stmts(body))? {
+                    let scope = ev.take_empty_scope();
+                    ev.push_block_scope(scope);
+                    let step = Self::catch_loop_signal(ev.exec_stmts(body));
+                    ev.pop_block_scope();
+                    match step? {
                         Control::None | Control::Continue => {}
                         Control::Break => break,
                         ctrl @ Control::Return { .. } => return Ok(ctrl),
@@ -2228,16 +2454,11 @@ impl<'a> Evaluator<'a> {
                         break;
                     }
                     ev.tick()?;
-                    let mut scope = HashMap::new();
+                    let mut scope = ev.take_empty_scope();
                     bind_simple_pattern(pattern, val.fork_if_shared(), &mut scope, value.line)?;
-                    let pushed = !scope.is_empty();
-                    if pushed {
-                        ev.frames.last_mut().unwrap().scopes.push(scope);
-                    }
+                    ev.push_block_scope(scope);
                     let step = Self::catch_loop_signal(ev.exec_stmts(body));
-                    if pushed {
-                        ev.frames.last_mut().unwrap().scopes.pop();
-                    }
+                    ev.pop_block_scope();
                     match step? {
                         Control::None | Control::Continue => {}
                         Control::Break => break,
@@ -2252,18 +2473,17 @@ impl<'a> Evaluator<'a> {
     #[inline(never)]
     fn exec_match_stmt(
         &mut self,
+        stmt_id: usize,
         line: u32,
         subject: &Expr,
         arms: &[MatchStmtArm],
     ) -> EvalResult<Control> {
         let subj_val = self.eval_expr(subject)?;
-        for arm in arms {
-            let mut bindings = HashMap::new();
-            if self.match_pat(&arm.pat, &subj_val, &mut bindings, arm.line)? {
-                let pushed = !bindings.is_empty();
-                if pushed {
-                    self.frames.last_mut().unwrap().scopes.push(bindings);
-                }
+        for (arm_idx, arm) in arms.iter().enumerate() {
+            let mut bindings = self.take_empty_scope();
+            let arm_vars = self.analysis.match_stmt_vars.get(&(stmt_id, arm_idx));
+            if self.match_pat(&arm.pat, arm_vars, &subj_val, &mut bindings, arm.line)? {
+                self.push_block_scope(bindings);
                 let guard_res = match &arm.guard {
                     Some(g) => self.eval_truth(g),
                     None => Ok(true),
@@ -2271,23 +2491,19 @@ impl<'a> Evaluator<'a> {
                 match guard_res {
                     Ok(true) => {
                         let res = self.exec_stmts(&arm.body);
-                        if pushed {
-                            self.frames.last_mut().unwrap().scopes.pop();
-                        }
+                        self.pop_block_scope();
                         return res;
                     }
                     Ok(false) => {
-                        if pushed {
-                            self.frames.last_mut().unwrap().scopes.pop();
-                        }
+                        self.pop_block_scope();
                     }
                     Err(e) => {
-                        if pushed {
-                            self.frames.last_mut().unwrap().scopes.pop();
-                        }
+                        self.pop_block_scope();
                         return Err(e);
                     }
                 }
+            } else {
+                self.recycle_scope(bindings);
             }
         }
         Err(EvalError::runtime(line, "ни один вариант match не подошёл"))
@@ -2525,6 +2741,23 @@ impl<'a> Evaluator<'a> {
 
         if let ExprKind::Attr { recv, name } = &target.kind {
             let recv_val = self.eval_expr(recv)?;
+            if let Value::Struct(obj) = &recv_val
+                && let Some(host) = self.host
+                && self.host_modules.contains(&obj.module_id)
+            {
+                let cur_val = host
+                    .call_in(
+                        obj.module_id,
+                        &format!("get:{name}"),
+                        std::slice::from_ref(&recv_val),
+                    )
+                    .map_err(|e| EvalError::runtime(line, e))?;
+                let rhs_val = self.eval_expr(value)?;
+                let new_val = self.apply_binop(op, cur_val, rhs_val, &res_ty, line)?;
+                host.call_in(obj.module_id, &format!("set:{name}"), &[recv_val, new_val])
+                    .map_err(|e| EvalError::runtime(line, e))?;
+                return Ok(());
+            }
             let cur_val = match &recv_val {
                 Value::Struct(s) => s
                     .fields
@@ -2658,6 +2891,11 @@ impl<'a> Evaluator<'a> {
             return Ok(Control::None);
         }
 
+        let iter_ty = self.effective_type(iter);
+        let iter_is_bytes_or_slice = matches!(
+            iter_ty,
+            Type::Bytes | Type::Slice { .. } | Type::Array { .. }
+        );
         let elem_ty = self
             .analysis
             .loop_elements
@@ -2667,36 +2905,37 @@ impl<'a> Evaluator<'a> {
 
         // Check if `iter` is a variable name referring to a List or Dict (so live in-place
         // mutations are visible while rebinding continues iterating the original container).
-        let live_source: Option<(usize, LiveLoopRoot, String, bool)> =
+        let live_source: Option<(WatcherRoot, String, bool)> =
             if let ExprKind::Name(name) = &iter.kind {
-                let iter_ty = self.effective_type(iter);
                 if matches!(iter_ty, Type::List(_) | Type::Dict(..)) {
                     let frame_idx = self.frames.len() - 1;
                     let frame = &self.frames[frame_idx];
                     let mut root = None;
                     for (si, s) in frame.scopes.iter().enumerate().rev() {
                         if s.contains_key(name) {
-                            root = Some(LiveLoopRoot::Scope(si));
+                            root = Some(WatcherRoot::FrameScope {
+                                frame_idx,
+                                scope_idx: si,
+                            });
                             break;
                         }
+                    }
+                    if root.is_none()
+                        && let Some(cl) = &frame.captured_locals
+                        && cl.borrow().contains_key(name)
+                    {
+                        root = Some(WatcherRoot::CapturedLocal { frame_idx });
                     }
                     if root.is_none() && Self::frame_is_root(frame) {
                         if let Some(cc) = &frame.captured_common {
                             if cc.borrow().contains_key(name) {
-                                root = Some(LiveLoopRoot::CapturedCommon);
+                                root = Some(WatcherRoot::CapturedCommon { frame_idx });
                             }
                         } else if self.common_vars.contains_key(name) {
-                            root = Some(LiveLoopRoot::Common);
+                            root = Some(WatcherRoot::Common);
                         }
                     }
-                    root.map(|r| {
-                        (
-                            frame_idx,
-                            r,
-                            name.clone(),
-                            matches!(iter_ty, Type::Dict(..)),
-                        )
-                    })
+                    root.map(|r| (r, name.clone(), matches!(iter_ty, Type::Dict(..))))
                 } else {
                     None
                 }
@@ -2704,31 +2943,33 @@ impl<'a> Evaluator<'a> {
                 None
             };
 
-        if let Some((frame_idx, live_root, var_name, is_dict)) = live_source {
+        if let Some((live_root, var_name, is_dict)) = live_source {
             let read_current = |ev: &Self, watcher_idx: usize| -> Option<Value> {
                 if let Some(saved) = &ev.loop_watchers[watcher_idx].saved {
                     return Some(saved.clone());
                 }
                 match live_root {
-                    LiveLoopRoot::Scope(si) => {
-                        ev.frames[frame_idx].scopes[si].get(&var_name).cloned()
-                    }
-                    LiveLoopRoot::CapturedCommon => ev.frames[frame_idx]
+                    WatcherRoot::FrameScope {
+                        frame_idx,
+                        scope_idx,
+                    } => ev.frames[frame_idx].scopes[scope_idx]
+                        .get(&var_name)
+                        .cloned(),
+                    WatcherRoot::CapturedLocal { frame_idx } => ev.frames[frame_idx]
+                        .captured_locals
+                        .as_ref()
+                        .and_then(|cl| cl.borrow().get(&var_name).cloned()),
+                    WatcherRoot::CapturedCommon { frame_idx } => ev.frames[frame_idx]
                         .captured_common
                         .as_ref()
                         .and_then(|cc| cc.borrow().get(&var_name).cloned()),
-                    LiveLoopRoot::Common => ev.common_vars.get(&var_name).cloned(),
+                    WatcherRoot::Common => ev.common_vars.get(&var_name).cloned(),
                 }
             };
 
-            let watcher_scope_idx = match live_root {
-                LiveLoopRoot::Scope(si) => Some(si),
-                LiveLoopRoot::Common | LiveLoopRoot::CapturedCommon => None,
-            };
             let watcher_idx = self.loop_watchers.len();
             self.loop_watchers.push(LoopSourceWatcher {
-                frame_idx,
-                scope_idx: watcher_scope_idx,
+                root: live_root,
                 name: var_name.clone(),
                 saved: None,
             });
@@ -2763,7 +3004,7 @@ impl<'a> Evaluator<'a> {
                     } else {
                         match read_current(self, watcher_idx) {
                             Some(Value::List(xs)) if idx < xs.len() => {
-                                Some(IterItem::Elem(xs[idx].clone()))
+                                Some(IterItem::Elem(xs[idx].clone().fork_if_shared()))
                             }
                             _ => None,
                         }
@@ -2774,7 +3015,15 @@ impl<'a> Evaluator<'a> {
                     };
 
                     let mut scope = HashMap::new();
-                    bind_loop_pattern(pattern, &elem_ty, idx as i64, item, &mut scope, stmt.line)?;
+                    bind_loop_pattern(
+                        pattern,
+                        &elem_ty,
+                        iter_is_bytes_or_slice,
+                        idx as i64,
+                        item,
+                        &mut scope,
+                        stmt.line,
+                    )?;
                     idx += 1;
                     self.frames.last_mut().unwrap().scopes.push(scope);
                     let ctrl = Self::catch_loop_signal(self.exec_stmts(body));
@@ -2797,7 +3046,15 @@ impl<'a> Evaluator<'a> {
         for (idx, item) in items.into_iter().enumerate() {
             self.tick()?;
             let mut scope = HashMap::new();
-            bind_loop_pattern(pattern, &elem_ty, idx as i64, item, &mut scope, stmt.line)?;
+            bind_loop_pattern(
+                pattern,
+                &elem_ty,
+                iter_is_bytes_or_slice,
+                idx as i64,
+                item,
+                &mut scope,
+                stmt.line,
+            )?;
             self.frames.last_mut().unwrap().scopes.push(scope);
             let ctrl = Self::catch_loop_signal(self.exec_stmts(body));
             self.frames.last_mut().unwrap().scopes.pop();
@@ -3098,9 +3355,15 @@ impl<'a> Evaluator<'a> {
                     (Value::Grid(g), "w") => Ok(Value::Int(g.w as i64)),
                     (Value::Grid(g), "h") => Ok(Value::Int(g.h as i64)),
                     (Value::Grid(g), "rows") => {
+                        let bytes = g.h.saturating_mul(size_of::<Value>().saturating_add(g.w));
+                        check_single_alloc(bytes, "rows", line)?;
+                        self.reserve_bytes(bytes, "rows", line)?;
                         Ok(Value::list(g.rows().into_iter().map(Value::str).collect()))
                     }
                     (Value::Grid(g), "cols") => {
+                        let bytes = g.w.saturating_mul(size_of::<Value>().saturating_add(g.h));
+                        check_single_alloc(bytes, "cols", line)?;
+                        self.reserve_bytes(bytes, "cols", line)?;
                         Ok(Value::list(g.cols().into_iter().map(Value::str).collect()))
                     }
                     (Value::Bits(b), "empty") => Ok(Value::Bool(b.is_empty())),
@@ -3168,14 +3431,37 @@ impl<'a> Evaluator<'a> {
                     return Ok(self.eval_int_lit(expr.id, true, *mag));
                 }
                 let v = self.eval_expr(operand)?;
+                let overflow = self.overflow;
+                let neg_elem = |item: &Value, label: &str| -> EvalResult<Value> {
+                    match item {
+                        Value::Int(n) => {
+                            let neg = match overflow {
+                                OverflowPolicy::Checked => n.checked_neg().ok_or_else(|| {
+                                    EvalError::runtime(line, "переполнение при отрицании")
+                                })?,
+                                OverflowPolicy::Saturating => n.saturating_neg(),
+                                OverflowPolicy::Wrapping | OverflowPolicy::CargoDefault => {
+                                    n.wrapping_neg()
+                                }
+                            };
+                            Ok(Value::Int(neg))
+                        }
+                        Value::SizedInt(s) => stdlib::sized_int_neg(s, overflow, line),
+                        Value::Float(x) => Ok(Value::Float(-x)),
+                        Value::F32(x) => Ok(Value::F32(-x)),
+                        _ => Err(EvalError::runtime(line, label)),
+                    }
+                };
                 match v {
                     Value::Int(n) => {
-                        let neg = if self.overflow == OverflowPolicy::Checked {
-                            n.checked_neg().ok_or_else(|| {
+                        let neg = match self.overflow {
+                            OverflowPolicy::Checked => n.checked_neg().ok_or_else(|| {
                                 EvalError::runtime(line, "переполнение при отрицании")
-                            })?
-                        } else {
-                            n.wrapping_neg()
+                            })?,
+                            OverflowPolicy::Saturating => n.saturating_neg(),
+                            OverflowPolicy::Wrapping | OverflowPolicy::CargoDefault => {
+                                n.wrapping_neg()
+                            }
                         };
                         Ok(Value::Int(neg))
                     }
@@ -3185,17 +3471,7 @@ impl<'a> Evaluator<'a> {
                     Value::Tuple(xs) if xs.len() == 2 || xs.len() == 3 => {
                         let mut out = Vec::with_capacity(xs.len());
                         for item in xs.iter() {
-                            match item {
-                                Value::Int(n) => out.push(Value::Int(n.wrapping_neg())),
-                                Value::Float(x) => out.push(Value::Float(-x)),
-                                Value::F32(x) => out.push(Value::F32(-x)),
-                                _ => {
-                                    return Err(EvalError::runtime(
-                                        line,
-                                        "унарный минус для нечислового кортежа",
-                                    ));
-                                }
-                            }
+                            out.push(neg_elem(item, "унарный минус для нечислового кортежа")?);
                         }
                         Ok(Value::tuple(out))
                     }
@@ -3207,17 +3483,7 @@ impl<'a> Evaluator<'a> {
                         )?;
                         let mut out = Vec::with_capacity(xs.len());
                         for item in xs.iter() {
-                            match item {
-                                Value::Int(n) => out.push(Value::Int(n.wrapping_neg())),
-                                Value::Float(x) => out.push(Value::Float(-x)),
-                                Value::F32(x) => out.push(Value::F32(-x)),
-                                _ => {
-                                    return Err(EvalError::runtime(
-                                        line,
-                                        "унарный минус для нечислового списка",
-                                    ));
-                                }
-                            }
+                            out.push(neg_elem(item, "унарный минус для нечислового списка")?);
                         }
                         Ok(Value::list(out))
                     }
@@ -3310,31 +3576,69 @@ impl<'a> Evaluator<'a> {
                         }
                     },
                     Value::Str(text) => {
-                        let chars: Vec<char> = text.chars().collect();
+                        let char_len = text.chars().count();
                         match st {
                             None | Some(1) => {
-                                let range = stdlib::slice_range(chars.len(), s, e);
-                                let sliced: String = chars[range].iter().collect();
-                                self.reserve_bytes(sliced.len(), "slice", line)?;
-                                Ok(Value::str(sliced))
+                                let range = stdlib::slice_range(char_len, s, e);
+                                if range.is_empty() {
+                                    Ok(Value::str(String::new()))
+                                } else {
+                                    let mut start_byte = text.len();
+                                    let mut end_byte = text.len();
+                                    for (ci, (bi, _)) in text.char_indices().enumerate() {
+                                        if ci == range.start {
+                                            start_byte = bi;
+                                        }
+                                        if ci == range.end {
+                                            end_byte = bi;
+                                            break;
+                                        }
+                                    }
+                                    let byte_len = end_byte.saturating_sub(start_byte);
+                                    check_single_alloc(byte_len, "slice", line)?;
+                                    self.reserve_bytes(byte_len, "slice", line)?;
+                                    Ok(Value::str(&text[start_byte..end_byte]))
+                                }
                             }
                             Some(step_val) => {
-                                let (mut cur, stride, count) = stdlib::stepped_slice_bounds(
-                                    chars.len(),
-                                    s,
-                                    e,
-                                    step_val,
-                                    line,
-                                )?;
-                                let mut sliced = String::with_capacity(count);
-                                for _ in 0..count {
-                                    let idx = usize::try_from(cur)
-                                        .expect("индекс пошагового среза помещается в usize");
-                                    sliced.push(chars[idx]);
-                                    cur += stride;
+                                let (cur, stride, count) =
+                                    stdlib::stepped_slice_bounds(char_len, s, e, step_val, line)?;
+                                let est_bytes = count.saturating_mul(4).min(text.len());
+                                check_single_alloc(est_bytes, "slice", line)?;
+                                self.reserve_bytes(est_bytes, "slice", line)?;
+                                let mut sliced = String::with_capacity(est_bytes);
+                                if count > 0 {
+                                    if stride > 0 {
+                                        let start_idx = usize::try_from(cur)
+                                            .expect("индекс пошагового среза помещается в usize");
+                                        let step_abs = usize::try_from(stride)
+                                            .expect("шаг среза помещается в usize");
+                                        let mut it = text.chars();
+                                        if let Some(first) = it.nth(start_idx) {
+                                            sliced.push(first);
+                                            for _ in 1..count {
+                                                if let Some(ch) = it.nth(step_abs - 1) {
+                                                    sliced.push(ch);
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        let start_idx = usize::try_from(cur)
+                                            .expect("индекс пошагового среза помещается в usize");
+                                        let step_abs = usize::try_from(-stride)
+                                            .expect("шаг среза помещается в usize");
+                                        let start_from_end = char_len - 1 - start_idx;
+                                        let mut it = text.chars().rev();
+                                        if let Some(first) = it.nth(start_from_end) {
+                                            sliced.push(first);
+                                            for _ in 1..count {
+                                                if let Some(ch) = it.nth(step_abs - 1) {
+                                                    sliced.push(ch);
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
-                                check_single_alloc(sliced.len(), "slice", line)?;
-                                self.reserve_bytes(sliced.len(), "slice", line)?;
                                 Ok(Value::str(sliced))
                             }
                         }
@@ -3397,9 +3701,10 @@ impl<'a> Evaluator<'a> {
             }
             ExprKind::Match { subject, arms } => {
                 let subj_val = self.eval_expr(subject)?;
-                for arm in arms {
+                for (arm_idx, arm) in arms.iter().enumerate() {
                     let mut bindings = HashMap::new();
-                    if self.match_pat(&arm.pat, &subj_val, &mut bindings, arm.line)? {
+                    let arm_vars = self.analysis.match_expr_vars.get(&(expr.id, arm_idx));
+                    if self.match_pat(&arm.pat, arm_vars, &subj_val, &mut bindings, arm.line)? {
                         let pushed = !bindings.is_empty();
                         if pushed {
                             self.frames.last_mut().unwrap().scopes.push(bindings);
@@ -3601,19 +3906,13 @@ impl<'a> Evaluator<'a> {
         stmts: &[Stmt],
         result: Option<&Expr>,
     ) -> EvalResult<Value> {
-        let pushed = if let Some(locals) = self.analysis.do_local_names.get(&expr_id)
-            && !locals.is_empty()
-        {
-            let mut scope = self.scope_pool.pop().unwrap_or_default();
-            scope.clear();
+        let mut scope = self.take_empty_scope();
+        if let Some(locals) = self.analysis.do_local_names.get(&expr_id) {
             for name in locals {
                 scope.insert(name.clone(), Value::Null);
             }
-            self.frames.last_mut().unwrap().scopes.push(scope);
-            true
-        } else {
-            false
-        };
+        }
+        self.push_block_scope(scope);
         let out = match self.exec_stmts(stmts) {
             Ok(Control::None) => match result {
                 Some(tail) => self.eval_expr(tail),
@@ -3627,9 +3926,7 @@ impl<'a> Evaluator<'a> {
             }
             Err(e) => Err(e),
         };
-        if pushed && let Some(popped) = self.frames.last_mut().unwrap().scopes.pop() {
-            self.recycle_scope(popped);
-        }
+        self.pop_block_scope();
         out
     }
 
@@ -3998,6 +4295,10 @@ impl<'a> Evaluator<'a> {
             return Ok(());
         }
 
+        let iter_is_bytes_or_slice = matches!(
+            self.effective_type(&clause.iter),
+            Type::Bytes | Type::Slice { .. } | Type::Array { .. }
+        );
         let iter_val = self.eval_expr(&clause.iter)?;
         // Fast path for `Value::List(rc)`: iterate directly without intermediate `Vec<IterItem>`.
         if let Value::List(xs) = iter_val {
@@ -4007,8 +4308,9 @@ impl<'a> Evaluator<'a> {
                 bind_elem_pattern(
                     &clause.pattern,
                     &elem_ty,
+                    iter_is_bytes_or_slice,
                     idx as i64,
-                    elem.clone(),
+                    elem.clone().fork_if_shared(),
                     &mut scope,
                     clause.iter.line,
                 )?;
@@ -4035,6 +4337,7 @@ impl<'a> Evaluator<'a> {
             bind_loop_pattern(
                 &clause.pattern,
                 &elem_ty,
+                iter_is_bytes_or_slice,
                 idx as i64,
                 item,
                 &mut scope,
@@ -4371,7 +4674,14 @@ impl<'a> Evaluator<'a> {
 
         // Coordinate tuple arithmetic: 2D and 3D (Int or Float)
         if matches!(&left, Value::Tuple(_)) || matches!(&right, Value::Tuple(_)) {
-            return crate::geom::eval_tuple_binop(op, &left, &right, line);
+            return crate::geom::eval_tuple_binop(
+                op,
+                &left,
+                &right,
+                self.overflow,
+                self.profile,
+                line,
+            );
         }
 
         // Strings and chars
@@ -4549,8 +4859,20 @@ impl<'a> Evaluator<'a> {
             BinOp::Add => a + b,
             BinOp::Sub => a - b,
             BinOp::Mul => a * b,
-            BinOp::Div => stdlib::fdiv(a, b, line)?,
-            BinOp::Mod => stdlib::fmod(a, b, line)?,
+            BinOp::Div => {
+                if self.profile == CompileProfile::NoStd {
+                    a / b
+                } else {
+                    stdlib::fdiv(a, b, line)?
+                }
+            }
+            BinOp::Mod => {
+                if self.profile == CompileProfile::NoStd {
+                    a % b
+                } else {
+                    stdlib::fmod(a, b, line)?
+                }
+            }
             BinOp::Pow => a.powf(b),
             _ => {
                 return Err(EvalError::runtime(
@@ -4567,18 +4889,8 @@ impl<'a> Evaluator<'a> {
             BinOp::Add => a + b,
             BinOp::Sub => a - b,
             BinOp::Mul => a * b,
-            BinOp::Div => {
-                if b == 0.0 {
-                    return Err(EvalError::runtime(line, "деление на ноль"));
-                }
-                a / b
-            }
-            BinOp::Mod => {
-                if b == 0.0 {
-                    return Err(EvalError::runtime(line, "деление на ноль"));
-                }
-                stdlib::fmod(f64::from(a), f64::from(b), line)? as f32
-            }
+            BinOp::Div => a / b,
+            BinOp::Mod => a % b,
             BinOp::Pow => a.powf(b),
             _ => {
                 return Err(EvalError::runtime(
@@ -4759,7 +5071,7 @@ impl<'a> Evaluator<'a> {
     }
 
     #[inline(never)]
-    fn eval_index(&self, recv: Value, index: Value, line: u32) -> EvalResult<Value> {
+    fn eval_index(&mut self, recv: Value, index: Value, line: u32) -> EvalResult<Value> {
         match recv {
             Value::List(xs) => match index {
                 Value::Int(_) | Value::SizedInt(_) => {
@@ -4777,7 +5089,20 @@ impl<'a> Evaluator<'a> {
                             ),
                         ));
                     }
-                    let mut out = Vec::new();
+                    self.tick()?;
+                    let mut keep = 0usize;
+                    for (i, m) in mask.iter().enumerate() {
+                        if i & 1023 == 1023 {
+                            self.tick()?;
+                        }
+                        if m.as_bool(line)? {
+                            keep += 1;
+                        }
+                    }
+                    let bytes = keep.saturating_mul(size_of::<Value>());
+                    check_single_alloc(bytes, "index", line)?;
+                    self.reserve_bytes(bytes, "index", line)?;
+                    let mut out = Vec::with_capacity(keep);
                     for (x, m) in xs.iter().zip(mask.iter()) {
                         if m.as_bool(line)? {
                             out.push(x.clone().fork_if_shared());
@@ -4820,9 +5145,23 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    fn is_unit_enum_variant(&self, module_id: usize, type_name: &str, variant: &str) -> bool {
+        self.analysis.enum_defs.iter().any(|(tid, ed)| {
+            ed.name == type_name
+                && self
+                    .enum_names
+                    .get(tid)
+                    .is_none_or(|(m, _)| *m == module_id)
+                && ed.variants.iter().any(|(vn, vi)| {
+                    vn == variant && matches!(vi, aoclang_core::infer::EnumVariantInfo::Unit)
+                })
+        })
+    }
+
     fn match_pat(
         &self,
         pat: &MatchPat,
+        arm_vars: Option<&HashMap<String, String>>,
         val: &Value,
         bindings: &mut HashMap<String, Value>,
         line: u32,
@@ -4832,7 +5171,7 @@ impl<'a> Evaluator<'a> {
                 MatchPat::Wild | MatchPat::Null => Ok(true),
                 MatchPat::Or(alts) => {
                     for alt in alts {
-                        if self.match_pat(alt, val, bindings, line)? {
+                        if self.match_pat(alt, arm_vars, val, bindings, line)? {
                             return Ok(true);
                         }
                     }
@@ -4845,7 +5184,19 @@ impl<'a> Evaluator<'a> {
             MatchPat::Wild => Ok(true),
             MatchPat::Null => Ok(false),
             MatchPat::Name(name) => {
-                bindings.insert(name.clone(), val.clone());
+                if arm_vars.is_some_and(|v| !v.contains_key(name)) {
+                    return Ok(matches!(
+                        val,
+                        Value::Enum(ev)
+                            if ev.variant == *name && ev.args.is_empty() && ev.fields.is_empty()
+                    ));
+                }
+                if let Value::Enum(ev) = val
+                    && self.is_unit_enum_variant(ev.module_id, &ev.type_name, name)
+                {
+                    return Ok(ev.variant == *name && ev.args.is_empty() && ev.fields.is_empty());
+                }
+                bindings.insert(name.clone(), val.clone().fork_if_shared());
                 Ok(true)
             }
             MatchPat::Int(k) => match val {
@@ -4875,7 +5226,7 @@ impl<'a> Evaluator<'a> {
             MatchPat::Tuple(pats) => match val {
                 Value::Tuple(vals) if vals.len() == pats.len() => {
                     for (p, v) in pats.iter().zip(vals.iter()) {
-                        if !self.match_pat(p, v, bindings, line)? {
+                        if !self.match_pat(p, arm_vars, v, bindings, line)? {
                             return Ok(false);
                         }
                     }
@@ -4892,13 +5243,13 @@ impl<'a> Evaluator<'a> {
                         return Ok(false);
                     }
                     for (p, v) in prefix.iter().zip(vals.iter()) {
-                        if !self.match_pat(p, v, bindings, line)? {
+                        if !self.match_pat(p, arm_vars, v, bindings, line)? {
                             return Ok(false);
                         }
                     }
                     if let Some(rest_pat) = rest {
-                        let tail = Value::list(vals[prefix.len()..].to_vec());
-                        if !self.match_pat(rest_pat, &tail, bindings, line)? {
+                        let tail = Value::list(vals[prefix.len()..].to_vec()).fork_if_shared();
+                        if !self.match_pat(rest_pat, arm_vars, &tail, bindings, line)? {
                             return Ok(false);
                         }
                     }
@@ -4909,7 +5260,7 @@ impl<'a> Evaluator<'a> {
             MatchPat::Or(alts) => {
                 for alt in alts {
                     let mut sub = HashMap::new();
-                    if self.match_pat(alt, val, &mut sub, line)? {
+                    if self.match_pat(alt, arm_vars, val, &mut sub, line)? {
                         bindings.extend(sub);
                         return Ok(true);
                     }
@@ -4923,7 +5274,7 @@ impl<'a> Evaluator<'a> {
                 };
                 match inner {
                     None => Ok(true),
-                    Some(inner_pat) => self.match_pat(inner_pat, &parsed, bindings, line),
+                    Some(inner_pat) => self.match_pat(inner_pat, arm_vars, &parsed, bindings, line),
                 }
             }
             MatchPat::Variant { path, args } => {
@@ -4931,10 +5282,10 @@ impl<'a> Evaluator<'a> {
                 match val {
                     Value::Result(res) => match (vname, res.as_ref()) {
                         ("Ok", Ok(inner)) if args.len() == 1 => {
-                            self.match_pat(&args[0], inner, bindings, line)
+                            self.match_pat(&args[0], arm_vars, inner, bindings, line)
                         }
                         ("Err", Err(inner)) if args.len() == 1 => {
-                            self.match_pat(&args[0], inner, bindings, line)
+                            self.match_pat(&args[0], arm_vars, inner, bindings, line)
                         }
                         _ => Ok(false),
                     },
@@ -4944,7 +5295,7 @@ impl<'a> Evaluator<'a> {
                             && ev.fields.is_empty() =>
                     {
                         for (p, a) in args.iter().zip(ev.args.iter()) {
-                            if !self.match_pat(p, a, bindings, line)? {
+                            if !self.match_pat(p, arm_vars, a, bindings, line)? {
                                 return Ok(false);
                             }
                         }
@@ -4964,7 +5315,7 @@ impl<'a> Evaluator<'a> {
                             let Some((_, fval)) = sv.fields.iter().find(|(k, _)| k == fname) else {
                                 return Ok(false);
                             };
-                            if !self.match_pat(fpat, fval, bindings, line)? {
+                            if !self.match_pat(fpat, arm_vars, fval, bindings, line)? {
                                 return Ok(false);
                             }
                         }
@@ -4978,7 +5329,7 @@ impl<'a> Evaluator<'a> {
                             let Some((_, fval)) = ev.fields.iter().find(|(k, _)| k == fname) else {
                                 return Ok(false);
                             };
-                            if !self.match_pat(fpat, fval, bindings, line)? {
+                            if !self.match_pat(fpat, arm_vars, fval, bindings, line)? {
                                 return Ok(false);
                             }
                         }
@@ -5435,8 +5786,8 @@ impl<'a> Evaluator<'a> {
                 }
                 if tname == "Result" {
                     return match (vname.as_str(), vals.into_iter().next()) {
-                        ("Ok", Some(v)) => Ok(Value::result_val(Ok(v))),
-                        ("Err", Some(e)) => Ok(Value::result_val(Err(e))),
+                        ("Ok", Some(v)) => Ok(Value::result_val(Ok(v.fork_if_shared()))),
+                        ("Err", Some(e)) => Ok(Value::result_val(Err(e.fork_if_shared()))),
                         _ => Err(EvalError::runtime(line, "некорректный вызов Result")),
                     };
                 }
@@ -5446,6 +5797,7 @@ impl<'a> Evaluator<'a> {
                     .get(type_id)
                     .and_then(|ed| ed.variants.iter().position(|(vn, _)| vn == &vname))
                     .unwrap_or(0);
+                let vals = vals.into_iter().map(Value::fork_if_shared).collect();
                 return Ok(Value::enum_val(mod_id, tname, vname, variant_idx, vals));
             }
             Some(ResolvedRef::TypeMethod {
@@ -6904,6 +7256,7 @@ impl<'a> Evaluator<'a> {
                 if self.alloc_bytes > MAX_PART_ALLOC_BYTES / 2 {
                     self.alloc_bytes = self.recount_live_bytes();
                 }
+                let host = self.host;
                 let mut steps = self.steps;
                 let max_steps = self.max_steps;
                 let mut alloc_bytes = self.alloc_bytes;
@@ -6912,6 +7265,12 @@ impl<'a> Evaluator<'a> {
                     k,
                     line,
                     &mut || {
+                        if max_steps == u32::MAX {
+                            if let Some(host) = host {
+                                host.checkpoint();
+                            }
+                            return Ok(());
+                        }
                         steps = steps.saturating_add(1);
                         if steps > max_steps {
                             Err(EvalError::StepLimit { max_steps })
@@ -6941,6 +7300,7 @@ impl<'a> Evaluator<'a> {
                 if self.alloc_bytes > MAX_PART_ALLOC_BYTES / 2 {
                     self.alloc_bytes = self.recount_live_bytes();
                 }
+                let host = self.host;
                 let mut steps = self.steps;
                 let max_steps = self.max_steps;
                 let mut alloc_bytes = self.alloc_bytes;
@@ -6949,6 +7309,12 @@ impl<'a> Evaluator<'a> {
                     k,
                     line,
                     &mut || {
+                        if max_steps == u32::MAX {
+                            if let Some(host) = host {
+                                host.checkpoint();
+                            }
+                            return Ok(());
+                        }
                         steps = steps.saturating_add(1);
                         if steps > max_steps {
                             Err(EvalError::StepLimit { max_steps })
@@ -6978,6 +7344,7 @@ impl<'a> Evaluator<'a> {
                 if self.alloc_bytes > MAX_PART_ALLOC_BYTES / 2 {
                     self.alloc_bytes = self.recount_live_bytes();
                 }
+                let host = self.host;
                 let mut steps = self.steps;
                 let max_steps = self.max_steps;
                 let mut alloc_bytes = self.alloc_bytes;
@@ -6986,6 +7353,12 @@ impl<'a> Evaluator<'a> {
                     k,
                     line,
                     &mut || {
+                        if max_steps == u32::MAX {
+                            if let Some(host) = host {
+                                host.checkpoint();
+                            }
+                            return Ok(());
+                        }
                         steps = steps.saturating_add(1);
                         if steps > max_steps {
                             Err(EvalError::StepLimit { max_steps })
@@ -7063,6 +7436,7 @@ impl<'a> Evaluator<'a> {
                 if self.alloc_bytes > MAX_PART_ALLOC_BYTES / 2 {
                     self.alloc_bytes = self.recount_live_bytes();
                 }
+                let host = self.host;
                 let mut steps = self.steps;
                 let max_steps = self.max_steps;
                 let mut alloc_bytes = self.alloc_bytes;
@@ -7071,6 +7445,12 @@ impl<'a> Evaluator<'a> {
                     k,
                     line,
                     &mut || {
+                        if max_steps == u32::MAX {
+                            if let Some(host) = host {
+                                host.checkpoint();
+                            }
+                            return Ok(());
+                        }
                         steps = steps.saturating_add(1);
                         if steps > max_steps {
                             Err(EvalError::StepLimit { max_steps })
@@ -7099,6 +7479,7 @@ impl<'a> Evaluator<'a> {
                 if self.alloc_bytes > MAX_PART_ALLOC_BYTES / 2 {
                     self.alloc_bytes = self.recount_live_bytes();
                 }
+                let host = self.host;
                 let mut steps = self.steps;
                 let max_steps = self.max_steps;
                 let mut alloc_bytes = self.alloc_bytes;
@@ -7106,6 +7487,12 @@ impl<'a> Evaluator<'a> {
                     &xs,
                     line,
                     &mut || {
+                        if max_steps == u32::MAX {
+                            if let Some(host) = host {
+                                host.checkpoint();
+                            }
+                            return Ok(());
+                        }
                         steps = steps.saturating_add(1);
                         if steps > max_steps {
                             Err(EvalError::StepLimit { max_steps })
@@ -7217,9 +7604,16 @@ impl<'a> Evaluator<'a> {
             "isqrt" => Ok(Value::Int(stdlib::isqrt(pos[0].as_int(line)?, line)?)),
             "divisors" => {
                 let n = pos[0].as_int(line)?;
+                let host = self.host;
                 let mut steps = self.steps;
                 let max_steps = self.max_steps;
                 let res = stdlib::divisors(n, line, &mut |delta| {
+                    if max_steps == u32::MAX {
+                        if let Some(host) = host {
+                            host.checkpoint();
+                        }
+                        return Ok(());
+                    }
                     steps = steps.saturating_add(delta);
                     if steps > max_steps {
                         Err(EvalError::StepLimit { max_steps })
@@ -7300,8 +7694,54 @@ impl<'a> Evaluator<'a> {
                     .iter()
                     .map(|v| v.as_float(line))
                     .collect::<EvalResult<_>>()?;
-                match stdlib::solve(&a, &b) {
-                    Some(sol) => Ok(Value::list(sol.into_iter().map(Value::Float).collect())),
+                if self.alloc_bytes > MAX_PART_ALLOC_BYTES / 2 {
+                    self.alloc_bytes = self.recount_live_bytes();
+                }
+                let host = self.host;
+                let mut steps = self.steps;
+                let max_steps = self.max_steps;
+                let mut alloc_bytes = self.alloc_bytes;
+                let res = stdlib::solve(
+                    &a,
+                    &b,
+                    line,
+                    &mut |delta| {
+                        if max_steps == u32::MAX {
+                            if let Some(host) = host {
+                                host.checkpoint();
+                            }
+                            return Ok(());
+                        }
+                        steps = steps.saturating_add(delta);
+                        if steps > max_steps {
+                            Err(EvalError::StepLimit { max_steps })
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    &mut |bytes, op, ln| {
+                        check_single_alloc(bytes, op, ln)?;
+                        alloc_bytes = alloc_bytes.saturating_add(bytes);
+                        if alloc_bytes > MAX_PART_ALLOC_BYTES {
+                            return Err(EvalError::runtime(
+                                ln,
+                                "превышен лимит памяти выполнения (2 ГиБ)",
+                            ));
+                        }
+                        Ok(())
+                    },
+                );
+                self.steps = steps;
+                self.alloc_bytes = alloc_bytes;
+                match res? {
+                    Some(sol) => {
+                        self.reserve_bytes(
+                            sol.len().saturating_mul(size_of::<Value>()),
+                            "solve",
+                            line,
+                        )?;
+                        Ok(Value::list(sol.into_iter().map(Value::Float).collect()))
+                    }
                     None => Ok(Value::Null),
                 }
             }
@@ -7311,7 +7751,25 @@ impl<'a> Evaluator<'a> {
                     .map(|v| v.as_float(line))
                     .collect::<EvalResult<_>>()?;
                 let x = pos[1].as_float(line)?;
-                Ok(Value::Float(stdlib::extrapolate(&ys, x)))
+                let host = self.host;
+                let mut steps = self.steps;
+                let max_steps = self.max_steps;
+                let res = stdlib::extrapolate(&ys, x, &mut |delta| {
+                    if max_steps == u32::MAX {
+                        if let Some(host) = host {
+                            host.checkpoint();
+                        }
+                        return Ok(());
+                    }
+                    steps = steps.saturating_add(delta);
+                    if steps > max_steps {
+                        Err(EvalError::StepLimit { max_steps })
+                    } else {
+                        Ok(())
+                    }
+                });
+                self.steps = steps;
+                Ok(Value::Float(res?))
             }
             "shoelace" => {
                 let pts = expect_pairs_i64(&pos[0], line)?;
@@ -7491,82 +7949,116 @@ impl<'a> Evaluator<'a> {
             "bfs" => {
                 let start = OrdValue(pos[0].clone());
                 let nb_cl = expect_closure(pos[1].clone(), line)?;
-                let mut dist: BTreeMap<OrdValue, i64> = BTreeMap::from([(start.clone(), 0)]);
-                let mut queue = VecDeque::from([start]);
-                while let Some(v) = queue.pop_front() {
-                    self.tick()?;
-                    let d = dist[&v];
-                    let nbs = expect_list_rc(
-                        self.call_closure(&nb_cl, std::slice::from_ref(&v.0), line)?,
+                let mut added_bytes = 0usize;
+                let res = (|| -> EvalResult<Value> {
+                    self.track_in_flight(
+                        &mut added_bytes,
+                        BTREE_MAP_ENTRY_BYTES.saturating_add(in_flight_value_bytes(&start.0)),
+                        "bfs",
                         line,
                     )?;
-                    for w in nbs.iter() {
-                        let wk = OrdValue(w.clone());
-                        if !dist.contains_key(&wk) {
-                            dist.insert(wk.clone(), d + 1);
-                            queue.push_back(wk);
+                    let mut dist: BTreeMap<OrdValue, i64> = BTreeMap::from([(start.clone(), 0)]);
+                    let mut queue = VecDeque::from([start]);
+                    while let Some(v) = queue.pop_front() {
+                        self.tick()?;
+                        let d = dist[&v];
+                        let nbs = expect_list_rc(
+                            self.call_closure(&nb_cl, std::slice::from_ref(&v.0), line)?,
+                            line,
+                        )?;
+                        for w in nbs.iter() {
+                            let wk = OrdValue(w.clone());
+                            if !dist.contains_key(&wk) {
+                                let eb = BTREE_MAP_ENTRY_BYTES
+                                    .saturating_add(in_flight_value_bytes(&wk.0));
+                                self.track_in_flight(&mut added_bytes, eb, "bfs", line)?;
+                                dist.insert(wk.clone(), d + 1);
+                                queue.push_back(wk);
+                            }
                         }
                     }
-                }
-                Ok(Value::dict(
-                    dist.into_iter().map(|(k, d)| (k, Value::Int(d))).collect(),
-                ))
+                    Ok(Value::dict(
+                        dist.into_iter().map(|(k, d)| (k, Value::Int(d))).collect(),
+                    ))
+                })();
+                self.in_flight_comp_bytes = self.in_flight_comp_bytes.saturating_sub(added_bytes);
+                res
             }
             "bfs_multi" => {
                 let starts = expect_seq_cow(&pos[0], line)?;
                 let nb_cl = expect_closure(pos[1].clone(), line)?;
-                let mut dist: BTreeMap<OrdValue, i64> = BTreeMap::new();
-                let mut queue = VecDeque::new();
-                for s in starts.iter() {
-                    let sk = OrdValue(s.clone());
-                    if !dist.contains_key(&sk) {
-                        dist.insert(sk.clone(), 0);
-                        queue.push_back(sk);
-                    }
-                }
-                while let Some(v) = queue.pop_front() {
-                    self.tick()?;
-                    let d = dist[&v];
-                    let nbs = expect_list_rc(
-                        self.call_closure(&nb_cl, std::slice::from_ref(&v.0), line)?,
-                        line,
-                    )?;
-                    for w in nbs.iter() {
-                        let wk = OrdValue(w.clone());
-                        if !dist.contains_key(&wk) {
-                            dist.insert(wk.clone(), d + 1);
-                            queue.push_back(wk);
+                let mut added_bytes = 0usize;
+                let res = (|| -> EvalResult<Value> {
+                    let mut dist: BTreeMap<OrdValue, i64> = BTreeMap::new();
+                    let mut queue = VecDeque::new();
+                    for s in starts.iter() {
+                        let sk = OrdValue(s.clone());
+                        if !dist.contains_key(&sk) {
+                            let eb =
+                                BTREE_MAP_ENTRY_BYTES.saturating_add(in_flight_value_bytes(&sk.0));
+                            self.track_in_flight(&mut added_bytes, eb, "bfs_multi", line)?;
+                            dist.insert(sk.clone(), 0);
+                            queue.push_back(sk);
                         }
                     }
-                }
-                Ok(Value::dict(
-                    dist.into_iter().map(|(k, d)| (k, Value::Int(d))).collect(),
-                ))
+                    while let Some(v) = queue.pop_front() {
+                        self.tick()?;
+                        let d = dist[&v];
+                        let nbs = expect_list_rc(
+                            self.call_closure(&nb_cl, std::slice::from_ref(&v.0), line)?,
+                            line,
+                        )?;
+                        for w in nbs.iter() {
+                            let wk = OrdValue(w.clone());
+                            if !dist.contains_key(&wk) {
+                                let eb = BTREE_MAP_ENTRY_BYTES
+                                    .saturating_add(in_flight_value_bytes(&wk.0));
+                                self.track_in_flight(&mut added_bytes, eb, "bfs_multi", line)?;
+                                dist.insert(wk.clone(), d + 1);
+                                queue.push_back(wk);
+                            }
+                        }
+                    }
+                    Ok(Value::dict(
+                        dist.into_iter().map(|(k, d)| (k, Value::Int(d))).collect(),
+                    ))
+                })();
+                self.in_flight_comp_bytes = self.in_flight_comp_bytes.saturating_sub(added_bytes);
+                res
             }
             "dfs" => {
                 let start = OrdValue(pos[0].clone());
                 let nb_cl = expect_closure(pos[1].clone(), line)?;
-                let mut seen = BTreeSet::new();
-                let mut stack = vec![start];
-                let mut out = Vec::new();
-                while let Some(v) = stack.pop() {
-                    self.tick()?;
-                    if !seen.insert(v.clone()) {
-                        continue;
-                    }
-                    out.push(v.0.clone());
-                    let nbs = expect_list_rc(
-                        self.call_closure(&nb_cl, std::slice::from_ref(&v.0), line)?,
-                        line,
-                    )?;
-                    for w in nbs.iter().rev() {
-                        let wk = OrdValue(w.clone());
-                        if !seen.contains(&wk) {
-                            stack.push(wk);
+                let mut added_bytes = 0usize;
+                let res = (|| -> EvalResult<Value> {
+                    let mut seen = BTreeSet::new();
+                    let mut stack = vec![start];
+                    let mut out = Vec::new();
+                    while let Some(v) = stack.pop() {
+                        self.tick()?;
+                        if !seen.insert(v.clone()) {
+                            continue;
+                        }
+                        let eb = BTREE_SET_ENTRY_BYTES
+                            .saturating_add(size_of::<Value>())
+                            .saturating_add(in_flight_value_bytes(&v.0));
+                        self.track_in_flight(&mut added_bytes, eb, "dfs", line)?;
+                        out.push(v.0.clone());
+                        let nbs = expect_list_rc(
+                            self.call_closure(&nb_cl, std::slice::from_ref(&v.0), line)?,
+                            line,
+                        )?;
+                        for w in nbs.iter().rev() {
+                            let wk = OrdValue(w.clone());
+                            if !seen.contains(&wk) {
+                                stack.push(wk);
+                            }
                         }
                     }
-                }
-                Ok(Value::list(out))
+                    Ok(Value::list(out))
+                })();
+                self.in_flight_comp_bytes = self.in_flight_comp_bytes.saturating_sub(added_bytes);
+                res
             }
             "path" => {
                 let start = OrdValue(pos[0].clone());
@@ -7583,230 +8075,327 @@ impl<'a> Evaluator<'a> {
                 if check_goal(self, &start.0)? {
                     return Ok(Value::list(vec![start.0]));
                 }
-                let mut prev: BTreeMap<OrdValue, OrdValue> = BTreeMap::new();
-                let mut seen = BTreeSet::from([start.clone()]);
-                let mut queue = VecDeque::from([start]);
-                while let Some(v) = queue.pop_front() {
-                    self.tick()?;
-                    let nbs = expect_list_rc(
-                        self.call_closure(&nb_cl, std::slice::from_ref(&v.0), line)?,
+                let mut added_bytes = 0usize;
+                let res = (|| -> EvalResult<Value> {
+                    self.track_in_flight(
+                        &mut added_bytes,
+                        BTREE_SET_ENTRY_BYTES.saturating_add(in_flight_value_bytes(&start.0)),
+                        "path",
                         line,
                     )?;
-                    for w in nbs.iter() {
-                        let wk = OrdValue(w.clone());
-                        if !seen.insert(wk.clone()) {
-                            continue;
-                        }
-                        prev.insert(wk.clone(), v.clone());
-                        if check_goal(self, &wk.0)? {
-                            let mut route = vec![wk];
-                            while let Some(before) = prev.get(route.last().expect("non-empty")) {
-                                route.push(before.clone());
+                    let mut prev: BTreeMap<OrdValue, OrdValue> = BTreeMap::new();
+                    let mut seen = BTreeSet::from([start.clone()]);
+                    let mut queue = VecDeque::from([start]);
+                    while let Some(v) = queue.pop_front() {
+                        self.tick()?;
+                        let nbs = expect_list_rc(
+                            self.call_closure(&nb_cl, std::slice::from_ref(&v.0), line)?,
+                            line,
+                        )?;
+                        for w in nbs.iter() {
+                            let wk = OrdValue(w.clone());
+                            if !seen.insert(wk.clone()) {
+                                continue;
                             }
-                            route.reverse();
-                            return Ok(Value::list(route.into_iter().map(|o| o.0).collect()));
+                            let eb = BTREE_SET_ENTRY_BYTES
+                                .saturating_add(BTREE_MAP_ENTRY_BYTES)
+                                .saturating_add(in_flight_value_bytes(&wk.0));
+                            self.track_in_flight(&mut added_bytes, eb, "path", line)?;
+                            prev.insert(wk.clone(), v.clone());
+                            if check_goal(self, &wk.0)? {
+                                let mut route = vec![wk];
+                                while let Some(before) = prev.get(route.last().expect("non-empty"))
+                                {
+                                    route.push(before.clone());
+                                }
+                                route.reverse();
+                                self.reserve_bytes(
+                                    route.len().saturating_mul(size_of::<Value>()),
+                                    "path",
+                                    line,
+                                )?;
+                                return Ok(Value::list(route.into_iter().map(|o| o.0).collect()));
+                            }
+                            queue.push_back(wk);
                         }
-                        queue.push_back(wk);
                     }
-                }
-                Ok(Value::Null)
+                    Ok(Value::Null)
+                })();
+                self.in_flight_comp_bytes = self.in_flight_comp_bytes.saturating_sub(added_bytes);
+                res
             }
             "dijkstra" => {
                 let start = OrdValue(pos[0].clone());
                 let nb_cl = expect_closure(pos[1].clone(), line)?;
-                let mut dist = BTreeMap::from([(start.clone(), 0i128)]);
-                let mut queue = BinaryHeap::from([Reverse((0i128, start))]);
-                while let Some(Reverse((d, v))) = queue.pop() {
-                    self.tick()?;
-                    if dist.get(&v).is_some_and(|&cur| d > cur) {
-                        continue;
-                    }
-                    let raw = expect_list_rc(
-                        self.call_closure(&nb_cl, std::slice::from_ref(&v.0), line)?,
+                let mut added_bytes = 0usize;
+                let res = (|| -> EvalResult<Value> {
+                    self.track_in_flight(
+                        &mut added_bytes,
+                        BTREE_MAP_ENTRY_BYTES.saturating_add(in_flight_value_bytes(&start.0)),
+                        "dijkstra",
                         line,
                     )?;
-                    for edge in raw.iter() {
-                        let (w, weight) = expect_weighted_edge(edge, line)?;
-                        if weight < 0 {
-                            return Err(EvalError::runtime(
-                                line,
-                                format!("dijkstra: отрицательный вес ребра {weight}"),
-                            ));
+                    let mut dist = BTreeMap::from([(start.clone(), 0i128)]);
+                    let mut queue = BinaryHeap::from([Reverse((0i128, start))]);
+                    while let Some(Reverse((d, v))) = queue.pop() {
+                        self.tick()?;
+                        if dist.get(&v).is_some_and(|&cur| d > cur) {
+                            continue;
                         }
-                        let wk = OrdValue(w);
-                        let cand = d + i128::from(weight);
-                        if dist.get(&wk).is_none_or(|&cur| cand < cur) {
-                            dist.insert(wk.clone(), cand);
-                            queue.push(Reverse((cand, wk)));
+                        let raw = expect_list_rc(
+                            self.call_closure(&nb_cl, std::slice::from_ref(&v.0), line)?,
+                            line,
+                        )?;
+                        for edge in raw.iter() {
+                            let (w, weight) = expect_weighted_edge(edge, line)?;
+                            if weight < 0 {
+                                return Err(EvalError::runtime(
+                                    line,
+                                    format!("dijkstra: отрицательный вес ребра {weight}"),
+                                ));
+                            }
+                            let wk = OrdValue(w);
+                            let cand = d + i128::from(weight);
+                            if dist.get(&wk).is_none_or(|&cur| cand < cur) {
+                                if !dist.contains_key(&wk) {
+                                    let eb = BTREE_MAP_ENTRY_BYTES
+                                        .saturating_add(in_flight_value_bytes(&wk.0));
+                                    self.track_in_flight(&mut added_bytes, eb, "dijkstra", line)?;
+                                }
+                                dist.insert(wk.clone(), cand);
+                                queue.push(Reverse((cand, wk)));
+                            }
                         }
                     }
-                }
-                Ok(Value::dict(stdlib::result_distances(
-                    dist, "dijkstra", line,
-                )?))
+                    Ok(Value::dict(stdlib::result_distances(
+                        dist, "dijkstra", line,
+                    )?))
+                })();
+                self.in_flight_comp_bytes = self.in_flight_comp_bytes.saturating_sub(added_bytes);
+                res
             }
             "dijkstra_path" => {
                 let start = OrdValue(pos[0].clone());
                 let goal = pos[1].clone();
                 let nb_cl = expect_closure(pos[2].clone(), line)?;
-                let mut ids: BTreeMap<OrdValue, u32> = BTreeMap::from([(start.clone(), 0u32)]);
-                let mut nodes: Vec<OrdValue> = vec![start];
-                let mut dist: Vec<i128> = vec![0];
-                let mut parent: Vec<u32> = vec![u32::MAX];
-                let mut queue: BinaryHeap<(Reverse<i128>, i128, Reverse<u32>)> =
-                    BinaryHeap::from([(Reverse(0i128), 0i128, Reverse(0u32))]);
-                while let Some((Reverse(d), _, Reverse(vid))) = queue.pop() {
-                    self.tick()?;
-                    if d > dist[vid as usize] {
-                        continue;
-                    }
-                    let v = nodes[vid as usize].0.clone();
-                    let reached = match &goal {
-                        Value::Closure(cl) => self
-                            .call_closure(cl, std::slice::from_ref(&v), line)?
-                            .as_bool(line)?,
-                        val => v.aoc_eq(val),
-                    };
-                    if reached {
-                        let mut route = Vec::new();
-                        let mut cur = vid;
-                        while cur != u32::MAX {
-                            route.push(nodes[cur as usize].0.clone());
-                            cur = parent[cur as usize];
-                        }
-                        route.reverse();
-                        return Ok(Value::tuple(vec![
-                            Value::Int(stdlib::result_cost(d, "dijkstra_path", line)?),
-                            Value::list(route),
-                        ]));
-                    }
-                    let raw = expect_list_rc(
-                        self.call_closure(&nb_cl, std::slice::from_ref(&v), line)?,
+                let mut added_bytes = 0usize;
+                let res = (|| -> EvalResult<Value> {
+                    self.track_in_flight(
+                        &mut added_bytes,
+                        BTREE_MAP_ENTRY_BYTES
+                            .saturating_add(size_of::<OrdValue>())
+                            .saturating_add(size_of::<i128>())
+                            .saturating_add(size_of::<u32>())
+                            .saturating_add(in_flight_value_bytes(&start.0)),
+                        "dijkstra_path",
                         line,
                     )?;
-                    for edge in raw.iter() {
-                        let (w, weight) = expect_weighted_edge(edge, line)?;
-                        if weight < 0 {
-                            return Err(EvalError::runtime(
-                                line,
-                                format!("dijkstra_path: отрицательный вес ребра {weight}"),
-                            ));
+                    let mut ids: BTreeMap<OrdValue, u32> = BTreeMap::from([(start.clone(), 0u32)]);
+                    let mut nodes: Vec<OrdValue> = vec![start];
+                    let mut dist: Vec<i128> = vec![0];
+                    let mut parent: Vec<u32> = vec![u32::MAX];
+                    let mut queue: BinaryHeap<(Reverse<i128>, i128, Reverse<u32>)> =
+                        BinaryHeap::from([(Reverse(0i128), 0i128, Reverse(0u32))]);
+                    while let Some((Reverse(d), _, Reverse(vid))) = queue.pop() {
+                        self.tick()?;
+                        if d > dist[vid as usize] {
+                            continue;
                         }
-                        let wk = OrdValue(w);
-                        let cand = d + i128::from(weight);
-                        if let Some(&wid) = ids.get(&wk) {
-                            if cand < dist[wid as usize] {
-                                dist[wid as usize] = cand;
-                                parent[wid as usize] = vid;
+                        let v = nodes[vid as usize].0.clone();
+                        let reached = match &goal {
+                            Value::Closure(cl) => self
+                                .call_closure(cl, std::slice::from_ref(&v), line)?
+                                .as_bool(line)?,
+                            val => v.aoc_eq(val),
+                        };
+                        if reached {
+                            let mut route = Vec::new();
+                            let mut cur = vid;
+                            while cur != u32::MAX {
+                                route.push(nodes[cur as usize].0.clone());
+                                cur = parent[cur as usize];
+                            }
+                            route.reverse();
+                            self.reserve_bytes(
+                                route.len().saturating_mul(size_of::<Value>()),
+                                "dijkstra_path",
+                                line,
+                            )?;
+                            return Ok(Value::tuple(vec![
+                                Value::Int(stdlib::result_cost(d, "dijkstra_path", line)?),
+                                Value::list(route),
+                            ]));
+                        }
+                        let raw = expect_list_rc(
+                            self.call_closure(&nb_cl, std::slice::from_ref(&v), line)?,
+                            line,
+                        )?;
+                        for edge in raw.iter() {
+                            let (w, weight) = expect_weighted_edge(edge, line)?;
+                            if weight < 0 {
+                                return Err(EvalError::runtime(
+                                    line,
+                                    format!("dijkstra_path: отрицательный вес ребра {weight}"),
+                                ));
+                            }
+                            let wk = OrdValue(w);
+                            let cand = d + i128::from(weight);
+                            if let Some(&wid) = ids.get(&wk) {
+                                if cand < dist[wid as usize] {
+                                    dist[wid as usize] = cand;
+                                    parent[wid as usize] = vid;
+                                    queue.push((Reverse(cand), cand, Reverse(wid)));
+                                }
+                            } else {
+                                let Ok(wid) = u32::try_from(nodes.len()) else {
+                                    return Err(EvalError::runtime(
+                                        line,
+                                        "dijkstra_path: превышено максимальное число состояний",
+                                    ));
+                                };
+                                if wid == u32::MAX {
+                                    return Err(EvalError::runtime(
+                                        line,
+                                        "dijkstra_path: превышено максимальное число состояний",
+                                    ));
+                                }
+                                let eb = BTREE_MAP_ENTRY_BYTES
+                                    .saturating_add(size_of::<OrdValue>())
+                                    .saturating_add(size_of::<i128>())
+                                    .saturating_add(size_of::<u32>())
+                                    .saturating_add(in_flight_value_bytes(&wk.0));
+                                self.track_in_flight(&mut added_bytes, eb, "dijkstra_path", line)?;
+                                ids.insert(wk.clone(), wid);
+                                nodes.push(wk);
+                                dist.push(cand);
+                                parent.push(vid);
                                 queue.push((Reverse(cand), cand, Reverse(wid)));
                             }
-                        } else {
-                            let Ok(wid) = u32::try_from(nodes.len()) else {
-                                return Err(EvalError::runtime(
-                                    line,
-                                    "dijkstra_path: превышено максимальное число состояний",
-                                ));
-                            };
-                            if wid == u32::MAX {
-                                return Err(EvalError::runtime(
-                                    line,
-                                    "dijkstra_path: превышено максимальное число состояний",
-                                ));
-                            }
-                            ids.insert(wk.clone(), wid);
-                            nodes.push(wk);
-                            dist.push(cand);
-                            parent.push(vid);
-                            queue.push((Reverse(cand), cand, Reverse(wid)));
                         }
                     }
-                }
-                Ok(Value::Null)
+                    Ok(Value::Null)
+                })();
+                self.in_flight_comp_bytes = self.in_flight_comp_bytes.saturating_sub(added_bytes);
+                res
             }
             "dijkstra_best" => {
                 let start = OrdValue(pos[0].clone());
                 let goal = pos[1].clone();
                 let nb_cl = expect_closure(pos[2].clone(), line)?;
-                let mut dist: BTreeMap<OrdValue, i128> = BTreeMap::from([(start.clone(), 0)]);
-                let mut preds: BTreeMap<OrdValue, BTreeSet<OrdValue>> = BTreeMap::new();
-                let mut queue = BinaryHeap::from([Reverse((0i128, start))]);
-                let mut best_cost: Option<i128> = None;
-                let mut goals: BTreeSet<OrdValue> = BTreeSet::new();
-
-                while let Some(Reverse((d, v))) = queue.pop() {
-                    self.tick()?;
-                    if best_cost.is_some_and(|best| d > best) {
-                        break;
-                    }
-                    if dist.get(&v).is_some_and(|&cur| d > cur) {
-                        continue;
-                    }
-                    let reached = match &goal {
-                        Value::Closure(cl) => self
-                            .call_closure(cl, std::slice::from_ref(&v.0), line)?
-                            .as_bool(line)?,
-                        val => v.0.aoc_eq(val),
-                    };
-                    if reached {
-                        best_cost = Some(d);
-                        goals.insert(v.clone());
-                    }
-                    let raw = expect_list_rc(
-                        self.call_closure(&nb_cl, std::slice::from_ref(&v.0), line)?,
+                let mut added_bytes = 0usize;
+                let res = (|| -> EvalResult<Value> {
+                    self.track_in_flight(
+                        &mut added_bytes,
+                        BTREE_MAP_ENTRY_BYTES.saturating_add(in_flight_value_bytes(&start.0)),
+                        "dijkstra_best",
                         line,
                     )?;
-                    for edge in raw.iter() {
-                        let (w, weight) = expect_weighted_edge(edge, line)?;
-                        if weight < 0 {
-                            return Err(EvalError::runtime(
-                                line,
-                                format!("dijkstra_best: отрицательный вес ребра {weight}"),
-                            ));
+                    let mut dist: BTreeMap<OrdValue, i128> = BTreeMap::from([(start.clone(), 0)]);
+                    let mut preds: BTreeMap<OrdValue, BTreeSet<OrdValue>> = BTreeMap::new();
+                    let mut queue = BinaryHeap::from([Reverse((0i128, start))]);
+                    let mut best_cost: Option<i128> = None;
+                    let mut goals: BTreeSet<OrdValue> = BTreeSet::new();
+
+                    while let Some(Reverse((d, v))) = queue.pop() {
+                        self.tick()?;
+                        if best_cost.is_some_and(|best| d > best) {
+                            break;
                         }
-                        let cand = d + i128::from(weight);
-                        if best_cost.is_some_and(|best| cand > best) {
+                        if dist.get(&v).is_some_and(|&cur| d > cur) {
                             continue;
                         }
-                        let wk = OrdValue(w);
-                        match dist.get(&wk).copied() {
-                            None => {
-                                dist.insert(wk.clone(), cand);
-                                preds.entry(wk.clone()).or_default().insert(v.clone());
-                                queue.push(Reverse((cand, wk)));
+                        let reached = match &goal {
+                            Value::Closure(cl) => self
+                                .call_closure(cl, std::slice::from_ref(&v.0), line)?
+                                .as_bool(line)?,
+                            val => v.0.aoc_eq(val),
+                        };
+                        if reached {
+                            best_cost = Some(d);
+                            goals.insert(v.clone());
+                        }
+                        let raw = expect_list_rc(
+                            self.call_closure(&nb_cl, std::slice::from_ref(&v.0), line)?,
+                            line,
+                        )?;
+                        for edge in raw.iter() {
+                            let (w, weight) = expect_weighted_edge(edge, line)?;
+                            if weight < 0 {
+                                return Err(EvalError::runtime(
+                                    line,
+                                    format!("dijkstra_best: отрицательный вес ребра {weight}"),
+                                ));
                             }
-                            Some(cur) if cand < cur => {
-                                dist.insert(wk.clone(), cand);
-                                let set = preds.entry(wk.clone()).or_default();
-                                set.clear();
-                                set.insert(v.clone());
-                                queue.push(Reverse((cand, wk)));
+                            let cand = d + i128::from(weight);
+                            if best_cost.is_some_and(|best| cand > best) {
+                                continue;
                             }
-                            Some(cur) if cand == cur => {
-                                preds.entry(wk).or_default().insert(v.clone());
+                            let wk = OrdValue(w);
+                            match dist.get(&wk).copied() {
+                                None => {
+                                    let eb = BTREE_MAP_ENTRY_BYTES
+                                        .saturating_mul(2)
+                                        .saturating_add(BTREE_SET_ENTRY_BYTES)
+                                        .saturating_add(in_flight_value_bytes(&wk.0));
+                                    self.track_in_flight(
+                                        &mut added_bytes,
+                                        eb,
+                                        "dijkstra_best",
+                                        line,
+                                    )?;
+                                    dist.insert(wk.clone(), cand);
+                                    preds.entry(wk.clone()).or_default().insert(v.clone());
+                                    queue.push(Reverse((cand, wk)));
+                                }
+                                Some(cur) if cand < cur => {
+                                    dist.insert(wk.clone(), cand);
+                                    let set = preds.entry(wk.clone()).or_default();
+                                    set.clear();
+                                    set.insert(v.clone());
+                                    queue.push(Reverse((cand, wk)));
+                                }
+                                Some(cur) if cand == cur => {
+                                    if preds.entry(wk).or_default().insert(v.clone()) {
+                                        self.track_in_flight(
+                                            &mut added_bytes,
+                                            BTREE_SET_ENTRY_BYTES,
+                                            "dijkstra_best",
+                                            line,
+                                        )?;
+                                    }
+                                }
+                                Some(_) => {}
                             }
-                            Some(_) => {}
                         }
                     }
-                }
-                let Some(cost) = best_cost else {
-                    return Ok(Value::Null);
-                };
-                let mut on_best = goals.clone();
-                let mut back: VecDeque<OrdValue> = goals.into_iter().collect();
-                while let Some(cur) = back.pop_front() {
-                    self.tick()?;
-                    if let Some(ps) = preds.get(&cur) {
-                        for p in ps {
-                            if on_best.insert(p.clone()) {
-                                back.push_back(p.clone());
+                    let Some(cost) = best_cost else {
+                        return Ok(Value::Null);
+                    };
+                    let mut on_best = goals.clone();
+                    let mut back: VecDeque<OrdValue> = goals.into_iter().collect();
+                    while let Some(cur) = back.pop_front() {
+                        self.tick()?;
+                        if let Some(ps) = preds.get(&cur) {
+                            for p in ps {
+                                if on_best.insert(p.clone()) {
+                                    self.track_in_flight(
+                                        &mut added_bytes,
+                                        BTREE_SET_ENTRY_BYTES,
+                                        "dijkstra_best",
+                                        line,
+                                    )?;
+                                    back.push_back(p.clone());
+                                }
                             }
                         }
                     }
-                }
-                Ok(Value::tuple(vec![
-                    Value::Int(stdlib::result_cost(cost, "dijkstra_best", line)?),
-                    Value::set(on_best),
-                ]))
+                    Ok(Value::tuple(vec![
+                        Value::Int(stdlib::result_cost(cost, "dijkstra_best", line)?),
+                        Value::set(on_best),
+                    ]))
+                })();
+                self.in_flight_comp_bytes = self.in_flight_comp_bytes.saturating_sub(added_bytes);
+                res
             }
             "astar" => {
                 let start = OrdValue(pos[0].clone());
@@ -7817,143 +8406,213 @@ impl<'a> Evaluator<'a> {
                     .call_closure(&h_cl, std::slice::from_ref(&start.0), line)?
                     .as_int(line)?;
                 let f0 = i128::from(h0.max(0));
-                let mut ids: BTreeMap<OrdValue, u32> = BTreeMap::from([(start.clone(), 0u32)]);
-                let mut nodes: Vec<OrdValue> = vec![start];
-                let mut g_score: Vec<i128> = vec![0];
-                let mut parent: Vec<u32> = vec![u32::MAX];
-                let mut open: BinaryHeap<(Reverse<i128>, i128, Reverse<u32>)> =
-                    BinaryHeap::from([(Reverse(f0), 0i128, Reverse(0u32))]);
-                while let Some((_, g, Reverse(vid))) = open.pop() {
-                    self.tick()?;
-                    if g > g_score[vid as usize] {
-                        continue;
-                    }
-                    let v = nodes[vid as usize].0.clone();
-                    let reached = match &goal {
-                        Value::Closure(cl) => self
-                            .call_closure(cl, std::slice::from_ref(&v), line)?
-                            .as_bool(line)?,
-                        val => v.aoc_eq(val),
-                    };
-                    if reached {
-                        let mut route = Vec::new();
-                        let mut cur = vid;
-                        while cur != u32::MAX {
-                            route.push(nodes[cur as usize].0.clone());
-                            cur = parent[cur as usize];
-                        }
-                        route.reverse();
-                        return Ok(Value::tuple(vec![
-                            Value::Int(stdlib::result_cost(g, "astar", line)?),
-                            Value::list(route),
-                        ]));
-                    }
-                    let raw = expect_list_rc(
-                        self.call_closure(&nb_cl, std::slice::from_ref(&v), line)?,
+                let mut added_bytes = 0usize;
+                let res = (|| -> EvalResult<Value> {
+                    self.track_in_flight(
+                        &mut added_bytes,
+                        BTREE_MAP_ENTRY_BYTES
+                            .saturating_add(size_of::<OrdValue>())
+                            .saturating_add(size_of::<i128>())
+                            .saturating_add(size_of::<u32>())
+                            .saturating_add(in_flight_value_bytes(&start.0)),
+                        "astar",
                         line,
                     )?;
-                    for edge in raw.iter() {
-                        let (w, weight) = expect_weighted_edge(edge, line)?;
-                        if weight < 0 {
-                            return Err(EvalError::runtime(
-                                line,
-                                format!("astar: отрицательный вес ребра {weight}"),
-                            ));
-                        }
-                        let tentative_g = g + i128::from(weight);
-                        let wk = OrdValue(w);
-                        if let Some(&wid) = ids.get(&wk) {
-                            if tentative_g < g_score[wid as usize] {
-                                let hv = self
-                                    .call_closure(
-                                        &h_cl,
-                                        std::slice::from_ref(&nodes[wid as usize].0),
-                                        line,
-                                    )?
-                                    .as_int(line)?;
-                                let f = tentative_g + i128::from(hv.max(0));
-                                g_score[wid as usize] = tentative_g;
-                                parent[wid as usize] = vid;
-                                open.push((Reverse(f), tentative_g, Reverse(wid)));
-                            }
-                        } else {
-                            let Ok(wid) = u32::try_from(nodes.len()) else {
-                                return Err(EvalError::runtime(
-                                    line,
-                                    "astar: превышено максимальное число состояний",
-                                ));
-                            };
-                            if wid == u32::MAX {
-                                return Err(EvalError::runtime(
-                                    line,
-                                    "astar: превышено максимальное число состояний",
-                                ));
-                            }
-                            let hv = self
-                                .call_closure(&h_cl, std::slice::from_ref(&wk.0), line)?
-                                .as_int(line)?;
-                            let f = tentative_g + i128::from(hv.max(0));
-                            ids.insert(wk.clone(), wid);
-                            nodes.push(wk);
-                            g_score.push(tentative_g);
-                            parent.push(vid);
-                            open.push((Reverse(f), tentative_g, Reverse(wid)));
-                        }
-                    }
-                }
-                Ok(Value::Null)
-            }
-            "components" => {
-                let nodes: Vec<OrdValue> = expect_seq_cow(&pos[0], line)?
-                    .iter()
-                    .cloned()
-                    .map(OrdValue)
-                    .collect();
-                let nb_cl = expect_closure(pos[1].clone(), line)?;
-                let mut seen = BTreeSet::new();
-                let mut out = Vec::new();
-                for v in nodes {
-                    if seen.contains(&v) {
-                        continue;
-                    }
-                    let mut group = Vec::new();
-                    let mut queue = VecDeque::from([v.clone()]);
-                    seen.insert(v);
-                    while let Some(x) = queue.pop_front() {
+                    let mut ids: BTreeMap<OrdValue, u32> = BTreeMap::from([(start.clone(), 0u32)]);
+                    let mut nodes: Vec<OrdValue> = vec![start];
+                    let mut g_score: Vec<i128> = vec![0];
+                    let mut parent: Vec<u32> = vec![u32::MAX];
+                    let mut open: BinaryHeap<(Reverse<i128>, i128, Reverse<u32>)> =
+                        BinaryHeap::from([(Reverse(f0), 0i128, Reverse(0u32))]);
+                    while let Some((_, g, Reverse(vid))) = open.pop() {
                         self.tick()?;
-                        group.push(x.0.clone());
-                        let nbs = expect_list_rc(
-                            self.call_closure(&nb_cl, std::slice::from_ref(&x.0), line)?,
+                        if g > g_score[vid as usize] {
+                            continue;
+                        }
+                        let v = nodes[vid as usize].0.clone();
+                        let reached = match &goal {
+                            Value::Closure(cl) => self
+                                .call_closure(cl, std::slice::from_ref(&v), line)?
+                                .as_bool(line)?,
+                            val => v.aoc_eq(val),
+                        };
+                        if reached {
+                            let mut route = Vec::new();
+                            let mut cur = vid;
+                            while cur != u32::MAX {
+                                route.push(nodes[cur as usize].0.clone());
+                                cur = parent[cur as usize];
+                            }
+                            route.reverse();
+                            self.reserve_bytes(
+                                route.len().saturating_mul(size_of::<Value>()),
+                                "astar",
+                                line,
+                            )?;
+                            return Ok(Value::tuple(vec![
+                                Value::Int(stdlib::result_cost(g, "astar", line)?),
+                                Value::list(route),
+                            ]));
+                        }
+                        let raw = expect_list_rc(
+                            self.call_closure(&nb_cl, std::slice::from_ref(&v), line)?,
                             line,
                         )?;
-                        for w in nbs.iter() {
-                            let wk = OrdValue(w.clone());
-                            if seen.insert(wk.clone()) {
-                                queue.push_back(wk);
+                        for edge in raw.iter() {
+                            let (w, weight) = expect_weighted_edge(edge, line)?;
+                            if weight < 0 {
+                                return Err(EvalError::runtime(
+                                    line,
+                                    format!("astar: отрицательный вес ребра {weight}"),
+                                ));
+                            }
+                            let tentative_g = g + i128::from(weight);
+                            let wk = OrdValue(w);
+                            if let Some(&wid) = ids.get(&wk) {
+                                if tentative_g < g_score[wid as usize] {
+                                    let hv = self
+                                        .call_closure(
+                                            &h_cl,
+                                            std::slice::from_ref(&nodes[wid as usize].0),
+                                            line,
+                                        )?
+                                        .as_int(line)?;
+                                    let f = tentative_g + i128::from(hv.max(0));
+                                    g_score[wid as usize] = tentative_g;
+                                    parent[wid as usize] = vid;
+                                    open.push((Reverse(f), tentative_g, Reverse(wid)));
+                                }
+                            } else {
+                                let Ok(wid) = u32::try_from(nodes.len()) else {
+                                    return Err(EvalError::runtime(
+                                        line,
+                                        "astar: превышено максимальное число состояний",
+                                    ));
+                                };
+                                if wid == u32::MAX {
+                                    return Err(EvalError::runtime(
+                                        line,
+                                        "astar: превышено максимальное число состояний",
+                                    ));
+                                }
+                                let eb = BTREE_MAP_ENTRY_BYTES
+                                    .saturating_add(size_of::<OrdValue>())
+                                    .saturating_add(size_of::<i128>())
+                                    .saturating_add(size_of::<u32>())
+                                    .saturating_add(in_flight_value_bytes(&wk.0));
+                                self.track_in_flight(&mut added_bytes, eb, "astar", line)?;
+                                let hv = self
+                                    .call_closure(&h_cl, std::slice::from_ref(&wk.0), line)?
+                                    .as_int(line)?;
+                                let f = tentative_g + i128::from(hv.max(0));
+                                ids.insert(wk.clone(), wid);
+                                nodes.push(wk);
+                                g_score.push(tentative_g);
+                                parent.push(vid);
+                                open.push((Reverse(f), tentative_g, Reverse(wid)));
                             }
                         }
                     }
-                    out.push(Value::list(group));
-                }
-                Ok(Value::list(out))
+                    Ok(Value::Null)
+                })();
+                self.in_flight_comp_bytes = self.in_flight_comp_bytes.saturating_sub(added_bytes);
+                res
+            }
+            "components" => {
+                let nodes_cow = expect_seq_cow(&pos[0], line)?;
+                self.reserve_bytes(
+                    nodes_cow.len().saturating_mul(size_of::<OrdValue>()),
+                    "components",
+                    line,
+                )?;
+                let nodes: Vec<OrdValue> = nodes_cow.iter().cloned().map(OrdValue).collect();
+                let nb_cl = expect_closure(pos[1].clone(), line)?;
+                let mut added_bytes = 0usize;
+                let res = (|| -> EvalResult<Value> {
+                    let mut seen = BTreeSet::new();
+                    let mut out = Vec::new();
+                    for v in nodes {
+                        if seen.contains(&v) {
+                            continue;
+                        }
+                        self.track_in_flight(
+                            &mut added_bytes,
+                            BTREE_SET_ENTRY_BYTES
+                                .saturating_add(size_of::<Value>())
+                                .saturating_add(in_flight_value_bytes(&v.0)),
+                            "components",
+                            line,
+                        )?;
+                        let mut group = Vec::new();
+                        let mut queue = VecDeque::from([v.clone()]);
+                        seen.insert(v);
+                        while let Some(x) = queue.pop_front() {
+                            self.tick()?;
+                            group.push(x.0.clone());
+                            let nbs = expect_list_rc(
+                                self.call_closure(&nb_cl, std::slice::from_ref(&x.0), line)?,
+                                line,
+                            )?;
+                            for w in nbs.iter() {
+                                let wk = OrdValue(w.clone());
+                                if seen.insert(wk.clone()) {
+                                    let eb = BTREE_SET_ENTRY_BYTES
+                                        .saturating_add(size_of::<Value>())
+                                        .saturating_add(in_flight_value_bytes(&wk.0));
+                                    self.track_in_flight(&mut added_bytes, eb, "components", line)?;
+                                    queue.push_back(wk);
+                                }
+                            }
+                        }
+                        self.track_in_flight(
+                            &mut added_bytes,
+                            size_of::<Value>(),
+                            "components",
+                            line,
+                        )?;
+                        out.push(Value::list(group));
+                    }
+                    Ok(Value::list(out))
+                })();
+                self.in_flight_comp_bytes = self.in_flight_comp_bytes.saturating_sub(added_bytes);
+                res
             }
             "toposort" => {
-                let nodes: Vec<OrdValue> = expect_list_ref(&pos[0], line)?
-                    .iter()
-                    .cloned()
-                    .map(OrdValue)
-                    .collect();
+                let nodes_ref = expect_list_ref(&pos[0], line)?;
+                self.reserve_bytes(
+                    nodes_ref.len().saturating_mul(size_of::<OrdValue>()),
+                    "toposort",
+                    line,
+                )?;
+                let nodes: Vec<OrdValue> = nodes_ref.iter().cloned().map(OrdValue).collect();
                 let Value::Dict(raw_edges) = &pos[1] else {
                     return Err(EvalError::runtime(line, "toposort ожидает словарь рёбер"));
                 };
+                self.reserve_bytes(
+                    raw_edges.len().saturating_mul(BTREE_MAP_ENTRY_BYTES),
+                    "toposort",
+                    line,
+                )?;
                 let mut edges = BTreeMap::new();
                 for (k, v) in raw_edges.iter() {
                     let list = expect_list_ref(v, line)?;
+                    self.reserve_bytes(
+                        list.len().saturating_mul(size_of::<OrdValue>()),
+                        "toposort",
+                        line,
+                    )?;
                     edges.insert(k.clone(), list.iter().cloned().map(OrdValue).collect());
                 }
+                let host = self.host;
                 let mut steps = self.steps;
                 let max_steps = self.max_steps;
                 let res = stdlib::toposort(&nodes, &edges, &mut || {
+                    if max_steps == u32::MAX {
+                        if let Some(host) = host {
+                            host.checkpoint();
+                        }
+                        return Ok(());
+                    }
                     steps = steps.saturating_add(1);
                     if steps > max_steps {
                         Err(EvalError::StepLimit { max_steps })
@@ -7983,62 +8642,85 @@ impl<'a> Evaluator<'a> {
                     children,
                     idx: 0,
                 };
-                let mut active = BTreeSet::from([start.clone()]);
-                let mut memo: BTreeMap<OrdValue, i64> = BTreeMap::new();
-                let init_children = expect_list_rc(
-                    self.call_closure(&nb_cl, std::slice::from_ref(&start.0), line)?,
-                    line,
-                )?;
-                let mut stack = vec![make_frame(start, init_children)];
-                loop {
-                    self.tick()?;
-                    let top = stack.last_mut().expect("non-empty");
-                    let next_child = if top.idx < top.children.len() {
-                        let c = OrdValue(top.children[top.idx].clone());
-                        top.idx += 1;
-                        Some(c)
-                    } else {
-                        None
-                    };
-                    let paths = match next_child {
-                        Some(child) => {
-                            if let Some(&p) = memo.get(&child) {
-                                p
-                            } else {
-                                if !active.insert(child.clone()) {
-                                    return Err(EvalError::runtime(
+                let mut added_bytes = 0usize;
+                let res = (|| -> EvalResult<Value> {
+                    self.track_in_flight(
+                        &mut added_bytes,
+                        BTREE_SET_ENTRY_BYTES.saturating_add(size_of::<Frame>()),
+                        "count_paths",
+                        line,
+                    )?;
+                    let mut active = BTreeSet::from([start.clone()]);
+                    let mut memo: BTreeMap<OrdValue, i64> = BTreeMap::new();
+                    let init_children = expect_list_rc(
+                        self.call_closure(&nb_cl, std::slice::from_ref(&start.0), line)?,
+                        line,
+                    )?;
+                    let mut stack = vec![make_frame(start, init_children)];
+                    loop {
+                        self.tick()?;
+                        let top = stack.last_mut().expect("non-empty");
+                        let next_child = if top.idx < top.children.len() {
+                            let c = OrdValue(top.children[top.idx].clone());
+                            top.idx += 1;
+                            Some(c)
+                        } else {
+                            None
+                        };
+                        let paths = match next_child {
+                            Some(child) => {
+                                if let Some(&p) = memo.get(&child) {
+                                    p
+                                } else {
+                                    if !active.insert(child.clone()) {
+                                        return Err(EvalError::runtime(
+                                            line,
+                                            "count_paths: обнаружен цикл в графе",
+                                        ));
+                                    }
+                                    self.track_in_flight(
+                                        &mut added_bytes,
+                                        BTREE_SET_ENTRY_BYTES.saturating_add(size_of::<Frame>()),
+                                        "count_paths",
                                         line,
-                                        "count_paths: обнаружен цикл в графе",
-                                    ));
+                                    )?;
+                                    let ch = expect_list_rc(
+                                        self.call_closure(
+                                            &nb_cl,
+                                            std::slice::from_ref(&child.0),
+                                            line,
+                                        )?,
+                                        line,
+                                    )?;
+                                    stack.push(make_frame(child, ch));
+                                    continue;
                                 }
-                                let ch = expect_list_rc(
-                                    self.call_closure(
-                                        &nb_cl,
-                                        std::slice::from_ref(&child.0),
-                                        line,
-                                    )?,
+                            }
+                            None => {
+                                let finished = stack.pop().expect("finished");
+                                active.remove(&finished.vertex);
+                                if stack.is_empty() {
+                                    return Ok(Value::Int(finished.paths));
+                                }
+                                self.track_in_flight(
+                                    &mut added_bytes,
+                                    BTREE_MAP_ENTRY_BYTES
+                                        .saturating_add(in_flight_value_bytes(&finished.vertex.0)),
+                                    "count_paths",
                                     line,
                                 )?;
-                                stack.push(make_frame(child, ch));
-                                continue;
+                                memo.insert(finished.vertex, finished.paths);
+                                finished.paths
                             }
-                        }
-                        None => {
-                            let finished = stack.pop().expect("finished");
-                            active.remove(&finished.vertex);
-                            if stack.is_empty() {
-                                return Ok(Value::Int(finished.paths));
-                            }
-                            memo.insert(finished.vertex, finished.paths);
-                            finished.paths
-                        }
-                    };
-                    let parent = stack.last_mut().expect("parent");
-                    parent.paths = parent
-                        .paths
-                        .checked_add(paths)
-                        .ok_or_else(|| EvalError::runtime(line, "count_paths: переполнение i64"))?;
-                }
+                        };
+                        let parent = stack.last_mut().expect("parent");
+                        parent.paths = parent.paths.checked_add(paths).ok_or_else(|| {
+                            EvalError::runtime(line, "count_paths: переполнение i64")
+                        })?;
+                    }
+                })();
+                self.in_flight_comp_bytes = self.in_flight_comp_bytes.saturating_sub(added_bytes);
+                res
             }
             "max_clique" => {
                 let Value::Dict(raw_adj) = &pos[0] else {
@@ -8047,22 +8729,59 @@ impl<'a> Evaluator<'a> {
                         "max_clique ожидает словарь смежности",
                     ));
                 };
+                self.reserve_bytes(
+                    raw_adj.len().saturating_mul(BTREE_MAP_ENTRY_BYTES),
+                    "max_clique",
+                    line,
+                )?;
                 let mut adj = BTreeMap::new();
                 for (k, v) in raw_adj.iter() {
                     let list = expect_list_ref(v, line)?;
+                    self.reserve_bytes(
+                        list.len().saturating_mul(size_of::<OrdValue>()),
+                        "max_clique",
+                        line,
+                    )?;
                     adj.insert(k.clone(), list.iter().cloned().map(OrdValue).collect());
                 }
+                if self.alloc_bytes > MAX_PART_ALLOC_BYTES / 2 {
+                    self.alloc_bytes = self.recount_live_bytes();
+                }
+                let host = self.host;
                 let mut steps = self.steps;
                 let max_steps = self.max_steps;
-                let res = stdlib::max_clique(&adj, line, &mut || {
-                    steps = steps.saturating_add(1);
-                    if steps > max_steps {
-                        Err(EvalError::StepLimit { max_steps })
-                    } else {
+                let mut alloc_bytes = self.alloc_bytes;
+                let res = stdlib::max_clique(
+                    &adj,
+                    line,
+                    &mut |delta| {
+                        if max_steps == u32::MAX {
+                            if let Some(host) = host {
+                                host.checkpoint();
+                            }
+                            return Ok(());
+                        }
+                        steps = steps.saturating_add(delta);
+                        if steps > max_steps {
+                            Err(EvalError::StepLimit { max_steps })
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    &mut |bytes, op, ln| {
+                        check_single_alloc(bytes, op, ln)?;
+                        alloc_bytes = alloc_bytes.saturating_add(bytes);
+                        if alloc_bytes > MAX_PART_ALLOC_BYTES {
+                            return Err(EvalError::runtime(
+                                ln,
+                                "превышен лимит памяти выполнения (2 ГиБ)",
+                            ));
+                        }
                         Ok(())
-                    }
-                });
+                    },
+                );
                 self.steps = steps;
+                self.alloc_bytes = alloc_bytes;
                 Ok(Value::list(res?))
             }
             "bsearch" => {
@@ -8166,13 +8885,20 @@ impl<'a> Evaluator<'a> {
         line: u32,
         math: Option<&aoclang_core::math::Function>,
     ) -> EvalResult<Value> {
+        let forbid_implicit_panics = self.forbid_implicit_panics;
         let apply_scalar = |v: &Value| -> EvalResult<Value> {
             if let Some(f) = math {
                 return Ok(math_result((f.eval)([v.as_float(line)?, 0.0, 0.0])));
             }
             match (name, v) {
-                ("abs", Value::Int(n)) => Ok(Value::Int(stdlib::int_abs(*n, line)?)),
-                ("abs", Value::SizedInt(s)) => stdlib::sized_int_abs(s, line),
+                ("abs", Value::Int(n)) => Ok(Value::Int(stdlib::int_abs(
+                    *n,
+                    forbid_implicit_panics,
+                    line,
+                )?)),
+                ("abs", Value::SizedInt(s)) => {
+                    stdlib::sized_int_abs(s, forbid_implicit_panics, line)
+                }
                 ("abs", Value::Float(x)) => Ok(Value::Float(x.abs())),
                 ("abs", Value::F32(x)) => Ok(Value::F32(x.abs())),
                 ("sign", Value::Int(n)) => Ok(Value::Int(n.signum())),
@@ -8618,30 +9344,44 @@ impl<'a> Evaluator<'a> {
         match (r, name) {
             // ---- Str methods
             (Value::Str(s), "lines") => {
-                let out: Vec<Value> = s.lines().map(Value::str).collect();
-                self.reserve_bytes(
-                    out.len().saturating_mul(size_of::<Value>()) + s.len(),
-                    "lines",
-                    line,
-                )?;
+                self.reserve_bytes(s.len(), "lines", line)?;
+                let out = self.push_str_items_reserved(s.lines(), "lines", line)?;
                 Ok(Value::list(out))
             }
             (Value::Str(s), "words") => {
-                let out: Vec<Value> = s.split_whitespace().map(Value::str).collect();
-                self.reserve_bytes(
-                    out.len().saturating_mul(size_of::<Value>()) + s.len(),
-                    "words",
-                    line,
-                )?;
+                self.reserve_bytes(s.len(), "words", line)?;
+                let out = self.push_str_items_reserved(s.split_whitespace(), "words", line)?;
                 Ok(Value::list(out))
             }
             (Value::Str(s), "chars") => {
-                let out: Vec<Value> = s.chars().map(Value::Char).collect();
-                self.reserve_bytes(out.len().saturating_mul(size_of::<Value>()), "chars", line)?;
+                let char_count = s.chars().count();
+                let bytes = char_count.saturating_mul(size_of::<Value>());
+                check_single_alloc(bytes, "chars", line)?;
+                self.reserve_bytes(bytes, "chars", line)?;
+                let mut out = Vec::with_capacity(char_count);
+                for ch in s.chars() {
+                    out.push(Value::Char(ch));
+                }
                 Ok(Value::list(out))
             }
             (Value::Str(s), "nums") => {
-                let parsed = stdlib::nums(&s, line)?;
+                if self.alloc_bytes > MAX_PART_ALLOC_BYTES / 2 {
+                    self.alloc_bytes = self.recount_live_bytes();
+                }
+                let mut alloc_bytes = self.alloc_bytes;
+                let parsed = stdlib::nums(&s, line, &mut |bytes, op, ln| {
+                    check_single_alloc(bytes, op, ln)?;
+                    alloc_bytes = alloc_bytes.saturating_add(bytes);
+                    if alloc_bytes > MAX_PART_ALLOC_BYTES {
+                        return Err(EvalError::runtime(
+                            ln,
+                            "превышен лимит памяти выполнения (2 ГиБ)",
+                        ));
+                    }
+                    Ok(())
+                });
+                self.alloc_bytes = alloc_bytes;
+                let parsed = parsed?;
                 self.reserve_bytes(
                     parsed.len().saturating_mul(size_of::<Value>()),
                     "nums",
@@ -8650,35 +9390,56 @@ impl<'a> Evaluator<'a> {
                 Ok(Value::list(parsed.into_iter().map(Value::Int).collect()))
             }
             (Value::Str(s), "blocks") => {
-                let blks = stdlib::blocks(&s);
-                self.reserve_bytes(
-                    blks.len().saturating_mul(size_of::<Value>()) + s.len(),
-                    "blocks",
-                    line,
-                )?;
-                Ok(Value::list(
-                    blks.into_iter()
-                        .map(|b| Value::list(b.into_iter().map(Value::str).collect()))
-                        .collect(),
-                ))
+                self.reserve_bytes(s.len(), "blocks", line)?;
+                let mut out: Vec<Value> = Vec::new();
+                let mut cur: Vec<Value> = Vec::new();
+                let mut reserved_outer = 0usize;
+                let mut reserved_inner = 0usize;
+                for (i, ln) in s.lines().enumerate() {
+                    if i & 1023 == 1023 {
+                        self.tick()?;
+                    }
+                    if ln.trim().is_empty() {
+                        if !cur.is_empty() {
+                            if out.len() >= reserved_outer {
+                                let next_cap = reserved_outer.max(8).saturating_mul(2);
+                                self.reserve_bytes(
+                                    (next_cap - reserved_outer).saturating_mul(size_of::<Value>()),
+                                    "blocks",
+                                    line,
+                                )?;
+                                reserved_outer = next_cap;
+                            }
+                            out.push(Value::list(std::mem::take(&mut cur)));
+                            reserved_inner = 0;
+                        }
+                    } else {
+                        if cur.len() >= reserved_inner {
+                            let next_cap = reserved_inner.max(8).saturating_mul(2);
+                            self.reserve_bytes(
+                                (next_cap - reserved_inner).saturating_mul(size_of::<Value>()),
+                                "blocks",
+                                line,
+                            )?;
+                            reserved_inner = next_cap;
+                        }
+                        cur.push(Value::str(ln));
+                    }
+                }
+                if !cur.is_empty() {
+                    self.reserve_bytes(size_of::<Value>(), "blocks", line)?;
+                    out.push(Value::list(cur));
+                }
+                Ok(Value::list(out))
             }
             (Value::Str(s), "split") => {
+                self.reserve_bytes(s.len(), "split", line)?;
                 if pos.is_empty() {
-                    let out: Vec<Value> = s.split_whitespace().map(Value::str).collect();
-                    self.reserve_bytes(
-                        out.len().saturating_mul(size_of::<Value>()) + s.len(),
-                        "split",
-                        line,
-                    )?;
+                    let out = self.push_str_items_reserved(s.split_whitespace(), "split", line)?;
                     Ok(Value::list(out))
                 } else {
-                    let sep = pos[0].as_str(line)?;
-                    let out: Vec<Value> = s.split(sep).map(Value::str).collect();
-                    self.reserve_bytes(
-                        out.len().saturating_mul(size_of::<Value>()) + s.len(),
-                        "split",
-                        line,
-                    )?;
+                    let sep = pos[0].as_str(line)?.to_string();
+                    let out = self.push_str_items_reserved(s.split(&sep), "split", line)?;
                     Ok(Value::list(out))
                 }
             }
@@ -8738,9 +9499,16 @@ impl<'a> Evaluator<'a> {
             ))),
             (Value::Bytes(bs), "is_empty") => Ok(Value::Bool(bs.is_empty())),
             (Value::Bytes(bs), "as_bytes" | "as_slice" | "to_bytes") => Ok(Value::Bytes(bs)),
+            (Value::Bytes(bs), "contains") => {
+                let byte = match &pos[0] {
+                    Value::SizedInt(s) => u8::try_from(s.to_i128_lossy()).ok(),
+                    Value::Int(n) => u8::try_from(*n).ok(),
+                    other => u8::try_from(other.as_int(line)?).ok(),
+                };
+                Ok(Value::Bool(byte.is_some_and(|b| bs.contains(&b))))
+            }
             (Value::Bytes(bs), "get") => {
-                let idx = pos[0].as_int(line)?;
-                if let Ok(u) = usize::try_from(idx)
+                if let Some(u) = as_checked_usize(&pos[0], line)?
                     && let Some(&b) = bs.get(u)
                 {
                     Ok(Value::sized_int(SizedIntVal::Unsigned(
@@ -8752,8 +9520,7 @@ impl<'a> Evaluator<'a> {
                 }
             }
             (Value::Bytes(bs), "split_at_checked") => {
-                let mid = pos[0].as_int(line)?;
-                if let Ok(u) = usize::try_from(mid)
+                if let Some(u) = as_checked_usize(&pos[0], line)?
                     && u <= bs.len()
                 {
                     let (a, b) = bs.split_at(u);
@@ -8779,10 +9546,11 @@ impl<'a> Evaluator<'a> {
                         .collect(),
                 ))
             }
-            (Value::Bytes(bs), "to_str" | "decode") => match std::str::from_utf8(&bs) {
-                Ok(text) => Ok(Value::result_val(Ok(Value::str(text)))),
-                Err(err) => Ok(Value::result_val(Err(Value::str(err.to_string())))),
-            },
+            (Value::Bytes(bs), "to_str" | "decode") => {
+                let decoded = String::from_utf8_lossy(&bs);
+                self.reserve_bytes(decoded.len(), name, line)?;
+                Ok(Value::str(decoded.into_owned()))
+            }
             // ---- Result<T, E> methods
             (Value::Result(res), "is_ok") => Ok(Value::Bool(res.is_ok())),
             (Value::Result(res), "is_err") => Ok(Value::Bool(res.is_err())),
@@ -8830,18 +9598,18 @@ impl<'a> Evaluator<'a> {
                 match res.as_ref() {
                     Ok(v) => {
                         let mapped = self.call_closure(&cl, std::slice::from_ref(v), line)?;
-                        Ok(Value::result_val(Ok(mapped)))
+                        Ok(Value::result_val(Ok(mapped.fork_if_shared())))
                     }
-                    Err(e) => Ok(Value::result_val(Err(e.clone()))),
+                    Err(e) => Ok(Value::result_val(Err(e.clone().fork_if_shared()))),
                 }
             }
             (Value::Result(res), "map_err") => {
                 let cl = expect_closure(pos[0].clone(), line)?;
                 match res.as_ref() {
-                    Ok(v) => Ok(Value::result_val(Ok(v.clone()))),
+                    Ok(v) => Ok(Value::result_val(Ok(v.clone().fork_if_shared()))),
                     Err(e) => {
                         let mapped = self.call_closure(&cl, std::slice::from_ref(e), line)?;
-                        Ok(Value::result_val(Err(mapped)))
+                        Ok(Value::result_val(Err(mapped.fork_if_shared())))
                     }
                 }
             }
@@ -8906,8 +9674,14 @@ impl<'a> Evaluator<'a> {
             // ---- Char / Int methods
             (Value::Char(c), "code") => Ok(Value::Int(c as u32 as i64)),
             (Value::Int(n), "chr") => Ok(Value::Char(stdlib::chr(n, line)?)),
-            (Value::Int(n), "abs") => Ok(Value::Int(stdlib::int_abs(n, line)?)),
-            (Value::SizedInt(a), "abs") => stdlib::sized_int_abs(&a, line),
+            (Value::Int(n), "abs") => Ok(Value::Int(stdlib::int_abs(
+                n,
+                self.forbid_implicit_panics,
+                line,
+            )?)),
+            (Value::SizedInt(a), "abs") => {
+                stdlib::sized_int_abs(&a, self.forbid_implicit_panics, line)
+            }
             (
                 Value::Int(a),
                 mname @ ("wrapping_add" | "wrapping_sub" | "wrapping_mul" | "saturating_add"
@@ -8996,7 +9770,23 @@ impl<'a> Evaluator<'a> {
                 }
                 self.reserve_bytes(total_bytes, "nums", line)?;
                 let joined = refs.join("\n");
-                let parsed = stdlib::nums(&joined, line)?;
+                if self.alloc_bytes > MAX_PART_ALLOC_BYTES / 2 {
+                    self.alloc_bytes = self.recount_live_bytes();
+                }
+                let mut alloc_bytes = self.alloc_bytes;
+                let parsed = stdlib::nums(&joined, line, &mut |bytes, op, ln| {
+                    check_single_alloc(bytes, op, ln)?;
+                    alloc_bytes = alloc_bytes.saturating_add(bytes);
+                    if alloc_bytes > MAX_PART_ALLOC_BYTES {
+                        return Err(EvalError::runtime(
+                            ln,
+                            "превышен лимит памяти выполнения (2 ГиБ)",
+                        ));
+                    }
+                    Ok(())
+                });
+                self.alloc_bytes = alloc_bytes;
+                let parsed = parsed?;
                 self.reserve_bytes(
                     parsed.len().saturating_mul(size_of::<Value>()),
                     "nums",
@@ -9088,6 +9878,40 @@ impl<'a> Evaluator<'a> {
                 )?;
                 Ok(Value::set(out))
             }
+            (Value::List(xs), "len") => Ok(Value::sized_int(SizedIntVal::Unsigned(
+                SizedIntKind::Usize,
+                xs.len() as u128,
+            ))),
+            (Value::List(xs), "is_empty") => Ok(Value::Bool(xs.is_empty())),
+            (Value::List(xs), "as_slice") => Ok(Value::List(xs)),
+            (Value::List(xs), "contains") => Ok(Value::Bool(xs.iter().any(|x| x.aoc_eq(&pos[0])))),
+            (Value::List(xs), "get") => {
+                if let Some(u) = as_checked_usize(&pos[0], line)?
+                    && let Some(item) = xs.get(u)
+                {
+                    Ok(item.clone().fork_if_shared())
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            (Value::List(xs), "split_at_checked") => {
+                if let Some(u) = as_checked_usize(&pos[0], line)?
+                    && u <= xs.len()
+                {
+                    self.reserve_bytes(
+                        xs.len().saturating_mul(size_of::<Value>()),
+                        "split_at_checked",
+                        line,
+                    )?;
+                    let (a, b) = xs.split_at(u);
+                    Ok(Value::tuple(vec![
+                        Value::list(a.to_vec()).fork_if_shared(),
+                        Value::list(b.to_vec()).fork_if_shared(),
+                    ]))
+                } else {
+                    Ok(Value::Null)
+                }
+            }
             (Value::List(xs), "to_list") => Ok(Value::List(xs)),
             (Value::List(xs), "join") => {
                 let sep = if let Some(arg) = pos.first() {
@@ -9121,7 +9945,23 @@ impl<'a> Evaluator<'a> {
                 }
                 self.reserve_bytes(total_bytes, "nums", line)?;
                 let joined = refs.join("\n");
-                let parsed = stdlib::nums(&joined, line)?;
+                if self.alloc_bytes > MAX_PART_ALLOC_BYTES / 2 {
+                    self.alloc_bytes = self.recount_live_bytes();
+                }
+                let mut alloc_bytes = self.alloc_bytes;
+                let parsed = stdlib::nums(&joined, line, &mut |bytes, op, ln| {
+                    check_single_alloc(bytes, op, ln)?;
+                    alloc_bytes = alloc_bytes.saturating_add(bytes);
+                    if alloc_bytes > MAX_PART_ALLOC_BYTES {
+                        return Err(EvalError::runtime(
+                            ln,
+                            "превышен лимит памяти выполнения (2 ГиБ)",
+                        ));
+                    }
+                    Ok(())
+                });
+                self.alloc_bytes = alloc_bytes;
+                let parsed = parsed?;
                 self.reserve_bytes(
                     parsed.len().saturating_mul(size_of::<Value>()),
                     "nums",
@@ -9277,12 +10117,15 @@ impl<'a> Evaluator<'a> {
                 let (x, y) = g.only(pos[0].as_char(line)?, line)?;
                 Ok(pair_val(x, y))
             }
-            (Value::Grid(g), "find_all") => Ok(Value::list(
-                g.find_all(pos[0].as_char(line)?)
-                    .into_iter()
-                    .map(|(x, y)| pair_val(x, y))
-                    .collect(),
-            )),
+            (Value::Grid(g), "find_all") => {
+                let pts = g.find_all(pos[0].as_char(line)?);
+                let bytes = pts.len().saturating_mul(3 * size_of::<Value>());
+                check_single_alloc(bytes, "find_all", line)?;
+                self.reserve_bytes(bytes, "find_all", line)?;
+                Ok(Value::list(
+                    pts.into_iter().map(|(x, y)| pair_val(x, y)).collect(),
+                ))
+            }
             (Value::Grid(g), "count") => Ok(Value::Int(g.count(pos[0].as_char(line)?))),
             (Value::Grid(g), "get") => {
                 if pos.len() == 2 {
@@ -9303,11 +10146,14 @@ impl<'a> Evaluator<'a> {
                     .map(|v| v.as_bool(line))
                     .transpose()?
                     .unwrap_or(false);
+                let nbs = g.neighbors(p, diag);
+                self.reserve_bytes(
+                    nbs.len().saturating_mul(3 * size_of::<Value>()),
+                    "neighbors",
+                    line,
+                )?;
                 Ok(Value::list(
-                    g.neighbors(p, diag)
-                        .into_iter()
-                        .map(|(x, y)| pair_val(x, y))
-                        .collect(),
+                    nbs.into_iter().map(|(x, y)| pair_val(x, y)).collect(),
                 ))
             }
             (Value::Grid(g), "show") => {
@@ -9317,16 +10163,42 @@ impl<'a> Evaluator<'a> {
                 }
                 Ok(Value::Unit)
             }
-            (Value::Grid(g), "rotate") => Ok(Value::grid(g.rotate())),
-            (Value::Grid(g), "flip") => Ok(Value::grid(g.flip())),
-            (Value::Grid(g), "transpose") => Ok(Value::grid(g.transpose())),
+            (Value::Grid(g), "rotate") => {
+                let bytes = g.w.saturating_mul(g.h).saturating_mul(size_of::<char>());
+                check_single_alloc(bytes, "rotate", line)?;
+                self.reserve_bytes(bytes, "rotate", line)?;
+                Ok(Value::grid(g.rotate()))
+            }
+            (Value::Grid(g), "flip") => {
+                let bytes = g.w.saturating_mul(g.h).saturating_mul(size_of::<char>());
+                check_single_alloc(bytes, "flip", line)?;
+                self.reserve_bytes(bytes, "flip", line)?;
+                Ok(Value::grid(g.flip()))
+            }
+            (Value::Grid(g), "transpose") => {
+                let bytes = g.w.saturating_mul(g.h).saturating_mul(size_of::<char>());
+                check_single_alloc(bytes, "transpose", line)?;
+                self.reserve_bytes(bytes, "transpose", line)?;
+                Ok(Value::grid(g.transpose()))
+            }
             (Value::Grid(g), "regions") => {
                 let diag = named
                     .get("diag")
                     .map(|v| v.as_bool(line))
                     .transpose()?
                     .unwrap_or(false);
+                let scratch =
+                    g.w.saturating_mul(g.h)
+                        .saturating_mul(size_of::<bool>() + size_of::<(i64, i64)>());
+                check_single_alloc(scratch, "regions", line)?;
                 let regs = g.regions(diag);
+                let total_cells: usize = regs.iter().map(|r| r.len()).sum();
+                let bytes = regs
+                    .len()
+                    .saturating_mul(size_of::<Value>())
+                    .saturating_add(total_cells.saturating_mul(3 * size_of::<Value>()));
+                check_single_alloc(bytes, "regions", line)?;
+                self.reserve_bytes(bytes, "regions", line)?;
                 Ok(Value::list(
                     regs.into_iter()
                         .map(|reg| {
@@ -9954,15 +10826,61 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    #[inline]
+    fn track_in_flight(
+        &mut self,
+        added_bytes: &mut usize,
+        bytes: usize,
+        op: &str,
+        line: u32,
+    ) -> EvalResult<()> {
+        *added_bytes = added_bytes.saturating_add(bytes);
+        self.in_flight_comp_bytes = self.in_flight_comp_bytes.saturating_add(bytes);
+        self.reserve_bytes(bytes, op, line)
+    }
+
+    fn push_str_items_reserved<'s>(
+        &mut self,
+        iter: impl Iterator<Item = &'s str>,
+        op: &str,
+        line: u32,
+    ) -> EvalResult<Vec<Value>> {
+        let mut out = Vec::new();
+        let mut reserved_cap = 0usize;
+        for (i, item) in iter.enumerate() {
+            if i & 1023 == 1023 {
+                self.tick()?;
+            }
+            if out.len() >= reserved_cap {
+                let next_cap = reserved_cap.max(16).saturating_mul(2);
+                self.reserve_bytes(
+                    (next_cap - reserved_cap).saturating_mul(size_of::<Value>()),
+                    op,
+                    line,
+                )?;
+                reserved_cap = next_cap;
+            }
+            out.push(Value::str(item));
+        }
+        Ok(out)
+    }
+
     fn eval_period_len(
         &mut self,
         seq: &Value,
         wild: Option<&Value>,
         line: u32,
     ) -> EvalResult<Value> {
+        let host = self.host;
         let mut steps = self.steps;
         let max_steps = self.max_steps;
         let res = stdlib::period_len_val(seq, wild, line, &mut |delta| {
+            if max_steps == u32::MAX {
+                if let Some(host) = host {
+                    host.checkpoint();
+                }
+                return Ok(());
+            }
             steps = steps.saturating_add(delta);
             if steps > max_steps {
                 Err(EvalError::StepLimit { max_steps })
@@ -9981,9 +10899,16 @@ impl<'a> Evaluator<'a> {
         fill: Option<&Value>,
         line: u32,
     ) -> EvalResult<Value> {
+        let host = self.host;
         let mut steps = self.steps;
         let max_steps = self.max_steps;
         let res = stdlib::period_val(seq, wild, fill, line, &mut |delta| {
+            if max_steps == u32::MAX {
+                if let Some(host) = host {
+                    host.checkpoint();
+                }
+                return Ok(());
+            }
             steps = steps.saturating_add(delta);
             if steps > max_steps {
                 Err(EvalError::StepLimit { max_steps })
@@ -10306,40 +11231,57 @@ impl<'a> Evaluator<'a> {
         diag: bool,
         line: u32,
     ) -> EvalResult<Value> {
-        let mut dist: BTreeMap<(i64, i64), i64> = BTreeMap::new();
-        let mut queue = VecDeque::new();
-        for &p in starts {
-            if g.has(p.0, p.1) && !dist.contains_key(&p) {
-                dist.insert(p, 0);
-                queue.push_back(p);
-            }
-        }
-        while let Some(p) = queue.pop_front() {
-            self.tick()?;
-            let d = dist[&p];
-            let a = g.at(p.0, p.1);
-            for q in g.neighbors(p, diag) {
-                if dist.contains_key(&q) {
-                    continue;
-                }
-                let b = g.at(q.0, q.1);
-                let ok = match passable {
-                    Some(cl) => self
-                        .call_closure(cl, &[Value::Char(a), Value::Char(b)], line)?
-                        .as_bool(line)?,
-                    None => true,
-                };
-                if ok {
-                    dist.insert(q, d + 1);
-                    queue.push_back(q);
+        let mut added_bytes = 0usize;
+        let res = (|| -> EvalResult<Value> {
+            let mut dist: BTreeMap<(i64, i64), i64> = BTreeMap::new();
+            let mut queue = VecDeque::new();
+            for &p in starts {
+                if g.has(p.0, p.1) && !dist.contains_key(&p) {
+                    self.track_in_flight(
+                        &mut added_bytes,
+                        BTREE_MAP_ENTRY_BYTES.saturating_add(3 * size_of::<Value>()),
+                        "grid.bfs",
+                        line,
+                    )?;
+                    dist.insert(p, 0);
+                    queue.push_back(p);
                 }
             }
-        }
-        Ok(Value::dict(
-            dist.into_iter()
-                .map(|((x, y), d)| (OrdValue(pair_val(x, y)), Value::Int(d)))
-                .collect(),
-        ))
+            while let Some(p) = queue.pop_front() {
+                self.tick()?;
+                let d = dist[&p];
+                let a = g.at(p.0, p.1);
+                for q in g.neighbors(p, diag) {
+                    if dist.contains_key(&q) {
+                        continue;
+                    }
+                    let b = g.at(q.0, q.1);
+                    let ok = match passable {
+                        Some(cl) => self
+                            .call_closure(cl, &[Value::Char(a), Value::Char(b)], line)?
+                            .as_bool(line)?,
+                        None => true,
+                    };
+                    if ok {
+                        self.track_in_flight(
+                            &mut added_bytes,
+                            BTREE_MAP_ENTRY_BYTES.saturating_add(3 * size_of::<Value>()),
+                            "grid.bfs",
+                            line,
+                        )?;
+                        dist.insert(q, d + 1);
+                        queue.push_back(q);
+                    }
+                }
+            }
+            Ok(Value::dict(
+                dist.into_iter()
+                    .map(|((x, y), d)| (OrdValue(pair_val(x, y)), Value::Int(d)))
+                    .collect(),
+            ))
+        })();
+        self.in_flight_comp_bytes = self.in_flight_comp_bytes.saturating_sub(added_bytes);
+        res
     }
 
     fn grid_path(
@@ -10354,41 +11296,58 @@ impl<'a> Evaluator<'a> {
         if !g.has(start.0, start.1) || !g.has(goal.0, goal.1) {
             return Ok(Value::Null);
         }
-        let mut prev: BTreeMap<(i64, i64), (i64, i64)> = BTreeMap::new();
-        let mut seen: BTreeSet<(i64, i64)> = BTreeSet::from([start]);
-        let mut queue = VecDeque::from([start]);
-        while let Some(p) = queue.pop_front() {
-            self.tick()?;
-            if p == goal {
-                let mut route = vec![p];
-                while let Some(&before) = prev.get(route.last().expect("non-empty")) {
-                    route.push(before);
+        let mut added_bytes = 0usize;
+        let res = (|| -> EvalResult<Value> {
+            self.track_in_flight(&mut added_bytes, BTREE_SET_ENTRY_BYTES, "grid.path", line)?;
+            let mut prev: BTreeMap<(i64, i64), (i64, i64)> = BTreeMap::new();
+            let mut seen: BTreeSet<(i64, i64)> = BTreeSet::from([start]);
+            let mut queue = VecDeque::from([start]);
+            while let Some(p) = queue.pop_front() {
+                self.tick()?;
+                if p == goal {
+                    let mut route = vec![p];
+                    while let Some(&before) = prev.get(route.last().expect("non-empty")) {
+                        route.push(before);
+                    }
+                    route.reverse();
+                    self.reserve_bytes(
+                        route.len().saturating_mul(3 * size_of::<Value>()),
+                        "grid.path",
+                        line,
+                    )?;
+                    return Ok(Value::list(
+                        route.into_iter().map(|(x, y)| pair_val(x, y)).collect(),
+                    ));
                 }
-                route.reverse();
-                return Ok(Value::list(
-                    route.into_iter().map(|(x, y)| pair_val(x, y)).collect(),
-                ));
+                let a = g.at(p.0, p.1);
+                for q in g.neighbors(p, diag) {
+                    if seen.contains(&q) {
+                        continue;
+                    }
+                    let b = g.at(q.0, q.1);
+                    let ok = match passable {
+                        Some(cl) => self
+                            .call_closure(cl, &[Value::Char(a), Value::Char(b)], line)?
+                            .as_bool(line)?,
+                        None => true,
+                    };
+                    if ok {
+                        self.track_in_flight(
+                            &mut added_bytes,
+                            BTREE_SET_ENTRY_BYTES.saturating_add(BTREE_MAP_ENTRY_BYTES),
+                            "grid.path",
+                            line,
+                        )?;
+                        seen.insert(q);
+                        prev.insert(q, p);
+                        queue.push_back(q);
+                    }
+                }
             }
-            let a = g.at(p.0, p.1);
-            for q in g.neighbors(p, diag) {
-                if seen.contains(&q) {
-                    continue;
-                }
-                let b = g.at(q.0, q.1);
-                let ok = match passable {
-                    Some(cl) => self
-                        .call_closure(cl, &[Value::Char(a), Value::Char(b)], line)?
-                        .as_bool(line)?,
-                    None => true,
-                };
-                if ok {
-                    seen.insert(q);
-                    prev.insert(q, p);
-                    queue.push_back(q);
-                }
-            }
-        }
-        Ok(Value::Null)
+            Ok(Value::Null)
+        })();
+        self.in_flight_comp_bytes = self.in_flight_comp_bytes.saturating_sub(added_bytes);
+        res
     }
 
     fn grid_dijkstra(
@@ -10402,42 +11361,62 @@ impl<'a> Evaluator<'a> {
         if !g.has(start.0, start.1) {
             return Ok(Value::dict(BTreeMap::new()));
         }
-        let mut dist: BTreeMap<(i64, i64), i128> = BTreeMap::from([(start, 0)]);
-        let mut queue = BinaryHeap::from([Reverse((0i128, start))]);
-        while let Some(Reverse((d, p))) = queue.pop() {
-            self.tick()?;
-            if dist.get(&p).is_some_and(|&cur| d > cur) {
-                continue;
-            }
-            let a = g.at(p.0, p.1);
-            for q in g.neighbors(p, diag) {
-                let b = g.at(q.0, q.1);
-                let res = self.call_closure(cost_cl, &[Value::Char(a), Value::Char(b)], line)?;
-                if matches!(res, Value::Null) {
+        let mut added_bytes = 0usize;
+        let res = (|| -> EvalResult<Value> {
+            self.track_in_flight(
+                &mut added_bytes,
+                BTREE_MAP_ENTRY_BYTES.saturating_add(3 * size_of::<Value>()),
+                "grid.dijkstra",
+                line,
+            )?;
+            let mut dist: BTreeMap<(i64, i64), i128> = BTreeMap::from([(start, 0)]);
+            let mut queue = BinaryHeap::from([Reverse((0i128, start))]);
+            while let Some(Reverse((d, p))) = queue.pop() {
+                self.tick()?;
+                if dist.get(&p).is_some_and(|&cur| d > cur) {
                     continue;
                 }
-                let weight = res.as_int(line)?;
-                if weight < 0 {
-                    return Err(EvalError::runtime(
-                        line,
-                        format!("grid.dijkstra: отрицательный вес перехода {weight}"),
-                    ));
-                }
-                let cand = d + i128::from(weight);
-                if dist.get(&q).is_none_or(|&cur| cand < cur) {
-                    dist.insert(q, cand);
-                    queue.push(Reverse((cand, q)));
+                let a = g.at(p.0, p.1);
+                for q in g.neighbors(p, diag) {
+                    let b = g.at(q.0, q.1);
+                    let res =
+                        self.call_closure(cost_cl, &[Value::Char(a), Value::Char(b)], line)?;
+                    if matches!(res, Value::Null) {
+                        continue;
+                    }
+                    let weight = res.as_int(line)?;
+                    if weight < 0 {
+                        return Err(EvalError::runtime(
+                            line,
+                            format!("grid.dijkstra: отрицательный вес перехода {weight}"),
+                        ));
+                    }
+                    let cand = d + i128::from(weight);
+                    if dist.get(&q).is_none_or(|&cur| cand < cur) {
+                        if !dist.contains_key(&q) {
+                            self.track_in_flight(
+                                &mut added_bytes,
+                                BTREE_MAP_ENTRY_BYTES.saturating_add(3 * size_of::<Value>()),
+                                "grid.dijkstra",
+                                line,
+                            )?;
+                        }
+                        dist.insert(q, cand);
+                        queue.push(Reverse((cand, q)));
+                    }
                 }
             }
-        }
-        let mut out = BTreeMap::new();
-        for ((x, y), d) in dist {
-            out.insert(
-                OrdValue(pair_val(x, y)),
-                Value::Int(stdlib::result_cost(d, "grid.dijkstra", line)?),
-            );
-        }
-        Ok(Value::dict(out))
+            let mut out = BTreeMap::new();
+            for ((x, y), d) in dist {
+                out.insert(
+                    OrdValue(pair_val(x, y)),
+                    Value::Int(stdlib::result_cost(d, "grid.dijkstra", line)?),
+                );
+            }
+            Ok(Value::dict(out))
+        })();
+        self.in_flight_comp_bytes = self.in_flight_comp_bytes.saturating_sub(added_bytes);
+        res
     }
 
     // ---- List slicing helpers (with inner-loop ticks and memory guards)
@@ -11898,37 +12877,53 @@ fn collect_pattern_names(pat: &Pattern, bound: &mut Vec<String>) {
     }
 }
 
-fn collect_match_pat_names(pat: &MatchPat, bound: &mut Vec<String>) {
+fn as_checked_usize(v: &Value, line: u32) -> EvalResult<Option<usize>> {
+    match v {
+        Value::Int(n) => Ok(usize::try_from(*n).ok()),
+        Value::SizedInt(s) => Ok(match s.as_ref() {
+            SizedIntVal::Signed(_, x) => usize::try_from(*x).ok(),
+            SizedIntVal::Unsigned(_, x) => usize::try_from(*x).ok(),
+        }),
+        _ => Err(EvalError::runtime(line, "ожидался целочисленный индекс")),
+    }
+}
+
+fn collect_match_pat_names(
+    pat: &MatchPat,
+    arm_vars: Option<&HashMap<String, String>>,
+    bound: &mut Vec<String>,
+) {
     match pat {
         MatchPat::Name(name) => {
-            if name != "_" && !bound.contains(name) {
+            if name != "_" && arm_vars.is_none_or(|v| v.contains_key(name)) && !bound.contains(name)
+            {
                 bound.push(name.clone());
             }
         }
         MatchPat::Tuple(pats) | MatchPat::Or(pats) => {
             for p in pats {
-                collect_match_pat_names(p, bound);
+                collect_match_pat_names(p, arm_vars, bound);
             }
         }
         MatchPat::List { prefix, rest } => {
             for p in prefix {
-                collect_match_pat_names(p, bound);
+                collect_match_pat_names(p, arm_vars, bound);
             }
             if let Some(r) = rest {
-                collect_match_pat_names(r, bound);
+                collect_match_pat_names(r, arm_vars, bound);
             }
         }
         MatchPat::Parse { inner: Some(p), .. } => {
-            collect_match_pat_names(p, bound);
+            collect_match_pat_names(p, arm_vars, bound);
         }
         MatchPat::Variant { args, .. } => {
             for p in args {
-                collect_match_pat_names(p, bound);
+                collect_match_pat_names(p, arm_vars, bound);
             }
         }
         MatchPat::Struct { fields, .. } => {
             for (_, p) in fields {
-                collect_match_pat_names(p, bound);
+                collect_match_pat_names(p, arm_vars, bound);
             }
         }
         MatchPat::Wild
@@ -11955,38 +12950,81 @@ impl Evaluator<'_> {
     fn collect_iter_items(&mut self, iter_val: Value, line: u32) -> EvalResult<Vec<IterItem>> {
         match iter_val {
             Value::List(rc) => {
+                self.reserve_bytes(
+                    rc.len().saturating_mul(size_of::<IterItem>()),
+                    "for List",
+                    line,
+                )?;
                 if Rc::strong_count(&rc) == 1 {
                     Ok(Rc::unwrap_or_clone(rc)
                         .into_iter()
-                        .map(IterItem::Elem)
+                        .map(|v| IterItem::Elem(v.fork_if_shared()))
                         .collect())
                 } else {
-                    Ok(rc.iter().cloned().map(IterItem::Elem).collect())
+                    Ok(rc
+                        .iter()
+                        .map(|v| IterItem::Elem(v.clone().fork_if_shared()))
+                        .collect())
                 }
             }
-            Value::Str(s) => Ok(s.chars().map(|c| IterItem::Elem(Value::Char(c))).collect()),
-            Value::Bytes(bs) => Ok(bs
-                .iter()
-                .map(|b| {
-                    IterItem::Elem(Value::sized_int(SizedIntVal::Unsigned(
-                        SizedIntKind::U8,
-                        u128::from(*b),
-                    )))
-                })
-                .collect()),
-            Value::Set(rc) => Ok(rc.iter().map(|o| IterItem::Elem(o.0.clone())).collect()),
-            Value::Dict(rc) => Ok(rc
-                .iter()
-                .map(|(k, v)| IterItem::DictEntry {
-                    key: k.0.clone(),
-                    value: Some(v.clone()),
-                })
-                .collect()),
-            Value::Grid(g) => Ok(g
-                .positions()
-                .into_iter()
-                .map(|(x, y)| IterItem::Elem(pair_val(x, y)))
-                .collect()),
+            Value::Str(s) => {
+                let n = s.chars().count();
+                self.reserve_bytes(n.saturating_mul(size_of::<IterItem>()), "for Str", line)?;
+                Ok(s.chars().map(|c| IterItem::Elem(Value::Char(c))).collect())
+            }
+            Value::Bytes(bs) => {
+                self.reserve_bytes(
+                    bs.len().saturating_mul(size_of::<IterItem>()),
+                    "for Bytes",
+                    line,
+                )?;
+                Ok(bs
+                    .iter()
+                    .map(|b| {
+                        IterItem::Elem(Value::sized_int(SizedIntVal::Unsigned(
+                            SizedIntKind::U8,
+                            u128::from(*b),
+                        )))
+                    })
+                    .collect())
+            }
+            Value::Set(rc) => {
+                self.reserve_bytes(
+                    rc.len().saturating_mul(size_of::<IterItem>()),
+                    "for Set",
+                    line,
+                )?;
+                Ok(rc
+                    .iter()
+                    .map(|o| IterItem::Elem(o.0.clone().fork_if_shared()))
+                    .collect())
+            }
+            Value::Dict(rc) => {
+                self.reserve_bytes(
+                    rc.len().saturating_mul(size_of::<IterItem>()),
+                    "for Dict",
+                    line,
+                )?;
+                Ok(rc
+                    .iter()
+                    .map(|(k, v)| IterItem::DictEntry {
+                        key: k.0.clone().fork_if_shared(),
+                        value: Some(v.clone().fork_if_shared()),
+                    })
+                    .collect())
+            }
+            Value::Grid(g) => {
+                let bytes = g
+                    .w
+                    .saturating_mul(g.h)
+                    .saturating_mul(size_of::<IterItem>().saturating_add(3 * size_of::<Value>()));
+                check_single_alloc(bytes, "for Grid", line)?;
+                self.reserve_bytes(bytes, "for Grid", line)?;
+                Ok(g.positions()
+                    .into_iter()
+                    .map(|(x, y)| IterItem::Elem(pair_val(x, y)))
+                    .collect())
+            }
             Value::Bits(b) => {
                 let n = b.count_usize();
                 self.reserve_bytes(
@@ -12008,11 +13046,20 @@ impl Evaluator<'_> {
                 Ok(out)
             }
             Value::Geom(g) => match g.as_ref() {
-                GeomValue::Box2(r) => Ok(r
-                    .positions_checked(line)?
-                    .into_iter()
-                    .map(|(x, y)| IterItem::Elem(pair_val(x, y)))
-                    .collect()),
+                GeomValue::Box2(r) => {
+                    let pts = r.positions_checked(line)?;
+                    self.reserve_bytes(
+                        pts.len().saturating_mul(
+                            size_of::<IterItem>().saturating_add(3 * size_of::<Value>()),
+                        ),
+                        "for Box2",
+                        line,
+                    )?;
+                    Ok(pts
+                        .into_iter()
+                        .map(|(x, y)| IterItem::Elem(pair_val(x, y)))
+                        .collect())
+                }
                 _ => Err(EvalError::runtime(
                     line,
                     "значение нельзя перебирать в цикле",
@@ -12036,14 +13083,14 @@ fn bind_simple_pattern(
         Pattern::Wild => Ok(()),
         Pattern::Name(name) => {
             if name != "_" {
-                scope.insert(name.clone(), val);
+                scope.insert(name.clone(), val.fork_if_shared());
             }
             Ok(())
         }
         Pattern::Tuple { parts, .. } => match val {
             Value::Tuple(vs) if vs.len() == parts.len() => {
                 for (p, v) in parts.iter().zip(vs.iter()) {
-                    bind_simple_pattern(p, v.clone(), scope, line)?;
+                    bind_simple_pattern(p, v.clone().fork_if_shared(), scope, line)?;
                 }
                 Ok(())
             }
@@ -12059,7 +13106,7 @@ fn bind_simple_pattern(
                     ));
                 }
                 for (p, v) in parts.iter().zip(vs.iter()) {
-                    bind_simple_pattern(p, v.clone(), scope, line)?;
+                    bind_simple_pattern(p, v.clone().fork_if_shared(), scope, line)?;
                 }
                 Ok(())
             }
@@ -12071,6 +13118,7 @@ fn bind_simple_pattern(
 fn bind_loop_pattern(
     pattern: &Pattern,
     elem_ty: &Type,
+    iter_is_bytes_or_slice: bool,
     index: i64,
     item: IterItem,
     scope: &mut HashMap<String, Value>,
@@ -12081,7 +13129,7 @@ fn bind_loop_pattern(
             Pattern::Wild => Ok(()),
             Pattern::Name(name) => {
                 if name != "_" {
-                    scope.insert(name.clone(), key);
+                    scope.insert(name.clone(), key.fork_if_shared());
                 }
                 Ok(())
             }
@@ -12096,7 +13144,10 @@ fn bind_loop_pattern(
                             format!("в словаре нет ключа {}", key.to_debug_key()),
                         )
                     })?;
-                    Ok(Value::tuple(vec![key.clone(), v]))
+                    Ok(Value::tuple(vec![
+                        key.clone().fork_if_shared(),
+                        v.fork_if_shared(),
+                    ]))
                 };
                 if parts.len() == 2 && (plain || *paren) {
                     let kv = entry_val()?;
@@ -12111,13 +13162,22 @@ fn bind_loop_pattern(
                 }
             }
         },
-        IterItem::Elem(elem) => bind_elem_pattern(pattern, elem_ty, index, elem, scope, line),
+        IterItem::Elem(elem) => bind_elem_pattern(
+            pattern,
+            elem_ty,
+            iter_is_bytes_or_slice,
+            index,
+            elem,
+            scope,
+            line,
+        ),
     }
 }
 
 fn bind_elem_pattern(
     pattern: &Pattern,
     elem_ty: &Type,
+    iter_is_bytes_or_slice: bool,
     index: i64,
     elem: Value,
     scope: &mut HashMap<String, Value>,
@@ -12127,7 +13187,7 @@ fn bind_elem_pattern(
         Pattern::Wild => Ok(()),
         Pattern::Name(name) => {
             if name != "_" {
-                scope.insert(name.clone(), elem);
+                scope.insert(name.clone(), elem.fork_if_shared());
             }
             Ok(())
         }
@@ -12147,14 +13207,19 @@ fn bind_elem_pattern(
                 };
                 let ts = tuple_items.unwrap();
                 for ((p, t), v) in parts.iter().zip(ts).zip(vs.iter()) {
-                    bind_elem_pattern(p, t, index, v.clone(), scope, line)?;
+                    bind_elem_pattern(p, t, false, index, v.clone().fork_if_shared(), scope, line)?;
                 }
                 Ok(())
             } else if matches!(elem_ty, Type::List(_)) && !*paren && parts.len() != 2 && plain {
                 bind_simple_pattern(pattern, elem, scope, line)
+            } else if iter_is_bytes_or_slice && parts.len() == 2 {
+                let idx_val =
+                    Value::sized_int(SizedIntVal::Unsigned(SizedIntKind::Usize, index as u128));
+                bind_simple_pattern(&parts[0], idx_val, scope, line)?;
+                bind_elem_pattern(&parts[1], elem_ty, false, index, elem, scope, line)
             } else if !*paren && parts.len() == 2 {
                 bind_simple_pattern(&parts[0], Value::Int(index), scope, line)?;
-                bind_elem_pattern(&parts[1], elem_ty, index, elem, scope, line)
+                bind_elem_pattern(&parts[1], elem_ty, false, index, elem, scope, line)
             } else {
                 bind_simple_pattern(pattern, elem, scope, line)
             }

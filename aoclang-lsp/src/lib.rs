@@ -71,6 +71,22 @@ impl LspServer {
             let id = msg.get("id").cloned();
 
             match method.as_deref() {
+                Some("exit") => {
+                    return Ok(if self.shutdown_requested { 0 } else { 1 });
+                }
+                _ if self.shutdown_requested => {
+                    if let Some(req_id) = id {
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32600,
+                                "message": "Invalid Request: server is shutting down"
+                            }
+                        });
+                        write_message(&mut writer, &resp)?;
+                    }
+                }
                 Some("initialize") => {
                     if let Some(params) = msg.get("params") {
                         self.root_path = params
@@ -84,44 +100,45 @@ impl LspServer {
                                     .map(PathBuf::from)
                             });
                     }
-                    let resp = json!({
-                        "jsonrpc": "2.0",
-                        "id": id.unwrap_or(Value::Null),
-                        "result": {
-                            "capabilities": {
-                                "textDocumentSync": {
-                                    "openClose": true,
-                                    "change": 1,
-                                    "save": { "includeText": true }
+                    if let Some(req_id) = id {
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "capabilities": {
+                                    "textDocumentSync": {
+                                        "openClose": true,
+                                        "change": 1,
+                                        "save": { "includeText": true }
+                                    },
+                                    "hoverProvider": true,
+                                    "completionProvider": {
+                                        "triggerCharacters": [".", ":", "@"]
+                                    },
+                                    "definitionProvider": true,
+                                    "documentSymbolProvider": true,
+                                    "foldingRangeProvider": true
                                 },
-                                "hoverProvider": true,
-                                "completionProvider": {
-                                    "triggerCharacters": [".", ":", "@"]
-                                },
-                                "definitionProvider": true,
-                                "documentSymbolProvider": true,
-                                "foldingRangeProvider": true
-                            },
-                            "serverInfo": {
-                                "name": "aoclang-lsp",
-                                "version": env!("CARGO_PKG_VERSION")
+                                "serverInfo": {
+                                    "name": "aoclang-lsp",
+                                    "version": env!("CARGO_PKG_VERSION")
+                                }
                             }
-                        }
-                    });
-                    write_message(&mut writer, &resp)?;
+                        });
+                        write_message(&mut writer, &resp)?;
+                    }
                 }
                 Some("initialized") => {}
                 Some("shutdown") => {
                     self.shutdown_requested = true;
-                    let resp = json!({
-                        "jsonrpc": "2.0",
-                        "id": id.unwrap_or(Value::Null),
-                        "result": Value::Null
-                    });
-                    write_message(&mut writer, &resp)?;
-                }
-                Some("exit") => {
-                    return Ok(if self.shutdown_requested { 0 } else { 1 });
+                    if let Some(req_id) = id {
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": Value::Null
+                        });
+                        write_message(&mut writer, &resp)?;
+                    }
                 }
                 Some("textDocument/didOpen") => {
                     if let Some(td) = msg.pointer("/params/textDocument")
@@ -191,64 +208,74 @@ impl LspServer {
                     }
                 }
                 Some("textDocument/hover") => {
-                    let result = msg
-                        .get("params")
-                        .and_then(|p| self.handle_hover(p))
-                        .unwrap_or(Value::Null);
-                    let resp = json!({
-                        "jsonrpc": "2.0",
-                        "id": id.unwrap_or(Value::Null),
-                        "result": result
-                    });
-                    write_message(&mut writer, &resp)?;
+                    if let Some(req_id) = id {
+                        let result = msg
+                            .get("params")
+                            .and_then(|p| self.handle_hover(p))
+                            .unwrap_or(Value::Null);
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": result
+                        });
+                        write_message(&mut writer, &resp)?;
+                    }
                 }
                 Some("textDocument/completion") => {
-                    let result = msg
-                        .get("params")
-                        .map(|p| self.handle_completion(p))
-                        .unwrap_or_else(|| json!([]));
-                    let resp = json!({
-                        "jsonrpc": "2.0",
-                        "id": id.unwrap_or(Value::Null),
-                        "result": result
-                    });
-                    write_message(&mut writer, &resp)?;
+                    if let Some(req_id) = id {
+                        let result = msg
+                            .get("params")
+                            .map(|p| self.handle_completion(p))
+                            .unwrap_or_else(|| json!([]));
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": result
+                        });
+                        write_message(&mut writer, &resp)?;
+                    }
                 }
                 Some("textDocument/definition") => {
-                    let result = msg
-                        .get("params")
-                        .and_then(|p| self.handle_definition(p))
-                        .unwrap_or(Value::Null);
-                    let resp = json!({
-                        "jsonrpc": "2.0",
-                        "id": id.unwrap_or(Value::Null),
-                        "result": result
-                    });
-                    write_message(&mut writer, &resp)?;
+                    if let Some(req_id) = id {
+                        let result = msg
+                            .get("params")
+                            .and_then(|p| self.handle_definition(p))
+                            .unwrap_or(Value::Null);
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": result
+                        });
+                        write_message(&mut writer, &resp)?;
+                    }
                 }
                 Some("textDocument/documentSymbol") => {
-                    let result = msg
-                        .get("params")
-                        .map(|p| self.handle_document_symbol(p))
-                        .unwrap_or_else(|| json!([]));
-                    let resp = json!({
-                        "jsonrpc": "2.0",
-                        "id": id.unwrap_or(Value::Null),
-                        "result": result
-                    });
-                    write_message(&mut writer, &resp)?;
+                    if let Some(req_id) = id {
+                        let result = msg
+                            .get("params")
+                            .map(|p| self.handle_document_symbol(p))
+                            .unwrap_or_else(|| json!([]));
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": result
+                        });
+                        write_message(&mut writer, &resp)?;
+                    }
                 }
                 Some("textDocument/foldingRange") => {
-                    let result = msg
-                        .get("params")
-                        .map(|p| self.handle_folding_range(p))
-                        .unwrap_or_else(|| json!([]));
-                    let resp = json!({
-                        "jsonrpc": "2.0",
-                        "id": id.unwrap_or(Value::Null),
-                        "result": result
-                    });
-                    write_message(&mut writer, &resp)?;
+                    if let Some(req_id) = id {
+                        let result = msg
+                            .get("params")
+                            .map(|p| self.handle_folding_range(p))
+                            .unwrap_or_else(|| json!([]));
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": result
+                        });
+                        write_message(&mut writer, &resp)?;
+                    }
                 }
                 Some(_) => {
                     if let Some(req_id) = id {
@@ -366,6 +393,23 @@ impl LspServer {
             .collect()
     }
 
+    fn read_doc_or_disk(&self, path: &Path) -> Option<(String, String)> {
+        let norm = aoclang_core::module_graph::module_path(path);
+        let canon = std::fs::canonicalize(path).ok();
+        if let Some(open) = self.documents.values().find(|d| {
+            d.path.as_deref().is_some_and(|dp| {
+                aoclang_core::module_graph::module_path(dp) == norm
+                    || canon
+                        .as_ref()
+                        .is_some_and(|c| std::fs::canonicalize(dp).ok().as_ref() == Some(c))
+            })
+        }) {
+            return Some((open.uri.clone(), open.text.clone()));
+        }
+        let text = std::fs::read_to_string(path).ok()?;
+        Some((path_to_uri(path), text))
+    }
+
     fn refresh_importers<W: Write>(&mut self, uri: &str, writer: &mut W) -> io::Result<()> {
         let Some(path) = uri_to_path(uri) else {
             return Ok(());
@@ -377,10 +421,14 @@ impl LspServer {
             .filter(|d| {
                 d.uri != uri
                     && match &d.analyzed {
-                        AnalyzedDoc::Aoc(unit) => unit.dependencies.contains(&path),
-                        AnalyzedDoc::Rust(units) => units
-                            .iter()
-                            .any(|(_, unit)| unit.dependencies.contains(&path)),
+                        AnalyzedDoc::Aoc(unit) => {
+                            unit.dependencies.contains(&path)
+                                || unit.diagnostics.iter().any(|diag| !diag.is_warning)
+                        }
+                        AnalyzedDoc::Rust(units) => units.iter().any(|(_, unit)| {
+                            unit.dependencies.contains(&path)
+                                || unit.diagnostics.iter().any(|diag| !diag.is_warning)
+                        }),
                     }
             })
             .map(|d| d.uri.clone())
@@ -489,15 +537,19 @@ impl LspServer {
         let uri = params
             .pointer("/textDocument/uri")
             .and_then(Value::as_str)?;
-        let lsp_line = params.pointer("/position/line").and_then(Value::as_u64)? as u32;
-        let lsp_char = params
-            .pointer("/position/character")
-            .and_then(Value::as_u64)? as u32;
+        let lsp_line =
+            u32::try_from(params.pointer("/position/line").and_then(Value::as_u64)?).ok()?;
+        let lsp_char = u32::try_from(
+            params
+                .pointer("/position/character")
+                .and_then(Value::as_u64)?,
+        )
+        .ok()?;
         let doc = self.documents.get(uri)?;
 
         match &doc.analyzed {
             AnalyzedDoc::Aoc(unit) => {
-                let unit_line = lsp_line + 1;
+                let unit_line = lsp_line.checked_add(1)?;
                 let line_text = line_slice_trimmed(&doc.text, unit_line);
                 let unit_col = utf16_to_char_col(line_text, lsp_char);
                 let hover = unit.hover_at(unit_line, unit_col)?;
@@ -510,8 +562,8 @@ impl LspServer {
                         "value": hover.markdown
                     },
                     "range": {
-                        "start": { "line": hover.line - 1, "character": s_char },
-                        "end": { "line": hover.line - 1, "character": e_char }
+                        "start": { "line": hover.line.saturating_sub(1), "character": s_char },
+                        "end": { "line": hover.line.saturating_sub(1), "character": e_char }
                     }
                 }))
             }
@@ -558,12 +610,18 @@ impl LspServer {
         let Some(doc) = self.documents.get(uri) else {
             return json!([]);
         };
-        let lsp_line = lsp_line as u32;
-        let lsp_char = lsp_char as u32;
+        let Ok(lsp_line) = u32::try_from(lsp_line) else {
+            return json!([]);
+        };
+        let Ok(lsp_char) = u32::try_from(lsp_char) else {
+            return json!([]);
+        };
 
         let candidates = match &doc.analyzed {
             AnalyzedDoc::Aoc(unit) => {
-                let unit_line = lsp_line + 1;
+                let Some(unit_line) = lsp_line.checked_add(1) else {
+                    return json!([]);
+                };
                 let line_text = line_slice_trimmed(&doc.text, unit_line);
                 let unit_col = utf16_to_char_col(line_text, lsp_char);
                 unit.complete_at(unit_line, unit_col)
@@ -609,20 +667,24 @@ impl LspServer {
         let uri = params
             .pointer("/textDocument/uri")
             .and_then(Value::as_str)?;
-        let lsp_line = params.pointer("/position/line").and_then(Value::as_u64)? as u32;
-        let lsp_char = params
-            .pointer("/position/character")
-            .and_then(Value::as_u64)? as u32;
+        let lsp_line =
+            u32::try_from(params.pointer("/position/line").and_then(Value::as_u64)?).ok()?;
+        let lsp_char = u32::try_from(
+            params
+                .pointer("/position/character")
+                .and_then(Value::as_u64)?,
+        )
+        .ok()?;
         let doc = self.documents.get(uri)?;
 
         match &doc.analyzed {
             AnalyzedDoc::Aoc(unit) => {
-                let unit_line = lsp_line + 1;
+                let unit_line = lsp_line.checked_add(1)?;
                 let line_text = line_slice_trimmed(&doc.text, unit_line);
                 let unit_col = utf16_to_char_col(line_text, lsp_char);
                 let def = unit.definition_at(unit_line, unit_col)?;
                 let (target_uri, target_text) = match &def.target_file {
-                    Some(p) => (path_to_uri(p), std::fs::read_to_string(p).ok()?),
+                    Some(p) => self.read_doc_or_disk(p)?,
                     None => (doc.uri.clone(), doc.text.clone()),
                 };
                 let tline = line_slice_trimmed(&target_text, def.line);
@@ -643,12 +705,14 @@ impl LspServer {
                         && let Some(def) = unit.definition_at(unit_line, unit_col)
                     {
                         if let Some(ref ext_path) = def.target_file {
-                            let target_text = std::fs::read_to_string(ext_path).unwrap_or_default();
+                            let (target_uri, target_text) = self
+                                .read_doc_or_disk(ext_path)
+                                .unwrap_or_else(|| (path_to_uri(ext_path), String::new()));
                             let tline = line_slice_trimmed(&target_text, def.line);
                             let s_char = char_col_to_utf16(tline, def.col);
                             let e_char = char_col_to_utf16(tline, def.end_col);
                             return Some(json!({
-                                "uri": path_to_uri(ext_path),
+                                "uri": target_uri,
                                 "range": {
                                     "start": { "line": def.line.saturating_sub(1), "character": s_char },
                                     "end": { "line": def.line.saturating_sub(1), "character": e_char }
@@ -824,12 +888,12 @@ fn doc_symbol_to_json_aoc(sym: &DocumentSymbolInfo, doc_text: &str) -> Value {
         "name": sym.name,
         "kind": sym.kind,
         "range": {
-            "start": { "line": start_line_1 - 1, "character": 0 },
-            "end": { "line": end_line_1 - 1, "character": end_char }
+            "start": { "line": start_line_1.saturating_sub(1), "character": 0 },
+            "end": { "line": end_line_1.saturating_sub(1), "character": end_char }
         },
         "selectionRange": {
-            "start": { "line": sel_line_1 - 1, "character": sel_start },
-            "end": { "line": sel_line_1 - 1, "character": sel_end }
+            "start": { "line": sel_line_1.saturating_sub(1), "character": sel_start },
+            "end": { "line": sel_line_1.saturating_sub(1), "character": sel_end }
         },
         "children": children
     });
@@ -959,24 +1023,33 @@ fn apply_incremental_edit(text: &mut String, range: &Value, replacement: &str) {
         *text = replacement.to_string();
         return;
     };
-    let start_byte = lsp_pos_to_byte(text, s_line as u32, s_char as u32);
-    let end_byte = lsp_pos_to_byte(text, e_line as u32, e_char as u32).max(start_byte);
+    let start_byte = lsp_pos_to_byte(
+        text,
+        u32::try_from(s_line).unwrap_or(u32::MAX),
+        u32::try_from(s_char).unwrap_or(u32::MAX),
+    );
+    let end_byte = lsp_pos_to_byte(
+        text,
+        u32::try_from(e_line).unwrap_or(u32::MAX),
+        u32::try_from(e_char).unwrap_or(u32::MAX),
+    )
+    .max(start_byte);
     text.replace_range(start_byte..end_byte, replacement);
 }
 
 fn lsp_pos_to_byte(text: &str, line_0based: u32, utf16_col: u32) -> usize {
     let mut line_start = 0usize;
     for (cur_line, part) in text.split_inclusive('\n').enumerate() {
-        if cur_line as u32 == line_0based {
+        if u32::try_from(cur_line).ok() == Some(line_0based) {
             let line_no_nl = part.strip_suffix('\n').unwrap_or(part);
             let line_trimmed = line_no_nl.strip_suffix('\r').unwrap_or(line_no_nl);
             let mut utf16 = 0u32;
             for (b, ch) in line_trimmed.char_indices() {
                 let len = ch.len_utf16() as u32;
-                if utf16 + len > utf16_col {
+                if utf16.saturating_add(len) > utf16_col {
                     return line_start + b;
                 }
-                utf16 += len;
+                utf16 = utf16.saturating_add(len);
             }
             return line_start + line_trimmed.len();
         }

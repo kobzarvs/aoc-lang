@@ -1,7 +1,7 @@
 //! Synchronize a project-supplied Cargo.lock without replacing Cargo's resolved
 //! lockfile every time the generated crate is built.
 
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::Path;
 
@@ -23,13 +23,7 @@ fn sync(project_root: &Path, build_dir: &Path) -> io::Result<()> {
 
     // Serialize the marker and destination updates across concurrent CLI builds.
     // The guard file keeps its inode; the OS releases its lock even after a crash.
-    let guard = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(build_dir.join(".aoc-project-lock.guard"))?;
-    guard.lock()?;
+    let _guard = crate::build_dir::lock_build_guard(build_dir)?;
 
     let destination = build_dir.join("Cargo.lock");
     let temp = build_dir.join(".aoc-project-lock.new");
@@ -41,7 +35,13 @@ fn sync(project_root: &Path, build_dir: &Path) -> io::Result<()> {
 
     if let Some(seed) = seed {
         if !interrupted && previous.as_ref() == Some(&seed) {
-            match fs::metadata(&destination) {
+            match fs::symlink_metadata(&destination) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err(io::Error::other(format!(
+                        "{} является символической ссылкой",
+                        destination.display()
+                    )));
+                }
                 Ok(metadata) if metadata.is_file() => return Ok(()),
                 Ok(_) => {
                     return Err(io::Error::other(format!(

@@ -13,6 +13,8 @@ module.exports = grammar({
 
     _item: ($) =>
       choice(
+        $.directive,
+        $.attribute,
         $.section_header,
         $.function_definition,
         $.do_block,
@@ -46,6 +48,8 @@ module.exports = grammar({
       ),
 
     comment: (_) => token(seq("//", /[^\n]*/)),
+    directive: (_) => token(/#[ \t]*[A-Za-z_][A-Za-z0-9_]*/),
+    attribute: (_) => token(/@[A-Za-z_][A-Za-z0-9_]*/),
 
     section_header: ($) =>
       prec(
@@ -138,8 +142,9 @@ module.exports = grammar({
             $.escape_sequence,
             $.escaped_brace,
             $.template_placeholder,
-            /[^"\\{\n]+/,
-            "{"
+            /[^"\\{}\n]+/,
+            "{",
+            "}"
           )
         ),
         '"'
@@ -151,10 +156,7 @@ module.exports = grammar({
         repeat(
           choice(
             $.escape_sequence,
-            $.escaped_brace,
-            $.template_placeholder,
-            /[^'\\{\n]+/,
-            "{"
+            /[^'\\\n]+/
           )
         ),
         "'"
@@ -162,14 +164,7 @@ module.exports = grammar({
 
     escape_sequence: (_) => token.immediate(seq("\\", /./)),
     escaped_brace: (_) => token.immediate(choice("{{", "}}")),
-    template_placeholder: (_) =>
-      token.immediate(
-        seq(
-          "{",
-          choice("int", "uint", "float", "ident", "word", "char", "rest", "ws", "_"),
-          "}"
-        )
-      ),
+    template_placeholder: (_) => token.immediate(/\{[^{}"\n]+\}/),
 
     float: (_) =>
       token(
@@ -253,12 +248,13 @@ module.exports = grammar({
         "&",
         "|",
         "^",
-        "!"
+        "!",
+        "?"
       ),
 
     punctuation: (_) => choice(",", ";", ":", "."),
 
-    mut_identifier: (_) => token(/[a-z_][A-Za-z0-9_]*!/),
+    mut_identifier: ($) => seq(alias($.identifier, "name"), token.immediate("!")),
     identifier: (_) => /[A-Za-z_][A-Za-z0-9_]*/,
   },
 });

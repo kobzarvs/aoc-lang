@@ -118,5 +118,77 @@
     "profile": "core",
     "policy": "",
     "line": null
+  },
+  {
+    "name": "unary_neg_saturating",
+    "code": "fn main():\n    m: i64 = -9223372036854775807 - 1\n    t: (i8, i8) = (-128 as i8, 5 as i8)\n    print(-m, -t)\n",
+    "output": "9223372036854775807 (127, -5)\n",
+    "profile": "core",
+    "policy": "saturating",
+    "line": null
+  },
+  {
+    "name": "pow_sized_saturating",
+    "code": "fn main():\n    u2: u8 = 2\n    u8e: u8 = 8\n    n2: i8 = -2\n    i7: i8 = 7\n    i8e: i8 = 8\n    print(u2 ** u8e, n2 ** i7, n2 ** i8e)\n",
+    "output": "255 -128 127\n",
+    "profile": "core",
+    "policy": "saturating",
+    "line": null
+  },
+  {
+    "name": "pow_sized_wrapping",
+    "code": "fn main():\n    u2: u8 = 2\n    u8e: u8 = 8\n    n3: i8 = -3\n    i5: i8 = 5\n    print(u2 ** u8e, n3 ** i5)\n",
+    "output": "0 13\n",
+    "profile": "core",
+    "policy": "wrapping",
+    "line": null
+  },
+  {
+    "name": "float_f32_ieee",
+    "code": "fn main():\n    zero: f32 = 0.0 as f32\n    one: f32 = 1.0 as f32\n    five: f32 = 5.0 as f32\n    three: f32 = 3.0 as f32\n    b: f32 = five % zero\n    print(one / zero, b != b, -five % three)\n",
+    "output": "inf true -2.0\n",
+    "profile": "core",
+    "policy": "",
+    "line": null
+  },
+  {
+    "name": "rem_trunc_min",
+    "code": "fn main():\n    m: i64 = -9223372036854775807 - 1\n    m8: i8 = -128\n    n1: i8 = -1\n    print(m.rem_trunc(-1), m8.rem_trunc(n1))\n",
+    "output": "0 0\n",
+    "profile": "core",
+    "policy": "",
+    "line": null
+  },
+  {
+    "name": "tuple_sized_f32_saturating",
+    "code": "fn main():\n    u200: u8 = 200\n    u10: u8 = 10\n    u100: u8 = 100\n    u250: u8 = 250\n    zero: f32 = 0.0 as f32\n    one: f32 = 1.0 as f32\n    two: f32 = 2.0 as f32\n    print((u200, u10) + (u100, u250), ((one, two) / zero)[0])\n",
+    "output": "(255, 255) inf\n",
+    "profile": "core",
+    "policy": "saturating",
+    "line": null
+  },
+  {
+    "name": "bytes_utf8_and_for",
+    "code": "fn main():\n    b = Bytes::new()\n    b.push(255 as u8)\n    b.push(65 as u8)\n    print(b.to_str(), b.decode())\n    for (i, c) in b:\n        print(i, c)\n",
+    "output": "\ufffdA \ufffdA\n0 255\n1 65\n",
+    "profile": "core",
+    "policy": "",
+    "line": null
+  },
+  {
+    "name": "parse_no_trim_reject",
+    "code": "fn main():\n    print(i32(\" 42\"))\n",
+    "output": "parse error",
+    "profile": "core",
+    "policy": "",
+    "line": 2
+  },
+  {
+    "name": "s9_set_eq",
+    "code": "fn main():\n    print({1} == {1}, {1, 2} == {2, 1}, {1} == {2})\n",
+    "output": "true true false\n",
+    "profile": "core",
+    "policy": "",
+    "line": null
   }
 ]

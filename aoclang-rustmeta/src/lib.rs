@@ -1,7 +1,7 @@
 //! Извлекает публичный API Rust-крейтов (функции, структуры, перечисления, трейты,
 //! алиасы типов, константы, макросы, реэкспорты) без привязки `syn` к `aoclang-core`.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -748,6 +748,13 @@ pub fn extract_with_cache(
     extract_with_cache_for_cfg(crate_name, crate_root, cache_dir, &CfgContext::host(), None)
 }
 
+fn is_valid_crate_ident(s: &str) -> bool {
+    !s.is_empty()
+        && !s.contains(['/', '\\', '\0', '.'])
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 /// Как `extract_with_cache`, но с учётом целевого `CfgContext` и опционального пути `[lib] path`.
 pub fn extract_with_cache_for_cfg(
     crate_name: &str,
@@ -756,6 +763,9 @@ pub fn extract_with_cache_for_cfg(
     cfg: &CfgContext,
     lib_entry: Option<&Path>,
 ) -> Result<RustCrateMeta, String> {
+    if !is_valid_crate_ident(crate_name) {
+        return Err(format!("некорректное имя Rust-крейта «{crate_name}»"));
+    }
     let src_dir = if crate_root.join("src").is_dir() {
         crate_root.join("src")
     } else if let Some(entry_parent) = lib_entry.and_then(Path::parent).filter(|p| p.is_dir()) {
@@ -885,13 +895,10 @@ pub fn cargo_check_json_manifest_paths(manifest_path: &Path) -> Vec<PathBuf> {
     for line in stdout.lines() {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(line)
             && v.get("reason").and_then(|r| r.as_str()) == Some("compiler-artifact")
-            && let Some(mp) = v
-                .get("target")
-                .and_then(|t| t.get("src_path"))
-                .and_then(|s| s.as_str())
+            && let Some(mp) = v.get("manifest_path").and_then(|s| s.as_str())
         {
             let p = PathBuf::from(mp);
-            if let Some(parent) = p.parent().and_then(|d| d.parent()) {
+            if let Some(parent) = p.parent() {
                 out.push(parent.to_path_buf());
             }
         }
@@ -911,6 +918,9 @@ pub fn extract_from_src_dir_for_cfg(
     cfg: &CfgContext,
     lib_entry: Option<&Path>,
 ) -> Result<RustCrateMeta, String> {
+    if !is_valid_crate_ident(crate_name) {
+        return Err(format!("некорректное имя Rust-крейта «{crate_name}»"));
+    }
     let lib_rs = if let Some(entry) = lib_entry
         && entry.is_file()
     {
@@ -932,6 +942,14 @@ pub fn extract_from_src_dir_for_cfg(
     };
     let mut visited = HashSet::new();
     let mut visited_cfg_out = HashSet::new();
+    let mut all_fns: Vec<RustFnMeta> = Vec::new();
+    let mut all_structs: Vec<RustStructMeta> = Vec::new();
+    let mut all_enums: Vec<RustEnumMeta> = Vec::new();
+    let mut all_traits: Vec<RustTraitMeta> = Vec::new();
+    let mut all_type_aliases: Vec<(String, String)> = Vec::new();
+    let mut all_consts: Vec<(String, String)> = Vec::new();
+    let mut all_reexports: Vec<(String, String)> = Vec::new();
+    let mut pub_mod_paths: HashSet<String> = HashSet::new();
     let mut struct_idx: BTreeMap<String, usize> = BTreeMap::new();
     let mut enum_idx: BTreeMap<String, usize> = BTreeMap::new();
     let mut pending_impls: Vec<(String, Vec<RustFnMeta>)> = Vec::new();
@@ -943,29 +961,297 @@ pub fn extract_from_src_dir_for_cfg(
         cfg,
         visited: &mut visited,
         visited_cfg_out: &mut visited_cfg_out,
-        meta: &mut meta,
+        crate_name: &root_mod,
+        source_files: &mut meta.source_files,
+        macros: &mut meta.macros,
+        all_fns: &mut all_fns,
+        all_structs: &mut all_structs,
+        all_enums: &mut all_enums,
+        all_traits: &mut all_traits,
+        all_type_aliases: &mut all_type_aliases,
+        all_consts: &mut all_consts,
+        all_reexports: &mut all_reexports,
+        pub_mod_paths: &mut pub_mod_paths,
         struct_idx: &mut struct_idx,
         enum_idx: &mut enum_idx,
         pending_impls: &mut pending_impls,
         raw_cfg_out_fns: &mut raw_cfg_out_fns,
         active_glob_mods: &mut active_glob_mods,
     };
-    extract_module_file(&lib_rs, &root_mod, false, &mut state)?;
+    extract_module_file(&lib_rs, &root_mod, false, true, &mut state)?;
     meta.source_files.sort();
     meta.source_files.dedup();
 
-    for (target_name, methods) in pending_impls {
-        if let Some(&idx) = struct_idx.get(&target_name) {
-            meta.structs[idx].methods.extend(methods);
-        } else if let Some(&idx) = enum_idx.get(&target_name) {
-            meta.enums[idx].methods.extend(methods);
-        } else {
-            // Сопоставление по короткому имени в пределах крейта
-            if let Some(s) = meta.structs.iter_mut().find(|s| s.name == target_name) {
-                s.methods.extend(methods);
-            } else if let Some(e) = meta.enums.iter_mut().find(|e| e.name == target_name) {
-                e.methods.extend(methods);
+    let all_non_glob_reexports: HashMap<String, String> = all_reexports
+        .iter()
+        .filter(|(a, _)| !a.ends_with("::*"))
+        .map(|(a, t)| (a.clone(), t.clone()))
+        .collect();
+
+    for (target_full, methods) in pending_impls {
+        let mut resolved_target = target_full.clone();
+        let mut seen_hops = HashSet::new();
+        while !struct_idx.contains_key(&resolved_target)
+            && !enum_idx.contains_key(&resolved_target)
+            && seen_hops.insert(resolved_target.clone())
+        {
+            if let Some(next) = all_non_glob_reexports.get(&resolved_target) {
+                resolved_target = next.clone();
+            } else {
+                break;
             }
+        }
+        if let Some(&idx) = struct_idx.get(&resolved_target) {
+            let canonical_type = all_structs[idx].path.clone();
+            all_structs[idx]
+                .methods
+                .extend(rebind_methods_path(methods, &canonical_type));
+        } else if let Some(&idx) = enum_idx.get(&resolved_target) {
+            let canonical_type = all_enums[idx].path.clone();
+            all_enums[idx]
+                .methods
+                .extend(rebind_methods_path(methods, &canonical_type));
+        } else {
+            let short = resolved_target
+                .rsplit("::")
+                .next()
+                .unwrap_or(&resolved_target);
+            let matching_structs: Vec<usize> = all_structs
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.name == short)
+                .map(|(i, _)| i)
+                .collect();
+            let matching_enums: Vec<usize> = all_enums
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.name == short)
+                .map(|(i, _)| i)
+                .collect();
+            if matching_structs.len() + matching_enums.len() == 1 {
+                if let Some(&idx) = matching_structs.first() {
+                    let canonical_type = all_structs[idx].path.clone();
+                    all_structs[idx]
+                        .methods
+                        .extend(rebind_methods_path(methods, &canonical_type));
+                } else if let Some(&idx) = matching_enums.first() {
+                    let canonical_type = all_enums[idx].path.clone();
+                    all_enums[idx]
+                        .methods
+                        .extend(rebind_methods_path(methods, &canonical_type));
+                }
+            }
+        }
+    }
+
+    let is_in_pub_mod = |path: &str| -> bool {
+        path.rsplit_once("::")
+            .is_some_and(|(parent, _)| pub_mod_paths.contains(parent))
+    };
+
+    // Expand multi-hop and glob (`::*`) reexports across both public and private modules.
+    let fn_by_path: HashMap<String, RustFnMeta> = all_fns
+        .iter()
+        .map(|f| (f.path.clone(), f.clone()))
+        .collect();
+    let struct_by_path: HashMap<String, RustStructMeta> = all_structs
+        .iter()
+        .map(|s| (s.path.clone(), s.clone()))
+        .collect();
+    let enum_by_path: HashMap<String, RustEnumMeta> = all_enums
+        .iter()
+        .map(|e| (e.path.clone(), e.clone()))
+        .collect();
+    let trait_by_path: HashMap<String, RustTraitMeta> = all_traits
+        .iter()
+        .map(|t| (t.path.clone(), t.clone()))
+        .collect();
+    let alias_by_path: HashMap<String, String> = all_type_aliases.iter().cloned().collect();
+    let const_by_path: HashMap<String, String> = all_consts.iter().cloned().collect();
+
+    let mut direct_items_by_mod: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    for path in fn_by_path
+        .keys()
+        .chain(struct_by_path.keys())
+        .chain(enum_by_path.keys())
+        .chain(trait_by_path.keys())
+        .chain(alias_by_path.keys())
+        .chain(const_by_path.keys())
+    {
+        if let Some((parent, name)) = path.rsplit_once("::") {
+            direct_items_by_mod
+                .entry(parent.to_string())
+                .or_default()
+                .push((name.to_string(), path.clone()));
+        }
+    }
+
+    let mut resolved_reexport_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut glob_edges: Vec<(String, String)> = Vec::new();
+    for (alias, target) in &all_reexports {
+        if let Some(alias_mod) = alias.strip_suffix("::*") {
+            if let Some(target_mod) = target.strip_suffix("::*") {
+                glob_edges.push((alias_mod.to_string(), target_mod.to_string()));
+            }
+        } else {
+            resolved_reexport_map
+                .entry(alias.clone())
+                .or_insert_with(|| target.clone());
+        }
+    }
+
+    let mut changed = true;
+    let mut iter_guard = 0usize;
+    while changed && iter_guard < 64 {
+        changed = false;
+        iter_guard += 1;
+
+        // Flatten multi-hop non-glob aliases.
+        let keys: Vec<String> = resolved_reexport_map.keys().cloned().collect();
+        for k in keys {
+            let mut cur = resolved_reexport_map[&k].clone();
+            let mut seen = HashSet::from([k.clone()]);
+            while let Some(next) = resolved_reexport_map.get(&cur) {
+                if !seen.insert(cur.clone()) {
+                    break;
+                }
+                cur = next.clone();
+            }
+            if resolved_reexport_map[&k] != cur {
+                resolved_reexport_map.insert(k, cur);
+                changed = true;
+            }
+        }
+
+        // Expand glob edges from direct items and already-resolved reexports in target_mod.
+        for (alias_mod, target_mod) in &glob_edges {
+            let mut additions: Vec<(String, String)> = Vec::new();
+            if let Some(items) = direct_items_by_mod.get(target_mod) {
+                for (name, path) in items {
+                    additions.push((format!("{alias_mod}::{name}"), path.clone()));
+                }
+            }
+            let prefix = format!("{target_mod}::");
+            for (re_alias, re_target) in &resolved_reexport_map {
+                if let Some(name) = re_alias.strip_prefix(&prefix)
+                    && !name.contains("::")
+                {
+                    additions.push((format!("{alias_mod}::{name}"), re_target.clone()));
+                }
+            }
+            for (new_alias, new_target) in additions {
+                if let std::collections::btree_map::Entry::Vacant(e) =
+                    resolved_reexport_map.entry(new_alias)
+                {
+                    e.insert(new_target);
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // Keep public raw reexports first (preserves compatibility with existing expectations),
+    // plus resolved non-glob public reexports.
+    let mut seen_reexports: HashSet<(String, String)> = HashSet::new();
+    for (alias, target) in &all_reexports {
+        if is_in_pub_mod(alias) && seen_reexports.insert((alias.clone(), target.clone())) {
+            meta.reexports.push((alias.clone(), target.clone()));
+        }
+    }
+    for (alias, target) in &resolved_reexport_map {
+        if is_in_pub_mod(alias) && seen_reexports.insert((alias.clone(), target.clone())) {
+            meta.reexports.push((alias.clone(), target.clone()));
+        }
+    }
+
+    // Emit public direct items first.
+    let mut seen_fns: HashSet<String> = HashSet::new();
+    for f in all_fns {
+        if is_in_pub_mod(&f.path) && seen_fns.insert(f.path.clone()) {
+            meta.fns.push(f);
+        }
+    }
+    let mut seen_structs: HashSet<String> = HashSet::new();
+    for s in all_structs {
+        if is_in_pub_mod(&s.path) && seen_structs.insert(s.path.clone()) {
+            meta.structs.push(s);
+        }
+    }
+    let mut seen_enums: HashSet<String> = HashSet::new();
+    for e in all_enums {
+        if is_in_pub_mod(&e.path) && seen_enums.insert(e.path.clone()) {
+            meta.enums.push(e);
+        }
+    }
+    let mut seen_traits: HashSet<String> = HashSet::new();
+    for t in all_traits {
+        if is_in_pub_mod(&t.path) && seen_traits.insert(t.path.clone()) {
+            meta.traits.push(t);
+        }
+    }
+    let mut seen_aliases: HashSet<String> = HashSet::new();
+    for (p, ty) in all_type_aliases {
+        if is_in_pub_mod(&p) && seen_aliases.insert(p.clone()) {
+            meta.type_aliases.push((p, ty));
+        }
+    }
+    let mut seen_consts: HashSet<String> = HashSet::new();
+    for (p, ty) in all_consts {
+        if is_in_pub_mod(&p) && seen_consts.insert(p.clone()) {
+            meta.consts.push((p, ty));
+        }
+    }
+
+    // Materialize public reexports (including items originating in private modules).
+    for (alias, target) in &resolved_reexport_map {
+        if !is_in_pub_mod(alias) {
+            continue;
+        }
+        let short_name = alias.rsplit("::").next().unwrap_or(alias).to_string();
+        if let Some(orig) = fn_by_path.get(target)
+            && seen_fns.insert(alias.clone())
+        {
+            let mut aliased = orig.clone();
+            aliased.path = alias.clone();
+            aliased.name = short_name.clone();
+            meta.fns.push(aliased);
+        }
+        if let Some(orig) = struct_by_path.get(target)
+            && seen_structs.insert(alias.clone())
+        {
+            let mut aliased = orig.clone();
+            aliased.path = alias.clone();
+            aliased.name = short_name.clone();
+            aliased.methods = rebind_methods_path(aliased.methods, alias);
+            meta.structs.push(aliased);
+        }
+        if let Some(orig) = enum_by_path.get(target)
+            && seen_enums.insert(alias.clone())
+        {
+            let mut aliased = orig.clone();
+            aliased.path = alias.clone();
+            aliased.name = short_name.clone();
+            aliased.methods = rebind_methods_path(aliased.methods, alias);
+            meta.enums.push(aliased);
+        }
+        if let Some(orig) = trait_by_path.get(target)
+            && seen_traits.insert(alias.clone())
+        {
+            let mut aliased = orig.clone();
+            aliased.path = alias.clone();
+            aliased.name = short_name.clone();
+            aliased.methods = rebind_methods_path(aliased.methods, alias);
+            meta.traits.push(aliased);
+        }
+        if let Some(orig_ty) = alias_by_path.get(target)
+            && seen_aliases.insert(alias.clone())
+        {
+            meta.type_aliases.push((alias.clone(), orig_ty.clone()));
+        }
+        if let Some(orig_ty) = const_by_path.get(target)
+            && seen_consts.insert(alias.clone())
+        {
+            meta.consts.push((alias.clone(), orig_ty.clone()));
         }
     }
 
@@ -990,7 +1276,9 @@ pub fn extract_from_src_dir_for_cfg(
             continue;
         }
         if active_paths.contains(target) || !raw_cfg_out_fns.contains(target) {
-            active_paths.insert(alias.clone());
+            if active_paths.contains(target) {
+                active_paths.insert(alias.clone());
+            }
         } else {
             propagated_cfg_out.insert(alias.clone());
         }
@@ -1010,11 +1298,31 @@ pub fn extract_from_src_dir_for_cfg(
     Ok(meta)
 }
 
+fn rebind_methods_path(methods: Vec<RustFnMeta>, target_type_path: &str) -> Vec<RustFnMeta> {
+    methods
+        .into_iter()
+        .map(|mut m| {
+            m.path = format!("{target_type_path}::{}", m.name);
+            m
+        })
+        .collect()
+}
+
 struct ExtractState<'a> {
     cfg: &'a CfgContext,
     visited: &'a mut HashSet<PathBuf>,
     visited_cfg_out: &'a mut HashSet<PathBuf>,
-    meta: &'a mut RustCrateMeta,
+    crate_name: &'a str,
+    source_files: &'a mut Vec<PathBuf>,
+    macros: &'a mut Vec<String>,
+    all_fns: &'a mut Vec<RustFnMeta>,
+    all_structs: &'a mut Vec<RustStructMeta>,
+    all_enums: &'a mut Vec<RustEnumMeta>,
+    all_traits: &'a mut Vec<RustTraitMeta>,
+    all_type_aliases: &'a mut Vec<(String, String)>,
+    all_consts: &'a mut Vec<(String, String)>,
+    all_reexports: &'a mut Vec<(String, String)>,
+    pub_mod_paths: &'a mut HashSet<String>,
     struct_idx: &'a mut BTreeMap<String, usize>,
     enum_idx: &'a mut BTreeMap<String, usize>,
     pending_impls: &'a mut Vec<(String, Vec<RustFnMeta>)>,
@@ -1048,23 +1356,50 @@ fn extract_generics(generics: &syn::Generics) -> Vec<String> {
         .collect()
 }
 
+fn derive_meta_list_has_copy(ml: &syn::MetaList) -> bool {
+    let Ok(paths) = ml.parse_args_with(Punctuated::<syn::Path, Token![,]>::parse_terminated) else {
+        return false;
+    };
+    paths.iter().any(|p| {
+        p.is_ident("Copy")
+            || p.segments.last().is_some_and(|seg| {
+                seg.ident == "Copy"
+                    && (p.segments.len() == 1
+                        || matches!(
+                            p.segments.first().map(|s| s.ident.to_string()).as_deref(),
+                            Some("core" | "std")
+                        ))
+            })
+    })
+}
+
 fn has_copy_derive(attrs: &[syn::Attribute], cfg: &CfgContext) -> bool {
     attrs.iter().any(|a| {
         if a.path().is_ident("derive") {
-            return a.to_token_stream().to_string().contains("Copy");
+            if let syn::Meta::List(ml) = &a.meta {
+                return derive_meta_list_has_copy(ml);
+            }
+            return false;
         }
         if a.path().is_ident("cfg_attr") {
-            let ok = a
+            return a
                 .parse_args_with(|input: ParseStream<'_>| {
                     let cond: CfgExpr = input.parse()?;
                     let _ = input.parse::<Token![,]>()?;
-                    let rest = drain_stream(input);
-                    Ok(eval_cfg_expr(&cond, cfg) != CfgVal::False
-                        && rest.contains("derive")
-                        && rest.contains("Copy"))
+                    if eval_cfg_expr(&cond, cfg) == CfgVal::False {
+                        let _ = drain_stream(input);
+                        return Ok(false);
+                    }
+                    let metas = Punctuated::<syn::Meta, Token![,]>::parse_terminated(input)?;
+                    Ok(metas.into_iter().any(|m| {
+                        matches!(
+                            m,
+                            syn::Meta::List(ref ml)
+                                if ml.path.is_ident("derive") && derive_meta_list_has_copy(ml)
+                        )
+                    }))
                 })
                 .unwrap_or(false);
-            return ok;
         }
         false
     })
@@ -1076,21 +1411,37 @@ fn fn_from_sig(mod_path: &str, sig: &syn::Signature, is_unsafe: bool) -> RustFnM
     for arg in &sig.inputs {
         match arg {
             FnArg::Receiver(rec) => {
-                let rec_str = rec.to_token_stream().to_string();
-                let is_ref = rec_str.trim_start().starts_with('&');
+                let (ty, is_mut_self) = match &rec.kind {
+                    syn::ReceiverKind::Reference(_, _, mut_tok) => {
+                        let is_mut = mut_tok.is_some() || rec.mutability.is_some();
+                        (
+                            if is_mut { "&mut Self" } else { "&Self" }.to_string(),
+                            is_mut,
+                        )
+                    }
+                    syn::ReceiverKind::Typed(_, rec_ty) => {
+                        let mut is_mut = rec.mutability.is_some();
+                        let ty_str = match rec_ty.as_ref() {
+                            Type::Reference(tr)
+                                if matches!(
+                                    tr.elem.as_ref(),
+                                    Type::Path(tp) if tp.path.is_ident("Self")
+                                ) =>
+                            {
+                                is_mut = tr.mutability.is_some();
+                                if is_mut { "&mut Self" } else { "&Self" }.to_string()
+                            }
+                            other => type_to_clean_string(other),
+                        };
+                        (ty_str, is_mut)
+                    }
+                    _ => ("Self".to_string(), rec.mutability.is_some()),
+                };
                 params.push(RustParamMeta {
                     name: "self".to_string(),
-                    ty: if is_ref {
-                        if rec.mutability.is_some() {
-                            "&mut Self".to_string()
-                        } else {
-                            "&Self".to_string()
-                        }
-                    } else {
-                        "Self".to_string()
-                    },
+                    ty,
                     is_self: true,
-                    is_mut_self: rec.mutability.is_some(),
+                    is_mut_self,
                 });
             }
             FnArg::Typed(pt) => {
@@ -1173,6 +1524,33 @@ fn resolve_use_target(
     }
 }
 
+fn resolve_impl_target(
+    crate_name: &str,
+    mod_path: &str,
+    target_base: &str,
+    local_uses: &HashMap<String, String>,
+) -> String {
+    let trimmed = target_base.trim().trim_start_matches("::");
+    if !trimmed.contains("::") {
+        if let Some(aliased) = local_uses.get(trimmed) {
+            return aliased.clone();
+        }
+        return format!("{mod_path}::{trimmed}");
+    }
+    if let Some((first, rest)) = trimmed.split_once("::") {
+        if matches!(first, "crate" | "self" | "super") {
+            return resolve_use_target(crate_name, mod_path, false, trimmed);
+        }
+        if let Some(aliased) = local_uses.get(first) {
+            return format!("{aliased}::{rest}");
+        }
+        if first == crate_name {
+            return trimmed.to_string();
+        }
+    }
+    format!("{mod_path}::{trimmed}")
+}
+
 fn collect_use_tree(prefix: &str, tree: &UseTree, out: &mut Vec<(String, String)>) {
     match tree {
         UseTree::Path(p) => {
@@ -1185,18 +1563,28 @@ fn collect_use_tree(prefix: &str, tree: &UseTree, out: &mut Vec<(String, String)
         }
         UseTree::Name(n) => {
             let ident = n.ident.to_string();
-            let target = if prefix.is_empty() {
-                ident.clone()
+            if ident == "self" {
+                if !prefix.is_empty() {
+                    let alias = prefix.rsplit("::").next().unwrap_or(prefix).to_string();
+                    out.push((alias, prefix.to_string()));
+                }
             } else {
-                format!("{prefix}::{ident}")
-            };
-            out.push((ident, target));
+                let target = if prefix.is_empty() {
+                    ident.clone()
+                } else {
+                    format!("{prefix}::{ident}")
+                };
+                out.push((ident, target));
+            }
         }
         UseTree::Rename(r) => {
-            let target = if prefix.is_empty() {
-                r.ident.to_string()
+            let orig = r.ident.to_string();
+            let target = if orig == "self" && !prefix.is_empty() {
+                prefix.to_string()
+            } else if prefix.is_empty() {
+                orig
             } else {
-                format!("{prefix}::{}", r.ident)
+                format!("{prefix}::{orig}")
             };
             out.push((r.rename.to_string(), target));
         }
@@ -1215,9 +1603,10 @@ fn extract_module_file(
     file_path: &Path,
     mod_path: &str,
     cfg_out_only: bool,
+    in_pub_mod: bool,
     state: &mut ExtractState<'_>,
 ) -> Result<(), String> {
-    state.meta.source_files.push(file_path.to_owned());
+    state.source_files.push(file_path.to_owned());
     let canon = fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
     let seen = if cfg_out_only {
         &mut *state.visited_cfg_out
@@ -1236,10 +1625,13 @@ fn extract_module_file(
     };
 
     let file_cfg_out = cfg_out_only || eval_cfg_attrs(&parsed.attrs, state.cfg) == CfgVal::False;
+    if !file_cfg_out && in_pub_mod {
+        state.pub_mod_paths.insert(mod_path.to_string());
+    }
 
     let base_dir = file_path.parent().unwrap_or_else(|| Path::new("."));
     let mod_stem = file_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-    let sub_dir = if mod_path == state.meta.crate_name || mod_stem == "lib" || mod_stem == "mod" {
+    let sub_dir = if mod_path == state.crate_name || mod_stem == "lib" || mod_stem == "mod" {
         base_dir.to_path_buf()
     } else {
         base_dir.join(mod_stem)
@@ -1251,6 +1643,7 @@ fn extract_module_file(
         base_dir,
         &sub_dir,
         file_cfg_out,
+        in_pub_mod,
         state,
     )
 }
@@ -1261,8 +1654,34 @@ fn extract_items(
     base_dir: &Path,
     sub_dir: &Path,
     cfg_out_only: bool,
+    in_pub_mod: bool,
     state: &mut ExtractState<'_>,
 ) -> Result<(), String> {
+    if !cfg_out_only && in_pub_mod {
+        state.pub_mod_paths.insert(mod_path.to_string());
+    }
+
+    let mut local_uses: HashMap<String, String> = HashMap::new();
+    for item in items {
+        if let Item::Use(u) = item
+            && eval_cfg_attrs(&u.attrs, state.cfg) != CfgVal::False
+        {
+            let mut pairs = Vec::new();
+            collect_use_tree("", &u.tree, &mut pairs);
+            for (alias, target) in pairs {
+                if alias != "*" {
+                    let resolved = resolve_use_target(
+                        state.crate_name,
+                        mod_path,
+                        u.leading_colon.is_some(),
+                        &target,
+                    );
+                    local_uses.insert(alias, resolved);
+                }
+            }
+        }
+    }
+
     for item in items {
         match item {
             Item::Fn(ItemFn {
@@ -1271,11 +1690,13 @@ fn extract_items(
                 let item_cfg_out =
                     cfg_out_only || eval_cfg_attrs(attrs, state.cfg) == CfgVal::False;
                 if item_cfg_out {
-                    state
-                        .raw_cfg_out_fns
-                        .insert(format!("{mod_path}::{}", sig.ident));
+                    if in_pub_mod {
+                        state
+                            .raw_cfg_out_fns
+                            .insert(format!("{mod_path}::{}", sig.ident));
+                    }
                 } else {
-                    state.meta.fns.push(fn_from_sig(
+                    state.all_fns.push(fn_from_sig(
                         mod_path,
                         sig,
                         matches!(sig.safety, syn::Safety::Unsafe(_)),
@@ -1313,9 +1734,9 @@ fn extract_items(
                 let is_send_sync = !flds
                     .iter()
                     .any(|f| f.ty.contains("*const") || f.ty.contains("*mut"));
-                let idx = state.meta.structs.len();
+                let idx = state.all_structs.len();
                 state.struct_idx.insert(fpath.clone(), idx);
-                state.meta.structs.push(RustStructMeta {
+                state.all_structs.push(RustStructMeta {
                     path: fpath,
                     name,
                     generics: extract_generics(generics),
@@ -1366,9 +1787,9 @@ fn extract_items(
                         fields: vfields,
                     });
                 }
-                let idx = state.meta.enums.len();
+                let idx = state.all_enums.len();
                 state.enum_idx.insert(fpath.clone(), idx);
-                state.meta.enums.push(RustEnumMeta {
+                state.all_enums.push(RustEnumMeta {
                     path: fpath,
                     name,
                     generics: extract_generics(generics),
@@ -1395,11 +1816,8 @@ fn extract_items(
                     .unwrap_or(&target)
                     .trim()
                     .to_string();
-                let target_full = if target_base.contains("::") {
-                    target_base.clone()
-                } else {
-                    format!("{mod_path}::{target_base}")
-                };
+                let target_full =
+                    resolve_impl_target(state.crate_name, mod_path, &target_base, &local_uses);
                 let mut methods = Vec::new();
                 for ii in impl_items {
                     if let syn::ImplItem::Fn(m) = ii
@@ -1424,7 +1842,7 @@ fn extract_items(
                     }
                 }
                 if !methods.is_empty() {
-                    state.pending_impls.push((target_base, methods));
+                    state.pending_impls.push((target_full, methods));
                 }
             }
             Item::Trait(ItemTrait {
@@ -1451,7 +1869,7 @@ fn extract_items(
                         ));
                     }
                 }
-                state.meta.traits.push(RustTraitMeta {
+                state.all_traits.push(RustTraitMeta {
                     path: tpath,
                     name,
                     methods,
@@ -1461,7 +1879,7 @@ fn extract_items(
                 if cfg_out_only || eval_cfg_attrs(&t.attrs, state.cfg) == CfgVal::False {
                     continue;
                 }
-                state.meta.type_aliases.push((
+                state.all_type_aliases.push((
                     format!("{mod_path}::{}", t.ident),
                     type_to_clean_string(&t.ty),
                 ));
@@ -1470,7 +1888,7 @@ fn extract_items(
                 if cfg_out_only || eval_cfg_attrs(&c.attrs, state.cfg) == CfgVal::False {
                     continue;
                 }
-                state.meta.consts.push((
+                state.all_consts.push((
                     format!("{mod_path}::{}", c.ident),
                     type_to_clean_string(&c.ty),
                 ));
@@ -1482,7 +1900,7 @@ fn extract_items(
                 if let Some(id) = &mac.ident
                     && mac.attrs.iter().any(|a| a.path().is_ident("macro_export"))
                 {
-                    state.meta.macros.push(format!("{id}!"));
+                    state.macros.push(format!("{id}!"));
                 }
             }
             Item::Use(u) if is_pub(&u.vis) => {
@@ -1492,33 +1910,41 @@ fn extract_items(
                 collect_use_tree("", &u.tree, &mut pairs);
                 for (alias, target) in pairs {
                     if use_cfg_out {
-                        if alias != "*" {
+                        if alias != "*" && in_pub_mod {
                             state.raw_cfg_out_fns.insert(format!("{mod_path}::{alias}"));
                         }
                         continue;
                     }
-                    if alias == "*" {
+                    if alias == "*" && in_pub_mod {
                         state.active_glob_mods.insert(mod_path.to_string());
                     }
                     let resolved = resolve_use_target(
-                        &state.meta.crate_name,
+                        state.crate_name,
                         mod_path,
                         u.leading_colon.is_some(),
                         &target,
                     );
                     state
-                        .meta
-                        .reexports
+                        .all_reexports
                         .push((format!("{mod_path}::{alias}"), resolved));
                 }
             }
-            Item::Mod(m) if is_pub(&m.vis) => {
+            Item::Mod(m) => {
                 let mod_cfg_out =
                     cfg_out_only || eval_cfg_attrs(&m.attrs, state.cfg) == CfgVal::False;
+                let next_pub = in_pub_mod && is_pub(&m.vis);
                 let next_path = format!("{mod_path}::{}", m.ident);
                 if let Some((_, inline)) = &m.content {
                     let next_sub = sub_dir.join(m.ident.to_string());
-                    extract_items(inline, &next_path, base_dir, &next_sub, mod_cfg_out, state)?;
+                    extract_items(
+                        inline,
+                        &next_path,
+                        base_dir,
+                        &next_sub,
+                        mod_cfg_out,
+                        next_pub,
+                        state,
+                    )?;
                 } else {
                     let target_file = if let Some(custom_rel) = extract_path_attr(&m.attrs) {
                         let via_sub = sub_dir.join(&custom_rel);
@@ -1530,10 +1956,10 @@ fn extract_items(
                     } else {
                         let direct = sub_dir.join(format!("{}.rs", m.ident));
                         let nested = sub_dir.join(m.ident.to_string()).join("mod.rs");
-                        state.meta.source_files.push(direct.clone());
+                        state.source_files.push(direct.clone());
                         if direct.is_file() { direct } else { nested }
                     };
-                    extract_module_file(&target_file, &next_path, mod_cfg_out, state)?;
+                    extract_module_file(&target_file, &next_path, mod_cfg_out, next_pub, state)?;
                 }
             }
             _ => {}
@@ -1837,6 +2263,252 @@ pub use priv_macos::reexp;
         )
         .unwrap();
         assert!(meta.fns.iter().any(|f| f.path == "custom_crate::custom_fn"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rejects_traversal_crate_names_in_extract_cache() {
+        let tmp =
+            std::env::temp_dir().join(format!("aoclang-rustmeta-traversal-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::write(tmp.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        for bad in ["../evil", "a/b", "a\\b", "", "foo.bar"] {
+            assert!(
+                extract_with_cache_for_cfg(bad, &tmp, Some(&tmp), &CfgContext::host(), None)
+                    .is_err(),
+                "must reject invalid crate name `{bad}`"
+            );
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn extracts_private_mod_reexports_globs_multihop_and_disambiguates_impls() {
+        let tmp = std::env::temp_dir().join(format!(
+            "aoclang-rustmeta-reexp-impl-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::write(
+            tmp.join("src/lib.rs"),
+            r#"
+mod inner {
+    pub fn secret(x: &i64) -> i64 { *x }
+    pub fn hidden_priv_only() {}
+    pub struct Boxed { pub v: i64 }
+    impl Boxed {
+        pub fn new(v: i64) -> Self { Self { v } }
+        pub fn danger(&self) -> i64 { self.v }
+    }
+}
+pub use inner::secret;
+pub use inner::Boxed;
+
+pub mod a {
+    pub struct Item;
+    impl Item {
+        pub fn fa(&self) {}
+    }
+    pub fn orig(x: i64) -> i64 { x }
+}
+pub mod b {
+    pub struct Item;
+    impl Item {
+        pub fn fb(&self) {}
+    }
+    impl crate::a::Item {
+        pub fn fq(&self) {}
+    }
+    pub use super::a::orig as step1;
+}
+pub use a::*;
+pub use b::step1 as step2;
+
+pub mod sub {
+    pub fn ping() {}
+}
+pub mod reexp_self {
+    pub use super::sub::{self};
+    pub use super::sub::{self as renamed_sub};
+}
+"#,
+        )
+        .unwrap();
+
+        let meta = extract_from_src_dir("mydep", &tmp.join("src")).unwrap();
+        // #57: private module reexport materialized, hidden fn not leaked
+        assert!(meta.fns.iter().any(|f| f.path == "mydep::secret"));
+        assert!(
+            !meta.fns.iter().any(|f| f.path.contains("hidden_priv_only")),
+            "{:?}",
+            meta.fns
+        );
+        let boxed = meta
+            .structs
+            .iter()
+            .find(|s| s.path == "mydep::Boxed")
+            .expect("reexported Boxed");
+        assert!(boxed.methods.iter().any(|m| m.path == "mydep::Boxed::new"));
+        assert!(
+            boxed
+                .methods
+                .iter()
+                .any(|m| m.path == "mydep::Boxed::danger")
+        );
+        // #57: glob & multi-hop reexport
+        assert!(meta.fns.iter().any(|f| f.path == "mydep::orig"));
+        assert!(meta.fns.iter().any(|f| f.path == "mydep::step2"));
+
+        // #126: duplicate Item in different modules + qualified crate::a::Item impl
+        let item_a = meta
+            .structs
+            .iter()
+            .find(|s| s.path == "mydep::a::Item")
+            .expect("a::Item");
+        let a_methods: Vec<&str> = item_a.methods.iter().map(|m| m.path.as_str()).collect();
+        assert!(a_methods.contains(&"mydep::a::Item::fa"), "{a_methods:?}");
+        assert!(a_methods.contains(&"mydep::a::Item::fq"), "{a_methods:?}");
+        assert!(
+            !a_methods.iter().any(|m| m.ends_with("::fb")),
+            "{a_methods:?}"
+        );
+
+        let item_b = meta
+            .structs
+            .iter()
+            .find(|s| s.path == "mydep::b::Item")
+            .expect("b::Item");
+        let b_methods: Vec<&str> = item_b.methods.iter().map(|m| m.path.as_str()).collect();
+        assert!(b_methods.contains(&"mydep::b::Item::fb"), "{b_methods:?}");
+        assert!(
+            !b_methods.iter().any(|m| m.ends_with("::fa")),
+            "{b_methods:?}"
+        );
+
+        // #127: {self} in UseTree must not emit `::self`
+        assert!(
+            !meta
+                .reexports
+                .iter()
+                .any(|(a, t)| a.ends_with("::self") || t.ends_with("::self")),
+            "{:?}",
+            meta.reexports
+        );
+        assert!(
+            meta.reexports.contains(&(
+                "mydep::reexp_self::sub".to_string(),
+                "mydep::sub".to_string()
+            )),
+            "{:?}",
+            meta.reexports
+        );
+        assert!(
+            meta.reexports.contains(&(
+                "mydep::reexp_self::renamed_sub".to_string(),
+                "mydep::sub".to_string()
+            )),
+            "{:?}",
+            meta.reexports
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn copy_derive_and_receiver_classification_avoid_string_heuristics() {
+        let tmp =
+            std::env::temp_dir().join(format!("aoclang-rustmeta-copy-recv-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::write(
+            tmp.join("src/lib.rs"),
+            r#"
+#[derive(NoCopy, ZeroCopy)]
+pub struct FakeCopy { pub x: i32 }
+
+#[derive(Clone, Copy)]
+pub struct RealCopy { pub x: i32 }
+
+#[derive(core::marker::Copy, Clone)]
+pub struct PathCopy { pub x: i32 }
+
+#[cfg_attr(target_os = "macos", derive(NoCopy))]
+pub struct CfgFakeCopy { pub x: i32 }
+
+pub struct RecvProbe;
+impl RecvProbe {
+    pub fn by_ref_attr(#[allow(unused)] &self) -> i32 { 1 }
+    pub fn by_mut_attr(#[allow(unused)] &mut self) -> i32 { 2 }
+    pub fn by_pinned(self: std::pin::Pin<&mut Self>) -> i32 { 3 }
+    pub fn by_val(self) -> i32 { 4 }
+}
+"#,
+        )
+        .unwrap();
+
+        let mac_cfg = CfgContext::from_target_parts("macos", "aarch64", "unix", "", 64, None);
+        let meta = extract_from_src_dir_for_cfg("demo", &tmp.join("src"), &mac_cfg, None).unwrap();
+
+        let is_copy = |name: &str| {
+            meta.structs
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap()
+                .is_copy
+        };
+        assert!(!is_copy("FakeCopy"), "NoCopy/ZeroCopy must not be Copy");
+        assert!(is_copy("RealCopy"));
+        assert!(is_copy("PathCopy"));
+        assert!(!is_copy("CfgFakeCopy"), "cfg_attr NoCopy must not be Copy");
+
+        let probe = meta.structs.iter().find(|s| s.name == "RecvProbe").unwrap();
+        let recv_ty = |mname: &str| {
+            let m = probe.methods.iter().find(|m| m.name == mname).unwrap();
+            (m.params[0].ty.clone(), m.params[0].is_mut_self)
+        };
+        assert_eq!(recv_ty("by_ref_attr"), ("&Self".to_string(), false));
+        assert_eq!(recv_ty("by_mut_attr"), ("&mut Self".to_string(), true));
+        assert_eq!(
+            recv_ty("by_pinned"),
+            ("std::pin::Pin<&mut Self>".to_string(), false)
+        );
+        assert_eq!(recv_ty("by_val"), ("Self".to_string(), false));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cargo_check_json_uses_manifest_path_for_custom_lib_path() {
+        let tmp = std::env::temp_dir().join(format!(
+            "aoclang-rustmeta-custom-manifest-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let crate_dir = tmp.join("valid_dep");
+        fs::create_dir_all(&crate_dir).unwrap();
+        fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"valid_dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\npath = \"custom_root.rs\"\n",
+        )
+        .unwrap();
+        fs::write(
+            crate_dir.join("custom_root.rs"),
+            "pub fn ok() -> i32 { 1 }\n",
+        )
+        .unwrap();
+
+        let paths = cargo_check_json_manifest_paths(&crate_dir.join("Cargo.toml"));
+        assert!(
+            paths
+                .iter()
+                .any(|p| p.canonicalize().ok() == crate_dir.canonicalize().ok()),
+            "expected {}, got {:?}",
+            crate_dir.display(),
+            paths
+        );
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

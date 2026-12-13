@@ -289,6 +289,7 @@ export function createWasmRunner(opts: WasmRunnerOptions): WasmRunner {
       }
 
       worker.addEventListener('message', (ev: MessageEvent<WorkerResponseMessage>) => {
+        if (activeWorker !== worker) return;
         const msg = ev.data;
         if (!msg || typeof msg.id !== 'number') return;
         const pending = pendingReqs.get(msg.id);
@@ -312,6 +313,7 @@ export function createWasmRunner(opts: WasmRunnerOptions): WasmRunner {
 
       worker.addEventListener('error', (ev: ErrorEvent) => {
         ev.preventDefault();
+        if (activeWorker !== worker) return;
         terminate({
           stage: 'trap',
           errorName: 'WorkerError',

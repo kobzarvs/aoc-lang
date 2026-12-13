@@ -34,12 +34,14 @@ const wasmBgUrl = withBase('/wasm/aoclang_wasm_bg.wasm');
 const wasmWorkerUrl = withBase('/wasm-worker.js');
 
 let defaultHref = playgroundBaseUrl;
-if (code) {
+if (code !== undefined) {
   const params = new URLSearchParams();
-  params.set('code', toBase64Url(code));
-  if (input !== undefined) params.set('input', toBase64Url(input));
-  if (name) params.set('name', name);
-  if (title) params.set('title', title);
+  params.set('code', toBase64Url(resolvedCode));
+  if (input !== undefined || presetObj?.input !== undefined) {
+    params.set('input', toBase64Url(resolvedInput));
+  }
+  if (resolvedName) params.set('name', resolvedName);
+  if (title || presetObj?.title) params.set('title', displayTitle);
   if (resolvedProfile !== 'aoc') params.set('profile', resolvedProfile);
   if (Object.keys(resolvedFiles).length > 0) {
     params.set('files', toBase64Url(JSON.stringify(resolvedFiles)));
@@ -170,7 +172,7 @@ const serializedPayload = JSON.stringify({
       <div class="aoc-try-parts" data-role="parts-grid">
         <div class="aoc-try-part aoc-try-part--wide is-interrupted" data-role="common-box" hidden>
           <div class="aoc-try-part-head">
-            <span class="aoc-try-part-label">const / common · до ошибки</span>
+            <span class="aoc-try-part-label" data-role="common-label">const / common · до ошибки</span>
           </div>
           <pre class="aoc-try-part-out" data-role="common-out"></pre>
         </div>

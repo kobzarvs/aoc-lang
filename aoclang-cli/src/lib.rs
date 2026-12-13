@@ -883,13 +883,99 @@ pub(crate) fn escape_toml_string(value: &str) -> String {
         match ch {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
+            '\u{08}' => out.push_str("\\b"),
             '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{0C}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
             c => out.push(c),
         }
     }
     out
+}
+
+pub(crate) fn format_toml_key(key: &str) -> String {
+    if !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        key.to_string()
+    } else {
+        format!("\"{}\"", escape_toml_string(key))
+    }
+}
+
+pub(crate) fn sanitize_c_rust_ident(raw: &str, fallback: &str) -> String {
+    let mut out: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if out.is_empty() || out.chars().all(|c| c == '_') {
+        return fallback.to_string();
+    }
+    if out.as_bytes()[0].is_ascii_digit() {
+        out.insert_str(0, "aoc_");
+    }
+    out
+}
+
+pub(crate) fn host_triple() -> &'static str {
+    static HOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HOST.get_or_init(|| {
+        let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        if let Ok(out) = Command::new(rustc).arg("-vV").output()
+            && out.status.success()
+        {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if let Some(triple) = stdout.lines().find_map(|line| line.strip_prefix("host: ")) {
+                let trimmed = triple.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+        }
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            "aarch64-apple-darwin".to_string()
+        } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+            "x86_64-apple-darwin".to_string()
+        } else if cfg!(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            target_env = "musl"
+        )) {
+            "x86_64-unknown-linux-musl".to_string()
+        } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            "x86_64-unknown-linux-gnu".to_string()
+        } else if cfg!(all(
+            target_os = "linux",
+            target_arch = "aarch64",
+            target_env = "musl"
+        )) {
+            "aarch64-unknown-linux-musl".to_string()
+        } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            "aarch64-unknown-linux-gnu".to_string()
+        } else if cfg!(all(
+            target_os = "windows",
+            target_arch = "x86_64",
+            target_env = "gnu"
+        )) {
+            "x86_64-pc-windows-gnu".to_string()
+        } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+            "x86_64-pc-windows-msvc".to_string()
+        } else {
+            format!("{}-unknown-{}", env::consts::ARCH, env::consts::OS)
+        }
+    })
 }
 
 pub(crate) fn resolve_runtime_path() -> Result<PathBuf, String> {
@@ -995,22 +1081,44 @@ pub(crate) fn should_pass_cargo_offline(
 }
 
 pub(crate) fn write_if_changed(path: &Path, content: &str) -> Result<(), String> {
-    if path.is_symlink() {
-        return Err(format!(
-            "выходной файл {} является символической ссылкой",
-            path.display()
-        ));
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "выходной файл {} является символической ссылкой",
+                path.display()
+            ));
+        }
+        Ok(_) => {
+            if let Ok(existing) = fs::read_to_string(path)
+                && existing == content
+            {
+                return Ok(());
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!("не удалось проверить {}: {err}", path.display()));
+        }
     }
-    if let Ok(existing) = fs::read_to_string(path)
-        && existing == content
-    {
-        return Ok(());
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|err| format!("не удалось создать каталог {}: {err}", parent.display()))?;
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("aoc");
+    let tmp_path = parent.join(format!(".{fname}.{}.{seq}.tmp", std::process::id()));
+    if let Err(err) = fs::write(&tmp_path, content) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("не удалось записать {}: {err}", path.display()));
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("не удалось создать каталог {}: {err}", parent.display()))?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("не удалось записать {}: {err}", path.display()));
     }
-    fs::write(path, content).map_err(|err| format!("не удалось записать {}: {err}", path.display()))
+    Ok(())
 }
 
 struct ResolvedTarget {
@@ -1101,6 +1209,7 @@ pub(crate) fn resolve_build_dir(
 }
 
 struct PreparedBuild {
+    _guard: build_dir::BuildDirGuard,
     package: String,
     manifest_path: PathBuf,
     name: String,
@@ -1126,22 +1235,19 @@ fn prepare_build_crate(
     let mut effective_triple = target_triple.map(str::to_string);
     if let Some(raw_target) = target_triple
         && let Some(mf) = resolved.manifest.as_ref()
+        && let Some((key, tcfg)) = mf.find_target_config(raw_target)
+        && key == raw_target
     {
-        if let Some((key, tcfg)) = mf.find_target_config(raw_target)
-            && key == raw_target
-            && let Some(primary) = tcfg.primary_triple()
-        {
-            effective_triple = Some(primary.to_string());
-        }
-        mf.apply_target_overrides(raw_target, &mut resolved.compile_opts);
+        effective_triple = tcfg.primary_triple().map(str::to_string);
     }
     if let Some(ref triple) = effective_triple {
-        targets_sys::apply_triple_to_compile_options(
-            triple,
-            resolved.manifest.as_ref(),
-            &mut resolved.compile_opts,
-        )
-        .map_err(|e| (ExitCode::from(2), e))?;
+        targets_sys::apply_triple_to_compile_options(triple, None, &mut resolved.compile_opts)
+            .map_err(|e| (ExitCode::from(2), e))?;
+    }
+    if let Some(raw_target) = target_triple
+        && let Some(mf) = resolved.manifest.as_ref()
+    {
+        mf.apply_target_overrides(raw_target, &mut resolved.compile_opts);
     }
     resolved.compile_opts.debug_assertions = !is_release;
     if force_tests_mode {
@@ -1157,7 +1263,17 @@ fn prepare_build_crate(
         .and_then(|p| p.parent().map(PathBuf::from))
         .unwrap_or_else(|| infer_project_root(cwd, &resolved.file_path));
     let build_dir = resolve_build_dir(cwd, build_dir_opt, &project_root);
-    build_dir::prepare(&project_root, &build_dir, &[]).map_err(|e| (ExitCode::from(2), e))?;
+    let (driver_subdirs, driver_files) = match resolved.manifest.as_ref() {
+        Some(mf) => {
+            targets_driver::collect_driver_build_targets(mf).map_err(|e| (ExitCode::from(2), e))?
+        }
+        None => (Vec::new(), Vec::new()),
+    };
+    let sub_refs: Vec<&str> = driver_subdirs.iter().map(String::as_str).collect();
+    let file_refs: Vec<&str> = driver_files.iter().map(String::as_str).collect();
+    let _guard =
+        build_dir::prepare_with_artifacts(&project_root, &build_dir, &sub_refs, &file_refs)
+            .map_err(|e| (ExitCode::from(2), e))?;
 
     let runtime_path = resolve_runtime_path().map_err(|e| (ExitCode::from(2), e))?;
     let runtime_toml = escape_toml_string(&runtime_path.to_string_lossy());
@@ -1168,6 +1284,8 @@ fn prepare_build_crate(
         .and_then(|m| m.package_name())
         .map(str::to_string)
         .unwrap_or_else(|| "aocbuild".to_string());
+    manifest::validate_safe_path_component("package.name", &pkg_name)
+        .map_err(|e| (ExitCode::from(2), e))?;
     let target_key = resolved.manifest.as_ref().and_then(|m| {
         target_triple.and_then(|target| m.find_target_config(target).map(|(key, _)| key))
     });
@@ -1181,6 +1299,8 @@ fn prepare_build_crate(
         resolved.compile_opts.profile,
     );
     let is_lib = resolved.compile_opts.entry_mode == EntryMode::Lib;
+    let safe_name_toml = escape_toml_string(&name);
+    let safe_pkg_toml = escape_toml_string(&pkg_name);
     let cargo_target = if is_lib {
         let k = match resolved.compile_opts.crate_kind {
             CrateKind::Rlib => "rlib",
@@ -1190,7 +1310,7 @@ fn prepare_build_crate(
         };
         format!("[lib]\npath = \"src/lib.rs\"\ncrate-type = [\"{k}\"]\n\n")
     } else {
-        format!("[[bin]]\nname = \"{name}\"\npath = \"src/bin/{name}.rs\"\n\n")
+        format!("[[bin]]\nname = \"{safe_name_toml}\"\npath = \"src/bin/{safe_name_toml}.rs\"\n\n")
     };
     let rt_deps = if resolved.compile_opts.standalone_rt {
         let mut lines = String::new();
@@ -1236,7 +1356,7 @@ fn prepare_build_crate(
             "# AUTO-GENERATED BY aoclangc — DO NOT EDIT\n\
          [workspace]\n\n\
          [package]\n\
-         name = \"{pkg_name}\"\n\
+         name = \"{safe_pkg_toml}\"\n\
          version = \"0.1.0\"\n\
          edition = \"2024\"\n\
          build = \"build.rs\"\n\n\
@@ -1314,14 +1434,15 @@ fn prepare_build_crate(
     };
     let gitignore_path = build_dir.join(".gitignore");
 
-    let build_rs = ffi_build::render_build_rs(
+    let build_rs = ffi_build::try_render_build_rs(
         resolved.manifest_path.as_deref(),
         resolved.manifest.as_ref(),
         resolved.compile_opts.profile,
         &project_root,
         &resolved.file_path,
         &artifact.tracked_files,
-    );
+    )
+    .map_err(|e| (ExitCode::from(2), e))?;
 
     write_if_changed(&gitignore_path, "*\n").map_err(|e| (ExitCode::from(2), e))?;
     write_if_changed(&manifest_path, &render_manifest(artifact.needs_aoc_runtime))
@@ -1436,6 +1557,7 @@ fn prepare_build_crate(
     };
 
     Ok(PreparedBuild {
+        _guard,
         package: pkg_name,
         manifest_path,
         name,
@@ -1465,6 +1587,7 @@ fn compile_and_build(
     verbose_rustc: bool,
 ) -> Result<BuiltArtifact, (ExitCode, String)> {
     let PreparedBuild {
+        _guard,
         package,
         manifest_path,
         name,
@@ -1659,6 +1782,7 @@ fn cmd_init(cwd: &Path, opts: &InitOpts) -> ExitCode {
 
 fn cmd_test(cwd: &Path, opts: &TestOpts) -> ExitCode {
     let PreparedBuild {
+        _guard,
         package: _,
         manifest_path,
         name,
@@ -1844,13 +1968,35 @@ fn cmd_check(cwd: &Path, opts: &CheckOpts) -> ExitCode {
             return ExitCode::from(2);
         }
         let target_path = PathBuf::from(&opts.target);
-        let mp = manifest::find_manifest(cwd);
-        let mf = mp.as_ref().and_then(|p| manifest::load_manifest(p).ok());
-        let co = mp
-            .as_ref()
-            .zip(mf.as_ref())
-            .and_then(|(p, m)| m.to_compile_options(p.parent().unwrap_or(cwd)).ok())
-            .unwrap_or_else(CompileOptions::aoc_default);
+        let mp = if !opts.target.trim().is_empty() {
+            let abs_target = if target_path.is_absolute() {
+                target_path.clone()
+            } else {
+                cwd.join(&target_path)
+            };
+            manifest::find_manifest(&abs_target).or_else(|| manifest::find_manifest(cwd))
+        } else {
+            manifest::find_manifest(cwd)
+        };
+        let (mf, co) = if let Some(ref p) = mp {
+            let m = match manifest::load_manifest(p) {
+                Ok(m) => m,
+                Err(err) => {
+                    eprintln!("ошибка: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            let opts = match m.to_compile_options(p.parent().unwrap_or(cwd)) {
+                Ok(opts) => opts,
+                Err(err) => {
+                    eprintln!("ошибка: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            (Some(m), opts)
+        } else {
+            (None, CompileOptions::aoc_default())
+        };
         (target_path, strip_bom(buf), co, mp, mf)
     } else {
         let resolved = match resolve_target_and_options(
@@ -1952,7 +2098,15 @@ fn cmd_bundle(cwd: &Path, opts: &bundle_desktop::BundleOpts) -> ExitCode {
         cwd.to_path_buf()
     } else {
         let p = PathBuf::from(&opts.project);
-        if p.is_absolute() { p } else { cwd.join(p) }
+        let abs = if p.is_absolute() { p } else { cwd.join(p) };
+        if !abs.exists() {
+            eprintln!(
+                "ошибка: указанный путь проекта не найден: {}",
+                abs.display()
+            );
+            return ExitCode::from(2);
+        }
+        abs
     };
     let manifest_path = if project_path.is_file()
         && project_path.file_name().and_then(|n| n.to_str()) == Some("aoclang.toml")
@@ -2010,7 +2164,15 @@ fn cmd_mobile_bundle(cwd: &Path, opts: &mobile_bundle::MobileBundleOpts) -> Exit
         cwd.to_path_buf()
     } else {
         let p = PathBuf::from(&opts.project);
-        if p.is_absolute() { p } else { cwd.join(p) }
+        let abs = if p.is_absolute() { p } else { cwd.join(p) };
+        if !abs.exists() {
+            eprintln!(
+                "ошибка: указанный путь проекта не найден: {}",
+                abs.display()
+            );
+            return ExitCode::from(2);
+        }
+        abs
     };
     let manifest_path = if project_path.is_file()
         && project_path.file_name().and_then(|n| n.to_str()) == Some("aoclang.toml")

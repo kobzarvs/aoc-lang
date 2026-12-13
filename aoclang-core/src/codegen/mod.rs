@@ -528,7 +528,13 @@ fn default_value(ty: &Type) -> String {
         Type::NonNull(_) => "core::ptr::NonNull::dangling()".to_string(),
         Type::CStr => "c\"\"".to_string(),
         Type::CString => "std::ffi::CString::default()".to_string(),
-        Type::Array { elem, len } => format!("[{}; {len}]", default_value(elem)),
+        Type::Array { elem, len } => {
+            if is_copy(elem) {
+                format!("[{}; {len}]", default_value(elem))
+            } else {
+                format!("core::array::from_fn(|_| {})", default_value(elem))
+            }
+        }
         Type::List(_) => "Vec::new()".to_string(),
         Type::Dict(_, _) => "std::collections::BTreeMap::new()".to_string(),
         Type::Set(_) => "std::collections::BTreeSet::new()".to_string(),
@@ -564,7 +570,21 @@ fn default_value(ty: &Type) -> String {
                     rust_type(ty)
                 )
             }
-            FuncTier::ExternC => "unsafe { core::mem::zeroed() }".to_string(),
+            FuncTier::ExternC => {
+                let ps: Vec<String> = params
+                    .iter()
+                    .map(|p| format!("_: {}", rust_type(p)))
+                    .collect();
+                let ret_sig = if **ret == Type::Unit {
+                    String::new()
+                } else {
+                    format!(" -> {}", rust_type(ret))
+                };
+                format!(
+                    "{{ extern \"C\" fn __aoc_uninit({}){ret_sig} {{ unreachable!() }} __aoc_uninit }}",
+                    ps.join(", ")
+                )
+            }
             FuncTier::Local => {
                 let mut parts: Vec<String> = params.iter().map(rust_type).collect();
                 parts.push(rust_type(ret));
@@ -589,7 +609,7 @@ fn default_value(ty: &Type) -> String {
     }
 }
 
-fn subst_generic_type(ty: &Type, gmap: &HashMap<String, Type>) -> Type {
+pub(crate) fn subst_generic_type(ty: &Type, gmap: &HashMap<String, Type>) -> Type {
     if gmap.is_empty() {
         return ty.clone();
     }
@@ -878,7 +898,7 @@ impl LoopStrings {
         let chars = self
             .caches
             .into_iter()
-            .map(|name| format!("let {name} = std::cell::OnceCell::<Vec<char>>::new();"));
+            .map(|name| format!("let {name} = core::cell::OnceCell::<Vec<char>>::new();"));
         let rects = self
             .rect_caches
             .into_iter()
@@ -933,6 +953,10 @@ enum AugStep<'e> {
         recv: &'e Expr,
         index: &'e Expr,
         line: u32,
+    },
+    Attr {
+        recv: &'e Expr,
+        name: &'e str,
     },
     Unwrap {
         line: u32,
@@ -1267,6 +1291,13 @@ impl<'a> Gen<'a> {
                                     }) {
                                         return true;
                                     }
+                                }
+                                StmtKind::TypedAssign {
+                                    is_let: false,
+                                    name,
+                                    ..
+                                } if name == root => {
+                                    return true;
                                 }
                                 StmtKind::AugAssign { target, .. } => {
                                     if crate::params::place_root(target, lowered) == Some(root) {
@@ -1604,6 +1635,191 @@ impl<'a> Gen<'a> {
         }
     }
 
+    pub(super) fn collections_mod(&self) -> &'static str {
+        if self.opts.profile == CompileProfile::NoStd {
+            "alloc::collections"
+        } else {
+            "std::collections"
+        }
+    }
+
+    pub(super) fn cstring_path(&self) -> &'static str {
+        if self.opts.profile == CompileProfile::NoStd {
+            "alloc::ffi::CString"
+        } else {
+            "std::ffi::CString"
+        }
+    }
+
+    pub(super) fn policy_expr(&self) -> String {
+        let variant = match self.opts.runtime_policy {
+            crate::RuntimePolicy::Exit101 => "Exit101",
+            crate::RuntimePolicy::Panic => "Panic",
+            crate::RuntimePolicy::TrapAbort => "TrapAbort",
+            crate::RuntimePolicy::ReturnResult => "ReturnResult",
+        };
+        format!("{}::RuntimePolicy::{variant}", self.rt_mod())
+    }
+
+    pub(super) fn is_inline_lambda(&self, expr: &Expr) -> bool {
+        let resolved = self.analysis.lowered.get(&expr.id).unwrap_or(expr);
+        matches!(resolved.kind, ExprKind::Lambda { .. })
+            && !self.analysis.stored_lambdas.contains(&expr.id)
+            && !self.analysis.stored_lambdas.contains(&resolved.id)
+    }
+
+    pub(super) fn local_var_decl(&self, scope: &Scope, local: &str, ty: &Type) -> String {
+        fn omit_uninit_annotation(t: &Type) -> bool {
+            fn has_unresolved(a: &Type) -> bool {
+                match a {
+                    Type::Future(_) | Type::Var(_) | Type::Error | Type::Null => true,
+                    Type::Tuple(ts) => ts.iter().any(has_unresolved),
+                    Type::Opt(i)
+                    | Type::List(i)
+                    | Type::Set(i)
+                    | Type::Array { elem: i, .. }
+                    | Type::Slice { elem: i, .. }
+                    | Type::Ptr { inner: i, .. }
+                    | Type::NonNull(i) => has_unresolved(i),
+                    Type::Dict(k, v) | Type::Result(k, v) => has_unresolved(k) || has_unresolved(v),
+                    Type::Struct { args, .. }
+                    | Type::Enum { args, .. }
+                    | Type::ForeignRust { args, .. } => args.iter().any(has_unresolved),
+                    Type::Func { params, ret, .. } => {
+                        params.iter().any(has_unresolved) || has_unresolved(ret)
+                    }
+                    _ => false,
+                }
+            }
+            match t {
+                Type::Future(_) | Type::Opaque(_) | Type::Var(_) | Type::Error | Type::Null => true,
+                Type::ForeignRust { path, args, .. } => {
+                    !(is_nonzero_rust_path(path)
+                        || path == "bytes::Bytes"
+                        || (path == "aoclang_rt_core::mmio::MmioReg"
+                            && !args.is_empty()
+                            && args.iter().all(|a| !has_unresolved(a))))
+                }
+                Type::Tuple(ts) => ts.iter().any(omit_uninit_annotation),
+                Type::Opt(i)
+                | Type::List(i)
+                | Type::Set(i)
+                | Type::Array { elem: i, .. }
+                | Type::Slice { elem: i, .. }
+                | Type::Ptr { inner: i, .. }
+                | Type::NonNull(i) => omit_uninit_annotation(i),
+                Type::Dict(k, v) | Type::Result(k, v) => {
+                    omit_uninit_annotation(k) || omit_uninit_annotation(v)
+                }
+                Type::Struct { args, .. } | Type::Enum { args, .. } => {
+                    args.iter().any(omit_uninit_annotation)
+                }
+                Type::Func { params, ret, .. } => {
+                    params.iter().any(omit_uninit_annotation) || omit_uninit_annotation(ret)
+                }
+                _ => false,
+            }
+        }
+        let ident = rust_ident(local);
+        let uninit = matches!(
+            ty,
+            Type::Future(_)
+                | Type::ForeignRust { .. }
+                | Type::Opaque(_)
+                | Type::CStr
+                | Type::Result(..)
+                | Type::Func {
+                    tier: FuncTier::ExternC,
+                    ..
+                }
+        );
+        if self.needs_generic_default(ty) {
+            format!("let mut {ident}: {};", self.rust_var_type(scope, local, ty))
+        } else if uninit {
+            if omit_uninit_annotation(ty) {
+                format!("let mut {ident};")
+            } else {
+                format!("let mut {ident}: {};", self.rust_var_type(scope, local, ty))
+            }
+        } else {
+            format!(
+                "let mut {ident}: {} = {};",
+                self.rust_var_type(scope, local, ty),
+                self.default_value(ty)
+            )
+        }
+    }
+
+    fn emit_max_single_alloc_guard(&mut self) {
+        if self.opts.alloc
+            && let Some(limit) = self.opts.max_single_alloc_bytes
+        {
+            let limit_expr = if limit == u64::MAX {
+                "u64::MAX".to_string()
+            } else {
+                format!("{limit}u64")
+            };
+            let alloc_mod = if self.is_standalone_core() {
+                "aoclang_rt_alloc"
+            } else {
+                "aoclang::rt_alloc"
+            };
+            self.line(&format!(
+                "{alloc_mod}::set_max_single_alloc_bytes({limit_expr});",
+            ));
+        }
+    }
+
+    fn emit_nostd_alloc_prelude(&mut self, is_submod: bool) {
+        if self.opts.profile == CompileProfile::NoStd
+            && self.opts.alloc
+            && self.opts.entry_mode != EntryMode::ProgramBlock
+        {
+            if !is_submod {
+                self.line("extern crate alloc;");
+            }
+            self.line("use alloc::boxed::Box;");
+            self.line("use alloc::string::{String, ToString};");
+            self.line("use alloc::vec::Vec;");
+            self.line("use alloc::vec;");
+            self.line("use alloc::format;");
+            self.line("use alloc::collections::{BTreeMap, BTreeSet};");
+        }
+    }
+
+    fn emit_trait_imports(&mut self, imports: &[crate::ast::ImportDecl]) {
+        for decl in imports {
+            if let crate::ast::ImportRoot::Package(p) = &decl.root
+                && p == "rust"
+                && let crate::ast::ImportSpec::Items(items) = &decl.spec
+            {
+                let base = decl.sub_path.join("::");
+                for it in items {
+                    let tail = it.path.join("::");
+                    let full = if base.is_empty() {
+                        tail.clone()
+                    } else {
+                        format!("{base}::{tail}")
+                    };
+                    if let Some(last) = it.path.last()
+                        && matches!(
+                            last.as_str(),
+                            "Read"
+                                | "Write"
+                                | "BufRead"
+                                | "AsyncReadExt"
+                                | "AsyncWriteExt"
+                                | "Serialize"
+                                | "Deserialize"
+                        )
+                    {
+                        self.line(&format!("use {full} as _;"));
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn rt_mod(&self) -> &'static str {
         if self.is_standalone_core() {
             "aoclang_rt_core"
@@ -1874,23 +2090,78 @@ impl<'a> Gen<'a> {
     }
 
     pub(super) fn is_copy_val(&self, ty: &Type) -> bool {
-        if is_copy(ty) {
+        let mut visited = HashSet::new();
+        self.is_copy_val_rec(ty, &mut visited)
+    }
+
+    fn is_copy_val_rec(&self, ty: &Type, visited: &mut HashSet<TypeId>) -> bool {
+        if ty.is_int() || ty.is_float() {
             return true;
         }
         match ty {
-            Type::Struct { id, .. } => self.analysis.struct_defs.get(id).is_some_and(|s| {
-                s.is_bitfield
-                    || (s.is_union && s.fields.iter().all(|(_, _, t)| self.is_copy_val(t)))
-                    || s.derives.iter().any(|d| d == "Copy")
-            }),
-            Type::Enum { id, .. } => self
-                .analysis
-                .enum_defs
-                .get(id)
-                .is_some_and(|e| e.derives.iter().any(|d| d == "Copy")),
-            Type::Tuple(items) => items.iter().all(|t| self.is_copy_val(t)),
-            Type::Opt(inner) | Type::Array { elem: inner, .. } => self.is_copy_val(inner),
-            Type::Result(ok, err) => self.is_copy_val(ok) && self.is_copy_val(err),
+            Type::Bool
+            | Type::Char
+            | Type::StrSlice
+            | Type::CStr
+            | Type::Ptr { .. }
+            | Type::NonNull(_)
+            | Type::AABox(_)
+            | Type::Segment(_)
+            | Type::Ray(_)
+            | Type::Line(_)
+            | Type::Ball(_)
+            | Type::VisScene
+            | Type::Unit
+            | Type::Null
+            | Type::Never
+            | Type::Slice { mutable: false, .. }
+            | Type::Func {
+                tier: FuncTier::FnPtr | FuncTier::ExternC,
+                ..
+            } => true,
+            Type::ForeignRust { copy, args, .. } => {
+                *copy && args.iter().all(|a| self.is_copy_val_rec(a, visited))
+            }
+            Type::Struct { id, args } => {
+                if !args.iter().all(|a| self.is_copy_val_rec(a, visited)) {
+                    return false;
+                }
+                self.analysis.struct_defs.get(id).is_some_and(|s| {
+                    if s.is_bitfield || s.derives.iter().any(|d| d == "Copy") {
+                        return true;
+                    }
+                    if s.is_union && visited.insert(*id) {
+                        let gmap: HashMap<String, Type> = s
+                            .generics
+                            .iter()
+                            .zip(args)
+                            .map(|(g, a)| (g.name.clone(), a.clone()))
+                            .collect();
+                        let ok = s.fields.iter().all(|(_, _, t)| {
+                            let sub = subst_generic_type(t, &gmap);
+                            self.is_copy_val_rec(&sub, visited)
+                        });
+                        visited.remove(id);
+                        return ok;
+                    }
+                    false
+                })
+            }
+            Type::Enum { id, args } => {
+                args.iter().all(|a| self.is_copy_val_rec(a, visited))
+                    && self
+                        .analysis
+                        .enum_defs
+                        .get(id)
+                        .is_some_and(|e| e.derives.iter().any(|d| d == "Copy"))
+            }
+            Type::Tuple(items) => items.iter().all(|t| self.is_copy_val_rec(t, visited)),
+            Type::Opt(inner) | Type::Array { elem: inner, .. } => {
+                self.is_copy_val_rec(inner, visited)
+            }
+            Type::Result(ok, err) => {
+                self.is_copy_val_rec(ok, visited) && self.is_copy_val_rec(err, visited)
+            }
             _ => false,
         }
     }
@@ -1921,7 +2192,7 @@ impl<'a> Gen<'a> {
             }
             Type::NonNull(inner) => format!("core::ptr::NonNull<{}>", self.rust_type(inner)),
             Type::CStr => "&'static core::ffi::CStr".to_string(),
-            Type::CString => "std::ffi::CString".to_string(),
+            Type::CString => self.cstring_path().to_string(),
             Type::ForeignRust { path, args, .. } => {
                 if args.is_empty() {
                     path.clone()
@@ -1947,11 +2218,16 @@ impl<'a> Gen<'a> {
                 format!("({parts},)")
             }
             Type::Dict(key, value) => format!(
-                "std::collections::BTreeMap<{}, {}>",
+                "{}::BTreeMap<{}, {}>",
+                self.collections_mod(),
                 self.rust_type(key),
                 self.rust_type(value)
             ),
-            Type::Set(item) => format!("std::collections::BTreeSet<{}>", self.rust_type(item)),
+            Type::Set(item) => format!(
+                "{}::BTreeSet<{}>",
+                self.collections_mod(),
+                self.rust_type(item)
+            ),
             Type::Opt(inner) => format!("Option<{}>", self.rust_type(inner)),
             Type::Result(ok, err) => {
                 format!("Result<{}, {}>", self.rust_type(ok), self.rust_type(err))
@@ -2165,6 +2441,9 @@ impl<'a> Gen<'a> {
                 }
                 "Default::default()".to_string()
             }
+            Type::CString => format!("{}::default()", self.cstring_path()),
+            Type::Dict(_, _) => format!("{}::BTreeMap::new()", self.collections_mod()),
+            Type::Set(_) => format!("{}::BTreeSet::new()", self.collections_mod()),
             Type::Tuple(items) => format!(
                 "({})",
                 items
@@ -2174,7 +2453,14 @@ impl<'a> Gen<'a> {
                     .join(", ")
             ),
             Type::Array { elem, len } => {
-                format!("[{}; {len}]", self.default_value_rec(elem, visited))
+                if self.is_copy_val(elem) {
+                    format!("[{}; {len}]", self.default_value_rec(elem, visited))
+                } else {
+                    format!(
+                        "core::array::from_fn(|_| {})",
+                        self.default_value_rec(elem, visited)
+                    )
+                }
             }
             Type::VisScene => format!("{}::vis::VisScene::default()", self.io_mod()),
             Type::Result(_, err) => format!("Err({})", self.default_value_rec(err, visited)),
@@ -2189,6 +2475,21 @@ impl<'a> Gen<'a> {
                         ps.join(", "),
                         self.default_value_rec(ret, visited),
                         self.rust_type(ty)
+                    )
+                }
+                FuncTier::ExternC => {
+                    let ps: Vec<String> = params
+                        .iter()
+                        .map(|p| format!("_: {}", self.rust_type(p)))
+                        .collect();
+                    let ret_sig = if **ret == Type::Unit {
+                        String::new()
+                    } else {
+                        format!(" -> {}", self.rust_type(ret))
+                    };
+                    format!(
+                        "{{ extern \"C\" fn __aoc_uninit({}){ret_sig} {{ unreachable!() }} __aoc_uninit }}",
+                        ps.join(", ")
                     )
                 }
                 FuncTier::Local => {
@@ -2211,7 +2512,6 @@ impl<'a> Gen<'a> {
                         parts.join(", ")
                     )
                 }
-                _ => default_value(ty),
             },
             _ => default_value(ty),
         }
@@ -2239,10 +2539,15 @@ impl<'a> Gen<'a> {
             Type::Array { elem, .. } => self.needs_generic_default_rec(elem, visited),
             Type::Result(_, err) => self.needs_generic_default_rec(err, visited),
             Type::Func {
-                tier: FuncTier::FnPtr,
+                tier: FuncTier::FnPtr | FuncTier::ExternC,
+                params,
                 ret,
-                ..
-            } => self.needs_generic_default_rec(ret, visited),
+            } => {
+                params
+                    .iter()
+                    .any(|p| self.needs_generic_default_rec(p, visited))
+                    || self.needs_generic_default_rec(ret, visited)
+            }
             Type::Struct { id, args } if !args.is_empty() => {
                 let Some(sdef) = self.analysis.struct_defs.get(id) else {
                     return false;
@@ -2463,16 +2768,24 @@ impl<'a> Gen<'a> {
                         "Bytes" => return "Vec<u8>".to_string(),
                         "List" => return format!("Vec<{}>", rargs.join(", ")),
                         "Set" => {
-                            return format!("std::collections::BTreeSet<{}>", rargs.join(", "));
+                            return format!(
+                                "{}::BTreeSet<{}>",
+                                self.collections_mod(),
+                                rargs.join(", ")
+                            );
                         }
                         "Dict" => {
-                            return format!("std::collections::BTreeMap<{}>", rargs.join(", "));
+                            return format!(
+                                "{}::BTreeMap<{}>",
+                                self.collections_mod(),
+                                rargs.join(", ")
+                            );
                         }
                         "Opt" | "Option" => return format!("Option<{}>", rargs.join(", ")),
                         "Result" => return format!("Result<{}>", rargs.join(", ")),
                         "NonNull" => return format!("core::ptr::NonNull<{}>", rargs.join(", ")),
                         "CStr" => return "&'static core::ffi::CStr".to_string(),
-                        "CString" => return "std::ffi::CString".to_string(),
+                        "CString" => return self.cstring_path().to_string(),
                         "Grid" => return self.rust_type(&Type::Grid),
                         "RectIndex" => return self.rust_type(&Type::RectIndex),
                         "Bits" => return self.rust_type(&Type::Bits),
@@ -3683,6 +3996,7 @@ impl<'a> Gen<'a> {
         self.line("fn main() {");
         self.indent += 1;
         self.line("aoclang::rt::set_program(AOC_NAME);");
+        self.emit_max_single_alloc_guard();
         self.line("let _aoc_vis_flush = aoclang::vis::FlushGuard;");
         self.line("let __common = aoc_common();");
         for kind in [SectionKind::Part1, SectionKind::Part2] {
@@ -3720,15 +4034,7 @@ impl<'a> Gen<'a> {
             && self.opts.entry_mode != EntryMode::ProgramBlock
         {
             self.line("#![no_std]");
-            if self.opts.alloc {
-                self.line("extern crate alloc;");
-                self.line("use alloc::boxed::Box;");
-                self.line("use alloc::string::{String, ToString};");
-                self.line("use alloc::vec::Vec;");
-                self.line("use alloc::vec;");
-                self.line("use alloc::format;");
-                self.line("use alloc::collections::{BTreeMap, BTreeSet};");
-            }
+            self.emit_nostd_alloc_prelude(false);
         }
         let has_c_import = self
             .program
@@ -3776,36 +4082,7 @@ impl<'a> Gen<'a> {
         if uses_ffi_helpers {
             self.emit_ffi_helpers();
         }
-        for decl in &self.program.imports {
-            if let crate::ast::ImportRoot::Package(p) = &decl.root
-                && p == "rust"
-                && let crate::ast::ImportSpec::Items(items) = &decl.spec
-            {
-                let base = decl.sub_path.join("::");
-                for it in items {
-                    let tail = it.path.join("::");
-                    let full = if base.is_empty() {
-                        tail.clone()
-                    } else {
-                        format!("{base}::{tail}")
-                    };
-                    if let Some(last) = it.path.last()
-                        && matches!(
-                            last.as_str(),
-                            "Read"
-                                | "Write"
-                                | "BufRead"
-                                | "AsyncReadExt"
-                                | "AsyncWriteExt"
-                                | "Serialize"
-                                | "Deserialize"
-                        )
-                    {
-                        self.line(&format!("use {full} as _;"));
-                    }
-                }
-            }
-        }
+        self.emit_trait_imports(&self.program.imports);
         if web::needs_json_i64_helpers(self.program, self.modules, self.opts) {
             for line in web::json_i64_helper_lines() {
                 self.line(&line);
@@ -3929,15 +4206,8 @@ impl<'a> Gen<'a> {
         }
         self.line(&format!("pub mod {} {{", m.rust_ident));
         self.indent += 1;
-        if self.opts.profile == CompileProfile::NoStd
-            && self.opts.alloc
-            && self.opts.entry_mode != EntryMode::ProgramBlock
-        {
-            self.line("use alloc::string::{String, ToString};");
-            self.line("use alloc::vec::Vec;");
-            self.line("use alloc::vec;");
-            self.line("use alloc::format;");
-        }
+        self.emit_nostd_alloc_prelude(true);
+        self.emit_trait_imports(&m.program.imports);
         let mod_has_c = m
             .program
             .imports
@@ -4068,7 +4338,7 @@ impl<'a> Gen<'a> {
                         .find(|sd| sd.module_id == module_id && sd.name == u.name)
                         .map(|sd| sd.fields.clone())
                         .unwrap_or_default();
-                    let all_copy = sdef_fields.iter().all(|(_, _, t)| is_copy(t));
+                    let all_copy = sdef_fields.iter().all(|(_, _, t)| self.is_copy_val(t));
                     if all_copy {
                         self.line("#[derive(Clone, Copy)]");
                     }
@@ -4091,7 +4361,7 @@ impl<'a> Gen<'a> {
                         let is_fcopy = sdef_fields
                             .iter()
                             .find(|(n, _, _)| n == &f.name)
-                            .is_none_or(|(_, _, t)| is_copy(t));
+                            .is_none_or(|(_, _, t)| self.is_copy_val(t));
                         let wrapped = if is_fcopy {
                             fty_str
                         } else {
@@ -4233,6 +4503,8 @@ impl<'a> Gen<'a> {
                     };
                     let ident = rust_item_ident(&e.name);
                     let gens = self.format_generics_decl(&e.generics);
+                    let apply_json_i64 =
+                        self.opts.json_i64_string && web::struct_has_serde_derive(&e.attrs);
                     self.line(&format!("{vis}enum {ident}{gens} {{"));
                     self.indent += 1;
                     for v in &e.variants {
@@ -4242,7 +4514,20 @@ impl<'a> Gen<'a> {
                             EnumVariantKind::Tuple(ts) => {
                                 let pts: Vec<String> = ts
                                     .iter()
-                                    .map(|te| self.rust_type_expr(module_id, te))
+                                    .map(|te| {
+                                        let rty = self.rust_type_expr(module_id, te);
+                                        if apply_json_i64
+                                            && let Some(sa) = web::field_serde_with_attr_for_named(
+                                                te,
+                                                is_imported_submod,
+                                                false,
+                                            )
+                                        {
+                                            format!("{sa} {rty}")
+                                        } else {
+                                            rty
+                                        }
+                                    })
                                     .collect();
                                 self.line(&format!("{vident}({}),", pts.join(", ")));
                             }
@@ -4250,11 +4535,17 @@ impl<'a> Gen<'a> {
                                 let flds: Vec<String> = fs
                                     .iter()
                                     .map(|f| {
-                                        format!(
-                                            "{}: {}",
-                                            rust_item_ident(&f.name),
-                                            self.rust_type_expr(module_id, &f.ty)
-                                        )
+                                        let rty = self.rust_type_expr(module_id, &f.ty);
+                                        let prefix = if apply_json_i64
+                                            && let Some(sa) = web::field_serde_with_attr(
+                                                &f.ty,
+                                                is_imported_submod,
+                                            ) {
+                                            format!("{sa} ")
+                                        } else {
+                                            String::new()
+                                        };
+                                        format!("{prefix}{}: {rty}", rust_item_ident(&f.name))
                                     })
                                     .collect();
                                 self.line(&format!("{vident} {{ {} }},", flds.join(", ")));
@@ -4534,42 +4825,7 @@ impl<'a> Gen<'a> {
             if params.contains(&local) {
                 continue;
             }
-            let ident = rust_ident(&local);
-            let uninit = matches!(
-                ty,
-                Type::Future(_)
-                    | Type::ForeignRust { .. }
-                    | Type::Opaque(_)
-                    | Type::CStr
-                    | Type::Result(..)
-            );
-            let declaration = if self.needs_generic_default(&ty) {
-                format!(
-                    "let mut {ident}: {};",
-                    self.rust_var_type(&scope, &local, &ty)
-                )
-            } else if uninit {
-                if let Type::ForeignRust { path, args, .. } = &ty
-                    && path == "aoclang_rt_core::mmio::MmioReg"
-                    && !args.is_empty()
-                    && args
-                        .iter()
-                        .all(|a| !matches!(a, Type::Var(_) | Type::Error | Type::Null))
-                {
-                    format!(
-                        "let mut {ident}: {};",
-                        self.rust_var_type(&scope, &local, &ty)
-                    )
-                } else {
-                    format!("let mut {ident};")
-                }
-            } else {
-                format!(
-                    "let mut {ident}: {} = {};",
-                    self.rust_var_type(&scope, &local, &ty),
-                    self.default_value(&ty)
-                )
-            };
+            let declaration = self.local_var_decl(&scope, &local, &ty);
             self.line(&declaration);
         }
         if self.opts.profile == CompileProfile::Core
@@ -4577,23 +4833,13 @@ impl<'a> Gen<'a> {
             && impl_ctx.is_none()
             && name == "main"
         {
-            if self.opts.alloc
-                && let Some(limit) = self.opts.max_single_alloc_bytes
-            {
-                let limit_expr = if limit == u64::MAX {
-                    "u64::MAX".to_string()
-                } else {
-                    format!("{limit}u64")
-                };
-                let alloc_mod = if self.is_standalone_core() {
-                    "aoclang_rt_alloc"
-                } else {
-                    "aoclang::rt_alloc"
-                };
-                self.line(&format!(
-                    "{alloc_mod}::set_max_single_alloc_bytes({limit_expr});",
-                ));
-            }
+            let rt_std = if self.is_standalone_core() {
+                "aoclang_rt_std"
+            } else {
+                "aoclang::rt_std"
+            };
+            self.line(&format!("{rt_std}::init_core_runtime();"));
+            self.emit_max_single_alloc_guard();
             if self.analysis.resolved_refs.values().any(|r| {
                 matches!(r, ResolvedRef::Builtin(b) if crate::infer::vis::strip_vis_builtin(b).is_some())
             }) {
@@ -4650,21 +4896,17 @@ impl<'a> Gen<'a> {
         self.line(ALLOW);
         self.line(&format!("fn {fn_name}() {{"));
         self.indent += 1;
-        for (local, ty) in self.locals(&scope) {
-            let declaration = if self.needs_generic_default(&ty) {
-                format!(
-                    "let mut {}: {};",
-                    rust_ident(&local),
-                    self.rust_var_type(&scope, &local, &ty),
-                )
+        if self.opts.profile == CompileProfile::Core {
+            let rt_std = if self.is_standalone_core() {
+                "aoclang_rt_std"
             } else {
-                format!(
-                    "let mut {}: {} = {};",
-                    rust_ident(&local),
-                    self.rust_var_type(&scope, &local, &ty),
-                    self.default_value(&ty)
-                )
+                "aoclang::rt_std"
             };
+            self.line(&format!("{rt_std}::init_core_runtime();"));
+        }
+        self.emit_max_single_alloc_guard();
+        for (local, ty) in self.locals(&scope) {
+            let declaration = self.local_var_decl(&scope, &local, &ty);
             self.line(&declaration);
         }
         self.stmts(&t.body);
@@ -4768,20 +5010,7 @@ impl<'a> Gen<'a> {
             if params.contains(&local) {
                 continue;
             }
-            let declaration = if self.needs_generic_default(&ty) {
-                format!(
-                    "let mut {}: {};",
-                    rust_ident(&local),
-                    self.rust_var_type(&scope, &local, &ty),
-                )
-            } else {
-                format!(
-                    "let mut {}: {} = {};",
-                    rust_ident(&local),
-                    self.rust_var_type(&scope, &local, &ty),
-                    self.default_value(&ty)
-                )
-            };
+            let declaration = self.local_var_decl(&scope, &local, &ty);
             self.line(&declaration);
         }
         self.stmts(body);
@@ -4814,12 +5043,7 @@ impl<'a> Gen<'a> {
             if self.common.contains(&key) {
                 continue;
             }
-            let declaration = format!(
-                "let mut {}: {} = {};",
-                rust_ident(&key),
-                self.rust_var_type(&scope, &key, &ty),
-                self.default_value(&ty)
-            );
+            let declaration = self.local_var_decl(&scope, &key, &ty);
             self.line(&declaration);
         }
         self.stmts(body);
@@ -4948,7 +5172,11 @@ impl<'a> Gen<'a> {
                     }
                     return true;
                 }
-                let place = self.owned_place(&owner, &key);
+                let place = if owner == Scope::Common && self.captured_common.contains(&key) {
+                    rust_ident(&key)
+                } else {
+                    self.owned_place(&owner, &key)
+                };
                 let expected = self.var_type(&owner, &key).clone();
                 let rhs = self.stored(&expected, &code);
                 self.line(&format!("{place} = {rhs};"));
@@ -5029,7 +5257,27 @@ impl<'a> Gen<'a> {
         for decl in self.loop_strings.pop().expect("цикл").declarations() {
             let _ = writeln!(declarations, "{indent}{decl}");
         }
-        self.out.insert_str(start, &declarations);
+        if !declarations.is_empty() {
+            let inserted_bytes = declarations.len();
+            let inserted_lines = declarations.bytes().filter(|&b| b == b'\n').count() as u32;
+            self.out.insert_str(start, &declarations);
+            if self.in_temp_buf == 0 {
+                self.rs_line += inserted_lines;
+                for sp in &mut self.aocmap.spans {
+                    if sp.rs_file == self.rs_file && sp.rs_start >= start {
+                        sp.rs_start += inserted_bytes;
+                        sp.rs_end += inserted_bytes;
+                        sp.rs_line += inserted_lines;
+                    }
+                }
+                for sym in &mut self.aocmap.symbols {
+                    if sym.rs_file == self.rs_file && sym.rs_start >= start {
+                        sym.rs_start += inserted_bytes;
+                        sym.rs_end += inserted_bytes;
+                    }
+                }
+            }
+        }
     }
 
     fn is_fail_call(&self, expr: &Expr) -> bool {
@@ -5168,51 +5416,16 @@ impl<'a> Gen<'a> {
                 let code = self.binary(target, op, target, value);
                 self.store(target, code);
             }
-            ExprKind::Index { .. } => self.aug_assign_index(target, op, value),
+            ExprKind::Index { .. } | ExprKind::Attr { .. } | ExprKind::Unwrap(_) => {
+                self.aug_assign_index(target, op, value);
+            }
             ExprKind::IndexDefault {
                 recv,
                 index,
                 default,
             } => self.aug_assign_index_default(target, recv, index, default, op, value),
-            ExprKind::Attr { recv, name } => self.aug_assign_attr(target, recv, name, op, value),
             _ => unreachable!("слева от «+=» — имя, поле или элемент контейнера"),
         }
-    }
-
-    fn aug_assign_attr(&mut self, target: &Expr, recv: &Expr, name: &str, op: BinOp, value: &Expr) {
-        let field_ty = self.ty(target);
-        let rhs_ty = self.ty(value);
-        let old_code = self.attr(target, recv, name, false);
-        self.emit(&old_code);
-        if old_code.ty == Type::Never {
-            if !matches!(&old_code.val, Val::Owned(s) if is_temp_ident(s)) {
-                self.line(&format!("let _ = {};", old_code.value()));
-            }
-            return;
-        }
-        let old_temp = self.fresh();
-        self.line(&format!("let {old_temp} = {};", old_code.value()));
-        let rhs = self.expr(value);
-        self.emit(&rhs);
-        if rhs.ty == Type::Never {
-            if !matches!(&rhs.val, Val::Owned(s) if is_temp_ident(s)) {
-                self.line(&format!("let _ = {};", rhs.value()));
-            }
-            return;
-        }
-        let old_wrapped = Code::owned(old_temp, field_ty.clone());
-        let new_expr = self.binary_text(
-            op,
-            &old_wrapped,
-            &field_ty,
-            &rhs,
-            &rhs_ty,
-            &field_ty,
-            target.line,
-        );
-        let new_temp = self.fresh();
-        self.line(&format!("let mut {new_temp} = {new_expr};"));
-        self.store(target, Code::owned(new_temp, field_ty));
     }
 
     /// `m[k, default=expr] += v`: лениво читает текущее значение или `default`, вычисляет новое и записывает обратно.
@@ -5290,11 +5503,7 @@ impl<'a> Gen<'a> {
     /// старое значение читается до вычисления правой части (освобождая заимствование контейнера).
     fn aug_assign_index(&mut self, target: &Expr, op: BinOp, value: &Expr) {
         fn is_lvalue_place(expr: &Expr) -> bool {
-            match &expr.kind {
-                ExprKind::Name(_) => true,
-                ExprKind::Attr { recv, .. } => is_lvalue_place(recv),
-                _ => false,
-            }
+            matches!(&expr.kind, ExprKind::Name(_))
         }
         let mut steps: Vec<AugStep<'_>> = Vec::new();
         let mut cur = target;
@@ -5306,6 +5515,10 @@ impl<'a> Gen<'a> {
                         index,
                         line: cur.line,
                     });
+                    cur = recv;
+                }
+                ExprKind::Attr { recv, name } => {
+                    steps.push(AugStep::Attr { recv, name });
                     cur = recv;
                 }
                 ExprKind::Unwrap(inner) => {
@@ -5562,6 +5775,27 @@ impl<'a> Gen<'a> {
                         ),
                     };
                 }
+                AugStep::Attr { recv, name } => {
+                    let ident = rust_item_ident(name);
+                    let rty = self.ty(recv);
+                    if let Type::Struct { id, .. } = rty
+                        && let Some(sd) = self.analysis.struct_defs.get(&id)
+                    {
+                        if sd.is_bitfield || self.analysis.host_modules.contains(&sd.module_id) {
+                            let tmp = self.fresh();
+                            self.line(&format!("let {tmp} = ({cur_ref}).{ident}();"));
+                            cur_ref = format!("&{tmp}");
+                        } else if self.is_packed_non_union_struct(id) {
+                            let tmp = self.fresh();
+                            self.line(&format!("let {tmp} = ({cur_ref}).{ident};"));
+                            cur_ref = format!("&{tmp}");
+                        } else {
+                            cur_ref = format!("&({cur_ref}).{ident}");
+                        }
+                    } else {
+                        cur_ref = format!("&({cur_ref}).{ident}");
+                    }
+                }
                 AugStep::Unwrap { line: step_line } => {
                     let unwrapped =
                         self.unwrap_opt_call(&format!("({cur_ref}).as_ref()"), *step_line);
@@ -5571,7 +5805,7 @@ impl<'a> Gen<'a> {
         }
         let elem_ty = self.ty(target);
         let old_temp = self.fresh();
-        if is_copy(&elem_ty) {
+        if self.is_copy_val(&elem_ty) {
             self.line(&format!("let {old_temp} = (*{cur_ref});"));
         } else {
             self.line(&format!("let {old_temp} = (*({cur_ref})).clone();"));
@@ -5612,6 +5846,8 @@ impl<'a> Gen<'a> {
         let mut cur_mut = write_root.place();
         let last = steps.len() - 1;
         let mut write_idx_pos = 0usize;
+        // (parent_place, setter_or_field, tmp_var, is_setter)
+        let mut writebacks: Vec<(String, String, String, bool)> = Vec::new();
         for step in &steps[..last] {
             match step {
                 AugStep::Index {
@@ -5635,7 +5871,7 @@ impl<'a> Gen<'a> {
                                 *step_line,
                             )
                         ),
-                        Type::Array { .. } | Type::Slice { mutable: true, .. } => {
+                        Type::Bytes | Type::Array { .. } | Type::Slice { mutable: true, .. } => {
                             let cidx = checked_idx_vars[pos].as_deref().expect("checked");
                             format!("({cur_mut})[{cidx}]")
                         }
@@ -5644,6 +5880,29 @@ impl<'a> Gen<'a> {
                         ),
                     };
                 }
+                AugStep::Attr { recv, name } => {
+                    let ident = rust_item_ident(name);
+                    let rty = self.ty(recv);
+                    if let Type::Struct { id, .. } = rty
+                        && let Some(sd) = self.analysis.struct_defs.get(&id)
+                    {
+                        if sd.is_bitfield || self.analysis.host_modules.contains(&sd.module_id) {
+                            let tmp = self.fresh();
+                            self.line(&format!("let mut {tmp} = ({cur_mut}).{ident}();"));
+                            writebacks.push((cur_mut, (*name).to_string(), tmp.clone(), true));
+                            cur_mut = tmp;
+                        } else if self.is_packed_non_union_struct(id) {
+                            let tmp = self.fresh();
+                            self.line(&format!("let mut {tmp} = ({cur_mut}).{ident};"));
+                            writebacks.push((cur_mut, ident, tmp.clone(), false));
+                            cur_mut = tmp;
+                        } else {
+                            cur_mut = format!("({cur_mut}).{ident}");
+                        }
+                    } else {
+                        cur_mut = format!("({cur_mut}).{ident}");
+                    }
+                }
                 AugStep::Unwrap { line: step_line } => {
                     let unwrapped =
                         self.unwrap_opt_call(&format!("({cur_mut}).as_mut()"), *step_line);
@@ -5651,32 +5910,79 @@ impl<'a> Gen<'a> {
                 }
             }
         }
-        let AugStep::Index {
-            recv: last_recv,
-            line: last_line,
-            ..
-        } = steps[last]
-        else {
-            unreachable!("запись по индексу заканчивается шагом индексации");
-        };
-        let (last_idx, _) = &idx_vars[write_idx_pos];
-        match self.ty(last_recv) {
-            Type::List(_) => {
-                let target_mut =
-                    self.call_rt_at_mut(&format!("&mut {cur_mut}"), last_idx, last_line);
-                self.line(&format!("*{target_mut} = {new_temp};"));
+        match &steps[last] {
+            AugStep::Index {
+                recv: last_recv,
+                line: last_line,
+                ..
+            } => {
+                let (last_idx, _) = &idx_vars[write_idx_pos];
+                match self.ty(last_recv) {
+                    Type::List(_) => {
+                        let target_mut =
+                            self.call_rt_at_mut(&format!("&mut {cur_mut}"), last_idx, *last_line);
+                        self.line(&format!("*{target_mut} = {new_temp};"));
+                    }
+                    Type::Dict(..) => {
+                        self.line(&format!(
+                            "{}::dict_insert(&mut {cur_mut}, {last_idx}, {new_temp});",
+                            self.alloc_rt_mod()
+                        ));
+                    }
+                    Type::Bytes | Type::Array { .. } | Type::Slice { mutable: true, .. } => {
+                        let cidx = checked_idx_vars[write_idx_pos].as_deref().expect("checked");
+                        self.line(&format!("({cur_mut})[{cidx}] = {new_temp};"));
+                    }
+                    _ => unreachable!(
+                        "запись по индексу — в список, словарь, массив или изменяемый срез"
+                    ),
+                }
             }
-            Type::Dict(..) => {
-                self.line(&format!(
-                    "{}::dict_insert(&mut {cur_mut}, {last_idx}, {new_temp});",
-                    self.alloc_rt_mod()
-                ));
+            AugStep::Attr { recv, name } => {
+                let ident = rust_item_ident(name);
+                let rty = self.ty(recv);
+                if let Type::Struct { id, args } = &rty
+                    && let Some(sd) = self.analysis.struct_defs.get(id)
+                {
+                    if sd.is_bitfield || self.analysis.host_modules.contains(&sd.module_id) {
+                        self.line(&format!("({cur_mut}).set_{name}({new_temp});"));
+                    } else if sd.is_union {
+                        let gmap: HashMap<String, Type> = sd
+                            .generics
+                            .iter()
+                            .zip(args)
+                            .map(|(g, a)| (g.name.clone(), a.clone()))
+                            .collect();
+                        let field_ty = sd
+                            .fields
+                            .iter()
+                            .find(|(n, _, _)| n == name)
+                            .map(|(_, _, t)| subst_generic_type(t, &gmap));
+                        if field_ty.as_ref().is_some_and(|ft| !self.is_copy_val(ft)) {
+                            self.line(&format!(
+                                "({cur_mut}).{ident} = core::mem::ManuallyDrop::new({new_temp});"
+                            ));
+                        } else {
+                            self.line(&format!("({cur_mut}).{ident} = {new_temp};"));
+                        }
+                    } else {
+                        self.line(&format!("({cur_mut}).{ident} = {new_temp};"));
+                    }
+                } else {
+                    self.line(&format!("({cur_mut}).{ident} = {new_temp};"));
+                }
             }
-            Type::Array { .. } | Type::Slice { mutable: true, .. } => {
-                let cidx = checked_idx_vars[write_idx_pos].as_deref().expect("checked");
-                self.line(&format!("({cur_mut})[{cidx}] = {new_temp};"));
+            AugStep::Unwrap { line: last_line } => {
+                let unwrapped = self.unwrap_opt_call(&format!("({cur_mut}).as_mut()"), *last_line);
+                self.line(&format!("*{unwrapped} = {new_temp};"));
             }
-            _ => unreachable!("запись по индексу — в список, словарь, массив или изменяемый срез"),
+        }
+        for (parent, field_or_name, tmp, is_setter) in writebacks.into_iter().rev() {
+            if is_setter {
+                self.line(&format!("({parent}).set_{field_or_name}({tmp});"));
+            } else {
+                self.line(&format!("({parent}).{field_or_name} = {tmp};"));
+            }
         }
     }
 
@@ -5779,7 +6085,7 @@ impl<'a> Gen<'a> {
                         return;
                     }
                     if sdef.is_some_and(|sd| sd.is_union)
-                        && field_ty.as_ref().is_some_and(|ft| !is_copy(ft))
+                        && field_ty.as_ref().is_some_and(|ft| !self.is_copy_val(ft))
                     {
                         self.line(&format!(
                             "{place}.{ident} = core::mem::ManuallyDrop::new({val_expr});"
@@ -5837,11 +6143,16 @@ impl<'a> Gen<'a> {
         let line = index.line;
         // ключ и значение — во временные переменные: они могут читать тот же контейнер, который теперь меняется
         let key = self.fresh();
-        self.line(&format!("let mut {key} = {};", index_code.value()));
+        let stored_key = match &recv_ty {
+            Type::Dict(k, _) => self.stored(k, &index_code),
+            _ => index_code.value(),
+        };
+        self.line(&format!("let mut {key} = {stored_key};"));
         let value = self.fresh();
         let stored_val = match &recv_ty {
             Type::List(item) => self.stored(item, &code),
             Type::Dict(_, item) => self.stored(item, &code),
+            Type::Array { elem, .. } | Type::Slice { elem, .. } => self.stored(elem, &code),
             _ => code.value(),
         };
         self.line(&format!("let mut {value} = {stored_val};"));
@@ -5933,7 +6244,12 @@ impl<'a> Gen<'a> {
                 if t_inner == v_inner && t_inner.is_none_or(is_copy) {
                     let code = self.expr(value);
                     self.emit(&code);
-                    let place = self.owned_place(&t_owner, &t_key);
+                    let place = if t_owner == Scope::Common && self.captured_common.contains(&t_key)
+                    {
+                        rust_ident(&t_key)
+                    } else {
+                        self.owned_place(&t_owner, &t_key)
+                    };
                     self.line(&format!("{place} = {};", code.value()));
                     return;
                 }
@@ -6561,7 +6877,18 @@ impl<'a> Gen<'a> {
                 let text = format_float_literal(*value, &ty);
                 Code::owned(text, ty)
             }
-            ExprKind::TemplateArg { .. } => unreachable!("resolved template"),
+            ExprKind::TemplateArg { literal, .. } => {
+                if let ExprKind::Str(text) = &literal.kind {
+                    let s = if ty == Type::StrSlice {
+                        format!("{text:?}")
+                    } else {
+                        format!("String::from({text:?})")
+                    };
+                    Code::owned(s, ty)
+                } else {
+                    self.expr_with(literal, hint, mutate)
+                }
+            }
             ExprKind::Str(text) => {
                 let literal = if ty == Type::Char {
                     format!("{:?}", text.chars().next().expect("в символе один знак"))
@@ -6598,14 +6925,41 @@ impl<'a> Gen<'a> {
                     return self.never_code_from(pre, &[inner], ty);
                 }
                 let text = match &ty {
-                    Type::Tuple(items) if items.len() == 2 => {
-                        format!("{{ let __u = {}; (-__u.0, -__u.1) }}", inner.value())
-                    }
-                    Type::Tuple(items) if items.len() == 3 => {
-                        format!(
-                            "{{ let __u = {}; (-__u.0, -__u.1, -__u.2) }}",
-                            inner.value()
-                        )
+                    Type::Tuple(items) if items.len() == 2 || items.len() == 3 => {
+                        let tmp = self.fresh();
+                        let neg_elem = |field: &str, ety: &Type| {
+                            if ety.is_int() && self.opts.overflow != OverflowPolicy::CargoDefault {
+                                let sfx = rust_int_suffix(ety).unwrap_or("i64");
+                                match self.opts.overflow {
+                                    OverflowPolicy::Checked => {
+                                        self.call_rt_core_neg(sfx, field, expr.line)
+                                    }
+                                    OverflowPolicy::Wrapping => format!("({field}).wrapping_neg()"),
+                                    OverflowPolicy::Saturating => {
+                                        format!("({field}).saturating_neg()")
+                                    }
+                                    OverflowPolicy::CargoDefault => format!("(-{field})"),
+                                }
+                            } else {
+                                format!("(-{field})")
+                            }
+                        };
+                        if items.len() == 2 {
+                            format!(
+                                "{{ let {tmp} = {}; ({}, {}) }}",
+                                inner.value(),
+                                neg_elem(&format!("{tmp}.0"), &items[0]),
+                                neg_elem(&format!("{tmp}.1"), &items[1]),
+                            )
+                        } else {
+                            format!(
+                                "{{ let {tmp} = {}; ({}, {}, {}) }}",
+                                inner.value(),
+                                neg_elem(&format!("{tmp}.0"), &items[0]),
+                                neg_elem(&format!("{tmp}.1"), &items[1]),
+                                neg_elem(&format!("{tmp}.2"), &items[2]),
+                            )
+                        }
                     }
                     t if t.is_int() && self.opts.overflow != OverflowPolicy::CargoDefault => {
                         let sfx = rust_int_suffix(t).unwrap_or("i64");
@@ -6704,32 +7058,75 @@ impl<'a> Gen<'a> {
                     ));
                 if is_zero_copy_slice {
                     let mut raw = vec![self.expr(recv)];
+                    let mut start_ty = None;
+                    let mut stop_ty = None;
                     if let Some(s) = start {
+                        start_ty = Some(self.ty(s));
                         raw.push(self.expr(s));
                     }
                     if let Some(e) = stop {
+                        stop_ty = Some(self.ty(e));
                         raw.push(self.expr(e));
                     }
-                    let (pre, codes) = self.materialize(raw);
+                    let (mut pre, codes) = self.materialize(raw);
                     if codes.iter().any(|c| c.ty == Type::Never) {
                         return self.never_code_from(pre, &codes, ty);
                     }
                     let mut it = codes.into_iter();
                     let r = it.next().expect("slice recv");
-                    let r_place = r.place();
-                    let lo = match start {
-                        Some(_) => format!("(({}) as usize)", it.next().expect("start").value()),
+                    let deferred_effect = r.deferred_effect;
+                    let r_place = match &r.val {
+                        Val::Place(_) | Val::Ref(_) => r.place(),
+                        Val::Owned(s) if is_temp_ident(s) => s.clone(),
+                        Val::Owned(_) => {
+                            let tmp = self.fresh();
+                            pre.push(stmt_line(format!("let {tmp} = {};", r.value())));
+                            tmp
+                        }
+                    };
+                    let oob = self.index_oob_fail(expr.line);
+                    let lo = match start_ty {
+                        Some(sty) => {
+                            let sc = it.next().expect("start");
+                            if sty == Type::Usize {
+                                sc.value()
+                            } else {
+                                let lo_tmp = self.fresh();
+                                pre.push(stmt_line(format!(
+                                    "let {lo_tmp}: usize = usize::try_from({}).unwrap_or_else(|_| {oob});",
+                                    sc.value()
+                                )));
+                                lo_tmp
+                            }
+                        }
                         None => "0usize".to_string(),
                     };
-                    let hi = match stop {
-                        Some(_) => format!("(({}) as usize)", it.next().expect("stop").value()),
+                    let hi = match stop_ty {
+                        Some(ety) => {
+                            let ec = it.next().expect("stop");
+                            if ety == Type::Usize {
+                                ec.value()
+                            } else {
+                                let hi_tmp = self.fresh();
+                                pre.push(stmt_line(format!(
+                                    "let {hi_tmp}: usize = usize::try_from({}).unwrap_or_else(|_| {oob});",
+                                    ec.value()
+                                )));
+                                hi_tmp
+                            }
+                        }
                         None => format!("({r_place}).len()"),
                     };
+                    if start.is_some() || stop.is_some() {
+                        pre.push(stmt_line(format!(
+                            "if {lo} > {hi} || {hi} > ({r_place}).len() {{ {oob} }}"
+                        )));
+                    }
                     Code {
                         pre,
                         val: Val::Owned(format!("(&({r_place})[{lo}..{hi}])")),
                         ty,
-                        deferred_effect: false,
+                        deferred_effect,
                     }
                 } else {
                     self.slice_of(
@@ -6802,18 +7199,27 @@ impl<'a> Gen<'a> {
                             self.result(format!("({}.as_bytes())", r.place()), ty, pre)
                         }
                     }
-                    (Some(Type::Bytes), "as_bytes") if args.is_empty() => {
+                    (Some(Type::Bytes), "as_bytes" | "as_slice") if args.is_empty() => {
                         let r = self.expr(recv);
                         let pre = r.pre.clone();
                         self.result(format!("({}.as_slice())", r.place()), ty, pre)
                     }
-                    (Some(Type::Str | Type::StrSlice), "as_str") if args.is_empty() => {
+                    (Some(Type::Str), "as_str") if args.is_empty() => {
                         if let ExprKind::Str(lit) = &recv.kind {
                             self.result(format!("{lit:?}"), ty, Vec::new())
                         } else {
                             let r = self.expr(recv);
                             let pre = r.pre.clone();
                             self.result(format!("({}.as_str())", r.place()), ty, pre)
+                        }
+                    }
+                    (Some(Type::StrSlice), "as_str") if args.is_empty() => {
+                        if let ExprKind::Str(lit) = &recv.kind {
+                            self.result(format!("{lit:?}"), ty, Vec::new())
+                        } else {
+                            let r = self.expr(recv);
+                            let pre = r.pre.clone();
+                            self.result(r.value(), ty, pre)
                         }
                     }
                     (Some(Type::Bytes | Type::Slice { .. } | Type::Array { .. }), "len")
@@ -6840,15 +7246,16 @@ impl<'a> Gen<'a> {
                             _ => false,
                         };
                         let conv = if elem_copy { "copied()" } else { "cloned()" };
-                        self.result(
+                        let expr_text = if codes[1].ty == Type::Usize {
+                            format!("({}).get({}).{conv}", codes[0].place(), codes[1].value())
+                        } else {
                             format!(
-                                "({}).get(({}) as usize).{conv}",
-                                codes[0].place(),
-                                codes[1].value()
-                            ),
-                            ty,
-                            pre,
-                        )
+                                "usize::try_from({}).ok().and_then(|__i| ({}).get(__i).{conv})",
+                                codes[1].value(),
+                                codes[0].place()
+                            )
+                        };
+                        self.result(expr_text, ty, pre)
                     }
                     (
                         Some(Type::Bytes | Type::Slice { .. } | Type::Array { .. }),
@@ -6860,15 +7267,20 @@ impl<'a> Gen<'a> {
                         if codes.iter().any(|c| c.ty == Type::Never) {
                             return self.never_code_from(pre, &codes, ty);
                         }
-                        self.result(
+                        let expr_text = if codes[1].ty == Type::Usize {
                             format!(
-                                "({}).split_at_checked(({}) as usize)",
+                                "({}).split_at_checked({})",
                                 codes[0].place(),
                                 codes[1].value()
-                            ),
-                            ty,
-                            pre,
-                        )
+                            )
+                        } else {
+                            format!(
+                                "usize::try_from({}).ok().and_then(|__i| ({}).split_at_checked(__i))",
+                                codes[1].value(),
+                                codes[0].place()
+                            )
+                        };
+                        self.result(expr_text, ty, pre)
                     }
                     (Some(rty), "checked_div" | "checked_rem")
                         if rty.is_int() && args.len() == 1 =>
@@ -6967,22 +7379,7 @@ impl<'a> Gen<'a> {
                 }
                 self.result(format!("({}).await", c.value()), ty, c.pre)
             }
-            ExprKind::Attr { recv, name } => {
-                if self
-                    .analysis
-                    .expr_types
-                    .get(&recv.id)
-                    .is_some_and(|t| matches!(t, Type::ForeignRust { .. }))
-                {
-                    let c = self.expr(recv);
-                    if c.ty == Type::Never {
-                        return self.never_code_from(c.pre.clone(), &[c], ty);
-                    }
-                    self.result(format!("({}).{name}", c.value()), ty, c.pre)
-                } else {
-                    self.attr(expr, recv, name, mutate)
-                }
-            }
+            ExprKind::Attr { recv, name } => self.attr(expr, recv, name, mutate),
             ExprKind::Lambda { params, body } => self.lambda(expr, params, body, hint),
             ExprKind::Comprehension {
                 expr: item,
@@ -7314,7 +7711,7 @@ impl<'a> Gen<'a> {
         for ((fname, _), code) in fields.iter().zip(codes) {
             let fty = field_types.get(fname).unwrap_or(&code.ty);
             let stored = self.stored(fty, &code);
-            let val = if is_union && !is_copy(fty) {
+            let val = if is_union && !self.is_copy_val(fty) {
                 format!("core::mem::ManuallyDrop::new({stored})")
             } else {
                 stored
@@ -7747,7 +8144,11 @@ impl<'a> Gen<'a> {
                 };
             }
             // сравнение со списком даёт маску
-            if dataset::is_dataset(&self.ty(first)) || dataset::is_dataset(&self.ty(rhs)) {
+            let lhs_ty = self.ty(first);
+            let rhs_ty = self.ty(rhs);
+            let is_set_eq = matches!((&lhs_ty, &rhs_ty), (Type::Set(_), Type::Set(_)))
+                && matches!(op, CmpOp::Eq | CmpOp::Ne);
+            if !is_set_eq && (dataset::is_dataset(&lhs_ty) || dataset::is_dataset(&rhs_ty)) {
                 let left = self.expr(first);
                 let right = self.expr(rhs);
                 let (pre, [left, right]) = self.materialize_pair(left, right);
@@ -7946,14 +8347,33 @@ impl<'a> Gen<'a> {
         if let Some(ResolvedRef::EnumVariant { type_id, variant }) =
             self.analysis.resolved_refs.get(&func.id).cloned()
         {
+            let enum_args: &[Type] = match &ty {
+                Type::Enum { id, args } if *id == type_id => args.as_slice(),
+                _ => match hint {
+                    Some(Type::Enum { id, args }) if *id == type_id => args.as_slice(),
+                    _ => &[],
+                },
+            };
             let v_tys: Vec<Type> = self
                 .analysis
                 .enum_defs
                 .get(&type_id)
-                .and_then(|ed| ed.variants.iter().find(|(vn, _)| *vn == variant))
-                .and_then(|(_, vk)| match vk {
-                    EnumVariantInfo::Tuple(ts) => Some(ts.clone()),
-                    _ => None,
+                .and_then(|ed| {
+                    let gmap: HashMap<String, Type> = ed
+                        .generics
+                        .iter()
+                        .zip(enum_args)
+                        .map(|(g, a)| (g.name.clone(), a.clone()))
+                        .collect();
+                    ed.variants
+                        .iter()
+                        .find(|(vn, _)| *vn == variant)
+                        .and_then(|(_, vk)| match vk {
+                            EnumVariantInfo::Tuple(ts) => {
+                                Some(ts.iter().map(|t| subst_generic_type(t, &gmap)).collect())
+                            }
+                            _ => None,
+                        })
                 })
                 .unwrap_or_default();
             let raw: Vec<Code> = args
@@ -8192,7 +8612,12 @@ impl<'a> Gen<'a> {
                 } else if val_param_ty == Type::Null {
                     "&None::<()>".to_string()
                 } else {
-                    let arg_tmp = Code::owned(tmp.clone(), effective_ty.clone());
+                    let arg_tmp = Code {
+                        pre: Vec::new(),
+                        val: Val::Place(tmp.clone()),
+                        ty: effective_ty.clone(),
+                        deferred_effect: false,
+                    };
                     format!("&({})", self.stored(&val_param_ty, &arg_tmp))
                 };
                 pre.push(stmt_line(format!("let _ = ({cb})({arg_ref});")));
@@ -8204,30 +8629,56 @@ impl<'a> Gen<'a> {
                 }
             }
             "Ok" => {
-                let ok_hint = match &ty {
+                let ty_ok = match &ty {
                     Type::Result(ok, _) => Some(ok.as_ref()),
                     _ => None,
                 };
+                let hint_ok = match hint {
+                    Some(Type::Result(ok, _))
+                        if !matches!(ok.as_ref(), Type::Null | Type::Var(_) | Type::Error) =>
+                    {
+                        Some(ok.as_ref())
+                    }
+                    _ => None,
+                };
+                let ok_hint = hint_ok.or(ty_ok);
                 let code = self.expr_as(&args[0].value, ok_hint);
                 let pre = code.pre.clone();
                 if code.ty == Type::Never {
                     return self.never_code_from(pre, &[code], ty);
                 }
                 let val = ok_hint.map_or_else(|| code.value(), |h| self.stored(h, &code));
-                self.result(format!("Ok({val})"), ty, pre)
+                let out_ty = match hint {
+                    Some(Type::Result(..)) => hint.unwrap().clone(),
+                    _ => ty,
+                };
+                self.result(format!("Ok({val})"), out_ty, pre)
             }
             "Err" => {
-                let err_hint = match &ty {
+                let ty_err = match &ty {
                     Type::Result(_, err) => Some(err.as_ref()),
                     _ => None,
                 };
+                let hint_err = match hint {
+                    Some(Type::Result(_, err))
+                        if !matches!(err.as_ref(), Type::Null | Type::Var(_) | Type::Error) =>
+                    {
+                        Some(err.as_ref())
+                    }
+                    _ => None,
+                };
+                let err_hint = hint_err.or(ty_err);
                 let code = self.expr_as(&args[0].value, err_hint);
                 let pre = code.pre.clone();
                 if code.ty == Type::Never {
                     return self.never_code_from(pre, &[code], ty);
                 }
                 let val = err_hint.map_or_else(|| code.value(), |h| self.stored(h, &code));
-                self.result(format!("Err({val})"), ty, pre)
+                let out_ty = match hint {
+                    Some(Type::Result(..)) => hint.unwrap().clone(),
+                    _ => ty,
+                };
+                self.result(format!("Err({val})"), out_ty, pre)
             }
             "Bytes" => {
                 if args.is_empty() {
@@ -8235,6 +8686,9 @@ impl<'a> Gen<'a> {
                 } else {
                     let code = self.expr(&args[0].value);
                     let pre = code.pre.clone();
+                    if code.ty == Type::Never {
+                        return self.never_code_from(pre, &[code], ty);
+                    }
                     let text = match &code.ty {
                         Type::Str => format!("{}.into_bytes()", code.value()),
                         Type::StrSlice => format!("{}.as_bytes().to_vec()", code.value()),
@@ -8252,6 +8706,9 @@ impl<'a> Gen<'a> {
             "Bytes_from" => {
                 let code = self.expr(&args[0].value);
                 let pre = code.pre.clone();
+                if code.ty == Type::Never {
+                    return self.never_code_from(pre, &[code], ty);
+                }
                 let text = match &code.ty {
                     Type::Str => format!("{}.into_bytes()", code.value()),
                     Type::StrSlice => format!("{}.as_bytes().to_vec()", code.value()),
@@ -8271,6 +8728,9 @@ impl<'a> Gen<'a> {
                 }
                 let code = self.expr(&args[0].value);
                 let pre = code.pre.clone();
+                if code.ty == Type::Never {
+                    return self.never_code_from(pre, &[code], ty);
+                }
                 let text = match &code.ty {
                     Type::Str => format!("{}.into_bytes()", code.value()),
                     Type::StrSlice => format!("{}.as_bytes().to_vec()", code.value()),
@@ -8406,7 +8866,7 @@ impl<'a> Gen<'a> {
                     .iter()
                     .map(|arg| {
                         let code = self.expr(&arg.value);
-                        if !matches!(code.ty, Type::Func { .. })
+                        if !self.is_inline_lambda(&arg.value)
                             && ((cb_mut_ctx && self.touches_common_place(&code))
                                 || self.inline_args_mutate_var(args, &arg.value))
                         {
@@ -8416,7 +8876,7 @@ impl<'a> Gen<'a> {
                         }
                     })
                     .collect();
-                let (pre, codes) = self.materialize(raw);
+                let (mut pre, codes) = self.materialize(raw);
                 if codes.iter().any(|c| c.ty == Type::Never) {
                     return self.never_code_from(pre, &codes, ty);
                 }
@@ -8473,17 +8933,23 @@ impl<'a> Gen<'a> {
                     let alloc_rt = self.alloc_rt_mod();
                     let seq = self.alloc_seq_mod();
                     let pick = if name == "min" { "min_val" } else { "max_val" };
+                    let s_expr = if is_frozen(scalar) && !scalar.deferred_effect {
+                        scalar.value()
+                    } else {
+                        let tmp = self.fresh();
+                        pre.push(stmt_line(format!("let {tmp} = {};", scalar.value())));
+                        tmp
+                    };
                     let text = if is_set {
                         format!(
-                            "({}).iter().copied().map(|v_x: {item_ty}| {alloc_rt}::{pick}(v_x, {})).collect::<std::collections::BTreeSet<_>>()",
+                            "({}).iter().copied().map(|v_x: {item_ty}| {alloc_rt}::{pick}(v_x, {s_expr})).collect::<{}::BTreeSet<_>>()",
                             container.place(),
-                            scalar.value()
+                            self.collections_mod()
                         )
                     } else {
                         format!(
-                            "{seq}::map({}, |v_x: &{item_ty}| {alloc_rt}::{pick}(*v_x, {}))",
-                            container.refer(),
-                            scalar.value()
+                            "{seq}::map({}, |v_x: &{item_ty}| {alloc_rt}::{pick}(*v_x, {s_expr}))",
+                            container.refer()
                         )
                     };
                     return self.result(text, ty, pre);
@@ -8610,9 +9076,10 @@ impl<'a> Gen<'a> {
                 abs("x", item)
             ),
             Type::Set(item) => format!(
-                "({}).iter().copied().map(|x| {}).collect::<std::collections::BTreeSet<_>>()",
+                "({}).iter().copied().map(|x| {}).collect::<{}::BTreeSet<_>>()",
                 code.place(),
-                abs("x", item)
+                abs("x", item),
+                self.collections_mod()
             ),
             _ => abs(&code.value(), arg_ty),
         }
@@ -8718,9 +9185,10 @@ impl<'a> Gen<'a> {
                         // один раз) и возвращаем изменённый контейнер после вызова.
                         let address = self.fresh();
                         let opt = self.fresh();
+                        let def_val = self.default_value(&code.ty);
                         pre.push(stmt_line(format!("let {address} = {place};")));
                         pre.push(stmt_line(format!(
-                            "let mut {opt} = Some(std::mem::take({address}));"
+                            "let mut {opt} = Some(core::mem::replace({address}, {def_val}));"
                         )));
                         optional_places.push((address, opt.clone()));
                         format!("&mut {opt}")
@@ -8786,8 +9254,11 @@ impl<'a> Gen<'a> {
             Some((_, copy)) => copy.clone(),
             None => {
                 let copy = self.fresh();
+                let key = &rest[..end];
+                let field_ty = self.var_type(&Scope::Common, key).clone();
+                let def_val = self.default_value(&field_ty);
                 lines.push(stmt_line(format!(
-                    "let mut {copy} = std::mem::take(&mut {field});"
+                    "let mut {copy} = core::mem::replace(&mut {field}, {def_val});"
                 )));
                 taken.push((field, copy.clone()));
                 copy
@@ -8858,12 +9329,17 @@ impl<'a> Gen<'a> {
             return self.result(text, ty, pre);
         }
         let mut raw = Vec::with_capacity(args.len() + 1);
-        raw.push(self.expr(func));
+        let func_code = self.expr(func);
+        let keep_func_place = matches!(func.kind, ExprKind::Name(_))
+            || (matches!(func_code.val, Val::Place(_) | Val::Ref(_))
+                && !matches!(tier, FuncTier::FnPtr | FuncTier::ExternC)
+                && !self.inline_args_mutate_var(args, func));
+        raw.push(func_code);
         for (arg, param) in args.iter().zip(&arg_hints) {
             raw.push(self.expr_as(&arg.value, Some(param)));
         }
         let mut keep_place = vec![false; raw.len()];
-        keep_place[0] = matches!(func.kind, ExprKind::Name(_));
+        keep_place[0] = keep_func_place;
         let (pre, mut codes) = self.materialize_except(raw, &keep_place);
         if codes.iter().any(|c| c.ty == Type::Never) {
             return self.never_code_from(pre, &codes, ty);
@@ -9253,12 +9729,15 @@ impl<'a> Gen<'a> {
         if !diverged && let Some(res_expr) = result {
             let res_code = self.expr_as(res_expr, Some(&effective_ty));
             self.emit(&res_code);
-            if effective_ty == Type::Unit {
-                if res_code.ty != Type::Unit && res_code.ty != Type::Never {
+            if res_code.ty == Type::Never {
+                if !matches!(&res_code.val, Val::Owned(s) if is_temp_ident(s)) {
                     self.line(&format!("let _ = {};", res_code.value()));
                 }
-            } else if res_code.ty == Type::Never {
                 tail_never = true;
+            } else if effective_ty == Type::Unit {
+                if res_code.ty != Type::Unit {
+                    self.line(&format!("let _ = {};", res_code.value()));
+                }
             } else {
                 let val = self.stored(&effective_ty, &res_code);
                 self.line(&val);
@@ -9471,7 +9950,7 @@ impl<'a> Gen<'a> {
                             "(if let {}(ref {pv}) = *({target_expr}) {{ {sub} }} else {{ false }})",
                             path[0]
                         )
-                    } else if let Type::Enum { id, .. } = target_ty {
+                    } else if let Type::Enum { id, args: eargs } = target_ty {
                         let vname = path.last().map(String::as_str).unwrap_or("");
                         let epath = self.nominal_rust_path(*id);
                         let vident = rust_item_ident(vname);
@@ -9479,11 +9958,24 @@ impl<'a> Gen<'a> {
                             .analysis
                             .enum_defs
                             .get(id)
-                            .and_then(|ed| ed.variants.iter().find(|(vn, _)| vn == vname))
-                            .and_then(|(_, vk)| match vk {
-                                EnumVariantInfo::Tuple(ts) => Some(ts.clone()),
-                                EnumVariantInfo::Unit => Some(Vec::new()),
-                                EnumVariantInfo::Struct(_) => None,
+                            .and_then(|ed| {
+                                let gmap: HashMap<String, Type> = ed
+                                    .generics
+                                    .iter()
+                                    .zip(eargs)
+                                    .map(|(g, a)| (g.name.clone(), a.clone()))
+                                    .collect();
+                                ed.variants.iter().find(|(vn, _)| vn == vname).and_then(
+                                    |(_, vk)| match vk {
+                                        EnumVariantInfo::Tuple(ts) => Some(
+                                            ts.iter()
+                                                .map(|t| subst_generic_type(t, &gmap))
+                                                .collect::<Vec<_>>(),
+                                        ),
+                                        EnumVariantInfo::Unit => Some(Vec::new()),
+                                        EnumVariantInfo::Struct(_) => None,
+                                    },
+                                )
                             })
                             .unwrap_or_default();
                         if args.is_empty() {
@@ -9509,15 +10001,21 @@ impl<'a> Gen<'a> {
                     }
                 }
                 MatchPat::Struct { path, fields } => match target_ty {
-                    Type::Struct { id, .. } => {
+                    Type::Struct { id, args: sargs } => {
                         let ftypes: HashMap<String, Type> = self
                             .analysis
                             .struct_defs
                             .get(id)
                             .map(|sd| {
+                                let gmap: HashMap<String, Type> = sd
+                                    .generics
+                                    .iter()
+                                    .zip(sargs)
+                                    .map(|(g, a)| (g.name.clone(), a.clone()))
+                                    .collect();
                                 sd.fields
                                     .iter()
-                                    .map(|(n, _, t)| (n.clone(), t.clone()))
+                                    .map(|(n, _, t)| (n.clone(), subst_generic_type(t, &gmap)))
                                     .collect()
                             })
                             .unwrap_or_default();
@@ -9544,7 +10042,7 @@ impl<'a> Gen<'a> {
                             format!("({})", checks.join(" && "))
                         }
                     }
-                    Type::Enum { id, .. } => {
+                    Type::Enum { id, args: eargs } => {
                         let vname = path.last().map(String::as_str).unwrap_or("");
                         let epath = self.nominal_rust_path(*id);
                         let vident = rust_item_ident(vname);
@@ -9552,12 +10050,25 @@ impl<'a> Gen<'a> {
                             .analysis
                             .enum_defs
                             .get(id)
-                            .and_then(|ed| ed.variants.iter().find(|(vn, _)| vn == vname))
-                            .and_then(|(_, vk)| match vk {
-                                EnumVariantInfo::Struct(fs) => Some(
-                                    fs.iter().map(|(n, _, t)| (n.clone(), t.clone())).collect(),
-                                ),
-                                _ => None,
+                            .and_then(|ed| {
+                                let gmap: HashMap<String, Type> = ed
+                                    .generics
+                                    .iter()
+                                    .zip(eargs)
+                                    .map(|(g, a)| (g.name.clone(), a.clone()))
+                                    .collect();
+                                ed.variants.iter().find(|(vn, _)| vn == vname).and_then(
+                                    |(_, vk)| match vk {
+                                        EnumVariantInfo::Struct(fs) => Some(
+                                            fs.iter()
+                                                .map(|(n, _, t)| {
+                                                    (n.clone(), subst_generic_type(t, &gmap))
+                                                })
+                                                .collect(),
+                                        ),
+                                        _ => None,
+                                    },
+                                )
                             })
                             .unwrap_or_default();
                         let pvs: Vec<String> = (0..fields.len()).map(|_| self.fresh()).collect();
@@ -9789,7 +10300,7 @@ impl<'a> Gen<'a> {
                         self.emit_match_pat(&args[0], &pv, inner_ty, arm_vars, on_match);
                         self.indent -= 1;
                         self.line("}");
-                    } else if let Type::Enum { id, .. } = target_ty {
+                    } else if let Type::Enum { id, args: eargs } = target_ty {
                         let vname = path.last().map(String::as_str).unwrap_or("");
                         let epath = self.nominal_rust_path(*id);
                         let vident = rust_item_ident(vname);
@@ -9797,10 +10308,23 @@ impl<'a> Gen<'a> {
                             .analysis
                             .enum_defs
                             .get(id)
-                            .and_then(|ed| ed.variants.iter().find(|(vn, _)| vn == vname))
-                            .and_then(|(_, vk)| match vk {
-                                EnumVariantInfo::Tuple(ts) => Some(ts.clone()),
-                                _ => None,
+                            .and_then(|ed| {
+                                let gmap: HashMap<String, Type> = ed
+                                    .generics
+                                    .iter()
+                                    .zip(eargs)
+                                    .map(|(g, a)| (g.name.clone(), a.clone()))
+                                    .collect();
+                                ed.variants.iter().find(|(vn, _)| vn == vname).and_then(
+                                    |(_, vk)| match vk {
+                                        EnumVariantInfo::Tuple(ts) => Some(
+                                            ts.iter()
+                                                .map(|t| subst_generic_type(t, &gmap))
+                                                .collect::<Vec<_>>(),
+                                        ),
+                                        _ => None,
+                                    },
+                                )
                             })
                             .unwrap_or_default();
                         if args.is_empty() {
@@ -9828,15 +10352,21 @@ impl<'a> Gen<'a> {
                     }
                 }
                 MatchPat::Struct { path, fields } => match target_ty {
-                    Type::Struct { id, .. } => {
+                    Type::Struct { id, args: sargs } => {
                         let ftypes: HashMap<String, Type> = self
                             .analysis
                             .struct_defs
                             .get(id)
                             .map(|sd| {
+                                let gmap: HashMap<String, Type> = sd
+                                    .generics
+                                    .iter()
+                                    .zip(sargs)
+                                    .map(|(g, a)| (g.name.clone(), a.clone()))
+                                    .collect();
                                 sd.fields
                                     .iter()
-                                    .map(|(n, _, t)| (n.clone(), t.clone()))
+                                    .map(|(n, _, t)| (n.clone(), subst_generic_type(t, &gmap)))
                                     .collect()
                             })
                             .unwrap_or_default();
@@ -9860,7 +10390,7 @@ impl<'a> Gen<'a> {
                             .collect();
                         self.emit_match_ref_pats(pats, items, 0, arm_vars, on_match);
                     }
-                    Type::Enum { id, .. } => {
+                    Type::Enum { id, args: eargs } => {
                         let vname = path.last().map(String::as_str).unwrap_or("");
                         let epath = self.nominal_rust_path(*id);
                         let vident = rust_item_ident(vname);
@@ -9868,12 +10398,25 @@ impl<'a> Gen<'a> {
                             .analysis
                             .enum_defs
                             .get(id)
-                            .and_then(|ed| ed.variants.iter().find(|(vn, _)| vn == vname))
-                            .and_then(|(_, vk)| match vk {
-                                EnumVariantInfo::Struct(fs) => Some(
-                                    fs.iter().map(|(n, _, t)| (n.clone(), t.clone())).collect(),
-                                ),
-                                _ => None,
+                            .and_then(|ed| {
+                                let gmap: HashMap<String, Type> = ed
+                                    .generics
+                                    .iter()
+                                    .zip(eargs)
+                                    .map(|(g, a)| (g.name.clone(), a.clone()))
+                                    .collect();
+                                ed.variants.iter().find(|(vn, _)| vn == vname).and_then(
+                                    |(_, vk)| match vk {
+                                        EnumVariantInfo::Struct(fs) => Some(
+                                            fs.iter()
+                                                .map(|(n, _, t)| {
+                                                    (n.clone(), subst_generic_type(t, &gmap))
+                                                })
+                                                .collect(),
+                                        ),
+                                        _ => None,
+                                    },
+                                )
                             })
                             .unwrap_or_default();
                         let pvs: Vec<String> = (0..fields.len()).map(|_| self.fresh()).collect();
@@ -10087,80 +10630,61 @@ impl<'a> Gen<'a> {
             return geom::aabox_binary_text(op, left, left_ty, right, right_ty, line);
         }
         if matches!(left_ty, Type::Tuple(_)) || matches!(right_ty, Type::Tuple(_)) {
+            let res_items = match result {
+                Type::Tuple(items) => items.as_slice(),
+                _ => &[],
+            };
+            let elem_res = |idx: usize, fallback: &Type| -> Type {
+                res_items
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_else(|| fallback.clone())
+            };
             return match (op, left_ty, right_ty) {
-                (BinOp::Add | BinOp::Sub, Type::Tuple(a), Type::Tuple(_)) => {
-                    let op_str = if op == BinOp::Add { "+" } else { "-" };
+                (BinOp::Add | BinOp::Sub, Type::Tuple(a), Type::Tuple(b)) if a.len() == b.len() => {
                     let lv = left.value();
                     let rv = right.value();
-                    match a.len() {
-                        2 => format!(
-                            "{{ let __a = {lv}; let __b = {rv}; (__a.0 {op_str} __b.0, __a.1 {op_str} __b.1) }}"
-                        ),
-                        3 => format!(
-                            "{{ let __a = {lv}; let __b = {rv}; (__a.0 {op_str} __b.0, __a.1 {op_str} __b.1, __a.2 {op_str} __b.2) }}"
-                        ),
-                        _ => unreachable!("кортежная арифметика для пар и троек"),
+                    let mut elems = Vec::with_capacity(a.len());
+                    for i in 0..a.len() {
+                        let lc = Code::owned(format!("__a.{i}"), a[i].clone());
+                        let rc = Code::owned(format!("__b.{i}"), b[i].clone());
+                        let rt = elem_res(i, &a[i]);
+                        elems.push(self.numeric_text(op, &lc, &a[i], &rc, &b[i], &rt, line));
                     }
+                    format!(
+                        "{{ let __a = {lv}; let __b = {rv}; ({}) }}",
+                        elems.join(", ")
+                    )
                 }
-                (BinOp::Mul, Type::Tuple(a), t) if t.is_int() || t.is_float() => {
+                (BinOp::Mul | BinOp::Div, Type::Tuple(a), t) if t.is_int() || t.is_float() => {
                     let pv = left.value();
                     let kv = right.value();
-                    match a.len() {
-                        2 => format!(
-                            "{{ let __p = {pv}; let __k = {kv}; (__p.0 * __k, __p.1 * __k) }}"
-                        ),
-                        3 => format!(
-                            "{{ let __p = {pv}; let __k = {kv}; (__p.0 * __k, __p.1 * __k, __p.2 * __k) }}"
-                        ),
-                        _ => unreachable!("кортежная арифметика для пар и троек"),
+                    let mut elems = Vec::with_capacity(a.len());
+                    for (i, aty) in a.iter().enumerate() {
+                        let lc = Code::owned(format!("__p.{i}"), aty.clone());
+                        let rc = Code::owned("__k".to_string(), t.clone());
+                        let rt = elem_res(i, aty);
+                        elems.push(self.numeric_text(op, &lc, aty, &rc, t, &rt, line));
                     }
+                    format!(
+                        "{{ let __p = {pv}; let __k = {kv}; ({}) }}",
+                        elems.join(", ")
+                    )
                 }
                 (BinOp::Mul, t, Type::Tuple(b)) if t.is_int() || t.is_float() => {
                     let kv = left.value();
                     let pv = right.value();
-                    match b.len() {
-                        2 => format!(
-                            "{{ let __k = {kv}; let __p = {pv}; (__p.0 * __k, __p.1 * __k) }}"
-                        ),
-                        3 => format!(
-                            "{{ let __k = {kv}; let __p = {pv}; (__p.0 * __k, __p.1 * __k, __p.2 * __k) }}"
-                        ),
-                        _ => unreachable!("кортежная арифметика для пар и троек"),
+                    let mut elems = Vec::with_capacity(b.len());
+                    for (i, bty) in b.iter().enumerate() {
+                        let lc = Code::owned(format!("__p.{i}"), bty.clone());
+                        let rc = Code::owned("__k".to_string(), t.clone());
+                        let rt = elem_res(i, bty);
+                        elems.push(self.numeric_text(op, &lc, bty, &rc, t, &rt, line));
                     }
-                }
-                (BinOp::Div, Type::Tuple(a), t) if t.is_int() || t.is_float() => {
-                    let pv = left.value();
-                    let kv = right.value();
-                    let is_float = a.first().is_some_and(Type::is_float);
-                    let div_call = |elem: &str| {
-                        if is_float {
-                            if self.is_standalone_core() {
-                                if self.opts.profile == CompileProfile::Core {
-                                    self.call_std_policy("fdiv", &format!("{elem}, __k"), line)
-                                } else {
-                                    format!("({elem} / __k)")
-                                }
-                            } else {
-                                format!("aoclang::rt::fdiv({elem}, __k, {line})")
-                            }
-                        } else {
-                            self.call_rt_core_bin("idiv", elem, "__k", line)
-                        }
-                    };
-                    match a.len() {
-                        2 => format!(
-                            "{{ let __p = {pv}; let __k = {kv}; ({}, {}) }}",
-                            div_call("__p.0"),
-                            div_call("__p.1"),
-                        ),
-                        3 => format!(
-                            "{{ let __p = {pv}; let __k = {kv}; ({}, {}, {}) }}",
-                            div_call("__p.0"),
-                            div_call("__p.1"),
-                            div_call("__p.2"),
-                        ),
-                        _ => unreachable!("кортежная арифметика для пар и троек"),
-                    }
+                    format!(
+                        "{{ let __k = {kv}; let __p = {pv}; ({}) }}",
+                        elems.join(", ")
+                    )
                 }
                 _ => unreachable!("кортежная арифметика"),
             };
@@ -10290,10 +10814,15 @@ impl<'a> Gen<'a> {
                 }
             }
             BinOp::Div => {
-                let rhs_nonzero = matches!(
+                let rhs_unsigned_nonzero = matches!(
                     right_ty,
-                    Type::ForeignRust { path, .. } if is_nonzero_rust_path(path)
+                    Type::ForeignRust { path, .. } if is_unsigned_nonzero_rust_path(path)
                 );
+                let rhs_signed_nonzero = !rhs_unsigned_nonzero
+                    && matches!(
+                        right_ty,
+                        Type::ForeignRust { path, .. } if is_nonzero_rust_path(path)
+                    );
                 if float {
                     if *result == Type::F32 {
                         format!("({a} / {b})")
@@ -10306,25 +10835,33 @@ impl<'a> Gen<'a> {
                     } else {
                         format!("aoclang::rt::fdiv({a}, {b}, {line})")
                     }
-                } else if rhs_nonzero {
-                    if result.is_unsigned_int() {
-                        format!("({a} / {b})")
-                    } else {
-                        format!("({a} / ({b}).get())")
-                    }
-                } else if result.is_unsigned_int() {
-                    self.call_rt_core_bin(&format!("udiv_{sfx}"), &a, &b, line)
-                } else if sfx == "i64" {
-                    self.call_rt_core_bin("idiv", &a, &b, line)
+                } else if rhs_unsigned_nonzero {
+                    format!("({a} / ({b}).get())")
                 } else {
-                    self.call_rt_core_bin(&format!("idiv_{sfx}"), &a, &b, line)
+                    let b_val = if rhs_signed_nonzero {
+                        format!("({b}).get()")
+                    } else {
+                        b.clone()
+                    };
+                    if result.is_unsigned_int() {
+                        self.call_rt_core_bin(&format!("udiv_{sfx}"), &a, &b_val, line)
+                    } else if sfx == "i64" {
+                        self.call_rt_core_bin("idiv", &a, &b_val, line)
+                    } else {
+                        self.call_rt_core_bin(&format!("idiv_{sfx}"), &a, &b_val, line)
+                    }
                 }
             }
             BinOp::Mod => {
-                let rhs_nonzero = matches!(
+                let rhs_unsigned_nonzero = matches!(
                     right_ty,
-                    Type::ForeignRust { path, .. } if is_nonzero_rust_path(path)
+                    Type::ForeignRust { path, .. } if is_unsigned_nonzero_rust_path(path)
                 );
+                let rhs_signed_nonzero = !rhs_unsigned_nonzero
+                    && matches!(
+                        right_ty,
+                        Type::ForeignRust { path, .. } if is_nonzero_rust_path(path)
+                    );
                 if float {
                     if *result == Type::F32 {
                         format!("({a} % {b})")
@@ -10337,14 +10874,21 @@ impl<'a> Gen<'a> {
                     } else {
                         format!("aoclang::rt::fmod({a}, {b}, {line})")
                     }
-                } else if rhs_nonzero {
+                } else if rhs_unsigned_nonzero {
                     format!("({a} % ({b}).get())")
-                } else if result.is_unsigned_int() {
-                    self.call_rt_core_bin(&format!("urem_{sfx}"), &a, &b, line)
-                } else if sfx == "i64" {
-                    self.call_rt_core_bin("imod", &a, &b, line)
                 } else {
-                    self.call_rt_core_bin(&format!("imod_{sfx}"), &a, &b, line)
+                    let b_val = if rhs_signed_nonzero {
+                        format!("({b}).get()")
+                    } else {
+                        b.clone()
+                    };
+                    if result.is_unsigned_int() {
+                        self.call_rt_core_bin(&format!("urem_{sfx}"), &a, &b_val, line)
+                    } else if sfx == "i64" {
+                        self.call_rt_core_bin("imod", &a, &b_val, line)
+                    } else {
+                        self.call_rt_core_bin(&format!("imod_{sfx}"), &a, &b_val, line)
+                    }
                 }
             }
             BinOp::Pow => {
@@ -10363,21 +10907,34 @@ impl<'a> Gen<'a> {
                 } else if sfx == "i64" && self.is_standalone_core() {
                     self.call_rt_core_bin("ipow", &a, &b, line)
                 } else if sfx != "i64" {
+                    let fail =
+                        self.checked_overflow_fail(line, "переполнение при возведении в степень");
+                    let exp_checked = match right_ty {
+                        Type::U32 => b.clone(),
+                        Type::U8 | Type::U16 => format!("u32::from({b})"),
+                        _ => format!("u32::try_from({b}).unwrap_or_else(|_| {fail})"),
+                    };
                     match self.opts.overflow {
-                        OverflowPolicy::Checked => {
-                            format!(
-                                "({a}).checked_pow(({b}) as u32).unwrap_or_else(|| {})",
-                                self.checked_overflow_fail(
-                                    line,
-                                    "переполнение при возведении в степень"
+                        OverflowPolicy::Checked => match right_ty {
+                            Type::U32 => {
+                                format!("({a}).checked_pow({b}).unwrap_or_else(|| {fail})")
+                            }
+                            Type::U8 | Type::U16 => {
+                                format!(
+                                    "({a}).checked_pow(u32::from({b})).unwrap_or_else(|| {fail})"
                                 )
-                            )
+                            }
+                            _ => format!(
+                                "u32::try_from({b}).ok().and_then(|__e| ({a}).checked_pow(__e)).unwrap_or_else(|| {fail})"
+                            ),
+                        },
+                        OverflowPolicy::Wrapping => {
+                            format!("({a}).wrapping_pow({exp_checked})")
                         }
-                        OverflowPolicy::Wrapping => format!("({a}).wrapping_pow(({b}) as u32)"),
                         OverflowPolicy::Saturating => {
-                            format!("({a}).saturating_pow(({b}) as u32)")
+                            format!("({a}).saturating_pow({exp_checked})")
                         }
-                        OverflowPolicy::CargoDefault => format!("({a}).pow(({b}) as u32)"),
+                        OverflowPolicy::CargoDefault => format!("({a}).pow({exp_checked})"),
                     }
                 } else {
                     format!("aoclang::rt::ipow({a}, {b}, {line})")
@@ -10421,34 +10978,51 @@ impl<'a> Gen<'a> {
         };
         let iter_code = self.expr(iter);
         self.emit(&iter_code);
-        let place = iter_code.place();
-        let bind = |s: &str| {
-            if s == "_" {
-                "_".to_string()
-            } else {
-                rust_ident(s)
+        if iter_code.ty == Type::Never {
+            if !matches!(&iter_code.val, Val::Owned(s) if is_temp_ident(s)) {
+                self.line(&format!("let _ = {};", iter_code.value()));
             }
-        };
-        let is_copy = self.is_copy_val(&elem_ty);
-        let method = if is_copy {
-            "iter().copied()"
-        } else {
-            "iter().cloned()"
-        };
-        if matches!(pattern, Pattern::Tuple { parts, .. } if parts.len() == 2) && names.len() == 2 {
-            let idx_bind = bind(&names[0]);
-            let val_bind = bind(&names[1]);
-            self.line(&format!(
-                "for ({idx_bind}, {val_bind}) in ({place}).{method}.enumerate() {{"
-            ));
-        } else {
-            let val_bind = names
-                .first()
-                .map(|s| bind(s))
-                .unwrap_or_else(|| "_".to_string());
-            self.line(&format!("for {val_bind} in ({place}).{method} {{"));
+            return;
         }
+        let place = match &iter_code.val {
+            Val::Owned(s) if !is_temp_ident(s) => {
+                let src_tmp = self.fresh();
+                self.line(&format!("let mut {src_tmp} = {s};"));
+                src_tmp
+            }
+            _ => iter_code.place(),
+        };
+        let scope = self.scope();
+        let is_copy = self.is_copy_val(&elem_ty);
+        let idx_var = self.fresh();
+        self.line(&format!("let mut {idx_var}: usize = 0;"));
+        self.line(&format!("while {idx_var} < ({place}).len() {{"));
         self.indent += 1;
+        let elem_expr = if is_copy {
+            format!("({place})[{idx_var}]")
+        } else {
+            format!("({place})[{idx_var}].clone()")
+        };
+        let elem_code = Code::owned(elem_expr, elem_ty.clone());
+        let val_key = if matches!(pattern, Pattern::Tuple { parts, .. } if parts.len() == 2)
+            && names.len() == 2
+        {
+            let idx_key = &names[0];
+            if idx_key != "_" {
+                let idx_ident = rust_ident(idx_key);
+                self.line(&format!("{idx_ident} = {idx_var};"));
+            }
+            names[1].as_str()
+        } else {
+            names.first().map(String::as_str).unwrap_or("_")
+        };
+        if val_key != "_" {
+            let val_ident = rust_ident(val_key);
+            let target_ty = self.var_type(&scope, val_key).clone();
+            let rhs = self.stored(&target_ty, &elem_code);
+            self.line(&format!("{val_ident} = {rhs};"));
+        }
+        self.line(&format!("{idx_var} += 1;"));
         self.stmts(body);
         self.indent -= 1;
         self.line("}");
@@ -10633,25 +11207,46 @@ impl<'a> Gen<'a> {
     }
 }
 
-fn is_nonzero_rust_path(path: &str) -> bool {
+fn is_unsigned_nonzero_rust_path(path: &str) -> bool {
+    let tail = path.rsplit("::").next().unwrap_or(path);
     matches!(
-        path.rsplit("::").next().unwrap_or(path),
-        "NonZeroU8"
-            | "NonZeroU16"
-            | "NonZeroU32"
-            | "NonZeroU64"
-            | "NonZeroU128"
-            | "NonZeroUsize"
-            | "NonZeroI8"
-            | "NonZeroI16"
-            | "NonZeroI32"
-            | "NonZeroI64"
-            | "NonZeroI128"
-            | "NonZeroIsize"
-    )
+        tail,
+        "NonZeroU8" | "NonZeroU16" | "NonZeroU32" | "NonZeroU64" | "NonZeroU128" | "NonZeroUsize"
+    ) || (tail.starts_with("NonZero<")
+        && (tail.contains("u8")
+            || tail.contains("u16")
+            || tail.contains("u32")
+            || tail.contains("u64")
+            || tail.contains("u128")
+            || tail.contains("usize")))
 }
 
-fn is_catchall_pat(pat: &MatchPat, target_ty: &Type, arm_vars: &HashMap<String, String>) -> bool {
+fn is_nonzero_rust_path(path: &str) -> bool {
+    let tail = path.rsplit("::").next().unwrap_or(path);
+    is_unsigned_nonzero_rust_path(path)
+        || matches!(
+            tail,
+            "NonZeroI8"
+                | "NonZeroI16"
+                | "NonZeroI32"
+                | "NonZeroI64"
+                | "NonZeroI128"
+                | "NonZeroIsize"
+        )
+        || (tail.starts_with("NonZero<")
+            && (tail.contains("i8")
+                || tail.contains("i16")
+                || tail.contains("i32")
+                || tail.contains("i64")
+                || tail.contains("i128")
+                || tail.contains("isize")))
+}
+
+pub(crate) fn is_catchall_pat(
+    pat: &MatchPat,
+    target_ty: &Type,
+    arm_vars: &HashMap<String, String>,
+) -> bool {
     match pat {
         MatchPat::Wild => true,
         MatchPat::Name(n) => !matches!(target_ty, Type::Enum { .. }) || arm_vars.contains_key(n),
@@ -10666,7 +11261,7 @@ fn is_catchall_pat(pat: &MatchPat, target_ty: &Type, arm_vars: &HashMap<String, 
     }
 }
 
-fn two_arms_exhaustive(
+pub(crate) fn two_arms_exhaustive(
     subj_ty: &Type,
     arm0: (&MatchPat, &HashMap<String, String>),
     arm1: (&MatchPat, &HashMap<String, String>),
@@ -10714,12 +11309,11 @@ fn stmt_list_always_returns(stmts: &[Stmt]) -> bool {
             arms,
             otherwise: Some(else_b),
         } => {
-            arms.iter().all(|(_, b)| stmt_list_always_returns(b))
+            arms.len() <= 32
+                && arms.iter().all(|(_, b)| stmt_list_always_returns(b))
                 && stmt_list_always_returns(else_b)
         }
-        StmtKind::Match { arms, .. } => {
-            !arms.is_empty() && arms.iter().all(|a| stmt_list_always_returns(&a.body))
-        }
+        StmtKind::Match { .. } => false,
         _ => false,
     }
 }

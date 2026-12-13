@@ -22,8 +22,13 @@ where
     T: Copy + Eq + Hash,
     F: FnMut(&T) -> Vec<T>,
 {
-    let mut dist: HashMap<T, i64> = starts.iter().map(|&s| (s, 0)).collect();
-    let mut queue: VecDeque<T> = starts.iter().copied().collect();
+    let mut dist: HashMap<T, i64> = HashMap::new();
+    let mut queue: VecDeque<T> = VecDeque::new();
+    for &s in starts {
+        if dist.insert(s, 0).is_none() {
+            queue.push_back(s);
+        }
+    }
     while let Some(v) = queue.pop_front() {
         let d = dist[&v];
         for n in neighbors(&v) {
@@ -221,6 +226,16 @@ mod tests {
         assert_eq!((d[&0], d[&1], d[&2], d[&3]), (0, 1, 2, 1));
         let d = bfs_multi(&[0usize, 2], edges);
         assert_eq!((d[&1], d[&3]), (1, 1));
+
+        // #203: дубликаты стартов дедуплицируются
+        let mut calls = 0usize;
+        let d_dup = bfs_multi(&[1usize, 1, 1], |v| {
+            calls += 1;
+            if *v == 1 { vec![2] } else { vec![] }
+        });
+        assert_eq!(calls, 2);
+        assert_eq!(d_dup[&1], 0);
+        assert_eq!(d_dup[&2], 1);
     }
 
     #[test]

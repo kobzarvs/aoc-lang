@@ -5,7 +5,9 @@ export function escapeHtml(str: string): string {
   return str
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 const AOC_KW_FLOW = new Set([
@@ -210,8 +212,20 @@ export function highlightAocLineRaw(line: string): string {
       continue;
     }
 
-    // Attributes like @repr(C), @derive(Clone)
-    if (line[i] === '@' || line[i] === '#') {
+    // Directives like #define, # ifdef, and attributes like @repr(C), @derive(Clone)
+    if (line[i] === '#') {
+      const dirMatch = /^#\s*(?:define|if|ifdef|ifndef|else|endif|undef)\b/i.exec(line.slice(i));
+      let j = i + 1;
+      if (dirMatch) {
+        j = i + dirMatch[0].length;
+      } else {
+        while (j < n && /[A-Za-z0-9_]/.test(line[j]!)) j += 1;
+      }
+      out += `<span class="tok-sec">${escapeHtml(line.slice(i, j))}</span>`;
+      i = j;
+      continue;
+    }
+    if (line[i] === '@') {
       let j = i + 1;
       while (j < n && /[A-Za-z0-9_]/.test(line[j]!)) j += 1;
       out += `<span class="tok-sec">${escapeHtml(line.slice(i, j))}</span>`;
@@ -446,11 +460,11 @@ export function highlightRustCode(code: string): string {
       continue;
     }
 
-    // Char literal 'a' / '\n' vs lifetime 'a
+    // Char literal 'a' / '\n' / '\'' / '\u{10FFFF}' vs lifetime 'a
     if (code[i] === '\'') {
       if (code[i + 1] === '\\' && i + 2 < n) {
-        const end = code.indexOf('\'', i + 2);
-        if (end >= 0 && end - i <= 8) {
+        const end = code.indexOf('\'', i + 3);
+        if (end >= 0 && end - i <= 11 && !code.slice(i, end).includes('\n')) {
           out += `<span class="tok-str">${escapeHtml(code.slice(i, end + 1))}</span>`;
           i = end + 1;
           continue;

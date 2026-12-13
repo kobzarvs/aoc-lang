@@ -40,6 +40,41 @@ fn geom_dim(ty: &Type) -> Option<u8> {
 }
 
 impl<'a> Infer<'a> {
+    fn geom_numeric_element(&mut self, line: u32, ty: &Type) -> bool {
+        match self.table.resolve_default(ty) {
+            Type::Int | Type::Float | Type::Var(_) | Type::Never | Type::Error => true,
+            other => {
+                let what = self.type_name(&other);
+                self.error(
+                    line,
+                    format!("ожидалось целое (int) или дробное (float) число, а получено {what}"),
+                );
+                false
+            }
+        }
+    }
+
+    fn geom_numeric(&mut self, expr: &Expr, ty: &Type) -> bool {
+        if self.is_optional(ty, Some(expr)) {
+            self.error_expr(expr, friendly(" или null"));
+            return false;
+        }
+        let res = self.resolved(ty, Some(expr));
+        if matches!(
+            res,
+            Type::Int | Type::Float | Type::Var(_) | Type::Never | Type::Error
+        ) {
+            true
+        } else {
+            let what = self.type_name(&res);
+            self.error_expr(
+                expr,
+                format!("ожидалось целое (int) или дробное (float) число, а получено {what}"),
+            );
+            false
+        }
+    }
+
     /// Проверяет, что выражение — числовой кортеж заданной размерности `dim` (`Int` или `Float`),
     /// и возвращает тип координаты (`Int` или `Float`), если он известен.
     pub(super) fn expect_geom_point(
@@ -58,7 +93,7 @@ impl<'a> Infer<'a> {
                 let coord = self.table.fresh();
                 let mut ok = true;
                 for item in &items {
-                    if !self.numeric_element(expr.line, item) {
+                    if !self.geom_numeric_element(expr.line, item) {
                         ok = false;
                     } else {
                         self.unify(expr.line, &coord, item);
@@ -143,7 +178,7 @@ impl<'a> Infer<'a> {
                 let coord = self.table.fresh();
                 let mut ok = true;
                 for item in &items {
-                    if !self.numeric_element(expr.line, item) {
+                    if !self.geom_numeric_element(expr.line, item) {
                         ok = false;
                     } else {
                         self.unify(expr.line, &coord, item);
@@ -208,14 +243,14 @@ impl<'a> Infer<'a> {
                 let cb = self.table.fresh();
                 let mut ok = true;
                 for item in pa {
-                    if !self.numeric_element(a_expr.line, item) {
+                    if !self.geom_numeric_element(a_expr.line, item) {
                         ok = false;
                     } else {
                         self.unify(a_expr.line, &ca, item);
                     }
                 }
                 for item in pb {
-                    if !self.numeric_element(b_expr.line, item) {
+                    if !self.geom_numeric_element(b_expr.line, item) {
                         ok = false;
                     } else {
                         self.unify(b_expr.line, &cb, item);
@@ -252,7 +287,7 @@ impl<'a> Infer<'a> {
                 }
                 let ca = self.table.fresh();
                 for item in pa {
-                    if self.numeric_element(a_expr.line, item) {
+                    if self.geom_numeric_element(a_expr.line, item) {
                         self.unify(a_expr.line, &ca, item);
                     }
                 }
@@ -272,7 +307,7 @@ impl<'a> Infer<'a> {
                 }
                 let cb = self.table.fresh();
                 for item in pb {
-                    if self.numeric_element(b_expr.line, item) {
+                    if self.geom_numeric_element(b_expr.line, item) {
                         self.unify(b_expr.line, &cb, item);
                     }
                 }
@@ -521,7 +556,7 @@ impl<'a> Infer<'a> {
             (Type::Segment(d) | Type::Ray(d) | Type::Line(d), "at") => {
                 if self.arity(line, name, args, 1..=1, &[]) {
                     let (t_expr, t_ty) = self.arg(scope, args, 0, state);
-                    self.numeric(&t_expr, &t_ty);
+                    self.geom_numeric(&t_expr, &t_ty);
                 }
                 float_vec(*d)
             }
@@ -723,9 +758,9 @@ impl<'a> Infer<'a> {
         let rk = self.resolved_fresh(line, right_ty, Some(right_expr));
         match (left_kind, &rk) {
             (Type::AABox(d), Type::AABox(d2)) if d == d2 => opt(Type::AABox(*d)),
-            (Type::AABox(d), Type::Var(_)) => {
-                self.unify(right_expr.line, right_ty, &Type::AABox(*d));
-                opt(Type::AABox(*d))
+            (Type::AABox(3), Type::Var(_)) => {
+                self.unify(right_expr.line, right_ty, &Type::AABox(3));
+                opt(Type::AABox(3))
             }
             (
                 Type::Segment(2) | Type::Ray(2) | Type::Line(2),
@@ -1028,7 +1063,7 @@ impl<'a> Infer<'a> {
                     let (c_expr, c_ty) = self.arg(scope, args, 0, state);
                     let (r_expr, r_ty) = self.arg(scope, args, 1, state);
                     self.expect_geom_point(c_expr.line, &c_expr, &c_ty, 2);
-                    self.numeric(&r_expr, &r_ty);
+                    self.geom_numeric(&r_expr, &r_ty);
                 }
                 Type::Ball(2)
             }
@@ -1037,7 +1072,7 @@ impl<'a> Infer<'a> {
                     let (c_expr, c_ty) = self.arg(scope, args, 0, state);
                     let (r_expr, r_ty) = self.arg(scope, args, 1, state);
                     self.expect_geom_point(c_expr.line, &c_expr, &c_ty, 3);
-                    self.numeric(&r_expr, &r_ty);
+                    self.geom_numeric(&r_expr, &r_ty);
                 }
                 Type::Ball(3)
             }
@@ -1105,7 +1140,7 @@ impl<'a> Infer<'a> {
             Type::Tuple(items) if items.len() == 2 || items.len() == 3 => {
                 let coord = self.table.fresh();
                 for item in items {
-                    if self.numeric_element(expr.line, item) {
+                    if self.geom_numeric_element(expr.line, item) {
                         self.unify(expr.line, &coord, item);
                     }
                 }

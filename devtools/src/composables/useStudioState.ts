@@ -31,6 +31,7 @@ import type {
   WasmSymbolInfo,
 } from '../core/domain/schemas';
 import { getMaxDaysForYear, getMaxStarsForYear } from '../core/extractor/domExtractor';
+import { copyTextToClipboard } from '../core/extractor/briefMarkdown';
 import { TEMPLATE_BY_ID } from '../core/advisor/templates';
 import {
   ADVISOR_KEY,
@@ -456,10 +457,13 @@ export function useStudioState() {
   let lintTimer: number | undefined;
   let saveTimer: number | undefined;
   const dirtyFilesByDay = new Map<string, { files: ProjectFilesMap; rev: number }>();
+  const dirtyProfileByDay = new Map<string, { profile: CompileProfile; rev: number }>();
   const writes = new Map<string, Promise<boolean>>();
   let toastTimer: number | undefined;
   let navResetTimer: number | undefined;
   let snapshotSeq = 0;
+  let translateSeq = 0;
+  let switchingDepth = 0;
   let lintSeq = 0;
   let checkSeq = 0;
   let runSeq = 0;
@@ -584,7 +588,7 @@ export function useStudioState() {
     if (running) return running;
     const task = Promise.resolve().then(async () => {
       try {
-        while (dirtyFilesByDay.has(key) || dirtyCodeByDay.has(key)) {
+        while (dirtyFilesByDay.has(key) || dirtyCodeByDay.has(key) || dirtyProfileByDay.has(key)) {
           const modules = dirtyFilesByDay.get(key);
           if (modules) {
             await vault.setRecord('projectFiles', key, modules.files);
@@ -595,8 +599,15 @@ export function useStudioState() {
             await vault.setRecord('code', key, main.code);
             if (dirtyCodeByDay.get(key)?.rev === main.rev) dirtyCodeByDay.delete(key);
           }
+          const prof = dirtyProfileByDay.get(key);
+          if (prof) {
+            await vault.setRecord('profile', key, prof.profile);
+            if (dirtyProfileByDay.get(key)?.rev === prof.rev) dirtyProfileByDay.delete(key);
+          }
         }
-        if (!dirtyFilesByDay.size && !dirtyCodeByDay.size) saveError.value = null;
+        if (!dirtyFilesByDay.size && !dirtyCodeByDay.size && !dirtyProfileByDay.size) {
+          saveError.value = null;
+        }
         return true;
       } catch (err) {
         saveError.value = `Не удалось сохранить решение ${key}: ${formatError(err)}`;
@@ -612,7 +623,12 @@ export function useStudioState() {
 
   async function flushPendingCodeSave(opts?: { throwOnError?: boolean }): Promise<boolean> {
     window.clearTimeout(saveTimer);
-    const keys = new Set([...dirtyCodeByDay.keys(), ...dirtyFilesByDay.keys(), ...writes.keys()]);
+    const keys = new Set([
+      ...dirtyCodeByDay.keys(),
+      ...dirtyFilesByDay.keys(),
+      ...dirtyProfileByDay.keys(),
+      ...writes.keys(),
+    ]);
     const results = await Promise.all([...keys].map(saveDay));
     const ok = results.every(Boolean);
     if (!ok && opts?.throwOnError) throw new Error(saveError.value ?? 'Ошибка сохранения');
@@ -632,6 +648,7 @@ export function useStudioState() {
     window.clearTimeout(saveTimer);
     dirtyCodeByDay.clear();
     dirtyFilesByDay.clear();
+    dirtyProfileByDay.clear();
     saveError.value = null;
     const pending = pendingNavAction;
     pendingNavAction = null;
@@ -825,6 +842,10 @@ export function useStudioState() {
     const b = brief.value;
     if (!b || !activeCtx) return;
 
+    const myTranslateSeq = ++translateSeq;
+    const isStillTranslating = () =>
+      myTranslateSeq === translateSeq && isActiveContext(activeCtx);
+
     translating.value = true;
     try {
       const nextMap: Record<string, TranslatedBlock> = {};
@@ -836,20 +857,20 @@ export function useStudioState() {
           const translated = await translator.translateBlock(blk, cacheKey, {
             deferCacheWrite: true,
           });
-          if (!isActiveContext(activeCtx)) return;
+          if (!isStillTranslating()) return;
           nextMap[blk.id] = translated;
         }
       }
-      if (isActiveContext(activeCtx)) {
+      if (isStillTranslating()) {
         translatedBlocks.value = nextMap;
       }
     } catch {
-      if (isActiveContext(activeCtx)) {
+      if (isStillTranslating()) {
         showToast('Не удалось перевести условие — используется исходный текст');
       }
     } finally {
       await translator.flushCache?.().catch(() => undefined);
-      if (isActiveContext(activeCtx)) {
+      if (isStillTranslating()) {
         translating.value = false;
       }
     }
@@ -878,10 +899,12 @@ export function useStudioState() {
 
   async function applySnapshot(snap: RawPuzzleSnapshot, forceRefreshDays = false): Promise<void> {
     const seq = ++snapshotSeq;
-    // Cancel any in-flight execution, lint, check, or submission belonging to the previous puzzle
+    // Cancel any in-flight execution, lint, check, translation, or submission belonging to the previous puzzle
+    ++translateSeq;
     ++lintSeq;
     ++checkSeq;
     ++submitSeq;
+    deferredLintAfterRun = false;
     if (isRunning.value) {
       ++runSeq;
       wasmRunner.kill();
@@ -891,133 +914,118 @@ export function useStudioState() {
       ++runSeq;
     }
 
-    await flushPendingCodeSave();
-    if (seq !== snapshotSeq) return;
-    const key =
-      snap.year !== null && snap.day !== null
-        ? `${snap.year}-${String(snap.day).padStart(2, '0')}`
-        : 'scratch';
-
-    const [savedCode, savedProfile, savedFiles] = await Promise.all([
-      vault.getRecord('code', key).catch(() => undefined),
-      vault.getRecord('profile', key).catch(() => undefined),
-      vault.getRecord('projectFiles', key).catch(() => undefined),
-    ]);
-    if (seq !== snapshotSeq) return;
-    // Keep the old editor live until all three reads complete.
-    const sameDay = snapshot.value && dayKey.value === key;
-    const main = dirtyCodeByDay.get(key)?.code ?? (sameDay ? code.value : savedCode);
-    const modules = dirtyFilesByDay.get(key)?.files ?? (sameDay ? projectFiles.value : savedFiles);
-    window.clearTimeout(navResetTimer);
-    navigatingToDay.value = null;
-    navigatingToYear.value = null;
-
-    snapshot.value = snap;
-    pageError.value = null;
-    liveSymbols.value = [];
-    diagnostics.value = [];
-    warnings.value = [];
-    runResults.value = {};
-    inspectedTargetId.value = null;
-    activeBottomTab.value = 'output';
-    visMaximized.value = false;
-    exampleOutputCollapsed.value = false;
-    personalResult.value = null;
-    personalInput.value = null;
-    personalInputLoading.value = false;
-    personalInputError.value = null;
-    submittingPart.value = null;
-    lastSubmitNotice.value = null;
-    translatedBlocks.value = {};
-    translating.value = false;
-
-    const purified = purifier.purify(snap);
-    brief.value = purified;
-    baseExtractedTests.value = purified.testCases.map((tc) => ({ ...tc }));
-    extractedOverrides.value = {};
-    rebuildExtractedTestsWithOverrides();
-
-    suppressCodeWatch = true;
-    code.value = main ?? buildDefaultStarterCode(snap.year, snap.day);
-    suppressCodeWatch = false;
-    activeFile.value = null;
-    generatedRust.value = '';
-    if (!sameDay) profile.value = savedProfile === 'core' ? 'core' : 'aoc';
-    projectFiles.value = { ...modules };
-
-    // Load per-day extracted test overrides and custom tests
+    switchingDepth += 1;
     try {
-      const savedOverrides = await vault.getRecord('extractedOverrides', key);
+      await flushPendingCodeSave();
       if (seq !== snapshotSeq) return;
-      if (savedOverrides && typeof savedOverrides === 'object') {
-        extractedOverrides.value = { ...savedOverrides };
-        rebuildExtractedTestsWithOverrides();
-      }
-    } catch {
-      // Ignore storage read failure
-    }
+      const key =
+        snap.year !== null && snap.day !== null
+          ? `${snap.year}-${String(snap.day).padStart(2, '0')}`
+          : 'scratch';
 
-    try {
-      const savedCustom = await vault.getRecord('customTests', key);
+      const hasDay = snap.year !== null && snap.day !== null;
+      const personalKey = hasDay ? `${snap.userHash}:${snap.year}:${snap.day}` : null;
+      const p1Key = hasDay ? `${snap.userHash}:${snap.year}:${snap.day}:p1` : null;
+      const p2Key = hasDay ? `${snap.userHash}:${snap.year}:${snap.day}:p2` : null;
+
+      const [
+        savedCode,
+        savedProfile,
+        savedFiles,
+        savedOverrides,
+        savedCustom,
+        cachedPersonal,
+        p1Saved,
+        p2Saved,
+      ] = await Promise.all([
+        vault.getRecord('code', key).catch(() => undefined),
+        vault.getRecord('profile', key).catch(() => undefined),
+        vault.getRecord('projectFiles', key).catch(() => undefined),
+        vault.getRecord('extractedOverrides', key).catch(() => undefined),
+        vault.getRecord('customTests', key).catch(() => undefined),
+        personalKey ? vault.getRecord('personalInput', personalKey).catch(() => undefined) : Promise.resolve(undefined),
+        p1Key ? vault.getRecord('submittedAnswers', p1Key).catch(() => undefined) : Promise.resolve(undefined),
+        p2Key ? vault.getRecord('submittedAnswers', p2Key).catch(() => undefined) : Promise.resolve(undefined),
+      ]);
       if (seq !== snapshotSeq) return;
+
+      // Commit the new puzzle snapshot and all day-scoped state atomically with zero awaits in between.
+      const sameDay = snapshot.value && dayKey.value === key;
+      const main = dirtyCodeByDay.get(key)?.code ?? (sameDay ? code.value : savedCode);
+      const modules = dirtyFilesByDay.get(key)?.files ?? (sameDay ? projectFiles.value : savedFiles);
+      const dirtyProf = dirtyProfileByDay.get(key);
+      window.clearTimeout(navResetTimer);
+      navigatingToDay.value = null;
+      navigatingToYear.value = null;
+
+      snapshot.value = snap;
+      pageError.value = null;
+      liveSymbols.value = [];
+      diagnostics.value = [];
+      warnings.value = [];
+      runResults.value = {};
+      inspectedTargetId.value = null;
+      activeBottomTab.value = 'output';
+      visMaximized.value = false;
+      exampleOutputCollapsed.value = false;
+      personalResult.value = null;
+      personalInput.value = cachedPersonal ? cachedPersonal : null;
+      personalInputLoading.value = false;
+      personalInputError.value = null;
+      submittingPart.value = null;
+      lastSubmitNotice.value = null;
+      translatedBlocks.value = {};
+      translating.value = false;
+
+      const purified = purifier.purify(snap);
+      brief.value = purified;
+      baseExtractedTests.value = purified.testCases.map((tc) => ({ ...tc }));
+      extractedOverrides.value =
+        savedOverrides && typeof savedOverrides === 'object' ? { ...savedOverrides } : {};
+      rebuildExtractedTestsWithOverrides();
       customTests.value = normalizeStoredArray<TestCase>(savedCustom).map((tc) => ({ ...tc }));
-    } catch {
-      if (seq !== snapshotSeq) return;
-      customTests.value = [];
-    }
+      submittedAnswers.value = hasDay
+        ? {
+            part1: normalizeStoredArray<SubmittedAnswerRecord>(p1Saved),
+            part2: normalizeStoredArray<SubmittedAnswerRecord>(p2Saved),
+          }
+        : { part1: [], part2: [] };
 
-    // Check if personal input is already cached locally & load past submitted answers
-    if (snap.year !== null && snap.day !== null) {
-      const personalKey = `${snap.userHash}:${snap.year}:${snap.day}`;
-      try {
-        const cachedPersonal = await vault.getRecord('personalInput', personalKey);
-        if (seq !== snapshotSeq) return;
-        if (cachedPersonal) {
-          personalInput.value = cachedPersonal;
-        }
-      } catch {
-        // Ignore storage read failure
+      suppressCodeWatch = true;
+      code.value = main ?? buildDefaultStarterCode(snap.year, snap.day);
+      suppressCodeWatch = false;
+      activeFile.value = null;
+      generatedRust.value = '';
+      if (dirtyProf) {
+        profile.value = dirtyProf.profile;
+      } else if (!sameDay) {
+        profile.value = savedProfile === 'core' ? 'core' : 'aoc';
       }
+      projectFiles.value = { ...modules };
 
-      const p1Key = `${snap.userHash}:${snap.year}:${snap.day}:p1`;
-      const p2Key = `${snap.userHash}:${snap.year}:${snap.day}:p2`;
-      try {
-        const [p1Saved, p2Saved] = await Promise.all([
-          vault.getRecord('submittedAnswers', p1Key),
-          vault.getRecord('submittedAnswers', p2Key),
-        ]);
-        if (seq !== snapshotSeq) return;
-        submittedAnswers.value = {
-          part1: normalizeStoredArray<SubmittedAnswerRecord>(p1Saved),
-          part2: normalizeStoredArray<SubmittedAnswerRecord>(p2Saved),
-        };
-      } catch {
-        if (seq !== snapshotSeq) return;
-        submittedAnswers.value = { part1: [], part2: [] };
+      // Compute InputShape & Top-3 Algorithm Recommendations
+      const shapeSource = personalInput.value ?? purified.primaryExampleInput ?? '';
+      const shapeKind: 'example' | 'personal' = personalInput.value ? 'personal' : 'example';
+      const shape = shapeSource ? advisor.computeInputShape(shapeSource, shapeKind) : null;
+      inputShape.value = shape;
+      recommendations.value = advisor.recommend(snap, purified, shape ?? undefined);
+
+      const activeCtx = captureContext();
+      // Kick off lint + translation + available years/days in parallel
+      void triggerLintNow();
+      if (activeCtx) {
+        const startedTranslateSeq = translateSeq;
+        void translateCurrentBrief(activeCtx).catch(() => {
+          if (translateSeq === startedTranslateSeq && isActiveContext(activeCtx)) {
+            translating.value = false;
+          }
+        });
       }
-    } else {
-      submittedAnswers.value = { part1: [], part2: [] };
+      void loadAvailableYears(snap, seq, forceRefreshDays);
+      void loadAvailableDays(snap, seq, forceRefreshDays);
+    } finally {
+      switchingDepth -= 1;
     }
-
-    // Compute InputShape & Top-3 Algorithm Recommendations
-    const shapeSource = personalInput.value ?? purified.primaryExampleInput ?? '';
-    const shapeKind: 'example' | 'personal' = personalInput.value ? 'personal' : 'example';
-    const shape = shapeSource ? advisor.computeInputShape(shapeSource, shapeKind) : null;
-    inputShape.value = shape;
-    recommendations.value = advisor.recommend(snap, purified, shape ?? undefined);
-
-    const activeCtx = captureContext();
-    // Kick off lint + translation + available years/days in parallel
-    void triggerLintNow();
-    if (activeCtx) {
-      void translateCurrentBrief(activeCtx).catch(() => {
-        if (isActiveContext(activeCtx)) {
-          translating.value = false;
-        }
-      });
-    }
-    void loadAvailableYears(snap, seq, forceRefreshDays);
-    void loadAvailableDays(snap, seq, forceRefreshDays);
   }
 
   async function refreshSnapshot(forceRefreshDays = true): Promise<void> {
@@ -1050,6 +1058,7 @@ export function useStudioState() {
       wasmRunner.kill();
       isRunning.value = false;
       activeRunningCaseId.value = null;
+      deferredLintAfterRun = false;
     }
 
     navigatingToYear.value = year;
@@ -1092,6 +1101,7 @@ export function useStudioState() {
       wasmRunner.kill();
       isRunning.value = false;
       activeRunningCaseId.value = null;
+      deferredLintAfterRun = false;
     }
 
     navigatingToDay.value = day;
@@ -1141,7 +1151,8 @@ export function useStudioState() {
     if (profile.value === next) return;
     profile.value = next;
     const targetKey = dayKey.value;
-    void vault.setRecord('profile', targetKey, next).catch(() => undefined);
+    dirtyProfileByDay.set(targetKey, { profile: next, rev: ++codeRev });
+    void saveDay(targetKey);
     void triggerLintNow();
   }
 
@@ -1307,6 +1318,7 @@ export function useStudioState() {
     id: string,
     patch: Partial<Pick<TestCase, 'input' | 'expectedAnswer' | 'part' | 'label'>>,
   ): Promise<void> {
+    if (switchingDepth > 0) return;
     const exIdx = extractedTests.value.findIndex((t) => t.id === id);
     if (exIdx >= 0) {
       const base = baseExtractedTests.value.find((t) => t.id === id);
@@ -1342,6 +1354,7 @@ export function useStudioState() {
   }
 
   async function resetExtractedTest(id: string): Promise<void> {
+    if (switchingDepth > 0) return;
     if (!(id in extractedOverrides.value)) return;
     const nextOverrides = { ...extractedOverrides.value };
     delete nextOverrides[id];
@@ -1352,6 +1365,7 @@ export function useStudioState() {
   }
 
   async function promoteExtractedTestToCustom(id: string): Promise<void> {
+    if (switchingDepth > 0) return;
     const tc = extractedTests.value.find((t) => t.id === id);
     if (!tc) return;
     const newId = `custom-${Date.now().toString(36)}`;
@@ -1371,6 +1385,7 @@ export function useStudioState() {
   }
 
   async function addCustomTest(part: 1 | 2 = 1): Promise<void> {
+    if (switchingDepth > 0) return;
     const id = `custom-${Date.now().toString(36)}`;
     customTests.value.push({
       id,
@@ -1387,6 +1402,7 @@ export function useStudioState() {
   }
 
   async function removeCustomTest(id: string): Promise<void> {
+    if (switchingDepth > 0) return;
     customTests.value = customTests.value.filter((t) => t.id !== id);
     if (inspectedTargetId.value === id) {
       inspectedTargetId.value = null;
@@ -1434,6 +1450,7 @@ export function useStudioState() {
     const capturedBlock = ctx?.blockName ?? blockName.value;
     const capturedCode = code.value;
     const projectOpts = currentProjectOptions();
+    const capturedExportRev = exportRevision;
     const myRunId = ++runSeq;
     const isStillCurrent = () => myRunId === runSeq && (!ctx || isActiveContext(ctx));
 
@@ -1442,6 +1459,7 @@ export function useStudioState() {
       activeRunningCaseId.value = onlyCaseId;
     }
     try {
+      let suiteHadVis = false;
       const { check, cancelled } = await wasmRunner.runSuite(
         capturedBlock,
         capturedCode,
@@ -1449,7 +1467,7 @@ export function useStudioState() {
         {
           ...(projectOpts ?? {}),
           onCompiled: (chk) => {
-            if (!isStillCurrent()) return;
+            if (!isStillCurrent() || capturedExportRev !== exportRevision) return;
             lintOk.value = chk.ok;
             diagnostics.value = chk.diagnostics;
             warnings.value = chk.warnings ?? [];
@@ -1463,12 +1481,13 @@ export function useStudioState() {
             if (!isStillCurrent()) return;
             runResults.value = { ...runResults.value, [result.caseId]: result };
             if (hasVisScenes(result)) {
+              suiteHadVis = true;
               if (onlyCaseId || !inspectedTargetId.value || !hasVisScenes(inspectedCaseResult.value)) {
                 inspectedTargetId.value = result.caseId;
               }
               activeBottomTab.value = 'vis';
               exampleOutputCollapsed.value = false;
-            } else if (onlyCaseId && inspectedTargetId.value === result.caseId) {
+            } else if (onlyCaseId || inspectedTargetId.value === result.caseId) {
               activeBottomTab.value = 'output';
               visMaximized.value = false;
             }
@@ -1500,7 +1519,12 @@ export function useStudioState() {
         }
         showToast('Выполнение остановлено (WASM-воркер перезапущен)');
       } else if (!check.ok) {
+        activeBottomTab.value = 'output';
+        visMaximized.value = false;
         showToast(`Ошибки компиляции: ${check.diagnostics.length}`);
+      } else if (!suiteHadVis && activeBottomTab.value === 'vis' && !hasVisScenes(inspectedCaseResult.value)) {
+        activeBottomTab.value = 'output';
+        visMaximized.value = false;
       }
     } catch (err) {
       if (isStillCurrent()) {
@@ -1568,8 +1592,6 @@ export function useStudioState() {
       return;
     }
 
-    const capturedCode = code.value;
-    const capturedSolved = { ...snap.solvedAnswers };
     const myRunId = ++runSeq;
     const isStillCurrent = () => myRunId === runSeq && isActiveContext(ctx);
 
@@ -1578,6 +1600,12 @@ export function useStudioState() {
     try {
       const inputText = await loadPersonalInput(ctx, myRunId);
       if (!inputText || !isStillCurrent()) return;
+
+      const currentSnap = snapshot.value ?? snap;
+      const capturedSolved = { ...currentSnap.solvedAnswers };
+      const capturedCode = code.value;
+      const projectOpts = currentProjectOptions();
+      const capturedExportRev = exportRevision;
 
       const suiteInputs: SuiteTestCaseInput[] = [
         {
@@ -1592,7 +1620,6 @@ export function useStudioState() {
         },
       ];
 
-      const projectOpts = currentProjectOptions();
       const { check, results, cancelled } = await wasmRunner.runSuite(
         ctx.blockName,
         capturedCode,
@@ -1601,7 +1628,7 @@ export function useStudioState() {
           ...(projectOpts ?? {}),
           caseTimeoutMs: PERSONAL_CASE_TIMEOUT_MS,
           onCompiled: (chk) => {
-            if (!isStillCurrent()) return;
+            if (!isStillCurrent() || capturedExportRev !== exportRevision) return;
             lintOk.value = chk.ok;
             diagnostics.value = chk.diagnostics;
             warnings.value = chk.warnings ?? [];
@@ -1629,6 +1656,13 @@ export function useStudioState() {
       if (cancelled) {
         showToast('Выполнение на личном вводе остановлено');
       } else if (!check.ok) {
+        if (
+          inspectedTargetId.value === PERSONAL_INPUT_TARGET_ID &&
+          activeBottomTab.value === 'vis'
+        ) {
+          activeBottomTab.value = 'output';
+          visMaximized.value = false;
+        }
         showToast(`Ошибки компиляции: ${check.diagnostics.length}`);
       } else if (results[0]) {
         personalResult.value = results[0];
@@ -1655,10 +1689,38 @@ export function useStudioState() {
   }
 
   function killExecution(): void {
+    const activeId = activeRunningCaseId.value;
     ++runSeq;
     wasmRunner.kill();
     isRunning.value = false;
     activeRunningCaseId.value = null;
+    if (activeId && activeId !== PERSONAL_INPUT_TARGET_ID && !runResults.value[activeId]) {
+      const targetCase = allTestCases.value.find((tc) => tc.id === activeId);
+      if (targetCase) {
+        runResults.value = {
+          ...runResults.value,
+          [activeId]: {
+            caseId: targetCase.id,
+            label: targetCase.label,
+            kind: 'example',
+            partFilter: targetCase.part,
+            status: 'cancelled',
+            setupMs: 0,
+            setupOutput: null,
+            part1: null,
+            part2: null,
+            runtimeError: null,
+            runtimeErrorLine: null,
+          },
+        };
+      }
+    }
+    if (deferredLintAfterRun && wasmReady.value) {
+      deferredLintAfterRun = false;
+      void triggerLintNow();
+    } else {
+      deferredLintAfterRun = false;
+    }
     showToast('Выполнение мгновенно прервано · WASM-воркер готов');
   }
 
@@ -1947,10 +2009,10 @@ export function useStudioState() {
   async function copyRustDayFile(): Promise<string> {
     const file = await rustExport();
     if (!file) return '';
-    try {
-      await navigator.clipboard.writeText(file.content);
+    const ok = await copyTextToClipboard(file.content);
+    if (ok) {
       showToast(`Скопирован файл ${file.name}`);
-    } catch {
+    } else {
       showToast(`Не удалось скопировать ${file.name}`);
     }
     return file.content;

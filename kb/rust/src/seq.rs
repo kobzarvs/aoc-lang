@@ -51,6 +51,9 @@ pub fn max_by_key<T: Clone, K: Ord, F: Fn(&T) -> K>(xs: &[T], key: F) -> Option<
 
 /// Максимум в каждом окне длины `k` за O(n) (дек с убывающими значениями).
 pub fn sliding_max(xs: &[i64], k: usize) -> Vec<i64> {
+    if k == 0 {
+        return Vec::new();
+    }
     let mut dq: VecDeque<usize> = VecDeque::new();
     let mut out = Vec::new();
     for (i, &x) in xs.iter().enumerate() {
@@ -90,7 +93,7 @@ pub fn pair_with_sum(sorted: &[i64], target: i64) -> Option<(usize, usize)> {
     }
     let (mut l, mut r) = (0, sorted.len() - 1);
     while l < r {
-        match (sorted[l] + sorted[r]).cmp(&target) {
+        match (i128::from(sorted[l]) + i128::from(sorted[r])).cmp(&i128::from(target)) {
             Ordering::Less => l += 1,
             Ordering::Greater => r -= 1,
             Ordering::Equal => return Some((l, r)),
@@ -141,6 +144,8 @@ pub struct IndexList {
     prev: Vec<usize>,
     linked: Vec<bool>,
     len: usize,
+    circular: bool,
+    head: Option<usize>,
 }
 
 impl IndexList {
@@ -160,12 +165,15 @@ impl IndexList {
             prev,
             linked: vec![true; n],
             len: n,
+            circular: false,
+            head: (n > 0).then_some(0),
         }
     }
 
     /// Кольцо из элементов `0..n`: после последнего идёт первый.
     pub fn ring(n: usize) -> Self {
         let mut list = Self::from_len(n);
+        list.circular = true;
         if n > 0 {
             list.next[n - 1] = 0;
             list.prev[0] = n - 1;
@@ -191,8 +199,12 @@ impl IndexList {
 
     /// Первый элемент или `None`.
     pub fn first(&self) -> Option<usize> {
-        let d = self.dummy();
-        (self.next[d] != d).then_some(self.next[d])
+        if self.circular {
+            self.head
+        } else {
+            let d = self.dummy();
+            (self.next[d] != d).then_some(self.next[d])
+        }
     }
 
     /// Элемент после `item` (в кольце после последнего — первый).
@@ -206,6 +218,9 @@ impl IndexList {
         self.prev[n] = p;
         self.linked[item] = false;
         self.len -= 1;
+        if self.circular && self.head == Some(item) {
+            self.head = if self.len == 0 { None } else { Some(n) };
+        }
     }
 
     fn link_after(&mut self, pos: usize, item: usize) {
@@ -234,6 +249,9 @@ impl IndexList {
     /// Переставить `item` сразу после `pos`; оба уже в списке.
     pub fn move_after(&mut self, item: usize, pos: usize) {
         assert!(self.is_linked(item) && self.is_linked(pos));
+        if item == pos {
+            return;
+        }
         self.unlink(item);
         self.link_after(pos, item);
     }
@@ -241,11 +259,17 @@ impl IndexList {
     /// Обход от первого до последнего элемента.
     pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
         let d = self.dummy();
-        let mut cur = self.next[d];
+        let mut cur = if self.circular {
+            self.head.unwrap_or(d)
+        } else {
+            self.next[d]
+        };
+        let mut left = self.len;
         std::iter::from_fn(move || {
-            if cur == d {
+            if left == 0 || cur == d {
                 None
             } else {
+                left -= 1;
                 let item = cur;
                 cur = self.next[cur];
                 Some(item)
@@ -255,6 +279,14 @@ impl IndexList {
 
     /// `count` шагов по кольцу, начиная с `start` (он включён).
     pub fn around(&self, start: usize, count: usize) -> impl Iterator<Item = usize> + '_ {
+        assert!(
+            self.circular,
+            "around: поддерживается только для кольца IndexList::ring"
+        );
+        assert!(
+            count == 0 || self.is_linked(start),
+            "around: стартовый элемент не в списке"
+        );
         let mut cur = Some(start);
         let mut left = count;
         std::iter::from_fn(move || {
@@ -312,10 +344,35 @@ mod extra_tests {
     #[test]
     fn ring_wraps_around() {
         let mut cups = IndexList::ring(5);
+        assert_eq!(cups.iter().collect::<Vec<_>>(), vec![0, 1, 2, 3, 4]);
+        assert_eq!(cups.first(), Some(0));
         assert_eq!(cups.around(2, 4).collect::<Vec<_>>(), vec![2, 3, 4, 0]);
         assert_eq!(cups.next_of(4), 0);
         cups.remove(4); // кольцо 0 1 2 3
         assert_eq!(cups.around(3, 3).collect::<Vec<_>>(), vec![3, 0, 1]);
+
+        // #67: move_after(item, item) не разрушает список
+        let mut l = IndexList::from_len(4);
+        l.move_after(2, 2);
+        assert_eq!(l.len(), 4);
+        assert!(l.is_linked(2));
+        assert_eq!(l.iter().collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+
+        // #68: ring remove(0), first(), iter(), пустое кольцо и запрет around() на линейном списке
+        let mut r = IndexList::ring(3);
+        r.remove(0);
+        assert_eq!(r.first(), Some(1));
+        assert_eq!(r.iter().collect::<Vec<_>>(), vec![1, 2]);
+        r.remove(1);
+        r.remove(2);
+        assert_eq!(r.first(), None);
+        assert_eq!(r.iter().collect::<Vec<_>>(), Vec::<usize>::new());
+        assert_eq!(IndexList::ring(0).first(), None);
+        assert_eq!(
+            IndexList::ring(0).iter().collect::<Vec<_>>(),
+            Vec::<usize>::new()
+        );
+        assert!(std::panic::catch_unwind(|| IndexList::from_len(2).around(0, 4).count()).is_err());
     }
 }
 
@@ -353,6 +410,7 @@ mod tests {
             vec![3, 3, 5, 5, 6, 7]
         );
         assert_eq!(sliding_max(&[4], 1), vec![4]);
+        assert_eq!(sliding_max(&[1, 2, 3], 0), Vec::<i64>::new());
         assert_eq!(longest_unique_len(b"abcabcbb"), 3);
         assert_eq!(longest_unique_len(b"bbbbb"), 1);
         assert_eq!(longest_unique_len(b""), 0);
@@ -363,6 +421,8 @@ mod tests {
         assert_eq!(pair_with_sum(&[1, 2, 4, 7], 6), Some((1, 2)));
         assert_eq!(pair_with_sum(&[1, 2, 4], 10), None);
         assert_eq!(pair_with_sum(&[], 0), None);
+        assert_eq!(pair_with_sum(&[i64::MAX, i64::MAX], 0), None);
+        assert_eq!(pair_with_sum(&[i64::MIN, i64::MAX], -1), Some((0, 1)));
         assert_eq!(dedup_sorted(&[1, 1, 2, 2, 2, 3]), vec![1, 2, 3]);
     }
 

@@ -494,6 +494,24 @@ function bootstrap(): void {
   let checkRequestSeq = 0;
   let runRequestSeq = 0;
   let flashTimer: number | null = null;
+  const copyValueMap = new Map<string, string>();
+  let nextCopyId = 1;
+  const labelTimers = new WeakMap<HTMLElement, number>();
+
+  function flashButtonLabel(el: HTMLElement, tempLabel: string, fallbackLabel: string, ms: number): void {
+    const orig = el.dataset.origLabel ?? (el.textContent || fallbackLabel);
+    el.dataset.origLabel = orig;
+    const prevTimer = labelTimers.get(el);
+    if (prevTimer !== undefined) {
+      window.clearTimeout(prevTimer);
+    }
+    el.textContent = tempLabel;
+    const timer = window.setTimeout(() => {
+      el.textContent = orig;
+      labelTimers.delete(el);
+    }, ms);
+    labelTimers.set(el, timer);
+  }
 
   function showToast(message: string, durationMs = 2200): void {
     toastEl.textContent = message;
@@ -763,6 +781,8 @@ function bootstrap(): void {
   function renderPartCard(label: string, part: PartResult): string {
     const cleanOut = part.output.replace(/\n$/, '');
     const displayOut = cleanOut.length > 0 ? cleanOut : '(empty)';
+    const copyId = `copy-${nextCopyId++}`;
+    copyValueMap.set(copyId, cleanOut);
     const interruptedHtml = part.interrupted
       ? `<div class="part-interrupted">Interrupted (step limit reached)</div>`
       : '';
@@ -772,7 +792,7 @@ function bootstrap(): void {
           <span class="part-label">${escapeHtml(label)}</span>
           <span class="part-meta">
             <span class="part-timing">${escapeHtml(formatMs(part.ms))}</span>
-            <button type="button" class="part-copy-btn" data-copy-value="${escapeHtml(cleanOut)}">Copy</button>
+            <button type="button" class="part-copy-btn" data-copy-id="${copyId}">Copy</button>
           </span>
         </div>
         <pre class="part-value">${escapeHtml(displayOut)}</pre>
@@ -782,6 +802,7 @@ function bootstrap(): void {
   }
 
   function renderOutputPanel(): void {
+    copyValueMap.clear();
     const p = state.payload;
     const errCount = p.diagnostics.length + (p.runtimeError ? 1 : 0);
     const warnCount = p.lints.length;
@@ -1053,6 +1074,7 @@ function bootstrap(): void {
   }
 
   async function runProgram(): Promise<void> {
+    if (state.payload.mode === 'code') return;
     if (checkDebounceTimer !== null) {
       window.clearTimeout(checkDebounceTimer);
       checkDebounceTimer = null;
@@ -1201,7 +1223,7 @@ function bootstrap(): void {
         editorTextarea.value = val.slice(0, start) + '    ' + val.slice(end);
         editorTextarea.selectionStart = editorTextarea.selectionEnd = start + 4;
       } else {
-        const lineStart = val.lastIndexOf('\n', start - 1) + 1;
+        const lineStart = start === 0 ? 0 : val.lastIndexOf('\n', start - 1) + 1;
         const prefix = val.slice(lineStart, lineStart + 4);
         const spaces = prefix.match(/^ {1,4}/)?.[0].length ?? 0;
         if (spaces > 0) {
@@ -1221,7 +1243,7 @@ function bootstrap(): void {
       const start = editorTextarea.selectionStart;
       const end = editorTextarea.selectionEnd;
       const val = editorTextarea.value;
-      const lineStart = val.lastIndexOf('\n', start - 1) + 1;
+      const lineStart = start === 0 ? 0 : val.lastIndexOf('\n', start - 1) + 1;
       const currentLine = val.slice(lineStart, start);
       const baseIndent = currentLine.match(/^ */)?.[0] ?? '';
       const extra = currentLine.trimEnd().endsWith(':') ? '    ' : '';
@@ -1242,6 +1264,7 @@ function bootstrap(): void {
   });
 
   document.addEventListener('keydown', (e) => {
+    if (state.payload.mode === 'code') return;
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && e.target !== editorTextarea) {
       e.preventDefault();
       void runProgram();
@@ -1257,10 +1280,7 @@ function bootstrap(): void {
     }
     const ok = await copyToClipboard(content);
     if (ok) {
-      copyLabel.textContent = 'Copied!';
-      window.setTimeout(() => {
-        copyLabel.textContent = 'Copy';
-      }, 1500);
+      flashButtonLabel(copyLabel, 'Copied!', 'Copy', 1500);
     } else {
       showToast('Clipboard unavailable');
     }
@@ -1277,11 +1297,8 @@ function bootstrap(): void {
       await appInstance.updateModelContext({
         content: [{ type: 'text', text: buildContextSummary(state) }],
       });
-      attachLabel.textContent = 'Attached!';
       showToast('Context attached to next message');
-      window.setTimeout(() => {
-        attachLabel.textContent = 'Attach';
-      }, 1600);
+      flashButtonLabel(attachLabel, 'Attached!', 'Attach', 1600);
     } catch (err) {
       showToast(err instanceof Error ? `Attach failed: ${err.message}` : 'Attach failed');
     }
@@ -1302,10 +1319,7 @@ function bootstrap(): void {
       if (res?.isError) {
         showToast('Host declined message');
       } else {
-        sendLabel.textContent = 'Sent!';
-        window.setTimeout(() => {
-          sendLabel.textContent = 'Send';
-        }, 1600);
+        flashButtonLabel(sendLabel, 'Sent!', 'Send', 1600);
       }
     } catch (err) {
       showToast(err instanceof Error ? `Send failed: ${err.message}` : 'Send failed');
@@ -1341,16 +1355,13 @@ function bootstrap(): void {
     const target = e.target as HTMLElement | null;
     if (!target) return;
 
-    const copyEl = target.closest<HTMLButtonElement>('[data-copy-value]');
+    const copyEl = target.closest<HTMLButtonElement>('[data-copy-id]');
     if (copyEl) {
-      const value = copyEl.dataset.copyValue ?? '';
+      const copyId = copyEl.dataset.copyId ?? '';
+      const value = copyValueMap.get(copyId) ?? '';
       const ok = await copyToClipboard(value);
       if (ok) {
-        const orig = copyEl.textContent;
-        copyEl.textContent = 'Copied';
-        window.setTimeout(() => {
-          copyEl.textContent = orig;
-        }, 1200);
+        flashButtonLabel(copyEl, 'Copied', 'Copy', 1200);
       }
       return;
     }
@@ -1409,7 +1420,7 @@ function bootstrap(): void {
       title: previewTitle,
       code: previewCode,
       input: previewInput,
-      filePath: typeof a.file_path === 'string' ? a.file_path : state.payload.filePath,
+      filePath: typeof a.file_path === 'string' ? a.file_path : null,
     };
     state.status = isLikelyCodeOnly ? 'ok' : 'loading';
     state.statusNote = isLikelyCodeOnly ? null : 'Compiling & running aoclang…';

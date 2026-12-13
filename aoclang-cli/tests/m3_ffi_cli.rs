@@ -555,7 +555,7 @@ exceptions = true
         "{build_rs}"
     );
     assert!(
-        build_rs.contains("cargo:rustc-link-lib=libc++"),
+        build_rs.contains("println!(\"cargo:rustc-link-lib={}\", \"libc++\")"),
         "{build_rs}"
     );
     assert!(build_rs.contains("static_crt(true)"), "{build_rs}");

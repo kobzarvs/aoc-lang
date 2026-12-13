@@ -1760,15 +1760,21 @@ fn analyze_pipeline(
 
     let tokens = lexer::lex(&body).map_err(|e| (block_name.clone(), vec![map_err("lex", e)]))?;
     let program = match parser::parse(&tokens) {
-        Ok(prog) => prog,
+        Ok(mut prog) => {
+            let opts = CompileOptions::for_profile(CompileProfile::Aoc);
+            module_graph::prune_when_program(&mut prog, &opts);
+            prog
+        }
         Err(aoc_err) => {
             if !body.trim().is_empty()
                 && let Ok(core_tokens) = lexer::lex_with_profile(&body, CompileProfile::Core)
             {
                 match parser::parse_with_profile(&core_tokens, CompileProfile::Core) {
-                    Ok(core_prog)
+                    Ok(mut core_prog)
                         if !core_prog.imports.is_empty() || !core_prog.items.is_empty() =>
                     {
+                        let core_opts = CompileOptions::for_profile(CompileProfile::Core);
+                        module_graph::prune_when_program(&mut core_prog, &core_opts);
                         let ffi_diags = check_wasm_native_ffi(&core_prog, line_offset);
                         if !ffi_diags.is_empty() {
                             return Err((block_name, ffi_diags));
@@ -2236,311 +2242,6 @@ impl<'a> VfsGraphBuilder<'a> {
         })
     }
 
-    fn shift_expr(e: &mut aoclang_core::ast::Expr, expr_off: usize, stmt_off: usize) {
-        use aoclang_core::ast::ExprKind;
-        e.id += expr_off;
-        match &mut e.kind {
-            ExprKind::TemplateArg {
-                literal, ordinary, ..
-            } => {
-                Self::shift_expr(literal, expr_off, stmt_off);
-                Self::shift_expr(ordinary, expr_off, stmt_off);
-            }
-            ExprKind::Int { .. }
-            | ExprKind::Float(_)
-            | ExprKind::Str(_)
-            | ExprKind::Bool(_)
-            | ExprKind::Null
-            | ExprKind::Name(_)
-            | ExprKind::Path(_)
-            | ExprKind::It
-            | ExprKind::MacroCall { .. } => {}
-            ExprKind::StructLit { fields, .. } => {
-                for (_, f) in fields {
-                    Self::shift_expr(f, expr_off, stmt_off);
-                }
-            }
-            ExprKind::Attr { recv, .. }
-            | ExprKind::Unary { operand: recv, .. }
-            | ExprKind::Not(recv)
-            | ExprKind::Unwrap(recv)
-            | ExprKind::Try(recv)
-            | ExprKind::Await(recv)
-            | ExprKind::Cast { expr: recv, .. }
-            | ExprKind::Lambda { body: recv, .. } => Self::shift_expr(recv, expr_off, stmt_off),
-            ExprKind::Binary { lhs, rhs, .. }
-            | ExprKind::Coalesce { lhs, rhs }
-            | ExprKind::Pipe { lhs, rhs, .. }
-            | ExprKind::Range {
-                start: lhs,
-                stop: rhs,
-                ..
-            }
-            | ExprKind::Index {
-                recv: lhs,
-                index: rhs,
-            } => {
-                Self::shift_expr(lhs, expr_off, stmt_off);
-                Self::shift_expr(rhs, expr_off, stmt_off);
-            }
-            ExprKind::PipeBind(pb) => {
-                Self::shift_expr(&mut pb.input, expr_off, stmt_off);
-                Self::shift_expr(&mut pb.body, expr_off, stmt_off);
-            }
-            ExprKind::Compare { first, rest } => {
-                Self::shift_expr(first, expr_off, stmt_off);
-                for (_, r) in rest {
-                    Self::shift_expr(r, expr_off, stmt_off);
-                }
-            }
-            ExprKind::Boolean { operands, .. }
-            | ExprKind::Tuple(operands)
-            | ExprKind::List(operands)
-            | ExprKind::Set(operands) => {
-                for o in operands {
-                    Self::shift_expr(o, expr_off, stmt_off);
-                }
-            }
-            ExprKind::Dict(pairs) => {
-                for (k, v) in pairs {
-                    Self::shift_expr(k, expr_off, stmt_off);
-                    Self::shift_expr(v, expr_off, stmt_off);
-                }
-            }
-            ExprKind::Call { func, args } => {
-                Self::shift_expr(func, expr_off, stmt_off);
-                for a in args {
-                    Self::shift_expr(&mut a.value, expr_off, stmt_off);
-                }
-            }
-            ExprKind::Method { recv, args, .. } => {
-                Self::shift_expr(recv, expr_off, stmt_off);
-                for a in args {
-                    Self::shift_expr(&mut a.value, expr_off, stmt_off);
-                }
-            }
-            ExprKind::IndexDefault {
-                recv,
-                index,
-                default,
-            } => {
-                Self::shift_expr(recv, expr_off, stmt_off);
-                Self::shift_expr(index, expr_off, stmt_off);
-                Self::shift_expr(default, expr_off, stmt_off);
-            }
-            ExprKind::Slice {
-                recv,
-                start,
-                stop,
-                step,
-            } => {
-                Self::shift_expr(recv, expr_off, stmt_off);
-                if let Some(s) = start {
-                    Self::shift_expr(s, expr_off, stmt_off);
-                }
-                if let Some(st) = stop {
-                    Self::shift_expr(st, expr_off, stmt_off);
-                }
-                if let Some(sp) = step {
-                    Self::shift_expr(sp, expr_off, stmt_off);
-                }
-            }
-            ExprKind::IfExp {
-                cond,
-                then,
-                otherwise,
-            } => {
-                Self::shift_expr(cond, expr_off, stmt_off);
-                Self::shift_expr(then, expr_off, stmt_off);
-                Self::shift_expr(otherwise, expr_off, stmt_off);
-            }
-            ExprKind::Match { subject, arms } => {
-                Self::shift_expr(subject, expr_off, stmt_off);
-                for arm in arms {
-                    if let Some(g) = &mut arm.guard {
-                        Self::shift_expr(g, expr_off, stmt_off);
-                    }
-                    Self::shift_expr(&mut arm.body, expr_off, stmt_off);
-                }
-            }
-            ExprKind::Comprehension { expr, clauses } | ExprKind::SetComp { expr, clauses } => {
-                Self::shift_expr(expr, expr_off, stmt_off);
-                for c in clauses {
-                    Self::shift_expr(&mut c.iter, expr_off, stmt_off);
-                    if let Some(cond) = &mut c.cond {
-                        Self::shift_expr(cond, expr_off, stmt_off);
-                    }
-                }
-            }
-            ExprKind::DictComp {
-                key,
-                value,
-                clauses,
-            } => {
-                Self::shift_expr(key, expr_off, stmt_off);
-                Self::shift_expr(value, expr_off, stmt_off);
-                for c in clauses {
-                    Self::shift_expr(&mut c.iter, expr_off, stmt_off);
-                    if let Some(cond) = &mut c.cond {
-                        Self::shift_expr(cond, expr_off, stmt_off);
-                    }
-                }
-            }
-            ExprKind::DoBlock { stmts, result }
-            | ExprKind::UnsafeBlock { stmts, result }
-            | ExprKind::AsyncBlock { stmts, result, .. } => {
-                for s in stmts {
-                    Self::shift_stmt(s, expr_off, stmt_off);
-                }
-                if let Some(r) = result {
-                    Self::shift_expr(r, expr_off, stmt_off);
-                }
-            }
-        }
-    }
-
-    fn shift_stmt(s: &mut aoclang_core::ast::Stmt, expr_off: usize, stmt_off: usize) {
-        use aoclang_core::ast::{Cond, StmtKind};
-        s.id += stmt_off;
-        match &mut s.kind {
-            StmtKind::Assign { targets, value } => {
-                for t in targets {
-                    Self::shift_expr(t, expr_off, stmt_off);
-                }
-                Self::shift_expr(value, expr_off, stmt_off);
-            }
-            StmtKind::TypedAssign { value, .. } => Self::shift_expr(value, expr_off, stmt_off),
-            StmtKind::AugAssign { target, value, .. } => {
-                Self::shift_expr(target, expr_off, stmt_off);
-                Self::shift_expr(value, expr_off, stmt_off);
-            }
-            StmtKind::Expr(e) | StmtKind::Assert(e) => Self::shift_expr(e, expr_off, stmt_off),
-            StmtKind::Return(opt) => {
-                if let Some(e) = opt {
-                    Self::shift_expr(e, expr_off, stmt_off);
-                }
-            }
-            StmtKind::If { arms, otherwise } => {
-                for (cond, body) in arms {
-                    match cond {
-                        Cond::Expr(e) | Cond::Let { value: e, .. } => {
-                            Self::shift_expr(e, expr_off, stmt_off)
-                        }
-                    }
-                    for st in body {
-                        Self::shift_stmt(st, expr_off, stmt_off);
-                    }
-                }
-                if let Some(body) = otherwise {
-                    for st in body {
-                        Self::shift_stmt(st, expr_off, stmt_off);
-                    }
-                }
-            }
-            StmtKind::Match { subject, arms } => {
-                Self::shift_expr(subject, expr_off, stmt_off);
-                for arm in arms {
-                    if let Some(g) = &mut arm.guard {
-                        Self::shift_expr(g, expr_off, stmt_off);
-                    }
-                    for st in &mut arm.body {
-                        Self::shift_stmt(st, expr_off, stmt_off);
-                    }
-                }
-            }
-            StmtKind::While { cond, body } => {
-                match cond {
-                    Cond::Expr(e) | Cond::Let { value: e, .. } => {
-                        Self::shift_expr(e, expr_off, stmt_off)
-                    }
-                }
-                for st in body {
-                    Self::shift_stmt(st, expr_off, stmt_off);
-                }
-            }
-            StmtKind::For { iter, body, .. } => {
-                Self::shift_expr(iter, expr_off, stmt_off);
-                for st in body {
-                    Self::shift_stmt(st, expr_off, stmt_off);
-                }
-            }
-            StmtKind::FnDef { body, .. } | StmtKind::Unsafe { body } => {
-                for st in body {
-                    Self::shift_stmt(st, expr_off, stmt_off);
-                }
-            }
-            StmtKind::When {
-                body, otherwise, ..
-            } => {
-                for st in body {
-                    Self::shift_stmt(st, expr_off, stmt_off);
-                }
-                if let Some(alt) = otherwise {
-                    for st in alt {
-                        Self::shift_stmt(st, expr_off, stmt_off);
-                    }
-                }
-            }
-            StmtKind::Break | StmtKind::Continue | StmtKind::Pass => {}
-        }
-    }
-
-    fn shift_top_items(items: &mut [aoclang_core::ast::TopItem], expr_off: usize, stmt_off: usize) {
-        use aoclang_core::ast::{ExternItem, TopItem};
-        for item in items {
-            match item {
-                TopItem::Const(c) => {
-                    c.id += stmt_off;
-                    Self::shift_expr(&mut c.value, expr_off, stmt_off);
-                }
-                TopItem::Fn { stmt, .. } => Self::shift_stmt(stmt, expr_off, stmt_off),
-                TopItem::Struct(s) => s.id += stmt_off,
-                TopItem::Enum(e) => e.id += stmt_off,
-                TopItem::Impl(imp) => {
-                    imp.id += stmt_off;
-                    for (_, st) in &mut imp.methods {
-                        Self::shift_stmt(st, expr_off, stmt_off);
-                    }
-                }
-                TopItem::TypeAlias(a) => a.id += stmt_off,
-                TopItem::Test(t) => {
-                    t.id += stmt_off;
-                    for st in &mut t.body {
-                        Self::shift_stmt(st, expr_off, stmt_off);
-                    }
-                }
-                TopItem::Union(u) => u.id += stmt_off,
-                TopItem::Bitfield(b) => b.id += stmt_off,
-                TopItem::Extern(eb) => {
-                    eb.id += stmt_off;
-                    for ei in &mut eb.items {
-                        if let ExternItem::Fn(ef) = ei {
-                            ef.id += stmt_off;
-                        }
-                    }
-                }
-                TopItem::When(w) => {
-                    w.id += stmt_off;
-                    Self::shift_top_items(&mut w.then_items, expr_off, stmt_off);
-                    Self::shift_top_items(&mut w.else_items, expr_off, stmt_off);
-                }
-            }
-        }
-    }
-
-    fn shift_program_ids(prog: &mut aoclang_core::ast::Program, expr_off: usize, stmt_off: usize) {
-        for sec in &mut prog.sections {
-            for s in &mut sec.body {
-                Self::shift_stmt(s, expr_off, stmt_off);
-            }
-        }
-        Self::shift_top_items(&mut prog.items, expr_off, stmt_off);
-        prog.fn_sigs = std::mem::take(&mut prog.fn_sigs)
-            .into_iter()
-            .map(|(k, v)| (k + stmt_off, v))
-            .collect();
-    }
-
     fn visit_local(
         &mut self,
         rel_spec: &str,
@@ -2597,12 +2298,15 @@ impl<'a> VfsGraphBuilder<'a> {
 
         let tokens = lexer::lex_with_profile(source, module_profile)
             .map_err(|e| vec![map_mod_err("lex", e)])?;
-        let mut program = parser::parse_with_profile(&tokens, module_profile)
-            .map_err(|e| vec![map_mod_err("parse", e)])?;
-        Self::shift_program_ids(&mut program, self.next_expr_id, self.next_stmt_id);
-        let (next_expr, next_stmt) = program.next_free_ids();
-        self.next_expr_id = next_expr;
-        self.next_stmt_id = next_stmt;
+        let (mut program, next_expr, next_stmt) = parser::parse_with_profile_offsets(
+            &tokens,
+            module_profile,
+            self.next_expr_id,
+            self.next_stmt_id,
+        )
+        .map_err(|e| vec![map_mod_err("parse", e)])?;
+        self.next_expr_id = self.next_expr_id.max(next_expr);
+        self.next_stmt_id = self.next_stmt_id.max(next_stmt);
         module_graph::prune_when_program(&mut program, self.opts);
 
         let mut ffi_diags = check_wasm_native_ffi(&program, 0);
@@ -2768,9 +2472,10 @@ fn analyze_project_pipeline(
             if compile_profile == CompileProfile::Aoc && !body.trim().is_empty() {
                 if let Ok(core_tokens) = lexer::lex_with_profile(&body, CompileProfile::Core) {
                     match parser::parse_with_profile(&core_tokens, CompileProfile::Core) {
-                        Ok(core_prog)
+                        Ok(mut core_prog)
                             if !core_prog.imports.is_empty() || !core_prog.items.is_empty() =>
                         {
+                            module_graph::prune_when_program(&mut core_prog, &opts);
                             let ffi_diags = check_wasm_native_ffi(&core_prog, line_offset);
                             if !ffi_diags.is_empty() {
                                 return Err((block_name, ffi_diags));
@@ -2795,6 +2500,7 @@ fn analyze_project_pipeline(
         }
     };
 
+    module_graph::prune_when_program(&mut program, &opts);
     let mut ffi_diags = check_wasm_native_ffi(&program, line_offset);
     if !ffi_diags.is_empty() {
         for d in &mut ffi_diags {
@@ -3011,7 +2717,7 @@ pub fn run_project_with_host(
             } else {
                 String::new()
             };
-            let outcome = eval::Evaluator::execute_project_with_overflow(
+            let outcome = eval::Evaluator::execute_project_with_options(
                 &program,
                 &module_graph.modules,
                 &analysis,
@@ -3021,6 +2727,7 @@ pub fn run_project_with_host(
                 part_filter,
                 max_steps,
                 opts.overflow,
+                opts.forbid_implicit_panics,
                 host,
                 modules,
                 now_ms,

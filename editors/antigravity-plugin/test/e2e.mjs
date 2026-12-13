@@ -904,6 +904,183 @@ async function main() {
       assert.ok(p.generatedRust.includes("fn aoc_part1"), "missing generatedRust");
       return `ok=true, ran=false, rust=${p.generatedRust.length} chars`;
     });
+
+    await check("#71 file_path restricts to .aoc/.rs, enforces 2 MiB limit, prevents sibling leak, handles EACCES", async () => {
+      const tmpDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "aoclang-p71-"));
+      const secretEnv = path.join(tmpDir, "secret.env");
+      const siblingInput = path.join(tmpDir, "input.txt");
+      const bigAoc = path.join(tmpDir, "big.aoc");
+      const smallAoc = path.join(tmpDir, "small.aoc");
+      const smallTxt = path.join(tmpDir, "small.txt");
+      const unreadableAoc = path.join(tmpDir, "unreadable.aoc");
+
+      try {
+        fs.writeFileSync(secretEnv, "API_KEY=super_secret_value\n", "utf8");
+        fs.writeFileSync(siblingInput, "SECRET_SIBLING_INPUT", "utf8");
+        fs.writeFileSync(bigAoc, "a".repeat(2 * 1024 * 1024 + 64), "utf8");
+        fs.writeFileSync(smallAoc, "part1:\n    print(input())\n", "utf8");
+        fs.writeFileSync(smallTxt, "b".repeat(2 * 1024 * 1024 + 64), "utf8");
+        fs.writeFileSync(unreadableAoc, "part1:\n    print(1)\n", "utf8");
+        fs.chmodSync(unreadableAoc, 0o000);
+
+        const r1 = await client.request("tools/call", {
+          name: "render_aoclang",
+          arguments: { file_path: secretEnv },
+        });
+        assert.ok(!r1.isError);
+        assert.equal(r1.structuredContent.ok, false);
+        assert.ok(!r1.structuredContent.code.includes("super_secret_value"));
+        assert.equal(r1.structuredContent.diagnostics[0]?.code, "io");
+
+        const r2 = await client.request("tools/call", {
+          name: "open_aoclang_studio",
+          arguments: { file_path: secretEnv },
+        });
+        assert.ok(!r2.isError);
+        assert.equal(r2.structuredContent.ok, false);
+        assert.equal(r2.structuredContent.code, "");
+        assert.equal(r2.structuredContent.diagnostics[0]?.code, "io");
+
+        const r3 = await client.request("tools/call", {
+          name: "open_aoclang_studio",
+          arguments: {
+            code: "part1:\n    print(input())\n",
+            file_path: path.join(tmpDir, "does_not_exist.aoc"),
+          },
+        });
+        assert.ok(!r3.isError);
+        assert.equal(r3.structuredContent.input, "");
+        assert.ok(!String(r3.structuredContent.part1?.output ?? "").includes("SECRET_SIBLING_INPUT"));
+
+        const r4 = await client.request("tools/call", {
+          name: "open_aoclang_studio",
+          arguments: { file_path: bigAoc },
+        });
+        assert.ok(!r4.isError);
+        assert.equal(r4.structuredContent.ok, false);
+        assert.equal(r4.structuredContent.diagnostics[0]?.code, "io");
+
+        fs.rmSync(siblingInput, { force: true });
+        const r5 = await client.request("tools/call", {
+          name: "open_aoclang_studio",
+          arguments: { file_path: smallAoc },
+        });
+        assert.ok(!r5.isError);
+        assert.equal(r5.structuredContent.input, "");
+
+        if (typeof process.getuid === "function" && process.getuid() !== 0) {
+          const r6 = await client.request("tools/call", {
+            name: "open_aoclang_studio",
+            arguments: { file_path: unreadableAoc },
+          });
+          assert.ok(!r6.isError);
+          assert.equal(r6.structuredContent.ok, false);
+          assert.equal(r6.structuredContent.diagnostics[0]?.code, "io");
+        }
+        return "all 6 file_path safety checks passed";
+      } finally {
+        try {
+          fs.chmodSync(unreadableAoc, 0o644);
+        } catch {}
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+
+    await check("#72 worker_threads WASM isolation recovers cleanly after 60 consecutive WASM traps", async () => {
+      const wasmTmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "aoclang-p72-"));
+      try {
+        // Tiny WebAssembly module with mutable shadow stack pointer ($sp = 55) that leaks on `unreachable`.
+        // Without worker respawn across ESM singleton cache, 55+ traps permanently exhaust $sp <= 0.
+        const wasmBytes = new Uint8Array([
+          0x00, 0x61, 0x73, 0x6d,
+          0x01, 0x00, 0x00, 0x00,
+          0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+          0x03, 0x03, 0x02, 0x00, 0x00,
+          0x06, 0x06, 0x01, 0x7f, 0x01, 0x41, 55, 0x0b,
+          0x07, 0x0d, 0x02,
+            0x04, 0x74, 0x72, 0x61, 0x70, 0x00, 0x00,
+            0x02, 0x73, 0x70, 0x00, 0x01,
+          0x0a, 0x11, 0x02,
+            0x0a, 0x00, 0x23, 0x00, 0x41, 0x01, 0x6b, 0x24, 0x00, 0x00, 0x0b,
+            0x04, 0x00, 0x23, 0x00, 0x0b,
+        ]);
+        fs.writeFileSync(path.join(wasmTmp, "aoclang_wasm_bg.wasm"), wasmBytes);
+        fs.writeFileSync(
+          path.join(wasmTmp, "aoclang_wasm.js"),
+          `let wasm;
+export function initSync({ module }) {
+  if (wasm !== undefined) return wasm;
+  const compiled = module instanceof WebAssembly.Module ? module : new WebAssembly.Module(module);
+  wasm = new WebAssembly.Instance(compiled).exports;
+  return wasm;
+}
+export function lint_program() {
+  return JSON.stringify({ ok: true, diagnostics: [], warnings: [] });
+}
+export function check_program(_name, code) {
+  if (wasm.sp() <= 0) throw new WebAssembly.RuntimeError("memory access out of bounds");
+  if (code.includes("__TRAP__")) wasm.trap();
+  return JSON.stringify({ ok: true, diagnostics: [], warnings: [], generated_rust: "fn main() {}" });
+}
+export function run_program(_name, code) {
+  if (wasm.sp() <= 0) throw new WebAssembly.RuntimeError("memory access out of bounds");
+  if (code.includes("__TRAP__")) wasm.trap();
+  return JSON.stringify({
+    ok: true, diagnostics: [], warnings: [], generated_rust: "fn main() {}",
+    setup_ms: 0, setup_output: null,
+    part1: { output: "42\\n", ms: 1, interrupted: false },
+    part2: null, runtime_error: null, runtime_error_line: null
+  });
+}
+export function run_program_part(name, code) {
+  return run_program(name, code);
+}
+`,
+          "utf8"
+        );
+
+        const trapClient = new StdioMcpClient(runServerPath, [], {
+          PATH: "/usr/bin:/bin",
+          HOME: os.homedir(),
+          AOCLANG_WASM_DIR: wasmTmp,
+        });
+        try {
+          await trapClient.request("initialize", {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "trap-test", version: "0.1.0" },
+          });
+          trapClient.notify("notifications/initialized", {});
+
+          for (let i = 0; i < 60; i += 1) {
+            const res = await trapClient.request("tools/call", {
+              name: "run_aoclang",
+              arguments: { code: "__TRAP__" },
+            });
+            assert.ok(!res.isError, `trap iteration ${i + 1} returned protocol isError`);
+            const p = res.structuredContent;
+            assert.equal(p.ok, false, `trap iteration ${i + 1} unexpectedly succeeded`);
+            assert.equal(p.diagnostics[0]?.code, "wasm", `trap iteration ${i + 1} expected wasm diagnostic`);
+          }
+
+          const recovery = await trapClient.request("tools/call", {
+            name: "run_aoclang",
+            arguments: { code: "part1:\n    print(42)\n" },
+          });
+          assert.ok(!recovery.isError, "recovery run_aoclang returned protocol isError");
+          const rp = recovery.structuredContent;
+          assertValidPayload(rp, "recovery run_aoclang");
+          assert.equal(rp.ok, true, `recovery failed: ${JSON.stringify(rp.diagnostics)}`);
+          assert.equal(rp.ran, true);
+          assert.equal(rp.part1?.output?.trim(), "42");
+          return "recovered cleanly after 60 WebAssembly unreachable traps -> part1=42";
+        } finally {
+          await trapClient.close();
+        }
+      } finally {
+        fs.rmSync(wasmTmp, { recursive: true, force: true });
+      }
+    });
   } finally {
     const exitInfo = await client.close();
     console.log(

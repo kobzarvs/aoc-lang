@@ -103,12 +103,21 @@ fn base_indent(source: &str) -> u32 {
 pub(crate) const MAX_NESTING: usize = 32;
 
 enum GroupKind {
-    Bracket,
+    Bracket(char),
     DoBrace {
         saved_indents: Vec<u32>,
         saved_last_line: u32,
         base_set: bool,
     },
+}
+
+fn matching_close(open: char) -> &'static str {
+    match open {
+        '(' => ")",
+        '[' => "]",
+        '{' => "}",
+        _ => "",
+    }
 }
 
 struct LexState {
@@ -411,7 +420,9 @@ fn lex_line(
                             line,
                         ));
                     } else {
-                        state.groups.push((GroupKind::Bracket, line));
+                        state
+                            .groups
+                            .push((GroupKind::Bracket(punct.chars().next().unwrap()), line));
                     }
                 }
                 "}" => {
@@ -422,39 +433,51 @@ fn lex_line(
                             "лишняя закрывающая скобка",
                         ));
                     };
-                    if let GroupKind::DoBrace {
-                        saved_indents,
-                        saved_last_line,
-                        ..
-                    } = kind
-                    {
-                        if state.indents.len() > 1
-                            || (state.last_line > 0 && state.last_line != line)
-                        {
-                            if !matches!(
-                                out.last().map(|t| &t.tok),
-                                Some(Tok::Punct("{") | Tok::Punct(";") | Tok::Newline)
-                            ) {
-                                out.push(Token {
-                                    tok: Tok::Newline,
-                                    line: state.last_line,
-                                    col: 1,
-                                });
-                            }
-                            for _ in 1..state.indents.len() {
-                                out.push(Token {
-                                    tok: Tok::Dedent,
-                                    line,
-                                    col,
-                                });
-                            }
+                    match kind {
+                        GroupKind::Bracket('{') => {}
+                        GroupKind::Bracket(open) => {
+                            return Err(CompileError::with_col(
+                                line,
+                                col,
+                                format!(
+                                    "несовпадающая закрывающая скобка: ожидалась «{}», а найдена «}}»",
+                                    matching_close(open)
+                                ),
+                            ));
                         }
-                        state.indents = saved_indents;
-                        state.last_line = if state.in_stmt_mode() {
-                            line
-                        } else {
-                            saved_last_line
-                        };
+                        GroupKind::DoBrace {
+                            saved_indents,
+                            saved_last_line,
+                            ..
+                        } => {
+                            if state.indents.len() > 1
+                                || (state.last_line > 0 && state.last_line != line)
+                            {
+                                if !matches!(
+                                    out.last().map(|t| &t.tok),
+                                    Some(Tok::Punct("{") | Tok::Punct(";") | Tok::Newline)
+                                ) {
+                                    out.push(Token {
+                                        tok: Tok::Newline,
+                                        line: state.last_line,
+                                        col: 1,
+                                    });
+                                }
+                                for _ in 1..state.indents.len() {
+                                    out.push(Token {
+                                        tok: Tok::Dedent,
+                                        line,
+                                        col,
+                                    });
+                                }
+                            }
+                            state.indents = saved_indents;
+                            state.last_line = if state.in_stmt_mode() {
+                                line
+                            } else {
+                                saved_last_line
+                            };
+                        }
                     }
                 }
                 ")" | "]" => {
@@ -465,12 +488,26 @@ fn lex_line(
                             "ожидалась «}» для закрытия блока «do {»",
                         ));
                     }
-                    if state.groups.pop().is_none() {
+                    let Some((kind, _)) = state.groups.pop() else {
                         return Err(CompileError::with_col(
                             line,
                             col,
                             "лишняя закрывающая скобка",
                         ));
+                    };
+                    match kind {
+                        GroupKind::Bracket(open) if matching_close(open) == punct => {}
+                        GroupKind::Bracket(open) => {
+                            return Err(CompileError::with_col(
+                                line,
+                                col,
+                                format!(
+                                    "несовпадающая закрывающая скобка: ожидалась «{}», а найдена «{punct}»",
+                                    matching_close(open)
+                                ),
+                            ));
+                        }
+                        GroupKind::DoBrace { .. } => unreachable!("handled by in_do_brace"),
                     }
                 }
                 _ => {}
@@ -555,10 +592,16 @@ pub(crate) fn lex_escape(
         '"' => ('"', 2),
         '\'' => ('\'', 2),
         'x' => {
-            let hex: String = chars
-                .get(i + 2..i + 4)
-                .map(|s| s.iter().collect())
-                .unwrap_or_default();
+            let slice = chars.get(i + 2..i + 4).ok_or_else(|| {
+                CompileError::new(line, "после \\x ожидались две шестнадцатеричные цифры")
+            })?;
+            if !slice.iter().all(char::is_ascii_hexdigit) {
+                return Err(CompileError::new(
+                    line,
+                    "после \\x ожидались две шестнадцатеричные цифры",
+                ));
+            }
+            let hex: String = slice.iter().collect();
             let value = u32::from_str_radix(&hex, 16).map_err(|_| {
                 CompileError::new(line, "после \\x ожидались две шестнадцатеричные цифры")
             })?;

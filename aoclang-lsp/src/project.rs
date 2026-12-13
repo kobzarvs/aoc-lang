@@ -352,26 +352,35 @@ impl ManifestConfig {
             _ => CompileProfile::Core,
         };
         let mut opts = CompileOptions::for_profile(profile);
-        opts.entry_mode = match profile {
-            CompileProfile::Aoc => EntryMode::AocBinary,
-            CompileProfile::Core | CompileProfile::NoStd => {
-                if self.lib.is_some() && self.entry.is_none() && self.bin.is_empty() {
-                    EntryMode::Lib
-                } else {
-                    EntryMode::Bin
-                }
-            }
-        };
         opts.crate_kind = match self.crate_type.as_deref() {
             Some("staticlib") => CrateKind::Staticlib,
             Some("cdylib") => CrateKind::Cdylib,
             Some("rlib") => CrateKind::Rlib,
             Some("bin") => CrateKind::Bin,
             _ => {
-                if opts.entry_mode == EntryMode::Lib {
+                if self.lib.is_some()
+                    && self.entry.is_none()
+                    && self.bin.is_empty()
+                    && profile != CompileProfile::Aoc
+                {
                     CrateKind::Rlib
                 } else {
                     CrateKind::Bin
+                }
+            }
+        };
+        opts.entry_mode = match profile {
+            CompileProfile::Aoc => EntryMode::AocBinary,
+            CompileProfile::Core | CompileProfile::NoStd => {
+                if self.bin.is_empty()
+                    && (matches!(
+                        opts.crate_kind,
+                        CrateKind::Staticlib | CrateKind::Cdylib | CrateKind::Rlib
+                    ) || (self.lib.is_some() && self.entry.is_none()))
+                {
+                    EntryMode::Lib
+                } else {
+                    EntryMode::Bin
                 }
             }
         };
@@ -435,18 +444,14 @@ pub fn resolve_project_context(
         });
 
     let mut opts = if let Some((prof, entry_mode)) = fixed_profile {
-        let mut o = if let (Some(mf), Some(mdir)) = (&manifest, &manifest_dir) {
-            mf.to_compile_options(mdir)
-        } else {
-            CompileOptions::for_profile(prof)
-        };
-        o.profile = prof;
+        let mut o = CompileOptions::for_profile(prof);
         o.entry_mode = entry_mode;
-        if prof == CompileProfile::Aoc {
-            o.alloc = true;
-            o.standalone_rt = false;
-            o.runtime_policy = RuntimePolicy::Exit101;
-            o.overflow = OverflowPolicy::CargoDefault;
+        if let Some(mdir) = &manifest_dir {
+            let src_dir = mdir.join("src");
+            if src_dir.is_dir() {
+                o.import_roots.push(src_dir);
+            }
+            o.import_roots.push(mdir.clone());
         }
         o
     } else if let (Some(mf), Some(mdir)) = (&manifest, &manifest_dir) {
@@ -753,5 +758,53 @@ pub fn to_extern_crate_meta(rm: &RustCrateMeta) -> ExternCrateMeta {
         macros: rm.macros.clone(),
         traits: rm.traits.iter().map(|t| t.path.clone()).collect(),
         cfg_out_fns: rm.cfg_out_fns.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staticlib_with_entry_sets_entry_mode_lib() {
+        let dir = Path::new("/tmp/fake_proj");
+        let toml = r#"
+profile = "core"
+entry = "lib.aoc"
+[codegen]
+crate_type = "staticlib"
+"#;
+        let mf = parse_manifest_toml(toml, dir);
+        let opts = mf.to_compile_options(dir);
+        assert_eq!(opts.crate_kind, CrateKind::Staticlib);
+        assert_eq!(opts.entry_mode, EntryMode::Lib);
+    }
+
+    #[test]
+    fn fixed_profile_does_not_leak_manifest_codegen_or_alloc() {
+        let dir = std::env::temp_dir().join(format!("aoc_lsp_proj_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("aoclang.toml"),
+            "profile = \"no_std\"\nalloc = false\n[codegen]\nfpu_forbid = true\nforbid_recursion = true\n",
+        )
+        .unwrap();
+        let rs_file = dir.join("src/main.rs");
+        fs::write(&rs_file, "").unwrap();
+
+        let ctx = resolve_project_context(
+            Some(&rs_file),
+            Some(&dir),
+            "fn main():\n    pass\n",
+            Some((CompileProfile::Core, EntryMode::ProgramBlock)),
+        );
+        assert_eq!(ctx.compile_opts.profile, CompileProfile::Core);
+        assert_eq!(ctx.compile_opts.entry_mode, EntryMode::ProgramBlock);
+        assert!(ctx.compile_opts.alloc);
+        assert!(!ctx.compile_opts.fpu_forbid);
+        assert!(!ctx.compile_opts.forbid_recursion);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

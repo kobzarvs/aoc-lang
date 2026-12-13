@@ -1026,7 +1026,22 @@ pub fn try_windows<T: Clone>(xs: &[T], k: i64) -> Result<Vec<Vec<T>>, String> {
     if size > xs.len() {
         return Ok(Vec::new());
     }
-    Ok(xs.windows(size).map(|w| w.to_vec()).collect())
+    let n_win = xs.len() - size + 1;
+    let total_elems = (n_win as u128)
+        .checked_mul(size as u128)
+        .ok_or_else(|| crate::limit_error("windows"))?;
+    let extra_headers = (n_win as u128)
+        .checked_mul(core::mem::size_of::<Vec<T>>() as u128)
+        .ok_or_else(|| crate::limit_error("windows"))?;
+    let _ = try_check_alloc::<T>(total_elems, extra_headers, "windows")?;
+    let cap = try_check_alloc::<Vec<T>>(n_win as u128, 0, "windows")?;
+    let mut out = try_vec_with_capacity::<Vec<T>>(cap, "windows")?;
+    for w in xs.windows(size) {
+        let mut row = try_vec_with_capacity::<T>(size, "windows")?;
+        row.extend_from_slice(w);
+        out.push(row);
+    }
+    Ok(out)
 }
 
 pub fn windows_policy<T: Clone>(xs: &[T], k: i64, line: u32, policy: RuntimePolicy) -> Vec<Vec<T>> {
@@ -1911,14 +1926,27 @@ pub fn rotate_to_str_mut(s: &mut String, target: char, dir: i64, line: u32) -> i
     rotate_to_str_mut_policy(s, target, dir, line, RuntimePolicy::Panic)
 }
 
-pub fn join_chars(xs: &[char], sep: &str) -> String {
+pub fn join_chars_policy(xs: &[char], sep: &str, line: u32, policy: RuntimePolicy) -> String {
     if xs.is_empty() {
         return String::new();
     }
-    let cap = xs
-        .len()
-        .saturating_add(xs.len().saturating_sub(1).saturating_mul(sep.len()));
-    let mut out = String::with_capacity(cap);
+    let mut chars_bytes = 0u128;
+    for &c in xs {
+        chars_bytes = chars_bytes.saturating_add(c.len_utf8() as u128);
+    }
+    let sep_bytes = ((xs.len() - 1) as u128).saturating_mul(sep.len() as u128);
+    let total_bytes = chars_bytes.saturating_add(sep_bytes);
+    let cap = try_check_alloc::<u8>(total_bytes, 0, "join")
+        .unwrap_or_else(|message| fail_alloc(policy, RuntimeErrorKind::AllocLimit, line, message));
+    let mut out = String::new();
+    if out.try_reserve_exact(cap).is_err() {
+        fail_alloc(
+            policy,
+            RuntimeErrorKind::AllocLimit,
+            line,
+            "join: не удалось выделить память",
+        );
+    }
     for (i, &c) in xs.iter().enumerate() {
         if i > 0 {
             out.push_str(sep);
@@ -1928,18 +1956,38 @@ pub fn join_chars(xs: &[char], sep: &str) -> String {
     out
 }
 
-pub fn join_any<T: crate::Show>(xs: &[T], sep: &str) -> String {
+pub fn join_chars(xs: &[char], sep: &str) -> String {
+    join_chars_policy(xs, sep, 0, RuntimePolicy::Panic)
+}
+
+pub fn join_any_policy<T: crate::Show>(
+    xs: &[T],
+    sep: &str,
+    line: u32,
+    policy: RuntimePolicy,
+) -> String {
     if xs.is_empty() {
         return String::new();
     }
     let mut out = String::new();
     for (i, item) in xs.iter().enumerate() {
         if i > 0 {
+            let next_bytes = (out.len() as u128).saturating_add(sep.len() as u128);
+            if let Err(err) = try_check_alloc::<u8>(next_bytes, 0, "join") {
+                fail_alloc(policy, RuntimeErrorKind::AllocLimit, line, err);
+            }
             out.push_str(sep);
         }
         item.show_top(&mut out);
+        if let Err(err) = try_check_alloc::<u8>(out.len() as u128, 0, "join") {
+            fail_alloc(policy, RuntimeErrorKind::AllocLimit, line, err);
+        }
     }
     out
+}
+
+pub fn join_any<T: crate::Show>(xs: &[T], sep: &str) -> String {
+    join_any_policy(xs, sep, 0, RuntimePolicy::Panic)
 }
 
 pub fn try_divisors(n: i64) -> Result<Vec<i64>, String> {

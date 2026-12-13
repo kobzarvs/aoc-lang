@@ -40,7 +40,7 @@ export interface NiceAxisTicks {
   labelValues: Set<number>;
 }
 
-const MIN_SCALE = 1e-8;
+const MIN_SCALE = 1e-18;
 const MAX_SCALE = 1e7;
 
 export const DEFAULT_PLOT_MARGINS: PlotMargins = {
@@ -511,7 +511,7 @@ export function computeNiceStep(rawStep: number): number {
 
 function snapTickValue(v: number, step: number): number {
   if (Math.abs(v) < step * 1e-9) return 0;
-  const decimals = step < 1 ? Math.min(8, Math.ceil(-Math.log10(step)) + 2) : 0;
+  const decimals = step < 1 ? Math.min(18, Math.ceil(-Math.log10(step)) + 2) : 0;
   return decimals > 0 ? Number(v.toFixed(decimals)) : Math.round(v);
 }
 
@@ -527,33 +527,54 @@ export function computeNiceAxisTicks(
 ): NiceAxisTicks {
   const targetGridPx = opts?.targetGridPx ?? 72;
   const minLabelPx = opts?.minLabelPx ?? 64;
-  const span = Math.max(1e-9, maxWorld - minWorld);
+  const span = Math.max(1e-18, maxWorld - minWorld);
   const rawStep = targetGridPx / Math.max(MIN_SCALE, scalePxPerUnit);
-  const gridStep = opts?.forcedGridStep ?? computeNiceStep(Math.min(span, rawStep) || rawStep);
+  let gridStep = opts?.forcedGridStep ?? computeNiceStep(Math.min(span, rawStep) || rawStep);
+  if (!Number.isFinite(gridStep) || gridStep <= 0) {
+    gridStep = 1;
+  }
+
+  const maxLines = 200;
+  let firstIdx = Math.ceil((minWorld - gridStep * 1e-9) / gridStep);
+  let lastIdx = Math.floor((maxWorld + gridStep * 1e-9) / gridStep);
+  let count = lastIdx - firstIdx + 1;
+  if (count > maxLines && !opts?.forcedGridStep) {
+    gridStep = computeNiceStep(span / 16);
+    firstIdx = Math.ceil((minWorld - gridStep * 1e-9) / gridStep);
+    lastIdx = Math.floor((maxWorld + gridStep * 1e-9) / gridStep);
+    count = lastIdx - firstIdx + 1;
+  }
+
+  const safetySkip = count > maxLines ? Math.ceil(count / maxLines) : 1;
+  const effectiveStep = gridStep * safetySkip;
 
   let labelStride = 1;
-  if (gridStep * scalePxPerUnit < minLabelPx) {
-    const ratio = minLabelPx / Math.max(1e-9, gridStep * scalePxPerUnit);
+  if (effectiveStep * scalePxPerUnit < minLabelPx) {
+    const ratio = minLabelPx / Math.max(1e-18, effectiveStep * scalePxPerUnit);
     if (ratio <= 2) labelStride = 2;
     else if (ratio <= 5) labelStride = 5;
     else labelStride = Math.ceil(ratio);
   }
-  const labelStep = gridStep * labelStride;
+  const labelStep = effectiveStep * labelStride;
 
-  const firstIdx = Math.ceil((minWorld - gridStep * 1e-9) / gridStep);
-  const lastIdx = Math.floor((maxWorld + gridStep * 1e-9) / gridStep);
   const gridValues: number[] = [];
   const labelValues = new Set<number>();
 
-  const maxLines = 200;
-  const count = lastIdx - firstIdx + 1;
-  const safetySkip = count > maxLines ? Math.ceil(count / maxLines) : 1;
-
-  for (let idx = firstIdx; idx <= lastIdx; idx += safetySkip) {
+  for (let idx = firstIdx, visIdx = 0; idx <= lastIdx; idx += safetySkip, visIdx += 1) {
     const val = snapTickValue(idx * gridStep, gridStep);
     gridValues.push(val);
-    if (idx % labelStride === 0) {
+    const shouldLabel =
+      safetySkip === 1
+        ? ((idx % labelStride) + labelStride) % labelStride === 0
+        : visIdx % labelStride === 0;
+    if (shouldLabel) {
       labelValues.add(val);
+    }
+  }
+
+  if (gridValues.length > 0 && labelValues.size === 0) {
+    for (let i = 0; i < gridValues.length; i += labelStride) {
+      labelValues.add(gridValues[i]!);
     }
   }
 

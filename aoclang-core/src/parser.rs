@@ -26,7 +26,7 @@ pub fn parse_with_profile(tokens: &[Token], profile: CompileProfile) -> PResult<
     Ok(program)
 }
 
-pub(crate) fn parse_with_profile_offsets(
+pub fn parse_with_profile_offsets(
     tokens: &[Token],
     profile: CompileProfile,
     expr_id_offset: usize,
@@ -43,7 +43,7 @@ struct Parser<'a> {
     toks: &'a [Token],
     pos: usize,
     pending_newline: Option<Token>,
-    pending_gt: bool,
+    pending_gt: Option<Token>,
     in_match_subject: bool,
     depths: Vec<u8>,
     expr_id_offset: usize,
@@ -98,7 +98,7 @@ impl<'a> Parser<'a> {
             toks: tokens,
             pos: 0,
             pending_newline: None,
-            pending_gt: false,
+            pending_gt: None,
             in_match_subject: false,
             depths: Vec::new(),
             expr_id_offset,
@@ -114,6 +114,9 @@ impl<'a> Parser<'a> {
     // ---------------------------------------------------------------- служебное
 
     fn peek(&self) -> &Token {
+        if let Some(tok) = &self.pending_gt {
+            return tok;
+        }
         if let Some(tok) = &self.pending_newline {
             return tok;
         }
@@ -121,6 +124,12 @@ impl<'a> Parser<'a> {
     }
 
     fn after(&self) -> &Tok {
+        if self.pending_gt.is_some() {
+            if let Some(tok) = &self.pending_newline {
+                return &tok.tok;
+            }
+            return &self.toks[self.pos.min(self.toks.len() - 1)].tok;
+        }
         if self.pending_newline.is_some() {
             return &self.toks[self.pos.min(self.toks.len() - 1)].tok;
         }
@@ -141,6 +150,9 @@ impl<'a> Parser<'a> {
 
     /// Берёт токен; на конце программы остаётся на месте.
     fn bump(&mut self) -> Token {
+        if let Some(tok) = self.pending_gt.take() {
+            return tok;
+        }
         if let Some(tok) = self.pending_newline.take() {
             return tok;
         }
@@ -463,17 +475,19 @@ impl<'a> Parser<'a> {
     }
 
     fn at_gt_angle(&self) -> bool {
-        self.pending_gt || self.at_punct(">") || self.at_punct(">>")
+        self.at_punct(">") || self.at_punct(">>")
     }
 
     fn expect_gt_angle(&mut self) -> PResult<()> {
-        if self.pending_gt {
-            self.pending_gt = false;
+        if self.eat_punct(">") {
             Ok(())
-        } else if self.eat_punct(">") {
-            Ok(())
-        } else if self.eat_punct(">>") {
-            self.pending_gt = true;
+        } else if self.at_punct(">>") {
+            let tok = self.bump();
+            self.pending_gt = Some(Token {
+                tok: Tok::Punct(">"),
+                line: tok.line,
+                col: tok.col + 1,
+            });
             Ok(())
         } else {
             self.expected("«>»")
@@ -593,9 +607,9 @@ impl<'a> Parser<'a> {
                 if !self.at_punct(")") {
                     loop {
                         let mut parts = Vec::new();
-                        let mut depth = 0usize;
+                        let mut stack: Vec<&'static str> = Vec::new();
                         while !self.at(&Tok::Eof) && !self.at(&Tok::Newline) {
-                            if depth == 0 && (self.at_punct(",") || self.at_punct(")")) {
+                            if stack.is_empty() && (self.at_punct(",") || self.at_punct(")")) {
                                 break;
                             }
                             let tok = self.bump();
@@ -607,16 +621,33 @@ impl<'a> Parser<'a> {
                                     parts.push(format!("{s:?}"))
                                 }
                                 Tok::Punct("(") => {
-                                    depth += 1;
+                                    stack.push(")");
                                     parts.push("(".to_string());
                                 }
-                                Tok::Punct(")") => {
-                                    depth = depth.saturating_sub(1);
-                                    parts.push(")".to_string());
+                                Tok::Punct("[") => {
+                                    stack.push("]");
+                                    parts.push("[".to_string());
+                                }
+                                Tok::Punct("{") => {
+                                    stack.push("}");
+                                    parts.push("{".to_string());
+                                }
+                                Tok::Punct(close @ (")" | "]" | "}")) => {
+                                    if stack.last().copied() == Some(close) {
+                                        stack.pop();
+                                        parts.push(close.to_string());
+                                    } else {
+                                        return self.error(
+                                            "несовпадающая закрывающая скобка в аргументе атрибута",
+                                        );
+                                    }
                                 }
                                 Tok::Punct(p) => parts.push(p.to_string()),
                                 _ => {}
                             }
+                        }
+                        if !stack.is_empty() {
+                            return self.error("незакрытая скобка в аргументе атрибута");
                         }
                         args.push(parts.concat());
                         if !self.eat_punct(",") || self.at_punct(")") {
@@ -665,6 +696,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type_expr(&mut self) -> PResult<TypeExpr> {
+        self.nested(Self::parse_type_expr_inner)
+    }
+
+    fn parse_type_expr_inner(&mut self) -> PResult<TypeExpr> {
         let base = if self.eat_punct("&") {
             if self.eat_word("mut") {
                 self.expect_punct("[")?;
@@ -1620,6 +1655,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_when_atom(&mut self) -> PResult<WhenCond> {
+        self.nested(Self::parse_when_atom_inner)
+    }
+
+    fn parse_when_atom_inner(&mut self) -> PResult<WhenCond> {
         let word = self.field_ident()?;
         if word == "all" || word == "any" {
             self.expect_punct("(")?;
@@ -1671,6 +1710,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_when_item(&mut self) -> PResult<WhenItem> {
+        self.nested(Self::parse_when_item_inner)
+    }
+
+    fn parse_when_item_inner(&mut self) -> PResult<WhenItem> {
         let id = self.next_stmt_id;
         self.next_stmt_id += 1;
         let line = self.peek().line;
@@ -1938,7 +1981,7 @@ impl<'a> Parser<'a> {
     }
 
     fn has_top_level_assign_before_colon(&self) -> bool {
-        if self.pending_newline.is_some() {
+        if self.pending_gt.is_some() || self.pending_newline.is_some() {
             return false;
         }
         let mut depth: i32 = 0;
@@ -2012,6 +2055,7 @@ impl<'a> Parser<'a> {
         }
         let saved_pos = self.pos;
         let saved_pending = self.pending_newline.clone();
+        let saved_pending_gt = self.pending_gt.clone();
         let saved_id = self.depths.len();
         let saved_stmt_id = self.next_stmt_id;
         self.bump(); // "match"
@@ -2029,6 +2073,7 @@ impl<'a> Parser<'a> {
         if self.at_punct("{") {
             self.pos = saved_pos;
             self.pending_newline = saved_pending;
+            self.pending_gt = saved_pending_gt;
             self.depths.truncate(saved_id);
             self.next_stmt_id = saved_stmt_id;
             return Ok(None);
@@ -2693,7 +2738,15 @@ impl<'a> Parser<'a> {
         }
         if self.at_kw("let") {
             self.bump();
+            let name_tok = self.peek().clone();
             let name = self.ident()?;
+            if name == "it" {
+                return Err(CompileError::with_col(
+                    name_tok.line,
+                    name_tok.col,
+                    "«it» обозначает значение конвейера и не может стоять слева от присваивания",
+                ));
+            }
             let ty = if self.eat_punct(":") {
                 Some(self.parse_type_expr()?)
             } else {
@@ -2716,7 +2769,15 @@ impl<'a> Parser<'a> {
             && !self.is_reserved_in_aoc(n)
             && *self.after() == Tok::Punct(":")
         {
+            let name_tok = self.peek().clone();
             let name = self.ident()?;
+            if name == "it" {
+                return Err(CompileError::with_col(
+                    name_tok.line,
+                    name_tok.col,
+                    "«it» обозначает значение конвейера и не может стоять слева от присваивания",
+                ));
+            }
             self.bump(); // :
             let ty = self.parse_type_expr()?;
             self.expect_punct("=")?;
@@ -2861,6 +2922,10 @@ impl<'a> Parser<'a> {
 
     /// Цели присваивания: имена, элементы контейнеров и кортежи из них.
     fn assign_targets(&mut self, expr: Expr) -> PResult<Vec<Expr>> {
+        self.nested(|p| p.assign_targets_inner(expr))
+    }
+
+    fn assign_targets_inner(&mut self, expr: Expr) -> PResult<Vec<Expr>> {
         if let ExprKind::Tuple(parts) = expr.kind {
             let mut targets = Vec::new();
             for part in parts {
@@ -2913,6 +2978,10 @@ impl<'a> Parser<'a> {
     }
 
     fn pattern_primary(&mut self) -> PResult<Pattern> {
+        self.nested(Self::pattern_primary_inner)
+    }
+
+    fn pattern_primary_inner(&mut self) -> PResult<Pattern> {
         if self.eat_punct("(") {
             let inner = self.pattern()?;
             self.expect_punct(")")?;
@@ -3011,6 +3080,8 @@ impl<'a> Parser<'a> {
         }
         if self.at_punct("(") {
             let saved = self.pos;
+            let saved_pending = self.pending_newline.clone();
+            let saved_pending_gt = self.pending_gt.clone();
             let mut params = Vec::new();
             self.bump();
             if !self.at_punct(")") {
@@ -3026,6 +3097,8 @@ impl<'a> Parser<'a> {
             }
             if !self.at_punct(")") {
                 self.pos = saved;
+                self.pending_newline = saved_pending;
+                self.pending_gt = saved_pending_gt;
                 return Ok(None);
             }
             self.bump();
@@ -3042,6 +3115,8 @@ impl<'a> Parser<'a> {
                 )?));
             }
             self.pos = saved;
+            self.pending_newline = saved_pending;
+            self.pending_gt = saved_pending_gt;
         }
         Ok(None)
     }
@@ -3226,6 +3301,7 @@ impl<'a> Parser<'a> {
         if self.at_punct("(") {
             let saved_pos = self.pos;
             let saved_pending = self.pending_newline.clone();
+            let saved_pending_gt = self.pending_gt.clone();
             let saved_depths = self.depths.len();
             self.bump();
             if !self.at_punct(")")
@@ -3237,6 +3313,7 @@ impl<'a> Parser<'a> {
                         "(" | "["
                             | "."
                             | "!"
+                            | "?"
                             | "**"
                             | "*"
                             | "/"
@@ -3252,13 +3329,21 @@ impl<'a> Parser<'a> {
                             | "|"
                             | ".."
                             | "..="
+                            | "=="
+                            | "!="
+                            | "<"
+                            | "<="
+                            | ">"
+                            | ">="
                     )
                 )
+                && !self.at_as_kw()
             {
                 return Ok((inner, true));
             }
             self.pos = saved_pos;
             self.pending_newline = saved_pending;
+            self.pending_gt = saved_pending_gt;
             self.depths.truncate(saved_depths);
         }
         Ok((self.binary(0)?, false))
@@ -3287,6 +3372,8 @@ impl<'a> Parser<'a> {
         }
         if self.at_punct("(") {
             let saved = self.pos;
+            let saved_pending = self.pending_newline.clone();
+            let saved_pending_gt = self.pending_gt.clone();
             let mut params = Vec::new();
             self.bump();
             if !self.at_punct(")") {
@@ -3302,6 +3389,8 @@ impl<'a> Parser<'a> {
             }
             if !self.at_punct(")") {
                 self.pos = saved;
+                self.pending_newline = saved_pending;
+                self.pending_gt = saved_pending_gt;
                 return Ok(None);
             }
             self.bump();
@@ -3318,6 +3407,8 @@ impl<'a> Parser<'a> {
                 )?));
             }
             self.pos = saved;
+            self.pending_newline = saved_pending;
+            self.pending_gt = saved_pending_gt;
         }
         Ok(None)
     }
@@ -3398,7 +3489,9 @@ impl<'a> Parser<'a> {
         }
         let next1 = self.after();
         let next2 = self.toks.get(self.pos + 2).map(|t| &t.tok);
-        if matches!(next1, Tok::Ident(_)) && matches!(next2, Some(Tok::Punct(":"))) {
+        let field_like = matches!(next1, Tok::Ident(_))
+            || matches!(next1, Tok::Kw(w) if crate::lexer::CORE_KEYWORDS.contains(w));
+        if field_like && matches!(next2, Some(Tok::Punct(":"))) {
             return true;
         }
         !self.in_match_subject
@@ -4106,7 +4199,7 @@ impl<'a> Parser<'a> {
     }
 
     fn is_do_block_start(&self) -> bool {
-        if self.pending_newline.is_some() {
+        if self.pending_gt.is_some() || self.pending_newline.is_some() {
             return false;
         }
         let mut idx = self.pos + 1;
@@ -4122,7 +4215,7 @@ impl<'a> Parser<'a> {
     }
 
     fn is_async_block_start(&self) -> bool {
-        if self.pending_newline.is_some() {
+        if self.pending_gt.is_some() || self.pending_newline.is_some() {
             return false;
         }
         let mut idx = self.pos + 1;
@@ -4243,6 +4336,9 @@ impl<'a> Parser<'a> {
                     _ => tokens.push(self.bump()),
                 }
             }
+            if depth > 0 {
+                return self.error("незакрытый блок макроса");
+            }
             return Ok(format!("{{ {} }}", format_rust_macro_tokens(&tokens)));
         }
         let (open, close) = if self.at_punct("(") {
@@ -4277,11 +4373,14 @@ impl<'a> Parser<'a> {
                     }
                     tokens.push(self.bump());
                 } else {
-                    tokens.push(self.bump());
+                    return self.expected(&format!("«{expected}»"));
                 }
             } else {
                 tokens.push(self.bump());
             }
+        }
+        if let Some(expected) = stack.last() {
+            return self.expected(&format!("«{expected}»"));
         }
         Ok(format!(
             "{open}{}{close}",

@@ -159,6 +159,7 @@ fn pattern_binds_name(pat: &Pattern, target: &str) -> bool {
 
 fn target_expr_binds_name(expr: &Expr, target: &str) -> bool {
     match &expr.kind {
+        ExprKind::It => target == "it",
         ExprKind::Name(n) => n == target,
         ExprKind::Tuple(parts) | ExprKind::List(parts) => {
             parts.iter().any(|p| target_expr_binds_name(p, target))
@@ -167,11 +168,18 @@ fn target_expr_binds_name(expr: &Expr, target: &str) -> bool {
     }
 }
 
+fn contains_pipe_it_target(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::It | ExprKind::Name(_) => false,
+        ExprKind::Tuple(parts) | ExprKind::List(parts) => parts.iter().any(contains_pipe_it_target),
+        _ => contains_pipe_it(expr),
+    }
+}
+
 fn stmt_shadows_it(stmt: &Stmt) -> bool {
     match &stmt.kind {
         StmtKind::Assign { targets, .. } => targets.iter().any(|t| target_expr_binds_name(t, "it")),
         StmtKind::TypedAssign { name, .. } => name == "it",
-        StmtKind::For { pattern, .. } => pattern_binds_name(pattern, "it"),
         StmtKind::FnDef { name, .. } => name == "it",
         _ => false,
     }
@@ -185,7 +193,7 @@ fn contains_pipe_it_stmts(stmts: &[Stmt]) -> (bool, bool) {
                     return (true, false);
                 }
                 for t in targets {
-                    if !matches!(t.kind, ExprKind::Name(_)) && contains_pipe_it(t) {
+                    if contains_pipe_it_target(t) {
                         return (true, false);
                     }
                 }
@@ -704,19 +712,7 @@ pub(super) fn replace_pipe_it(expr: &Expr, var_name: &str) -> Expr {
             }
         }
         ExprKind::DoBlock { stmts, result } => {
-            let mut shadowed = false;
-            let mut new_stmts = Vec::with_capacity(stmts.len());
-            for s in stmts {
-                if shadowed {
-                    new_stmts.push(s.clone());
-                } else {
-                    let replaced = replace_pipe_it_stmt(s, var_name);
-                    if stmt_shadows_it(s) {
-                        shadowed = true;
-                    }
-                    new_stmts.push(replaced);
-                }
-            }
+            let (new_stmts, shadowed) = replace_pipe_it_stmts(stmts, var_name);
             ExprKind::DoBlock {
                 stmts: new_stmts,
                 result: if shadowed {
@@ -729,19 +725,7 @@ pub(super) fn replace_pipe_it(expr: &Expr, var_name: &str) -> Expr {
             }
         }
         ExprKind::UnsafeBlock { stmts, result } => {
-            let mut shadowed = false;
-            let mut new_stmts = Vec::with_capacity(stmts.len());
-            for s in stmts {
-                if shadowed {
-                    new_stmts.push(s.clone());
-                } else {
-                    let replaced = replace_pipe_it_stmt(s, var_name);
-                    if stmt_shadows_it(s) {
-                        shadowed = true;
-                    }
-                    new_stmts.push(replaced);
-                }
-            }
+            let (new_stmts, shadowed) = replace_pipe_it_stmts(stmts, var_name);
             ExprKind::UnsafeBlock {
                 stmts: new_stmts,
                 result: if shadowed {
@@ -758,19 +742,7 @@ pub(super) fn replace_pipe_it(expr: &Expr, var_name: &str) -> Expr {
             stmts,
             result,
         } => {
-            let mut shadowed = false;
-            let mut new_stmts = Vec::with_capacity(stmts.len());
-            for s in stmts {
-                if shadowed {
-                    new_stmts.push(s.clone());
-                } else {
-                    let replaced = replace_pipe_it_stmt(s, var_name);
-                    if stmt_shadows_it(s) {
-                        shadowed = true;
-                    }
-                    new_stmts.push(replaced);
-                }
-            }
+            let (new_stmts, shadowed) = replace_pipe_it_stmts(stmts, var_name);
             ExprKind::AsyncBlock {
                 is_move: *is_move,
                 stmts: new_stmts,
@@ -800,6 +772,48 @@ pub(super) fn replace_pipe_it(expr: &Expr, var_name: &str) -> Expr {
     }
 }
 
+fn replace_pipe_it_target(expr: &Expr, var_name: &str) -> Expr {
+    let kind = match &expr.kind {
+        ExprKind::It | ExprKind::Name(_) => expr.kind.clone(),
+        ExprKind::Tuple(parts) => ExprKind::Tuple(
+            parts
+                .iter()
+                .map(|p| replace_pipe_it_target(p, var_name))
+                .collect(),
+        ),
+        ExprKind::List(parts) => ExprKind::List(
+            parts
+                .iter()
+                .map(|p| replace_pipe_it_target(p, var_name))
+                .collect(),
+        ),
+        _ => return replace_pipe_it(expr, var_name),
+    };
+    Expr {
+        id: expr.id,
+        line: expr.line,
+        col: expr.col,
+        kind,
+    }
+}
+
+fn replace_pipe_it_stmts(stmts: &[Stmt], var_name: &str) -> (Vec<Stmt>, bool) {
+    let mut shadowed = false;
+    let mut new_stmts = Vec::with_capacity(stmts.len());
+    for s in stmts {
+        if shadowed {
+            new_stmts.push(s.clone());
+        } else {
+            let replaced = replace_pipe_it_stmt(s, var_name);
+            if stmt_shadows_it(s) {
+                shadowed = true;
+            }
+            new_stmts.push(replaced);
+        }
+    }
+    (new_stmts, shadowed)
+}
+
 fn replace_pipe_it_cond(cond: &Cond, var_name: &str) -> Cond {
     match cond {
         Cond::Expr(e) => Cond::Expr(replace_pipe_it(e, var_name)),
@@ -815,7 +829,7 @@ fn replace_pipe_it_stmt(stmt: &Stmt, var_name: &str) -> Stmt {
         StmtKind::Assign { targets, value } => StmtKind::Assign {
             targets: targets
                 .iter()
-                .map(|t| replace_pipe_it(t, var_name))
+                .map(|t| replace_pipe_it_target(t, var_name))
                 .collect(),
             value: replace_pipe_it(value, var_name),
         },
@@ -844,43 +858,52 @@ fn replace_pipe_it_stmt(stmt: &Stmt, var_name: &str) -> Stmt {
             arms: arms
                 .iter()
                 .map(|(c, body)| {
-                    (
-                        replace_pipe_it_cond(c, var_name),
-                        body.iter()
-                            .map(|s| replace_pipe_it_stmt(s, var_name))
-                            .collect(),
-                    )
+                    let cond = replace_pipe_it_cond(c, var_name);
+                    let cond_shadows =
+                        matches!(c, Cond::Let { pattern, .. } if pattern_binds_name(pattern, "it"));
+                    let new_body = if cond_shadows {
+                        body.clone()
+                    } else {
+                        replace_pipe_it_stmts(body, var_name).0
+                    };
+                    (cond, new_body)
                 })
                 .collect(),
-            otherwise: otherwise.as_ref().map(|body| {
-                body.iter()
-                    .map(|s| replace_pipe_it_stmt(s, var_name))
-                    .collect()
-            }),
+            otherwise: otherwise
+                .as_ref()
+                .map(|body| replace_pipe_it_stmts(body, var_name).0),
         },
         StmtKind::Match { subject, arms } => StmtKind::Match {
             subject: replace_pipe_it(subject, var_name),
             arms: arms
                 .iter()
-                .map(|arm| MatchStmtArm {
-                    line: arm.line,
-                    pat: arm.pat.clone(),
-                    guard: arm.guard.as_ref().map(|g| replace_pipe_it(g, var_name)),
-                    body: arm
-                        .body
-                        .iter()
-                        .map(|s| replace_pipe_it_stmt(s, var_name))
-                        .collect(),
+                .map(|arm| {
+                    if match_pat_binds_name(&arm.pat, "it") {
+                        arm.clone()
+                    } else {
+                        MatchStmtArm {
+                            line: arm.line,
+                            pat: arm.pat.clone(),
+                            guard: arm.guard.as_ref().map(|g| replace_pipe_it(g, var_name)),
+                            body: replace_pipe_it_stmts(&arm.body, var_name).0,
+                        }
+                    }
                 })
                 .collect(),
         },
-        StmtKind::While { cond, body } => StmtKind::While {
-            cond: replace_pipe_it_cond(cond, var_name),
-            body: body
-                .iter()
-                .map(|s| replace_pipe_it_stmt(s, var_name))
-                .collect(),
-        },
+        StmtKind::While { cond, body } => {
+            let new_cond = replace_pipe_it_cond(cond, var_name);
+            let cond_shadows =
+                matches!(cond, Cond::Let { pattern, .. } if pattern_binds_name(pattern, "it"));
+            StmtKind::While {
+                cond: new_cond,
+                body: if cond_shadows {
+                    body.clone()
+                } else {
+                    replace_pipe_it_stmts(body, var_name).0
+                },
+            }
+        }
         StmtKind::For {
             pattern,
             iter,
@@ -888,24 +911,23 @@ fn replace_pipe_it_stmt(stmt: &Stmt, var_name: &str) -> Stmt {
         } => StmtKind::For {
             pattern: pattern.clone(),
             iter: replace_pipe_it(iter, var_name),
-            body: body
-                .iter()
-                .map(|s| replace_pipe_it_stmt(s, var_name))
-                .collect(),
+            body: if pattern_binds_name(pattern, "it") {
+                body.clone()
+            } else {
+                replace_pipe_it_stmts(body, var_name).0
+            },
         },
         StmtKind::FnDef { name, params, body } => StmtKind::FnDef {
             name: name.clone(),
             params: params.clone(),
-            body: body
-                .iter()
-                .map(|s| replace_pipe_it_stmt(s, var_name))
-                .collect(),
+            body: if name == "it" || params.iter().any(|p| p == "it") {
+                body.clone()
+            } else {
+                replace_pipe_it_stmts(body, var_name).0
+            },
         },
         StmtKind::Unsafe { body } => StmtKind::Unsafe {
-            body: body
-                .iter()
-                .map(|s| replace_pipe_it_stmt(s, var_name))
-                .collect(),
+            body: replace_pipe_it_stmts(body, var_name).0,
         },
         StmtKind::When {
             is_cfg,
@@ -915,15 +937,10 @@ fn replace_pipe_it_stmt(stmt: &Stmt, var_name: &str) -> Stmt {
         } => StmtKind::When {
             is_cfg: *is_cfg,
             cond: cond.clone(),
-            body: body
-                .iter()
-                .map(|s| replace_pipe_it_stmt(s, var_name))
-                .collect(),
-            otherwise: otherwise.as_ref().map(|b| {
-                b.iter()
-                    .map(|s| replace_pipe_it_stmt(s, var_name))
-                    .collect()
-            }),
+            body: replace_pipe_it_stmts(body, var_name).0,
+            otherwise: otherwise
+                .as_ref()
+                .map(|b| replace_pipe_it_stmts(b, var_name).0),
         },
         StmtKind::Break | StmtKind::Continue | StmtKind::Pass => stmt.kind.clone(),
     };

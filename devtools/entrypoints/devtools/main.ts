@@ -1,3 +1,5 @@
+import { isAllowedAocTabUrl } from '@/core/messaging/mv3Policy';
+
 const AOC_ORIGIN = 'https://adventofcode.com';
 
 let panelCreated = false;
@@ -56,7 +58,7 @@ async function checkAndAttach(): Promise<void> {
 void checkAndAttach();
 
 chrome.devtools.network.onNavigated.addListener((url) => {
-  if (url.startsWith(`${AOC_ORIGIN}/`) || url === AOC_ORIGIN) {
+  if (isAllowedAocTabUrl(url)) {
     createStudioPanelOnce();
   }
 });

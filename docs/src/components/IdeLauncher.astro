@@ -125,6 +125,7 @@ const installCmd = 'python3 editors/vscode/install.py';
 </section>
 
 <script>
+  const copyTimers = new WeakMap<HTMLButtonElement, number>();
   document.querySelectorAll<HTMLButtonElement>('.aoc-ide-copy-btn').forEach((btn) => {
     if (btn.dataset.bound === '1') return;
     btn.dataset.bound = '1';
@@ -132,13 +133,20 @@ const installCmd = 'python3 editors/vscode/install.py';
       const cmd = btn.dataset.copyCmd || '';
       try {
         await navigator.clipboard.writeText(cmd);
-        const prev = btn.textContent;
+        const origLabel = btn.dataset.origLabel ?? (btn.textContent || 'Скопировать');
+        btn.dataset.origLabel = origLabel;
+        const prevTimer = copyTimers.get(btn);
+        if (prevTimer !== undefined) {
+          window.clearTimeout(prevTimer);
+        }
         btn.textContent = 'Скопировано ✓';
         btn.classList.add('is-copied');
-        setTimeout(() => {
-          btn.textContent = prev || 'Скопировать';
+        const timer = window.setTimeout(() => {
+          btn.textContent = origLabel;
           btn.classList.remove('is-copied');
+          copyTimers.delete(btn);
         }, 1800);
+        copyTimers.set(btn, timer);
       } catch {
         btn.textContent = 'Выделите вручную';
       }

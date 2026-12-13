@@ -52,17 +52,16 @@ pub async fn handle_ticket() -> (axum::http::HeaderMap, str):
         Err(_) => "{}"
     return (headers, body)
 
-pub async fn handle_wasm() -> (axum::http::HeaderMap, Bytes):
+pub async fn handle_wasm() -> (axum::http::StatusCode, axum::http::HeaderMap, Bytes):
     dist = frontend_dist_dir()
     first, second = wasm_candidate_paths(dist)
-    bytes: Bytes = match std::fs::read(first.as_str()):
-        Ok(b) => b
-        Err(_) => match std::fs::read(second.as_str()):
-            Ok(b2) => b2
-            Err(_) => Bytes::from_static("")
     headers = axum::http::HeaderMap::new()
     _ = headers.insert(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/wasm".as_str()))
-    return (headers, bytes)
+    match std::fs::read(first.as_str()):
+        Ok(b) => return (axum::http::StatusCode::OK, headers, b)
+        Err(_) => match std::fs::read(second.as_str()):
+            Ok(b2) => return (axum::http::StatusCode::OK, headers, b2)
+            Err(_) => return (axum::http::StatusCode::NOT_FOUND, headers, Bytes::from_static(""))
 
 fn build_router_and_announce(addr: str) -> axum::Router:
     root: str = "/"

@@ -8,6 +8,7 @@ use std::fmt::Write as _;
 use std::mem::size_of;
 
 use aoclang_core::types::Type;
+use aoclang_core::{CompileProfile, OverflowPolicy};
 
 use crate::stdlib;
 use crate::value::{EvalError, EvalResult, Value, check_single_alloc, pair_val};
@@ -280,15 +281,21 @@ fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
 // =========================================================================
 
 pub fn dot2_int(a: (i64, i64), b: (i64, i64), line: u32) -> EvalResult<i64> {
-    let s = i128::from(a.0) * i128::from(b.0) + i128::from(a.1) * i128::from(b.1);
-    i64::try_from(s).map_err(|_| EvalError::runtime(line, "dot: результат не помещается в i64"))
+    let p0 = i128::from(a.0) * i128::from(b.0);
+    let p1 = i128::from(a.1) * i128::from(b.1);
+    p0.checked_add(p1)
+        .and_then(|s| i64::try_from(s).ok())
+        .ok_or_else(|| EvalError::runtime(line, "dot: результат не помещается в i64"))
 }
 
 pub fn dot3_int(a: (i64, i64, i64), b: (i64, i64, i64), line: u32) -> EvalResult<i64> {
-    let s = i128::from(a.0) * i128::from(b.0)
-        + i128::from(a.1) * i128::from(b.1)
-        + i128::from(a.2) * i128::from(b.2);
-    i64::try_from(s).map_err(|_| EvalError::runtime(line, "dot: результат не помещается в i64"))
+    let p0 = i128::from(a.0) * i128::from(b.0);
+    let p1 = i128::from(a.1) * i128::from(b.1);
+    let p2 = i128::from(a.2) * i128::from(b.2);
+    p0.checked_add(p1)
+        .and_then(|s| s.checked_add(p2))
+        .and_then(|s| i64::try_from(s).ok())
+        .ok_or_else(|| EvalError::runtime(line, "dot: результат не помещается в i64"))
 }
 
 pub fn cross2_int(a: (i64, i64), b: (i64, i64), line: u32) -> EvalResult<i64> {
@@ -925,24 +932,29 @@ pub enum ParamKind {
 }
 
 #[inline]
-fn param_ok_f64(kind: ParamKind, t: f64, border: bool) -> bool {
+fn param_ok_f64_tol(kind: ParamKind, t: f64, border: bool, t_tol: f64) -> bool {
     match kind {
         ParamKind::Line => true,
         ParamKind::Ray => {
             if border {
-                t >= -EPS
+                t >= -t_tol
             } else {
-                t > EPS
+                t > t_tol
             }
         }
         ParamKind::Segment => {
             if border {
-                (-EPS..=1.0 + EPS).contains(&t)
+                (-t_tol..=1.0 + t_tol).contains(&t)
             } else {
-                t > EPS && t < 1.0 - EPS
+                t > t_tol && t < 1.0 - t_tol
             }
         }
     }
+}
+
+#[inline]
+fn param_ok_f64(kind: ParamKind, t: f64, border: bool) -> bool {
+    param_ok_f64_tol(kind, t, border, EPS)
 }
 
 #[inline]
@@ -1492,37 +1504,58 @@ impl Ball<2> {
     pub fn tangents_from(&self, p: (f64, f64)) -> Vec<(f64, f64)> {
         let vx = p.0 - self.center[0];
         let vy = p.1 - self.center[1];
-        let d2 = vx * vx + vy * vy;
-        let r2 = self.r * self.r;
-        let tol = EPS * r2.max(d2).max(1.0);
-        if d2 < r2 - tol {
+        let d = vx.hypot(vy);
+        let r_scale = self
+            .r
+            .max(d)
+            .max(self.center[0].abs())
+            .max(self.center[1].abs())
+            .max(p.0.abs())
+            .max(p.1.abs())
+            .max(1.0);
+        let tol = EPS.max(64.0 * f64::EPSILON * r_scale);
+        if d < self.r - tol {
             return Vec::new();
         }
-        if self.r <= EPS {
+        if self.r <= tol {
             return vec![(self.center[0], self.center[1])];
         }
-        if (d2 - r2).abs() <= tol {
+        if (d - self.r).abs() <= tol {
             return vec![p];
         }
-        let k1 = r2 / d2;
-        let k2 = self.r * (d2 - r2).max(0.0).sqrt() / d2;
-        let bx = self.center[0] + k1 * vx;
-        let by = self.center[1] + k1 * vy;
-        let px = -vy * k2;
-        let py = vx * k2;
-        vec![(bx + px, by + py), (bx - px, by - py)]
+        let h = ((d - self.r) * (d + self.r)).max(0.0).sqrt();
+        let ux = vx / d;
+        let uy = vy / d;
+        let k1 = self.r / d;
+        let b_dist = self.r * k1;
+        let h_dist = h * k1;
+        let bx = self.center[0] + b_dist * ux;
+        let by = self.center[1] + b_dist * uy;
+        let px = -uy * h_dist;
+        let py = ux * h_dist;
+        vec![
+            (norm_f64(bx + px), norm_f64(by + py)),
+            (norm_f64(bx - px), norm_f64(by - py)),
+        ]
     }
 
     pub fn tangent_lines(&self, p: (f64, f64)) -> Vec<Line<2>> {
         let vx = p.0 - self.center[0];
         let vy = p.1 - self.center[1];
-        let d2 = vx * vx + vy * vy;
-        let r2 = self.r * self.r;
-        let tol = EPS * r2.max(d2).max(1.0);
-        if d2 < r2 - tol || self.r <= EPS {
+        let d = vx.hypot(vy);
+        let r_scale = self
+            .r
+            .max(d)
+            .max(self.center[0].abs())
+            .max(self.center[1].abs())
+            .max(p.0.abs())
+            .max(p.1.abs())
+            .max(1.0);
+        let tol = EPS.max(64.0 * f64::EPSILON * r_scale);
+        if d < self.r - tol || self.r <= tol {
             return Vec::new();
         }
-        if (d2 - r2).abs() <= tol {
+        if (d - self.r).abs() <= tol {
             return vec![Line::from_point_dir_float([p.0, p.1], [-vy, vx])];
         }
         self.tangents_from(p)
@@ -1648,34 +1681,40 @@ impl PartialOrd for RatBound {
     }
 }
 
-fn linear_1d_interval(o: f64, d: f64, kind: ParamKind) -> (f64, f64) {
+fn linear_1d_interval(o: f64, d: f64, kind: ParamKind) -> (f64, f64, bool, bool) {
     match kind {
         ParamKind::Line => {
             if d.abs() <= EPS {
-                (o, o)
+                (o, o, true, true)
             } else {
-                (f64::NEG_INFINITY, f64::INFINITY)
+                (f64::NEG_INFINITY, f64::INFINITY, false, false)
             }
         }
         ParamKind::Ray => {
             if d > EPS {
-                (o, f64::INFINITY)
+                (o, f64::INFINITY, true, false)
             } else if d < -EPS {
-                (f64::NEG_INFINITY, o)
+                (f64::NEG_INFINITY, o, false, true)
             } else {
-                (o, o)
+                (o, o, true, true)
             }
         }
         ParamKind::Segment => {
             let end = o + d;
-            if o <= end { (o, end) } else { (end, o) }
+            if o <= end {
+                (o, end, true, true)
+            } else {
+                (end, o, true, true)
+            }
         }
     }
 }
 
 fn point_on_linear2(pt: [f64; 2], l: &Linear2, border: bool) -> bool {
     let proj = project_linear(l.origin, l.dir, l.kind, pt);
-    if dist_arr(proj, pt) > EPS * l.dir[0].hypot(l.dir[1]).max(1.0) {
+    let second = [l.origin[0] + l.dir[0], l.origin[1] + l.dir[1]];
+    let tol = linear_float_tol(l.origin, second, pt);
+    if dist_arr(proj, pt) > tol {
         return false;
     }
     if border {
@@ -1683,11 +1722,8 @@ fn point_on_linear2(pt: [f64; 2], l: &Linear2, border: bool) -> bool {
     }
     match l.kind {
         ParamKind::Line => true,
-        ParamKind::Ray => dist_arr(pt, l.origin) > EPS,
-        ParamKind::Segment => {
-            let end = [l.origin[0] + l.dir[0], l.origin[1] + l.dir[1]];
-            dist_arr(pt, l.origin) > EPS && dist_arr(pt, end) > EPS
-        }
+        ParamKind::Ray => dist_arr(pt, l.origin) > tol,
+        ParamKind::Segment => dist_arr(pt, l.origin) > tol && dist_arr(pt, second) > tol,
     }
 }
 
@@ -1734,7 +1770,8 @@ pub fn linear_intersects(l1: &Linear2, l2: &Linear2, border: bool) -> bool {
         return param_ok_f64(l1.kind, t, border) && param_ok_f64(l2.kind, u, border);
     }
     if r_norm <= EPS && s_norm <= EPS {
-        return border && (p[0] - q[0]).hypot(p[1] - q[1]) <= EPS;
+        let tol = linear_float_tol(p, p, q);
+        return border && (p[0] - q[0]).hypot(p[1] - q[1]) <= tol;
     }
     if r_norm <= EPS {
         return point_on_linear2(p, l2, border);
@@ -1744,18 +1781,22 @@ pub fn linear_intersects(l1: &Linear2, l2: &Linear2, border: bool) -> bool {
     }
     let qpx = q[0] - p[0];
     let qpy = q[1] - p[1];
-    if (qpx * r[1] - qpy * r[0]).abs() > EPS * r_norm * qpx.hypot(qpy).max(1.0) {
+    let cross_qp = (qpx * r[1] - qpy * r[0]).abs();
+    let p_end = [p[0] + r[0], p[1] + r[1]];
+    let q_end = [q[0] + s[0], q[1] + s[1]];
+    let tol = linear_float_tol(p, p_end, q).max(linear_float_tol(q, q_end, p));
+    if cross_qp > tol * r_norm {
         return false;
     }
     let axis = usize::from(r[1].abs() > r[0].abs());
-    let (a_lo, a_hi) = linear_1d_interval(p[axis], r[axis], l1.kind);
-    let (b_lo, b_hi) = linear_1d_interval(q[axis], s[axis], l2.kind);
+    let (a_lo, a_hi, _, _) = linear_1d_interval(p[axis], r[axis], l1.kind);
+    let (b_lo, b_hi, _, _) = linear_1d_interval(q[axis], s[axis], l2.kind);
     let lo = a_lo.max(b_lo);
     let hi = a_hi.min(b_hi);
     if border {
-        lo <= hi + EPS
+        lo <= hi + tol
     } else {
-        lo < hi - EPS
+        lo < hi - tol
     }
 }
 
@@ -1844,8 +1885,11 @@ pub fn linear_intersect_point(l1: &Linear2, l2: &Linear2, border: bool) -> Optio
     if !border {
         return None;
     }
+    let p_end = [p[0] + r[0], p[1] + r[1]];
+    let q_end = [q[0] + s[0], q[1] + s[1]];
+    let tol = linear_float_tol(p, p_end, q).max(linear_float_tol(q, q_end, p));
     if r_norm <= EPS && s_norm <= EPS {
-        return ((p[0] - q[0]).hypot(p[1] - q[1]) <= EPS).then_some((p[0], p[1]));
+        return ((p[0] - q[0]).hypot(p[1] - q[1]) <= tol).then_some((p[0], p[1]));
     }
     if r_norm <= EPS {
         return point_on_linear2(p, l2, true).then_some((p[0], p[1]));
@@ -1855,15 +1899,15 @@ pub fn linear_intersect_point(l1: &Linear2, l2: &Linear2, border: bool) -> Optio
     }
     let qpx = q[0] - p[0];
     let qpy = q[1] - p[1];
-    if (qpx * r[1] - qpy * r[0]).abs() > EPS * r_norm * qpx.hypot(qpy).max(1.0) {
+    if (qpx * r[1] - qpy * r[0]).abs() > tol * r_norm {
         return None;
     }
     let axis = usize::from(r[1].abs() > r[0].abs());
-    let (a_lo, a_hi) = linear_1d_interval(p[axis], r[axis], l1.kind);
-    let (b_lo, b_hi) = linear_1d_interval(q[axis], s[axis], l2.kind);
+    let (a_lo, a_hi, _, _) = linear_1d_interval(p[axis], r[axis], l1.kind);
+    let (b_lo, b_hi, _, _) = linear_1d_interval(q[axis], s[axis], l2.kind);
     let lo = a_lo.max(b_lo);
     let hi = a_hi.min(b_hi);
-    if lo.is_finite() && hi.is_finite() && (lo - hi).abs() <= EPS {
+    if lo.is_finite() && hi.is_finite() && (lo - hi).abs() <= tol {
         let t = (lo - p[axis]) / r[axis];
         return Some((norm_f64(p[0] + t * r[0]), norm_f64(p[1] + t * r[1])));
     }
@@ -1878,9 +1922,86 @@ pub fn linear_box_intersect_points(
     if rect.empty {
         return Vec::new();
     }
-    if lin.exact.is_some() && !linear_box_intersects(lin, rect, border) {
-        return Vec::new();
+    if let Some((p, r)) = lin.exact {
+        if !border && (rect.lo[0] >= rect.hi[0] || rect.lo[1] >= rect.hi[1]) {
+            return Vec::new();
+        }
+        let (mut t_min, mut t_max) = match lin.kind {
+            ParamKind::Line => (RatBound::NegInf, RatBound::PosInf),
+            ParamKind::Ray => (RatBound::Val(0, 1), RatBound::PosInf),
+            ParamKind::Segment => (RatBound::Val(0, 1), RatBound::Val(1, 1)),
+        };
+        for i in 0..2 {
+            let lo = i128::from(rect.lo[i]);
+            let hi = i128::from(rect.hi[i]);
+            let o = p[i];
+            let d = r[i];
+            if d == 0 {
+                if border {
+                    if o < lo || o > hi {
+                        return Vec::new();
+                    }
+                } else if o <= lo || o >= hi {
+                    return Vec::new();
+                }
+            } else if d > 0 {
+                t_min = t_min.max(RatBound::Val(lo - o, d));
+                t_max = t_max.min(RatBound::Val(hi - o, d));
+            } else {
+                t_min = t_min.max(RatBound::Val(o - hi, -d));
+                t_max = t_max.min(RatBound::Val(o - lo, -d));
+            }
+            if border {
+                if t_min > t_max {
+                    return Vec::new();
+                }
+            } else if t_min >= t_max {
+                return Vec::new();
+            }
+        }
+        if r == [0, 0] {
+            let on_b = p[0] == i128::from(rect.lo[0])
+                || p[0] == i128::from(rect.hi[0])
+                || p[1] == i128::from(rect.lo[1])
+                || p[1] == i128::from(rect.hi[1]);
+            return if border && on_b {
+                vec![(norm_f64(p[0] as f64), norm_f64(p[1] as f64))]
+            } else {
+                Vec::new()
+            };
+        }
+        let mut out = Vec::new();
+        let lo0 = i128::from(rect.lo[0]);
+        let hi0 = i128::from(rect.hi[0]);
+        let lo1 = i128::from(rect.lo[1]);
+        let hi1 = i128::from(rect.hi[1]);
+        for bound in [t_min, t_max] {
+            let RatBound::Val(num, den) = bound else {
+                continue;
+            };
+            if !param_ok_rat(lin.kind, num, den, border) {
+                continue;
+            }
+            let x_num = I256::mul_i128(p[0], den).add(I256::mul_i128(r[0], num));
+            let y_num = I256::mul_i128(p[1], den).add(I256::mul_i128(r[1], num));
+            let on_border = x_num == I256::mul_i128(lo0, den)
+                || x_num == I256::mul_i128(hi0, den)
+                || y_num == I256::mul_i128(lo1, den)
+                || y_num == I256::mul_i128(hi1, den);
+            if on_border {
+                let den_f = den as f64;
+                let pt = (
+                    norm_f64(x_num.to_f64() / den_f),
+                    norm_f64(y_num.to_f64() / den_f),
+                );
+                if !out.contains(&pt) {
+                    out.push(pt);
+                }
+            }
+        }
+        return out;
     }
+
     let (mut t_min, mut t_max) = match lin.kind {
         ParamKind::Line => (f64::NEG_INFINITY, f64::INFINITY),
         ParamKind::Ray => (0.0, f64::INFINITY),
@@ -1890,9 +2011,22 @@ pub fn linear_box_intersect_points(
     let (dx, dy) = (lin.dir[0], lin.dir[1]);
     let (lx, rx) = (rect.lo[0] as f64, rect.hi[0] as f64);
     let (ty, by) = (rect.lo[1] as f64, rect.hi[1] as f64);
+    if !border && (lx >= rx || ty >= by) {
+        return Vec::new();
+    }
+    let dir_len = dx.hypot(dy);
+    let p_tol = EPS * dir_len.max(1.0);
+    let t_tol = EPS / dir_len.max(1.0);
+    let end = [x0 + dx, y0 + dy];
+    let tol = linear_float_tol([lx, ty], [rx, by], lin.origin).max(linear_float_tol(
+        [lx, ty],
+        [rx, by],
+        end,
+    ));
+
     for (p, q) in [(-dx, x0 - lx), (dx, rx - x0), (-dy, y0 - ty), (dy, by - y0)] {
-        if p.abs() <= EPS {
-            if q < -EPS {
+        if p.abs() <= p_tol {
+            if if border { q < -tol } else { q <= tol } {
                 return Vec::new();
             }
         } else {
@@ -1902,30 +2036,49 @@ pub fn linear_box_intersect_points(
             } else {
                 t_max = t_max.min(r);
             }
-            if t_min > t_max + EPS {
+            if if border {
+                t_min > t_max + t_tol
+            } else {
+                t_min >= t_max - t_tol
+            } {
                 return Vec::new();
             }
         }
     }
-    if !border && (t_max - t_min) <= EPS {
+    if !border && (t_max - t_min) <= t_tol {
         return Vec::new();
     }
+    let param_tol = t_tol.max(64.0 * f64::EPSILON);
     let mut out = Vec::new();
     for t in [t_min, t_max] {
-        if !t.is_finite() || !param_ok_f64(lin.kind, t, border) {
+        if !t.is_finite() || !param_ok_f64_tol(lin.kind, t, border, param_tol) {
             continue;
         }
-        let pt = (x0 + t * dx, y0 + t * dy);
-        let on_border = (pt.0 - lx).abs() <= 1e-7
-            || (pt.0 - rx).abs() <= 1e-7
-            || (pt.1 - ty).abs() <= 1e-7
-            || (pt.1 - by).abs() <= 1e-7;
-        if on_border
-            && !out
+        let mut pt = (x0 + t * dx, y0 + t * dy);
+        let in_x_slab = pt.0 >= lx - tol && pt.0 <= rx + tol;
+        let in_y_slab = pt.1 >= ty - tol && pt.1 <= by + tol;
+        let on_border = (pt.0 - lx).abs() <= tol
+            || (pt.0 - rx).abs() <= tol
+            || (pt.1 - ty).abs() <= tol
+            || (pt.1 - by).abs() <= tol;
+        if on_border && in_x_slab && in_y_slab {
+            if (pt.0 - lx).abs() <= tol {
+                pt.0 = lx;
+            } else if (pt.0 - rx).abs() <= tol {
+                pt.0 = rx;
+            }
+            if (pt.1 - ty).abs() <= tol {
+                pt.1 = ty;
+            } else if (pt.1 - by).abs() <= tol {
+                pt.1 = by;
+            }
+            pt = (norm_f64(pt.0), norm_f64(pt.1));
+            if !out
                 .iter()
-                .any(|&(ox, oy): &(f64, f64)| (ox - pt.0).hypot(oy - pt.1) <= 1e-7)
-        {
-            out.push(pt);
+                .any(|&(ox, oy): &(f64, f64)| (ox - pt.0).hypot(oy - pt.1) <= tol)
+            {
+                out.push(pt);
+            }
         }
     }
     out
@@ -1981,6 +2134,7 @@ pub fn linear_box_intersects(lin: &Linear2, rect: &AABox<2>, border: bool) -> bo
     };
     let (x0, y0) = (lin.origin[0], lin.origin[1]);
     let (dx, dy) = (lin.dir[0], lin.dir[1]);
+    let p_tol = EPS * dx.hypot(dy).max(1.0);
     let pad = if border { EPS } else { -EPS };
     let (lx, rx) = (rect.lo[0] as f64 - pad, rect.hi[0] as f64 + pad);
     let (ty, by) = (rect.lo[1] as f64 - pad, rect.hi[1] as f64 + pad);
@@ -1988,7 +2142,7 @@ pub fn linear_box_intersects(lin: &Linear2, rect: &AABox<2>, border: bool) -> bo
         return false;
     }
     for (p, q) in [(-dx, x0 - lx), (dx, rx - x0), (-dy, y0 - ty), (dy, by - y0)] {
-        if p.abs() <= EPS {
+        if p.abs() <= p_tol {
             if q < 0.0 {
                 return false;
             }
@@ -2017,40 +2171,50 @@ pub fn linear_circle_intersect(lin: &Linear2, c: &Ball<2>, border: bool) -> Vec<
     }
     let (ox, oy) = (lin.origin[0] - c.center[0], lin.origin[1] - c.center[1]);
     let (dx, dy) = (lin.dir[0], lin.dir[1]);
-    let a = dx * dx + dy * dy;
-    if a <= EPS * EPS {
-        let on = (ox.hypot(oy) - c.r).abs() <= EPS * c.r.max(1.0);
+    let dir_len = dx.hypot(dy);
+    let r_scale = c.r.max(c.center[0].abs()).max(c.center[1].abs()).max(1.0);
+    let tol = EPS.max(64.0 * f64::EPSILON * r_scale);
+    if dir_len <= EPS {
+        let on = (ox.hypot(oy) - c.r).abs() <= tol;
         return if border && on {
             vec![(lin.origin[0], lin.origin[1])]
         } else {
             Vec::new()
         };
     }
-    let half_b = ox * dx + oy * dy;
-    let c_term = ox * ox + oy * oy - c.r * c.r;
-    let disc = half_b * half_b - a * c_term;
-    let tol = EPS * a * c.r.max(1.0).powi(2);
-    if disc < -tol {
+    let ux = dx / dir_len;
+    let uy = dy / dir_len;
+    let s_mid = -(ox * ux + oy * uy);
+    let t_mid = s_mid / dir_len;
+    let px = ox + s_mid * ux;
+    let py = oy + s_mid * uy;
+    let d_perp = px.hypot(py);
+    let tol = EPS.max(64.0 * f64::EPSILON * r_scale.max(d_perp));
+    if d_perp > c.r + tol {
         return Vec::new();
     }
-    if disc.abs() <= tol {
-        let t = -half_b / a;
-        return if param_ok_f64(lin.kind, t, border) {
-            vec![(lin.origin[0] + t * dx, lin.origin[1] + t * dy)]
+    let t_tol = (tol / dir_len).max(64.0 * f64::EPSILON);
+    if (c.r - d_perp).abs() <= tol {
+        return if param_ok_f64_tol(lin.kind, t_mid, border, t_tol) {
+            vec![(norm_f64(c.center[0] + px), norm_f64(c.center[1] + py))]
         } else {
             Vec::new()
         };
     }
-    let s = disc.max(0.0).sqrt();
-    let t1 = (-half_b - s) / a;
-    let t2 = (-half_b + s) / a;
+    let ds = ((c.r - d_perp) * (c.r + d_perp)).max(0.0).sqrt();
+    let dt = ds / dir_len;
+    let t1 = t_mid - dt;
+    let t2 = t_mid + dt;
     let mut out = Vec::new();
     for t in [t1, t2] {
-        if param_ok_f64(lin.kind, t, border) {
-            let pt = (lin.origin[0] + t * dx, lin.origin[1] + t * dy);
+        if param_ok_f64_tol(lin.kind, t, border, t_tol) {
+            let pt = (
+                norm_f64(lin.origin[0] + t * dx),
+                norm_f64(lin.origin[1] + t * dy),
+            );
             if !out
                 .iter()
-                .any(|&(px, py): &(f64, f64)| (px - pt.0).hypot(py - pt.1) <= 1e-7)
+                .any(|&(qx, qy): &(f64, f64)| (qx - pt.0).hypot(qy - pt.1) <= tol)
             {
                 out.push(pt);
             }
@@ -2123,27 +2287,38 @@ pub fn circle_circle_intersect(c1: &Ball<2>, c2: &Ball<2>) -> Vec<(f64, f64)> {
     let dx = c2.center[0] - c1.center[0];
     let dy = c2.center[1] - c1.center[1];
     let d = dx.hypot(dy);
-    let scale = (c1.r + c2.r).max(1.0);
-    if d <= EPS * scale {
-        if c1.r <= EPS && c2.r <= EPS {
+    let r_scale = (c1.r + c2.r)
+        .max(c1.center[0].abs())
+        .max(c1.center[1].abs())
+        .max(c2.center[0].abs())
+        .max(c2.center[1].abs())
+        .max(1.0);
+    let tol = EPS.max(64.0 * f64::EPSILON * r_scale);
+    if d <= tol {
+        if c1.r <= tol && c2.r <= tol {
             return vec![(c1.center[0], c1.center[1])];
         }
         return Vec::new();
     }
-    if d > c1.r + c2.r + EPS * scale || d < (c1.r - c2.r).abs() - EPS * scale {
+    if d > c1.r + c2.r + tol || d < (c1.r - c2.r).abs() - tol {
         return Vec::new();
     }
-    let a = (c1.r * c1.r - c2.r * c2.r + d * d) / (2.0 * d);
-    let h2 = c1.r * c1.r - a * a;
-    let xm = c1.center[0] + a * dx / d;
-    let ym = c1.center[1] + a * dy / d;
-    if h2 <= EPS * scale * scale {
+    let a = ((c1.r - c2.r) * (c1.r + c2.r) / d + d) * 0.5;
+    let xm = norm_f64(c1.center[0] + a * (dx / d));
+    let ym = norm_f64(c1.center[1] + a * (dy / d));
+    if (c1.r - a.abs()).abs() <= tol {
         return vec![(xm, ym)];
     }
-    let h = h2.sqrt();
+    if a.abs() > c1.r + tol {
+        return Vec::new();
+    }
+    let h = ((c1.r - a) * (c1.r + a)).max(0.0).sqrt();
     let rx = -dy * (h / d);
     let ry = dx * (h / d);
-    vec![(xm + rx, ym + ry), (xm - rx, ym - ry)]
+    vec![
+        (norm_f64(xm + rx), norm_f64(ym + ry)),
+        (norm_f64(xm - rx), norm_f64(ym - ry)),
+    ]
 }
 
 pub fn circle_box_intersect(c: &Ball<2>, rect: &AABox<2>) -> Vec<(f64, f64)> {
@@ -2278,19 +2453,7 @@ impl GeomValue {
     }
 
     pub fn geom_eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (GeomValue::Box2(a), GeomValue::Box2(b)) => a == b,
-            (GeomValue::Box3(a), GeomValue::Box3(b)) => a == b,
-            (GeomValue::Seg2(a), GeomValue::Seg2(b)) => a.a == b.a && a.b == b.b,
-            (GeomValue::Seg3(a), GeomValue::Seg3(b)) => a.a == b.a && a.b == b.b,
-            (GeomValue::Ray2(a), GeomValue::Ray2(b)) => a.origin == b.origin && a.dir == b.dir,
-            (GeomValue::Ray3(a), GeomValue::Ray3(b)) => a.origin == b.origin && a.dir == b.dir,
-            (GeomValue::Line2(a), GeomValue::Line2(b)) => a.a == b.a && a.dir == b.dir,
-            (GeomValue::Line3(a), GeomValue::Line3(b)) => a.a == b.a && a.dir == b.dir,
-            (GeomValue::Ball2(a), GeomValue::Ball2(b)) => a.center == b.center && a.r == b.r,
-            (GeomValue::Ball3(a), GeomValue::Ball3(b)) => a.center == b.center && a.r == b.r,
-            _ => false,
-        }
+        self == other
     }
 
     pub fn show_string(&self) -> String {
@@ -2758,11 +2921,64 @@ pub fn eval_geom_binop(
     }
 }
 
+fn i64_binop_policy(
+    op: aoclang_core::ast::BinOp,
+    a: i64,
+    b: i64,
+    overflow: OverflowPolicy,
+    line: u32,
+) -> EvalResult<i64> {
+    use aoclang_core::ast::BinOp;
+    match op {
+        BinOp::Add => match overflow {
+            OverflowPolicy::Checked => a
+                .checked_add(b)
+                .ok_or_else(|| EvalError::runtime(line, "переполнение целого числа")),
+            OverflowPolicy::Saturating => Ok(a.saturating_add(b)),
+            OverflowPolicy::Wrapping | OverflowPolicy::CargoDefault => Ok(a.wrapping_add(b)),
+        },
+        BinOp::Sub => match overflow {
+            OverflowPolicy::Checked => a
+                .checked_sub(b)
+                .ok_or_else(|| EvalError::runtime(line, "переполнение целого числа")),
+            OverflowPolicy::Saturating => Ok(a.saturating_sub(b)),
+            OverflowPolicy::Wrapping | OverflowPolicy::CargoDefault => Ok(a.wrapping_sub(b)),
+        },
+        BinOp::Mul => match overflow {
+            OverflowPolicy::Checked => a
+                .checked_mul(b)
+                .ok_or_else(|| EvalError::runtime(line, "переполнение целого числа")),
+            OverflowPolicy::Saturating => Ok(a.saturating_mul(b)),
+            OverflowPolicy::Wrapping | OverflowPolicy::CargoDefault => Ok(a.wrapping_mul(b)),
+        },
+        BinOp::Div => stdlib::idiv(a, b, line),
+        _ => Err(EvalError::runtime(
+            line,
+            "недопустимая операция над кортежем",
+        )),
+    }
+}
+
+fn val_as_f32(v: &Value, line: u32) -> EvalResult<f32> {
+    match v {
+        Value::F32(f) => Ok(*f),
+        Value::Int(n) => Ok(*n as f32),
+        Value::Float(f) => Ok(*f as f32),
+        Value::SizedInt(s) => Ok(s.to_f64() as f32),
+        _ => Err(EvalError::runtime(
+            line,
+            "ожидалось число с плавающей точкой f32",
+        )),
+    }
+}
+
 #[inline(never)]
 pub fn eval_tuple_binop(
     op: aoclang_core::ast::BinOp,
     left: &Value,
     right: &Value,
+    overflow: OverflowPolicy,
+    profile: CompileProfile,
     line: u32,
 ) -> EvalResult<Value> {
     use aoclang_core::ast::BinOp;
@@ -2770,19 +2986,35 @@ pub fn eval_tuple_binop(
         (BinOp::Add | BinOp::Sub, Value::Tuple(a), Value::Tuple(b))
             if a.len() == b.len() && (a.len() == 2 || a.len() == 3) =>
         {
+            let all_sized_int = a.iter().all(|x| matches!(x, Value::SizedInt(_)))
+                && b.iter().all(|y| matches!(y, Value::SizedInt(_)));
             let all_int = a.iter().all(|x| matches!(x, Value::Int(_)))
                 && b.iter().all(|y| matches!(y, Value::Int(_)));
+            let all_f32 = a
+                .iter()
+                .chain(b.iter())
+                .all(|x| matches!(x, Value::F32(_) | Value::Int(_)))
+                && a.iter().chain(b.iter()).any(|x| matches!(x, Value::F32(_)));
             let mut out = Vec::with_capacity(a.len());
-            if all_int {
+            if all_sized_int {
                 for (x, y) in a.iter().zip(b.iter()) {
-                    let xi = x.as_int(line)?;
-                    let yi = y.as_int(line)?;
-                    let r = if op == BinOp::Add {
-                        xi.wrapping_add(yi)
-                    } else {
-                        xi.wrapping_sub(yi)
+                    let (Value::SizedInt(sx), Value::SizedInt(sy)) = (x, y) else {
+                        unreachable!();
                     };
+                    out.push(stdlib::sized_int_binop_with_policy(
+                        op, sx, sy, overflow, line,
+                    )?);
+                }
+            } else if all_int {
+                for (x, y) in a.iter().zip(b.iter()) {
+                    let r = i64_binop_policy(op, x.as_int(line)?, y.as_int(line)?, overflow, line)?;
                     out.push(Value::Int(r));
+                }
+            } else if all_f32 {
+                for (x, y) in a.iter().zip(b.iter()) {
+                    let xf = val_as_f32(x, line)?;
+                    let yf = val_as_f32(y, line)?;
+                    out.push(Value::F32(if op == BinOp::Add { xf + yf } else { xf - yf }));
                 }
             } else {
                 for (x, y) in a.iter().zip(b.iter()) {
@@ -2801,11 +3033,40 @@ pub fn eval_tuple_binop(
             if (p.len() == 2 || p.len() == 3) && !matches!(scalar, Value::Tuple(_)) =>
         {
             let mut out = Vec::with_capacity(p.len());
-            if let Value::Int(k) = scalar
+            if let Value::SizedInt(k) = scalar
+                && p.iter().all(|x| matches!(x, Value::SizedInt(_)))
+            {
+                for x in p.iter() {
+                    let Value::SizedInt(sx) = x else {
+                        unreachable!();
+                    };
+                    out.push(stdlib::sized_int_binop_with_policy(
+                        BinOp::Mul,
+                        sx,
+                        k,
+                        overflow,
+                        line,
+                    )?);
+                }
+            } else if let Value::Int(k) = scalar
                 && p.iter().all(|x| matches!(x, Value::Int(_)))
             {
                 for x in p.iter() {
-                    out.push(Value::Int(x.as_int(line)?.wrapping_mul(*k)));
+                    out.push(Value::Int(i64_binop_policy(
+                        BinOp::Mul,
+                        x.as_int(line)?,
+                        *k,
+                        overflow,
+                        line,
+                    )?));
+                }
+            } else if matches!(scalar, Value::F32(_) | Value::Int(_))
+                && p.iter().all(|x| matches!(x, Value::F32(_) | Value::Int(_)))
+                && (matches!(scalar, Value::F32(_)) || p.iter().any(|x| matches!(x, Value::F32(_))))
+            {
+                let kf = val_as_f32(scalar, line)?;
+                for x in p.iter() {
+                    out.push(Value::F32(val_as_f32(x, line)? * kf));
                 }
             } else {
                 let kf = scalar.as_float(line)?;
@@ -2819,16 +3080,44 @@ pub fn eval_tuple_binop(
             if (p.len() == 2 || p.len() == 3) && !matches!(scalar, Value::Tuple(_)) =>
         {
             let mut out = Vec::with_capacity(p.len());
-            if let Value::Int(k) = scalar
+            if let Value::SizedInt(k) = scalar
+                && p.iter().all(|x| matches!(x, Value::SizedInt(_)))
+            {
+                for x in p.iter() {
+                    let Value::SizedInt(sx) = x else {
+                        unreachable!();
+                    };
+                    out.push(stdlib::sized_int_binop_with_policy(
+                        BinOp::Div,
+                        sx,
+                        k,
+                        overflow,
+                        line,
+                    )?);
+                }
+            } else if let Value::Int(k) = scalar
                 && p.iter().all(|x| matches!(x, Value::Int(_)))
             {
                 for x in p.iter() {
                     out.push(Value::Int(stdlib::idiv(x.as_int(line)?, *k, line)?));
                 }
+            } else if matches!(scalar, Value::F32(_) | Value::Int(_))
+                && p.iter().all(|x| matches!(x, Value::F32(_) | Value::Int(_)))
+                && (matches!(scalar, Value::F32(_)) || p.iter().any(|x| matches!(x, Value::F32(_))))
+            {
+                let kf = val_as_f32(scalar, line)?;
+                for x in p.iter() {
+                    out.push(Value::F32(val_as_f32(x, line)? / kf));
+                }
             } else {
                 let kf = scalar.as_float(line)?;
                 for x in p.iter() {
-                    out.push(Value::Float(stdlib::fdiv(x.as_float(line)?, kf, line)?));
+                    let q = if profile == CompileProfile::NoStd {
+                        x.as_float(line)? / kf
+                    } else {
+                        stdlib::fdiv(x.as_float(line)?, kf, line)?
+                    };
+                    out.push(Value::Float(q));
                 }
             }
             Ok(Value::tuple(out))
@@ -3198,7 +3487,7 @@ pub fn eval_geom_method(
         }
         (GeomValue::Line2(l), "contains") => {
             let ok = if is_all_int_tuple(&pos[0]) {
-                l.contains_int(as_i64_2(&pos[0], line)?, border)
+                l.contains_int(as_i64_2(&pos[0], line)?, true)
             } else {
                 l.contains_arr(as_f64_2(&pos[0], line)?)
             };
@@ -3206,7 +3495,7 @@ pub fn eval_geom_method(
         }
         (GeomValue::Line3(l), "contains") => {
             let ok = if is_all_int_tuple(&pos[0]) {
-                l.contains_int(as_i64_3(&pos[0], line)?, border)
+                l.contains_int(as_i64_3(&pos[0], line)?, true)
             } else {
                 l.contains_arr(as_f64_3(&pos[0], line)?)
             };

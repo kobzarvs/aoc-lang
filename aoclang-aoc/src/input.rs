@@ -280,8 +280,8 @@ fn load_year_with(
 /// Публикует только полностью записанный файл. Если за время загрузки появился
 /// локальный ввод, hard_link вернёт AlreadyExists, сохранив этот ввод.
 fn publish_input(dest: &Path, data: &[u8]) -> io::Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
     let (temp, mut file) = loop {
         let serial = NEXT.fetch_add(1, Ordering::Relaxed);
         let temp = dest.with_extension(format!("txt.{}.{serial}.tmp", std::process::id()));
@@ -344,9 +344,13 @@ fn load_session(cwd: &Path, crate_dir: &Path, env_session: Option<&str>) -> Resu
     push_unique(&mut candidates, crate_dir.join("session.txt"));
     push_unique(&mut candidates, cwd.join("session.txt"));
     for path in &candidates {
-        if let Ok(raw) = std::fs::read_to_string(path) {
-            return normalize_session_cookie(&raw)
-                .map_err(|err| format!("некорректный файл {}: {err}", path.display()));
+        match std::fs::read_to_string(path) {
+            Ok(raw) => {
+                return normalize_session_cookie(&raw)
+                    .map_err(|err| format!("некорректный файл {}: {err}", path.display()));
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => return Err(format!("не удалось прочитать {}: {err}", path.display())),
         }
     }
     let listed = format_paths(&candidates);
@@ -359,7 +363,7 @@ fn load_session(cwd: &Path, crate_dir: &Path, env_session: Option<&str>) -> Resu
 /// Приводит содержимое `session.txt` к виду `session=<токен>`.
 /// Поддерживает форматы: `session=<токен>;`, `session=<токен>`, `<токен>`, `Cookie: session=<токен>;`.
 fn normalize_session_cookie(raw: &str) -> Result<String, String> {
-    let mut text = raw.trim();
+    let mut text = raw.strip_prefix('\u{feff}').unwrap_or(raw).trim();
     if text
         .get(..7)
         .is_some_and(|s| s.eq_ignore_ascii_case("cookie:"))
@@ -823,5 +827,25 @@ mod tests {
             resolve_crate_dir(None, "/tmp/.aocbuild"),
             PathBuf::from("/tmp/.aocbuild")
         );
+    }
+
+    #[test]
+    fn load_session_strips_bom_and_propagates_non_notfound_errors() {
+        let dir = temp_dir("session_bom_and_err");
+        let session_path = dir.join("session.txt");
+        std::fs::write(&session_path, "\u{feff}abc123\n").unwrap();
+        assert_eq!(load_session(&dir, &dir, None).unwrap(), "session=abc123");
+
+        // Если session.txt — каталог, чтение даёт IsADirectory/PermissionDenied (не NotFound),
+        // и ошибка должна пробрасываться вместо «не найден файл session.txt».
+        std::fs::remove_file(&session_path).unwrap();
+        std::fs::create_dir(&session_path).unwrap();
+        let err = load_session(&dir, &dir, None).unwrap_err();
+        assert!(
+            err.contains("не удалось прочитать"),
+            "ожидалась ошибка I/O вместо NotFound: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

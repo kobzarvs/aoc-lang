@@ -63,54 +63,52 @@ pub fn mod_inverse(a: i64, m: i64) -> Option<i64> {
     (old_r == 1).then(|| (old_s.rem_euclid(m128)) as i64)
 }
 
-fn mul_mod_u128(mut a: u128, mut b: u128, m: u128) -> u128 {
-    if m <= 1 {
-        return 0;
-    }
-    a %= m;
-    b %= m;
-    if let Some(prod) = a.checked_mul(b) {
-        return prod % m;
-    }
-    let mut res = 0u128;
-    while b > 0 {
-        if b & 1 == 1 {
-            res = if res >= m - a { res - (m - a) } else { res + a };
-        }
-        b >>= 1;
-        if b > 0 {
-            a = if a >= m - a { a - (m - a) } else { a + a };
-        }
-    }
-    res
-}
-
-fn gcd128(mut a: i128, mut b: i128) -> i128 {
-    while b != 0 {
-        (a, b) = (b, a % b);
-    }
-    a.abs()
-}
-
-fn mod_inverse128(a: i128, m: i128) -> Option<i128> {
-    if m <= 0 {
-        return None;
-    }
-    let (mut old_r, mut r) = (a.rem_euclid(m), m);
-    let (mut old_s, mut s) = (1i128, 0i128);
-    while r != 0 {
-        let q = old_r / r;
-        (old_r, r) = (r, old_r - q * r);
-        (old_s, s) = (s, old_s - q * s);
-    }
-    (old_r == 1).then(|| old_s.rem_euclid(m))
-}
-
 /// Китайская теорема об остатках для двух сравнений `x ≡ r1 (mod m1)` и `x ≡ r2 (mod m2)`.
 /// Возвращает `(r, m)`: все решения имеют вид `x ≡ r (mod m)`; минимальное неотрицательное — `r`.
 /// `None`, если решения нет (модули не взаимно простые, а остатки несовместны).
 /// Результаты можно соединять последовательно: `crt(crt(r1, m1, r2, m2)?, m, r3, m3)?`.
 pub fn crt(r1: i64, m1: i64, r2: i64, m2: i64) -> Option<(i64, i64)> {
+    fn mul_mod_u128(mut a: u128, mut b: u128, m: u128) -> u128 {
+        if m <= 1 {
+            return 0;
+        }
+        a %= m;
+        b %= m;
+        if let Some(prod) = a.checked_mul(b) {
+            return prod % m;
+        }
+        let mut res = 0u128;
+        while b > 0 {
+            if b & 1 == 1 {
+                res = if res >= m - a { res - (m - a) } else { res + a };
+            }
+            b >>= 1;
+            if b > 0 {
+                a = if a >= m - a { a - (m - a) } else { a + a };
+            }
+        }
+        res
+    }
+    fn gcd128(mut a: i128, mut b: i128) -> i128 {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a.abs()
+    }
+    fn mod_inverse128(a: i128, m: i128) -> Option<i128> {
+        if m <= 0 {
+            return None;
+        }
+        let (mut old_r, mut r) = (a.rem_euclid(m), m);
+        let (mut old_s, mut s) = (1i128, 0i128);
+        while r != 0 {
+            let q = old_r / r;
+            (old_r, r) = (r, old_r - q * r);
+            (old_s, s) = (s, old_s - q * s);
+        }
+        (old_r == 1).then(|| old_s.rem_euclid(m))
+    }
+
     let (m1, m2) = (i128::from(m1).abs(), i128::from(m2).abs());
     if m1 == 0 || m2 == 0 {
         return None;
@@ -135,28 +133,52 @@ pub fn crt(r1: i64, m1: i64, r2: i64, m2: i64) -> Option<(i64, i64)> {
 /// `ys[i] = f(i)`; возвращает `f(x)` — в том числе для `x` за пределами таблицы и для отрицательных `x`.
 /// Все вычисления целочисленные: верно, если значения `f` целые во всех целых точках.
 pub fn extrapolate(ys: &[i64], x: i64) -> i64 {
-    let mut diff: Vec<i64> = ys.to_vec();
-    let mut coeffs: Vec<i64> = Vec::new(); // coeffs[k] = Δ^k f(0)
+    let mut diff: Vec<i128> = ys.iter().map(|&y| i128::from(y)).collect();
+    let mut coeffs: Vec<i128> = Vec::new(); // coeffs[k] = Δ^k f(0)
     while !diff.is_empty() && diff.iter().any(|&d| d != 0) {
         coeffs.push(diff[0]);
-        diff = diff.windows(2).map(|w| w[1] - w[0]).collect();
+        diff = diff
+            .windows(2)
+            .map(|w| {
+                w[1].checked_sub(w[0])
+                    .expect("extrapolate: переполнение разности")
+            })
+            .collect();
     }
     // f(x) = Σ coeffs[k] * C(x, k); биномиальный коэффициент считаем рекуррентно
     let (mut sum, mut binom) = (0i128, 1i128);
     for (k, &c) in coeffs.iter().enumerate() {
         if k > 0 {
-            binom = binom * (x as i128 - (k as i128 - 1)) / k as i128;
+            let num = i128::from(x) - (k as i128 - 1);
+            let den = k as i128;
+            let (mut a, mut b) = (num.unsigned_abs(), den.unsigned_abs());
+            while b != 0 {
+                (a, b) = (b, a % b);
+            }
+            let g = a as i128;
+            binom = (binom / (den / g))
+                .checked_mul(num / g)
+                .expect("extrapolate: переполнение биномиального коэффициента");
         }
-        sum += c as i128 * binom;
+        let term = c
+            .checked_mul(binom)
+            .expect("extrapolate: переполнение члена суммы");
+        sum = sum
+            .checked_add(term)
+            .expect("extrapolate: переполнение суммы");
     }
-    sum as i64
+    i64::try_from(sum).expect("extrapolate: результат не помещается в i64")
 }
 
 /// Решение системы `A x = b` методом Гаусса с выбором ведущего элемента.
 /// `None`, если матрица вырождена. Для точных дробей замените `f64` на рациональный тип.
 pub fn solve_linear(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
     let n = b.len();
-    if a.len() != n || a.iter().any(|row| row.len() != n) {
+    if a.len() != n
+        || a.iter()
+            .any(|row| row.len() != n || row.iter().any(|x| !x.is_finite()))
+        || b.iter().any(|x| !x.is_finite())
+    {
         return None;
     }
     let mut m: Vec<Vec<f64>> = a
@@ -178,7 +200,8 @@ pub fn solve_linear(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
     for col in 0..n {
         let relative = |row: usize| m[row][col].abs() / scales[row];
         let pivot = (col..n).max_by(|&i, &j| relative(i).total_cmp(&relative(j)))?;
-        if relative(pivot) <= f64::EPSILON * n as f64 {
+        let rel = relative(pivot);
+        if !rel.is_finite() || rel <= f64::EPSILON * n as f64 {
             return None;
         }
         m.swap(col, pivot);
@@ -192,7 +215,11 @@ pub fn solve_linear(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
             }
         }
     }
-    Some((0..n).map(|r| m[r][n] / m[r][r]).collect())
+    let res: Vec<f64> = (0..n).map(|r| m[r][n] / m[r][r]).collect();
+    if res.iter().any(|x| !x.is_finite()) {
+        return None;
+    }
+    Some(res)
 }
 
 /// Наибольшее `r`, для которого `r * r <= n`.
@@ -296,15 +323,22 @@ pub fn from_digits(digits: &[i64], base: i64) -> i64 {
 
 /// Произведение квадратных матриц по модулю `m`.
 pub fn mat_mul(a: &[Vec<i64>], b: &[Vec<i64>], m: i64) -> Vec<Vec<i64>> {
+    assert!(
+        m > 0,
+        "mat_mul: модуль должен быть положительным, получено {m}"
+    );
     let n = a.len();
+    let m128 = i128::from(m);
     let mut c = vec![vec![0i64; n]; n];
     for i in 0..n {
         for j in 0..n {
             let mut acc = 0i128;
             for k in 0..n {
-                acc += a[i][k] as i128 * b[k][j] as i128;
+                let av = i128::from(a[i][k]).rem_euclid(m128);
+                let bv = i128::from(b[k][j]).rem_euclid(m128);
+                acc = (acc + av * bv) % m128;
             }
-            c[i][j] = (acc.rem_euclid(m as i128)) as i64;
+            c[i][j] = acc as i64;
         }
     }
     c
@@ -313,10 +347,15 @@ pub fn mat_mul(a: &[Vec<i64>], b: &[Vec<i64>], m: i64) -> Vec<Vec<i64>> {
 /// `a ^ e` для квадратной матрицы: применить линейное преобразование `e` раз за O(n³ log e).
 /// Спасает, когда шагов «10^18», а состояние — линейная комбинация предыдущего.
 pub fn mat_pow(mut a: Vec<Vec<i64>>, mut e: u64, m: i64) -> Vec<Vec<i64>> {
+    assert!(
+        m > 0,
+        "mat_pow: модуль должен быть положительным, получено {m}"
+    );
     let n = a.len();
     let mut result = vec![vec![0i64; n]; n];
+    let one = 1i64.rem_euclid(m);
     for (i, row) in result.iter_mut().enumerate() {
-        row[i] = 1;
+        row[i] = one;
     }
     while e > 0 {
         if e & 1 == 1 {
@@ -353,7 +392,14 @@ mod extra_tests {
             mat_pow(fib.clone(), 10, 1_000_000_007),
             vec![vec![89, 55], vec![55, 34]]
         );
-        assert_eq!(mat_pow(fib, 0, 1_000_000_007), vec![vec![1, 0], vec![0, 1]]);
+        assert_eq!(
+            mat_pow(fib.clone(), 0, 1_000_000_007),
+            vec![vec![1, 0], vec![0, 1]]
+        );
+        assert_eq!(mat_pow(fib, 0, 1), vec![vec![0, 0], vec![0, 0]]);
+        let big = vec![vec![3_000_000_000_000_000_000i64; 20]; 20];
+        let prod = mat_mul(&big, &big, 1_000_000_007);
+        assert_eq!(prod.len(), 20);
     }
 }
 
@@ -406,6 +452,20 @@ mod tests {
         assert_eq!(extrapolate(&triangular, -1), 0);
         assert_eq!(extrapolate(&[1, 3, 5], 10), 21);
         assert_eq!(extrapolate(&[7, 7, 7], 100), 7);
+        assert_eq!(
+            extrapolate(&[0, i64::MAX / 2, -(i64::MAX / 2)], 2),
+            -(i64::MAX / 2)
+        );
+        assert!(
+            std::panic::catch_unwind(|| extrapolate(&[0, i64::MAX / 2, -(i64::MAX / 2)], 3))
+                .is_err()
+        );
+        assert!(
+            std::panic::catch_unwind(|| {
+                extrapolate(&[0, 1_000_000_000, 2_000_000_000], 10_000_000_000)
+            })
+            .is_err()
+        );
     }
 
     #[test]
@@ -414,6 +474,8 @@ mod tests {
         let x = solve_linear(&a, &[5.0, 0.0]).unwrap();
         assert!((x[0] - 5.0 / 3.0).abs() < 1e-9 && (x[1] - 5.0 / 3.0).abs() < 1e-9);
         assert!(solve_linear(&[vec![1.0, 2.0], vec![2.0, 4.0]], &[1.0, 2.0]).is_none());
+        assert!(solve_linear(&[vec![f64::NAN, 1.0], vec![0.0, 1.0]], &[1.0, 1.0]).is_none());
+        assert!(solve_linear(&[vec![1.0, 0.0], vec![0.0, 1.0]], &[f64::INFINITY, 1.0]).is_none());
     }
 
     #[test]

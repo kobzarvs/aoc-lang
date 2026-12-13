@@ -11,6 +11,7 @@
     { "include": "#keywords" },
     { "include": "#constants" },
     { "include": "#numbers" },
+    { "include": "#attributes" },
     { "include": "#operators" },
     { "include": "#calls" },
     { "include": "#types" },
@@ -20,7 +21,7 @@
   "repository": {
     "comments": {
       "patterns": [
-        { "name": "keyword.control.directive.aoclang", "match": "^\\s*#(?:define|if|ifdef|ifndef|else|endif|undef)\\b" },
+        { "name": "keyword.control.directive.aoclang", "match": "(?i)^\\s*#\\s*(?:define|if|ifdef|ifndef|else|endif|undef)\\b" },
         {
           "name": "comment.line.double-slash.aoclang",
           "match": "//.*$"
@@ -147,10 +148,14 @@
         }
       ]
     },
+    "attributes": {
+      "name": "storage.modifier.attribute.aoclang",
+      "match": "@[A-Za-z_][A-Za-z0-9_]*"
+    },
     "operators": {
       "patterns": [
         {
-          "match": "(\\|\\?>>|\\|\\?>|\\|>>|\\|>)\\s+(?!it\\b|match\\b|not\\b|null\\b|true\\b|false\\b)([a-z_][A-Za-z0-9_]*(?:!|\\b))(?!\\s*=>)",
+          "match": "(\\|\\?>>|\\|\\?>|\\|>>|\\|>)\\s+(?!do\\b(?=\\s*\\{)|it\\b|match\\b|not\\b|null\\b|true\\b|false\\b)([a-z_][A-Za-z0-9_]*(?:!(?!=)|\\b))(?!\\s*=>)",
           "captures": {
             "1": { "name": "keyword.operator.pipe.aoclang" },
             "2": { "name": "entity.name.function.aoclang" }
@@ -174,7 +179,7 @@
         },
         {
           "name": "keyword.operator.aoclang",
-          "match": "(::|\\?\\?|\\+\\+|--|\\*\\*|==|!=|<=|>=|\\+=|-=|\\*=|/=|%=|<<|>>|[+\\-*/%<>=&|^!?:@])"
+          "match": "(::|\\?\\?|\\+\\+|--|\\*\\*|==|!=|<=|>=|\\+=|-=|\\*=|/=|%=|<<|>>|@(?![A-Za-z_])|[+\\-*/%<>=&|^!?:])"
         },
         {
           "name": "punctuation.accessor.aoclang",
@@ -190,10 +195,6 @@
     },
     "types": {
       "patterns": [
-        {
-          "name": "storage.modifier.attribute.aoclang",
-          "match": "@[A-Za-z_][A-Za-z0-9_]*"
-        },
         {
           "name": "support.type.primitive.aoclang entity.name.type.aoclang",
           "match": "(?<!\\.)\\b(int|float|bool|char|str|i8|i16|i32|i64|i128|isize|u8|u16|u32|u64|u128|usize|f32|f64|Bytes|Result|List|Dict|Set|Opt)\\b"

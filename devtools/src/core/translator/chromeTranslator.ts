@@ -210,30 +210,46 @@ export class ChromeBuiltInTranslator implements ITranslator {
           return p;
         }
 
-        this.instance = await withTimeout(
-          api.create({
-            sourceLanguage: 'en',
-            targetLanguage: 'ru',
-            monitor: (monitor) => {
-              monitor.addEventListener('downloadprogress', (evt) => {
-                const pct =
-                  typeof evt.loaded === 'number'
-                    ? Math.round(evt.loaded <= 1 ? evt.loaded * 100 : evt.loaded)
-                    : null;
-                this.lastProgress = {
-                  availability: 'downloading',
-                  downloadPercent: pct,
-                  engineLabel:
-                    pct !== null
-                      ? `Загрузка Chrome TranslateKit: ${pct}%`
-                      : 'Загрузка Chrome TranslateKit…',
-                };
-                onProgress?.(this.lastProgress);
-              });
-            },
-          }),
-          CREATE_TIMEOUT_MS,
+        let settled = false;
+        const createPromise = api.create({
+          sourceLanguage: 'en',
+          targetLanguage: 'ru',
+          monitor: (monitor) => {
+            monitor.addEventListener('downloadprogress', (evt) => {
+              if (settled) return;
+              const pct =
+                typeof evt.loaded === 'number'
+                  ? Math.round(evt.loaded <= 1 ? evt.loaded * 100 : evt.loaded)
+                  : null;
+              this.lastProgress = {
+                availability: 'downloading',
+                downloadPercent: pct,
+                engineLabel:
+                  pct !== null
+                    ? `Загрузка Chrome TranslateKit: ${pct}%`
+                    : 'Загрузка Chrome TranslateKit…',
+              };
+              onProgress?.(this.lastProgress);
+            });
+          },
+        });
+        void createPromise.then(
+          (lateInstance) => {
+            if (settled && lateInstance !== this.instance) {
+              try {
+                lateInstance?.destroy?.();
+              } catch {
+                // Ignore cleanup errors on late-created translator instances
+              }
+            }
+          },
+          () => undefined,
         );
+        try {
+          this.instance = await withTimeout(createPromise, CREATE_TIMEOUT_MS);
+        } finally {
+          settled = true;
+        }
 
         this.lastProgress = {
           availability: 'ready',

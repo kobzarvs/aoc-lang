@@ -107,7 +107,10 @@ export function extractAvailableDaysFromDocument(
     const headerYearText = doc.querySelector('header h1.title-event a')?.textContent?.trim() ?? '';
     const headerMatch = /^(\d{4})$/.exec(headerYearText);
     if (headerMatch?.[1]) {
-      effectiveYear = Number.parseInt(headerMatch[1], 10);
+      const parsedYear = Number.parseInt(headerMatch[1], 10);
+      if (Number.isInteger(parsedYear) && parsedYear >= 2015 && parsedYear <= 2100) {
+        effectiveYear = parsedYear;
+      }
     }
   }
 
@@ -249,12 +252,20 @@ export function resolveYearAndDay(doc: Document, url: string): { year: number | 
 
   const m = URL_DAY_RE.exec(pathname);
   if (m) {
-    const year = Number.parseInt(m[1] ?? '', 10);
-    const day = m[2] ? Number.parseInt(m[2], 10) : null;
-    return {
-      year: Number.isFinite(year) ? year : null,
-      day: day !== null && Number.isFinite(day) ? day : null,
-    };
+    const parsedYear = Number.parseInt(m[1] ?? '', 10);
+    const year =
+      Number.isInteger(parsedYear) && parsedYear >= 2015 && parsedYear <= 2100 ? parsedYear : null;
+    const parsedDay = m[2] ? Number.parseInt(m[2], 10) : null;
+    const maxDays = getMaxDaysForYear(year);
+    const day =
+      year !== null &&
+      parsedDay !== null &&
+      Number.isInteger(parsedDay) &&
+      parsedDay >= 1 &&
+      parsedDay <= maxDays
+        ? parsedDay
+        : null;
+    return { year, day };
   }
 
   // Root `/` renders the active year without redirecting pathname.
@@ -262,7 +273,10 @@ export function resolveYearAndDay(doc: Document, url: string): { year: number | 
   const headerYearText = doc.querySelector('header h1.title-event a')?.textContent?.trim() ?? '';
   const headerYearMatch = /^(\d{4})$/.exec(headerYearText);
   if (headerYearMatch) {
-    return { year: Number.parseInt(headerYearMatch[1] ?? '', 10), day: null };
+    const parsedYear = Number.parseInt(headerYearMatch[1] ?? '', 10);
+    const year =
+      Number.isInteger(parsedYear) && parsedYear >= 2015 && parsedYear <= 2100 ? parsedYear : null;
+    return { year, day: null };
   }
 
   return { year: null, day: null };

@@ -136,13 +136,23 @@ pub fn lines(text: &str) -> Vec<String> {
 
 <!-- AUTO:code:parse::blocks -->
 ```rust
-/// Абзацы, разделённые пустой строкой: каждый абзац — список строк.
+/// Абзацы, разделённые пустой или пробельной строкой (как `text.blocks()` в aoclang): каждый абзац — список строк.
 pub fn blocks(text: &str) -> Vec<Vec<String>> {
-    text.replace("\r\n", "\n")
-        .trim()
-        .split("\n\n")
-        .map(|b| b.lines().map(str::to_string).collect())
-        .collect()
+    let mut out: Vec<Vec<String>> = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            if !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(line.to_string());
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
 }
 ```
 <!-- /AUTO -->
@@ -236,7 +246,7 @@ pub fn blocks(text: &str) -> Vec<Vec<String>> {
 /// поменять числа в `prec` — приём для задач с «неправильной» математикой.
 pub fn eval_math(src: &str) -> i64 {
     fn skip_spaces(b: &[u8], pos: &mut usize) {
-        while *pos < b.len() && b[*pos] == b' ' {
+        while *pos < b.len() && b[*pos].is_ascii_whitespace() {
             *pos += 1;
         }
     }
@@ -257,12 +267,16 @@ pub fn eval_math(src: &str) -> i64 {
     }
     fn atom(b: &[u8], pos: &mut usize) -> i64 {
         skip_spaces(b, pos);
+        assert!(*pos < b.len(), "eval_math: неожиданный конец выражения");
         match b[*pos] {
             b'(' => {
                 *pos += 1;
                 let v = expr(b, pos, 0);
                 skip_spaces(b, pos);
-                assert_eq!(b[*pos], b')');
+                assert!(
+                    *pos < b.len() && b[*pos] == b')',
+                    "eval_math: ожидалась ')'"
+                );
                 *pos += 1;
                 v
             }
@@ -275,7 +289,11 @@ pub fn eval_math(src: &str) -> i64 {
                 while *pos < b.len() && b[*pos].is_ascii_digit() {
                     *pos += 1;
                 }
-                std::str::from_utf8(&b[start..*pos]).unwrap().parse().unwrap()
+                assert!(*pos > start, "eval_math: ожидалось число");
+                std::str::from_utf8(&b[start..*pos])
+                    .unwrap()
+                    .parse()
+                    .unwrap()
             }
         }
     }
@@ -298,7 +316,12 @@ pub fn eval_math(src: &str) -> i64 {
         }
         lhs
     }
-    expr(src.as_bytes(), &mut 0, 0)
+    let b = src.as_bytes();
+    let mut pos = 0;
+    let res = expr(b, &mut pos, 0);
+    skip_spaces(b, &mut pos);
+    assert_eq!(pos, b.len(), "eval_math: лишний ввод в позиции {pos}");
+    res
 }
 ```
 <!-- /AUTO -->
@@ -456,11 +479,11 @@ pub fn step_pairs(pairs: &mut HashMap<(char, char), i64>, rules: &HashMap<(char,
 ```rust
 /// Десятичные цифры числа (для 0 — `[0]`).
 pub fn digits(n: i64) -> Vec<i64> {
-    let mut n = n.abs();
-    let mut out = vec![n % 10];
+    let mut n = n.unsigned_abs();
+    let mut out = vec![(n % 10) as i64];
     while n >= 10 {
         n /= 10;
-        out.push(n % 10);
+        out.push((n % 10) as i64);
     }
     out.reverse();
     out
@@ -525,10 +548,16 @@ pub fn gcd(a: i64, b: i64) -> i64 {
 /// Наименьшее общее кратное (следите за переполнением при больших числах).
 pub fn lcm(a: i64, b: i64) -> i64 {
     if a == 0 || b == 0 {
-        0
-    } else {
-        (a / gcd(a, b) * b).abs()
+        return 0;
     }
+    let ua = a.unsigned_abs();
+    let ub = b.unsigned_abs();
+    let (mut x, mut y) = (ua, ub);
+    while y != 0 {
+        (x, y) = (y, x % y);
+    }
+    let res = u128::from(ua / x) * u128::from(ub);
+    i64::try_from(res).expect("lcm: результат не помещается в i64")
 }
 ```
 <!-- /AUTO -->
@@ -539,7 +568,10 @@ pub fn lcm(a: i64, b: i64) -> i64 {
 ```rust
 /// НОК всех чисел списка.
 pub fn lcm_all(xs: &[i64]) -> i64 {
-    xs.iter().copied().reduce(lcm).unwrap_or(1)
+    if xs.contains(&0) {
+        return 0;
+    }
+    xs.iter().copied().fold(1, lcm)
 }
 ```
 <!-- /AUTO -->
@@ -637,17 +669,65 @@ pub fn median(xs: &mut [i64]) -> i64 {
 /// `None`, если решения нет (модули не взаимно простые, а остатки несовместны).
 /// Результаты можно соединять последовательно: `crt(crt(r1, m1, r2, m2)?, m, r3, m3)?`.
 pub fn crt(r1: i64, m1: i64, r2: i64, m2: i64) -> Option<(i64, i64)> {
-    let (m1, m2) = (m1 as i128, m2 as i128);
-    let (r1, r2) = ((r1 as i128).rem_euclid(m1), (r2 as i128).rem_euclid(m2));
-    let g = gcd(m1 as i64, m2 as i64) as i128;
-    if (r2 - r1) % g != 0 {
+    fn mul_mod_u128(mut a: u128, mut b: u128, m: u128) -> u128 {
+        if m <= 1 {
+            return 0;
+        }
+        a %= m;
+        b %= m;
+        if let Some(prod) = a.checked_mul(b) {
+            return prod % m;
+        }
+        let mut res = 0u128;
+        while b > 0 {
+            if b & 1 == 1 {
+                res = if res >= m - a { res - (m - a) } else { res + a };
+            }
+            b >>= 1;
+            if b > 0 {
+                a = if a >= m - a { a - (m - a) } else { a + a };
+            }
+        }
+        res
+    }
+    fn gcd128(mut a: i128, mut b: i128) -> i128 {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a.abs()
+    }
+    fn mod_inverse128(a: i128, m: i128) -> Option<i128> {
+        if m <= 0 {
+            return None;
+        }
+        let (mut old_r, mut r) = (a.rem_euclid(m), m);
+        let (mut old_s, mut s) = (1i128, 0i128);
+        while r != 0 {
+            let q = old_r / r;
+            (old_r, r) = (r, old_r - q * r);
+            (old_s, s) = (s, old_s - q * s);
+        }
+        (old_r == 1).then(|| old_s.rem_euclid(m))
+    }
+
+    let (m1, m2) = (i128::from(m1).abs(), i128::from(m2).abs());
+    if m1 == 0 || m2 == 0 {
         return None;
     }
+    let (r1, r2) = (i128::from(r1).rem_euclid(m1), i128::from(r2).rem_euclid(m2));
+    let g = gcd128(m1, m2);
+    if (r2 - r1).rem_euclid(g) != 0 {
+        return None;
+    }
+    let lcm = (m1 / g).checked_mul(m2)?;
+    let lcm_i64 = i64::try_from(lcm).ok()?;
     let (m1g, m2g) = (m1 / g, m2 / g);
-    let inv = mod_inverse(m1g as i64, m2g as i64)? as i128;
-    let t = ((r2 - r1) / g).rem_euclid(m2g) * inv % m2g;
-    let m = m1 / g * m2;
-    Some((((r1 + m1 * t) % m) as i64, m as i64))
+    let inv = mod_inverse128(m1g, m2g)?;
+    let diff = (r2 - r1).div_euclid(g).rem_euclid(m2g);
+    let t = mul_mod_u128(diff as u128, inv as u128, m2g as u128);
+    let step = mul_mod_u128(m1 as u128, t, lcm as u128) as i128;
+    let x = (r1 + step).rem_euclid(lcm);
+    Some((x as i64, lcm_i64))
 }
 ```
 <!-- /AUTO -->
@@ -658,6 +738,9 @@ pub fn crt(r1: i64, m1: i64, r2: i64, m2: i64) -> Option<(i64, i64)> {
 ```rust
 /// Обратный элемент по модулю: `a * x ≡ 1 (mod m)`. `None`, если НОД(a, m) ≠ 1.
 pub fn mod_inverse(a: i64, m: i64) -> Option<i64> {
+    if m <= 0 {
+        return None;
+    }
     let m128 = m as i128;
     let (mut old_r, mut r) = ((a as i128).rem_euclid(m128), m128);
     let (mut old_s, mut s) = (1i128, 0i128);
@@ -722,7 +805,11 @@ pub fn integer_sqrt(n: i64) -> i64 {
 /// `None`, если матрица вырождена. Для точных дробей замените `f64` на рациональный тип.
 pub fn solve_linear(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
     let n = b.len();
-    if a.len() != n || a.iter().any(|row| row.len() != n) {
+    if a.len() != n
+        || a.iter()
+            .any(|row| row.len() != n || row.iter().any(|x| !x.is_finite()))
+        || b.iter().any(|x| !x.is_finite())
+    {
         return None;
     }
     let mut m: Vec<Vec<f64>> = a
@@ -744,7 +831,8 @@ pub fn solve_linear(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
     for col in 0..n {
         let relative = |row: usize| m[row][col].abs() / scales[row];
         let pivot = (col..n).max_by(|&i, &j| relative(i).total_cmp(&relative(j)))?;
-        if relative(pivot) <= f64::EPSILON * n as f64 {
+        let rel = relative(pivot);
+        if !rel.is_finite() || rel <= f64::EPSILON * n as f64 {
             return None;
         }
         m.swap(col, pivot);
@@ -758,7 +846,11 @@ pub fn solve_linear(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
             }
         }
     }
-    Some((0..n).map(|r| m[r][n] / m[r][r]).collect())
+    let res: Vec<f64> = (0..n).map(|r| m[r][n] / m[r][r]).collect();
+    if res.iter().any(|x| !x.is_finite()) {
+        return None;
+    }
+    Some(res)
 }
 ```
 <!-- /AUTO -->
@@ -788,21 +880,38 @@ pub fn solve_linear(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
 /// `ys[i] = f(i)`; возвращает `f(x)` — в том числе для `x` за пределами таблицы и для отрицательных `x`.
 /// Все вычисления целочисленные: верно, если значения `f` целые во всех целых точках.
 pub fn extrapolate(ys: &[i64], x: i64) -> i64 {
-    let mut diff: Vec<i64> = ys.to_vec();
-    let mut coeffs: Vec<i64> = Vec::new(); // coeffs[k] = Δ^k f(0)
+    let mut diff: Vec<i128> = ys.iter().map(|&y| i128::from(y)).collect();
+    let mut coeffs: Vec<i128> = Vec::new(); // coeffs[k] = Δ^k f(0)
     while !diff.is_empty() && diff.iter().any(|&d| d != 0) {
         coeffs.push(diff[0]);
-        diff = diff.windows(2).map(|w| w[1] - w[0]).collect();
+        diff = diff
+            .windows(2)
+            .map(|w| w[1].checked_sub(w[0]).expect("extrapolate: переполнение разности"))
+            .collect();
     }
     // f(x) = Σ coeffs[k] * C(x, k); биномиальный коэффициент считаем рекуррентно
     let (mut sum, mut binom) = (0i128, 1i128);
     for (k, &c) in coeffs.iter().enumerate() {
         if k > 0 {
-            binom = binom * (x as i128 - (k as i128 - 1)) / k as i128;
+            let num = i128::from(x) - (k as i128 - 1);
+            let den = k as i128;
+            let (mut a, mut b) = (num.unsigned_abs(), den.unsigned_abs());
+            while b != 0 {
+                (a, b) = (b, a % b);
+            }
+            let g = a as i128;
+            binom = (binom / (den / g))
+                .checked_mul(num / g)
+                .expect("extrapolate: переполнение биномиального коэффициента");
         }
-        sum += c as i128 * binom;
+        let term = c
+            .checked_mul(binom)
+            .expect("extrapolate: переполнение члена суммы");
+        sum = sum
+            .checked_add(term)
+            .expect("extrapolate: переполнение суммы");
     }
-    sum as i64
+    i64::try_from(sum).expect("extrapolate: результат не помещается в i64")
 }
 ```
 <!-- /AUTO -->
@@ -824,15 +933,41 @@ pub fn extrapolate(ys: &[i64], x: i64) -> i64 {
 
 **Рецепт.** `mat_pow` — возведение матрицы в степень за O(n³ log e).
 
+<!-- AUTO:code:math::mat_mul -->
+```rust
+/// Произведение квадратных матриц по модулю `m`.
+pub fn mat_mul(a: &[Vec<i64>], b: &[Vec<i64>], m: i64) -> Vec<Vec<i64>> {
+    assert!(m > 0, "mat_mul: модуль должен быть положительным, получено {m}");
+    let n = a.len();
+    let m128 = i128::from(m);
+    let mut c = vec![vec![0i64; n]; n];
+    for i in 0..n {
+        for j in 0..n {
+            let mut acc = 0i128;
+            for k in 0..n {
+                let av = i128::from(a[i][k]).rem_euclid(m128);
+                let bv = i128::from(b[k][j]).rem_euclid(m128);
+                acc = (acc + av * bv) % m128;
+            }
+            c[i][j] = acc as i64;
+        }
+    }
+    c
+}
+```
+<!-- /AUTO -->
+
 <!-- AUTO:code:math::mat_pow -->
 ```rust
 /// `a ^ e` для квадратной матрицы: применить линейное преобразование `e` раз за O(n³ log e).
 /// Спасает, когда шагов «10^18», а состояние — линейная комбинация предыдущего.
 pub fn mat_pow(mut a: Vec<Vec<i64>>, mut e: u64, m: i64) -> Vec<Vec<i64>> {
+    assert!(m > 0, "mat_pow: модуль должен быть положительным, получено {m}");
     let n = a.len();
     let mut result = vec![vec![0i64; n]; n];
+    let one = 1i64.rem_euclid(m);
     for (i, row) in result.iter_mut().enumerate() {
-        row[i] = 1;
+        row[i] = one;
     }
     while e > 0 {
         if e & 1 == 1 {
@@ -953,6 +1088,9 @@ pub fn longest_unique_len(s: &[u8]) -> usize {
 ```rust
 /// Максимум в каждом окне длины `k` за O(n) (дек с убывающими значениями).
 pub fn sliding_max(xs: &[i64], k: usize) -> Vec<i64> {
+    if k == 0 {
+        return Vec::new();
+    }
     let mut dq: VecDeque<usize> = VecDeque::new();
     let mut out = Vec::new();
     for (i, &x) in xs.iter().enumerate() {
@@ -999,7 +1137,7 @@ pub fn pair_with_sum(sorted: &[i64], target: i64) -> Option<(usize, usize)> {
     }
     let (mut l, mut r) = (0, sorted.len() - 1);
     while l < r {
-        match (sorted[l] + sorted[r]).cmp(&target) {
+        match (i128::from(sorted[l]) + i128::from(sorted[r])).cmp(&i128::from(target)) {
             Ordering::Less => l += 1,
             Ordering::Greater => r -= 1,
             Ordering::Equal => return Some((l, r)),
@@ -1035,7 +1173,7 @@ pub fn pair_with_sum(sorted: &[i64], target: i64) -> Option<(usize, usize)> {
 pub fn first_true(lo: i64, hi: i64, mut pred: impl FnMut(i64) -> bool) -> i64 {
     let (mut lo, mut hi) = (lo, hi);
     while lo < hi {
-        let mid = lo + (hi - lo) / 2;
+        let mid = (i128::from(lo) + i128::from(hi)).div_euclid(2) as i64;
         if pred(mid) {
             hi = mid;
         } else {
@@ -1223,8 +1361,13 @@ where
     T: Copy + Eq + Hash,
     F: FnMut(&T) -> Vec<T>,
 {
-    let mut dist: HashMap<T, i64> = starts.iter().map(|&s| (s, 0)).collect();
-    let mut queue: VecDeque<T> = starts.iter().copied().collect();
+    let mut dist: HashMap<T, i64> = HashMap::new();
+    let mut queue: VecDeque<T> = VecDeque::new();
+    for &s in starts {
+        if dist.insert(s, 0).is_none() {
+            queue.push_back(s);
+        }
+    }
     while let Some(v) = queue.pop_front() {
         let d = dist[&v];
         for n in neighbors(&v) {
@@ -1410,8 +1553,11 @@ where
             continue; // устаревшая запись в куче
         }
         for (n, w) in neighbors(&v) {
-            let nd = d + w;
-            if nd < *dist.get(&n).unwrap_or(&i64::MAX) {
+            assert!(w >= 0, "dijkstra: отрицательный вес ребра ({w})");
+            let nd = d
+                .checked_add(w)
+                .expect("dijkstra: переполнение расстояния i64");
+            if dist.get(&n).is_none_or(|&cur| nd < cur) {
                 dist.insert(n, nd);
                 heap.push(Reverse((nd, n)));
             }
@@ -1462,10 +1608,17 @@ where
     T: Copy + Eq + Hash,
     F: Fn(&T) -> Vec<T>,
 {
-    let mut indeg: HashMap<T, usize> = nodes.iter().map(|&n| (n, 0)).collect();
-    for &v in nodes {
+    let mut indeg: HashMap<T, usize> = HashMap::new();
+    let nodes = nodes
+        .iter()
+        .copied()
+        .filter(|&v| indeg.insert(v, 0).is_none())
+        .collect::<Vec<_>>();
+    for &v in &nodes {
         for u in edges(&v) {
-            *indeg.entry(u).or_default() += 1;
+            if let Some(d) = indeg.get_mut(&u) {
+                *d += 1;
+            }
         }
     }
     let mut queue: VecDeque<T> = nodes.iter().filter(|&&n| indeg[&n] == 0).copied().collect();
@@ -1473,10 +1626,11 @@ where
     while let Some(v) = queue.pop_front() {
         order.push(v);
         for u in edges(&v) {
-            let d = indeg.get_mut(&u).expect("ребро в вершину вне списка nodes");
-            *d -= 1;
-            if *d == 0 {
-                queue.push_back(u);
+            if let Some(d) = indeg.get_mut(&u) {
+                *d -= 1;
+                if *d == 0 {
+                    queue.push_back(u);
+                }
             }
         }
     }
@@ -1686,12 +1840,18 @@ pub fn count_paths_dag(edges: &[Vec<usize>], goal: usize) -> Vec<i64> {
     let order = crate::graph::toposort(&nodes, |&v| edges.get(v).cloned().unwrap_or_default())
         .expect("граф должен быть без циклов");
     let mut ways = vec![0i64; edges.len()];
-    ways[goal] = 1;
+    if let Some(slot) = ways.get_mut(goal) {
+        *slot = 1;
+    }
     for &v in order.iter().rev() {
         if v == goal {
             continue;
         }
-        ways[v] = edges.get(v).map_or(0, |ns| ns.iter().map(|&n| ways[n]).sum());
+        ways[v] = edges.get(v).map_or(0, |ns| {
+            ns.iter()
+                .map(|&n| ways.get(n).copied().unwrap_or_else(|| i64::from(n == goal)))
+                .sum()
+        });
     }
     ways
 }
@@ -1709,13 +1869,12 @@ pub fn min_path_sum(grid: &[Vec<i64>]) -> i64 {
     let mut d = vec![i64::MAX; w];
     for (y, row) in grid.iter().enumerate() {
         for (x, &c) in row.iter().enumerate() {
-            d[x] = c
-                + match (x, y) {
-                    (0, 0) => 0,
-                    (0, _) => d[x],         // прийти можно только сверху
-                    (_, 0) => d[x - 1],     // прийти можно только слева
-                    _ => d[x - 1].min(d[x]), // до обновления d[x] — это клетка сверху
-                };
+            d[x] = c + match (x, y) {
+                (0, 0) => 0,
+                (0, _) => d[x],          // прийти можно только сверху
+                (_, 0) => d[x - 1],      // прийти можно только слева
+                _ => d[x - 1].min(d[x]), // до обновления d[x] — это клетка сверху
+            };
         }
     }
     d[w - 1]
@@ -1852,7 +2011,12 @@ pub fn count_around(g: &Grid, p: (i64, i64), c: char, diag: bool) -> i64 {
     let dirs: &[(i64, i64)] = if diag { &DIRS8 } else { &DIRS4 };
     dirs.iter()
         .filter(|&&(dx, dy)| {
-            let (x, y) = (p.0 + dx, p.1 + dy);
+            let Some(x) = p.0.checked_add(dx) else {
+                return false;
+            };
+            let Some(y) = p.1.checked_add(dy) else {
+                return false;
+            };
             g.in_bounds(x, y) && g.get(x, y, ' ') == c
         })
         .count() as i64
@@ -2366,6 +2530,8 @@ pub struct IndexList {
     prev: Vec<usize>,
     linked: Vec<bool>,
     len: usize,
+    circular: bool,
+    head: Option<usize>,
 }
 
 impl IndexList {
@@ -2380,12 +2546,20 @@ impl IndexList {
         }
         next.push(if n == 0 { d } else { 0 });
         prev.push(if n == 0 { d } else { n - 1 });
-        Self { next, prev, linked: vec![true; n], len: n }
+        Self {
+            next,
+            prev,
+            linked: vec![true; n],
+            len: n,
+            circular: false,
+            head: (n > 0).then_some(0),
+        }
     }
 
     /// Кольцо из элементов `0..n`: после последнего идёт первый.
     pub fn ring(n: usize) -> Self {
         let mut list = Self::from_len(n);
+        list.circular = true;
         if n > 0 {
             list.next[n - 1] = 0;
             list.prev[0] = n - 1;
@@ -2411,8 +2585,12 @@ impl IndexList {
 
     /// Первый элемент или `None`.
     pub fn first(&self) -> Option<usize> {
-        let d = self.dummy();
-        (self.next[d] != d).then_some(self.next[d])
+        if self.circular {
+            self.head
+        } else {
+            let d = self.dummy();
+            (self.next[d] != d).then_some(self.next[d])
+        }
     }
 
     /// Элемент после `item` (в кольце после последнего — первый).
@@ -2426,6 +2604,9 @@ impl IndexList {
         self.prev[n] = p;
         self.linked[item] = false;
         self.len -= 1;
+        if self.circular && self.head == Some(item) {
+            self.head = if self.len == 0 { None } else { Some(n) };
+        }
     }
 
     fn link_after(&mut self, pos: usize, item: usize) {
@@ -2454,6 +2635,9 @@ impl IndexList {
     /// Переставить `item` сразу после `pos`; оба уже в списке.
     pub fn move_after(&mut self, item: usize, pos: usize) {
         assert!(self.is_linked(item) && self.is_linked(pos));
+        if item == pos {
+            return;
+        }
         self.unlink(item);
         self.link_after(pos, item);
     }
@@ -2461,11 +2645,17 @@ impl IndexList {
     /// Обход от первого до последнего элемента.
     pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
         let d = self.dummy();
-        let mut cur = self.next[d];
+        let mut cur = if self.circular {
+            self.head.unwrap_or(d)
+        } else {
+            self.next[d]
+        };
+        let mut left = self.len;
         std::iter::from_fn(move || {
-            if cur == d {
+            if left == 0 || cur == d {
                 None
             } else {
+                left -= 1;
                 let item = cur;
                 cur = self.next[cur];
                 Some(item)
@@ -2475,6 +2665,14 @@ impl IndexList {
 
     /// `count` шагов по кольцу, начиная с `start` (он включён).
     pub fn around(&self, start: usize, count: usize) -> impl Iterator<Item = usize> + '_ {
+        assert!(
+            self.circular,
+            "around: поддерживается только для кольца IndexList::ring"
+        );
+        assert!(
+            count == 0 || self.is_linked(start),
+            "around: стартовый элемент не в списке"
+        );
         let mut cur = Some(start);
         let mut left = count;
         std::iter::from_fn(move || {
@@ -2541,7 +2739,12 @@ impl Interval {
     }
 
     pub fn len(&self) -> i64 {
-        (self.hi - self.lo).max(0)
+        let diff = i128::from(self.hi) - i128::from(self.lo);
+        if diff <= 0 {
+            0
+        } else {
+            i64::try_from(diff).expect("Interval::len: длина не помещается в i64")
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -2557,6 +2760,7 @@ impl Interval {
 ```rust
 /// Слияние пересекающихся и соприкасающихся интервалов; результат отсортирован.
 pub fn merge(mut ivs: Vec<Interval>) -> Vec<Interval> {
+    ivs.retain(|iv| !iv.is_empty());
     ivs.sort_by_key(|i| (i.lo, i.hi));
     let mut out: Vec<Interval> = Vec::new();
     for iv in ivs {
@@ -2571,6 +2775,28 @@ pub fn merge(mut ivs: Vec<Interval>) -> Vec<Interval> {
 <!-- /AUTO -->
 
 
+
+<!-- AUTO:code:interval::subtract -->
+```rust
+/// Вычитание `b` из `a`: от нуля до двух кусков.
+pub fn subtract(a: Interval, b: Interval) -> Vec<Interval> {
+    if a.is_empty() {
+        return Vec::new();
+    }
+    if b.is_empty() || b.hi <= a.lo || b.lo >= a.hi {
+        return vec![a];
+    }
+    let mut out = Vec::new();
+    if a.lo < b.lo {
+        out.push(Interval::new(a.lo, b.lo));
+    }
+    if b.hi < a.hi {
+        out.push(Interval::new(b.hi, a.hi));
+    }
+    out
+}
+```
+<!-- /AUTO -->
 
 <!-- AUTO:code:interval::subtract_all -->
 ```rust
@@ -2593,6 +2819,7 @@ pub fn subtract_all(from: &[Interval], what: &[Interval]) -> Vec<Interval> {
 pub fn max_overlap(ivs: &[Interval]) -> i64 {
     let mut events: Vec<(i64, i64)> = ivs
         .iter()
+        .filter(|i| !i.is_empty())
         .flat_map(|i| [(i.lo, 1), (i.hi, -1)])
         .collect();
     events.sort(); // в одной точке сначала закрываются (−1), потом открываются (+1)
@@ -2843,12 +3070,15 @@ pub fn subsets_of(mask: u32) -> impl Iterator<Item = u32> {
 <!-- AUTO:code:math::to_digits -->
 ```rust
 /// Цифры числа в системе счисления `base`, от старших к младшим (для 0 — `[0]`).
-pub fn to_digits(mut n: i64, base: i64) -> Vec<i64> {
-    let mut out = vec![n % base];
-    n /= base;
+pub fn to_digits(n: i64, base: i64) -> Vec<i64> {
+    assert!(base >= 2, "to_digits: основание должно быть >= 2");
+    let b = base as u64;
+    let mut n = n.unsigned_abs();
+    let mut out = vec![(n % b) as i64];
+    n /= b;
     while n != 0 {
-        out.push(n % base);
-        n /= base;
+        out.push((n % b) as i64);
+        n /= b;
     }
     out.reverse();
     out
@@ -2897,11 +3127,7 @@ pub fn from_digits(digits: &[i64], base: i64) -> i64 {
 ```rust
 /// Поворот направления на 90°. `right = true` — по часовой стрелке на экране (y растёт вниз).
 pub fn turn(d: (i64, i64), right: bool) -> (i64, i64) {
-    if right {
-        (-d.1, d.0)
-    } else {
-        (d.1, -d.0)
-    }
+    if right { (-d.1, d.0) } else { (d.1, -d.0) }
 }
 ```
 <!-- /AUTO -->
@@ -2914,7 +3140,7 @@ pub fn turn(d: (i64, i64), right: bool) -> (i64, i64) {
 pub fn neighbors4(g: &Grid, p: (i64, i64)) -> impl Iterator<Item = (i64, i64)> {
     DIRS4
         .iter()
-        .map(move |&(dx, dy)| (p.0 + dx, p.1 + dy))
+        .filter_map(move |&(dx, dy)| Some((p.0.checked_add(dx)?, p.1.checked_add(dy)?)))
         .filter(|&(x, y)| g.in_bounds(x, y))
 }
 ```
@@ -2950,6 +3176,19 @@ pub fn neighbors4(g: &Grid, p: (i64, i64)) -> impl Iterator<Item = (i64, i64)> {
 **Сигналы.** «В каждом столбце», «по вертикали», одна и та же логика для строк и столбцов.
 
 **Рецепт.** `transpose_lines` превращает столбцы в строки — дальше обрабатывайте как строки.
+
+<!-- AUTO:code:grid::transpose -->
+```rust
+/// Транспонирование матрицы (строки становятся столбцами).
+pub fn transpose<T: Clone>(m: &[Vec<T>]) -> Vec<Vec<T>> {
+    let h = m.len();
+    let w = m.first().map_or(0, Vec::len);
+    (0..w)
+        .map(|x| (0..h).map(|y| m[y][x].clone()).collect())
+        .collect()
+}
+```
+<!-- /AUTO -->
 
 <!-- AUTO:code:grid::transpose_lines -->
 ```rust
@@ -3032,7 +3271,8 @@ impl Grid {
     }
 
     pub fn in_bounds(&self, x: i64, y: i64) -> bool {
-        x >= 0 && y >= 0 && (x as usize) < self.w && (y as usize) < self.h
+        usize::try_from(x).is_ok_and(|ux| ux < self.w)
+            && usize::try_from(y).is_ok_and(|uy| uy < self.h)
     }
 
     fn index(&self, x: i64, y: i64) -> usize {
@@ -3075,7 +3315,11 @@ impl Grid {
     /// Текстовое представление для отладки.
     pub fn show(&self) -> String {
         (0..self.h)
-            .map(|y| self.cells[y * self.w..(y + 1) * self.w].iter().collect::<String>())
+            .map(|y| {
+                self.cells[y * self.w..(y + 1) * self.w]
+                    .iter()
+                    .collect::<String>()
+            })
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -3158,12 +3402,16 @@ pub fn flip_h<T: Clone>(m: &[Vec<T>]) -> Vec<Vec<T>> {
 ```rust
 /// Клетки по лучу из `(x, y)` в направлении `d` до края сетки.
 pub fn ray(g: &Grid, p: (i64, i64), d: (i64, i64)) -> impl Iterator<Item = (i64, i64)> {
-    let mut cur = (p.0 + d.0, p.1 + d.1);
+    let mut cur = if d == (0, 0) {
+        None
+    } else {
+        p.0.checked_add(d.0).zip(p.1.checked_add(d.1))
+    };
     std::iter::from_fn(move || {
-        if g.in_bounds(cur.0, cur.1) {
-            let hit = cur;
-            cur = (cur.0 + d.0, cur.1 + d.1);
-            Some(hit)
+        let pos = cur?;
+        if g.in_bounds(pos.0, pos.1) {
+            cur = pos.0.checked_add(d.0).zip(pos.1.checked_add(d.1));
+            Some(pos)
         } else {
             None
         }
@@ -3192,12 +3440,17 @@ pub fn ray(g: &Grid, p: (i64, i64), d: (i64, i64)) -> impl Iterator<Item = (i64,
 
 <!-- AUTO:code:grid::line_cells -->
 ```rust
-/// Клетки прямой от `a` до `b` включительно. Для горизонтали, вертикали и диагонали 45°
-/// линия точная; для произвольной прямой получается «ступенька» из `max(|dx|, |dy|)` клеток.
+/// Клетки прямой от `a` до `b` включительно (горизонталь, вертикаль или диагональ 45°).
 pub fn line_cells(a: (i64, i64), b: (i64, i64)) -> Vec<(i64, i64)> {
-    let dx = (b.0 - a.0).signum();
-    let dy = (b.1 - a.1).signum();
-    let steps = (b.0 - a.0).abs().max((b.1 - a.1).abs());
+    let adx = a.0.abs_diff(b.0);
+    let ady = a.1.abs_diff(b.1);
+    assert!(
+        adx == 0 || ady == 0 || adx == ady,
+        "line_cells поддерживает только горизонтали, вертикали и диагонали 45°: {a:?} -> {b:?}"
+    );
+    let dx = (i128::from(b.0) - i128::from(a.0)).signum() as i64;
+    let dy = (i128::from(b.1) - i128::from(a.1)).signum() as i64;
+    let steps = i64::try_from(adx.max(ady)).expect("line_cells: отрезок слишком длинный");
     (0..=steps).map(|i| (a.0 + dx * i, a.1 + dy * i)).collect()
 }
 ```
@@ -3222,22 +3475,39 @@ pub fn line_cells(a: (i64, i64), b: (i64, i64)) -> Vec<(i64, i64)> {
 <!-- AUTO:code:grid::intersect -->
 ```rust
 /// Точка пересечения отрезков `ab` и `cd` или `None` (параллельны или не пересекаются).
-pub fn intersect(
-    a: (i64, i64),
-    b: (i64, i64),
-    c: (i64, i64),
-    d: (i64, i64),
-) -> Option<(f64, f64)> {
-    let (r, s) = ((b.0 - a.0, b.1 - a.1), (d.0 - c.0, d.1 - c.1));
-    let cross = |p: (i64, i64), q: (i64, i64)| p.0 as i128 * q.1 as i128 - p.1 as i128 * q.0 as i128;
+pub fn intersect(a: (i64, i64), b: (i64, i64), c: (i64, i64), d: (i64, i64)) -> Option<(f64, f64)> {
+    let r = (
+        i128::from(b.0) - i128::from(a.0),
+        i128::from(b.1) - i128::from(a.1),
+    );
+    let s = (
+        i128::from(d.0) - i128::from(c.0),
+        i128::from(d.1) - i128::from(c.1),
+    );
+    let cross = |p: (i128, i128), q: (i128, i128)| -> i128 {
+        p.0.checked_mul(q.1)
+            .and_then(|lhs| p.1.checked_mul(q.0).and_then(|rhs| lhs.checked_sub(rhs)))
+            .expect("intersect: переполнение координат")
+    };
     let denom = cross(r, s);
     if denom == 0 {
         return None;
     }
-    let ac = (c.0 - a.0, c.1 - a.1);
-    let t = cross(ac, s) as f64 / denom as f64;
-    let u = cross(ac, r) as f64 / denom as f64;
-    if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
+    let ac = (
+        i128::from(c.0) - i128::from(a.0),
+        i128::from(c.1) - i128::from(a.1),
+    );
+    let t_num = cross(ac, s);
+    let u_num = cross(ac, r);
+    let in_unit = |num: i128| {
+        if denom > 0 {
+            (0..=denom).contains(&num)
+        } else {
+            (denom..=0).contains(&num)
+        }
+    };
+    if in_unit(t_num) && in_unit(u_num) {
+        let t = t_num as f64 / denom as f64;
         Some((a.0 as f64 + t * r.0 as f64, a.1 as f64 + t * r.1 as f64))
     } else {
         None
@@ -3277,7 +3547,8 @@ pub fn shoelace_area2(points: &[(i64, i64)]) -> i128 {
         low = sum;
     }
     assert_eq!(high, 0, "удвоенная площадь не помещается в i128");
-    low.checked_abs().expect("удвоенная площадь не помещается в i128")
+    low.checked_abs()
+        .expect("удвоенная площадь не помещается в i128")
 }
 ```
 <!-- /AUTO -->
@@ -3328,7 +3599,8 @@ pub fn pick_interior_from_area2(area2: i128, boundary: i64) -> i128 {
 ```rust
 /// Расстояние городских кварталов: `|dx| + |dy|`.
 pub fn manhattan(a: (i64, i64), b: (i64, i64)) -> i64 {
-    (a.0 - b.0).abs() + (a.1 - b.1).abs()
+    let dist = u128::from(a.0.abs_diff(b.0)) + u128::from(a.1.abs_diff(b.1));
+    i64::try_from(dist).expect("manhattan: расстояние не помещается в i64")
 }
 ```
 <!-- /AUTO -->

@@ -2,7 +2,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -14,6 +15,12 @@ const APP_URI = "ui://aoclang/viewer.html";
 const APP_MIME_TYPE = "text/html;profile=mcp-app";
 const DEFAULT_MAX_STEPS = 5_000_000;
 const MAX_OUTPUT_CHARS = 250_000;
+const MAX_FILE_BYTES = 2 * 1024 * 1024;
+const ALLOWED_SOURCE_EXTS = new Set([".aoc", ".rs"]);
+const DEFAULT_WASM_TIMEOUT_MS = (() => {
+  const parsed = Number(process.env.AOCLANG_WASM_TIMEOUT_MS);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 30_000;
+})();
 
 const DEFAULT_SHOWCASE = {
   title: "A* Terrain & BFS Pathfinding",
@@ -54,7 +61,10 @@ part2:
 .....#..E`,
 };
 
-let wasmMod = null;
+let wasmDirCache = null;
+let wasmWorker = null;
+let nextWorkerReqId = 1;
+let workerQueue = Promise.resolve();
 
 function resolveExistingPath(candidates) {
   for (const candidate of candidates) {
@@ -67,8 +77,8 @@ function resolveExistingPath(candidates) {
   return null;
 }
 
-async function ensureWasm() {
-  if (wasmMod) return wasmMod;
+function resolveWasmDir() {
+  if (wasmDirCache) return wasmDirCache;
 
   const wasmDirCandidates = [
     process.env.AOCLANG_WASM_DIR,
@@ -77,7 +87,6 @@ async function ensureWasm() {
     path.resolve(__dirname, "../../../../docs/public/wasm"),
   ];
 
-  let wasmDir = null;
   for (const dir of wasmDirCandidates) {
     if (!dir) continue;
     const resolved = path.resolve(dir);
@@ -85,26 +94,97 @@ async function ensureWasm() {
       fs.existsSync(path.join(resolved, "aoclang_wasm.js")) &&
       fs.existsSync(path.join(resolved, "aoclang_wasm_bg.wasm"))
     ) {
-      wasmDir = resolved;
-      break;
+      wasmDirCache = resolved;
+      return wasmDirCache;
     }
   }
 
-  if (!wasmDir) {
-    throw new Error(
-      `Could not locate aoclang_wasm.js and aoclang_wasm_bg.wasm. Checked: ${wasmDirCandidates
-        .filter(Boolean)
-        .join(", ")}`
-    );
-  }
+  throw new Error(
+    `Could not locate aoclang_wasm.js and aoclang_wasm_bg.wasm. Checked: ${wasmDirCandidates
+      .filter(Boolean)
+      .join(", ")}`
+  );
+}
 
-  const jsPath = path.join(wasmDir, "aoclang_wasm.js");
-  const bgPath = path.join(wasmDir, "aoclang_wasm_bg.wasm");
-  const mod = await import(pathToFileURL(jsPath).href);
-  const wasmBytes = fs.readFileSync(bgPath);
-  mod.initSync({ module: wasmBytes });
-  wasmMod = mod;
-  return wasmMod;
+function terminateWasmWorker() {
+  const worker = wasmWorker;
+  wasmWorker = null;
+  if (worker) {
+    worker.terminate().catch(() => {});
+  }
+}
+
+function runInWasmWorker(req) {
+  const task = workerQueue.then(
+    () =>
+      new Promise((resolve, reject) => {
+        let wasmDir;
+        try {
+          wasmDir = resolveWasmDir();
+        } catch (err) {
+          reject(err);
+          return;
+        }
+
+        if (!wasmWorker) {
+          wasmWorker = new Worker(new URL("./wasm-worker.mjs", import.meta.url), {
+            workerData: { wasmDir },
+          });
+        }
+        const worker = wasmWorker;
+        const reqId = nextWorkerReqId++;
+        let settled = false;
+
+        const cleanup = () => {
+          clearTimeout(timer);
+          worker.off("message", onMessage);
+          worker.off("error", onError);
+          worker.off("exit", onExit);
+          worker.unref();
+        };
+
+        const failAndRespawn = (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          if (wasmWorker === worker) {
+            terminateWasmWorker();
+          }
+          reject(err);
+        };
+
+        const onMessage = (msg) => {
+          if (!msg || msg.id !== reqId || settled) return;
+          if (msg.ok) {
+            settled = true;
+            cleanup();
+            resolve({ lintRaw: msg.lintRaw, resRaw: msg.resRaw });
+          } else {
+            failAndRespawn(new Error(msg.errorMessage || msg.errorName || "WASM worker error"));
+          }
+        };
+
+        const onError = (err) => {
+          failAndRespawn(err instanceof Error ? err : new Error(String(err)));
+        };
+
+        const onExit = (code) => {
+          failAndRespawn(new Error(`WASM worker exited unexpectedly (code ${code})`));
+        };
+
+        const timer = setTimeout(() => {
+          failAndRespawn(new Error(`WASM execution timed out after ${DEFAULT_WASM_TIMEOUT_MS}ms`));
+        }, DEFAULT_WASM_TIMEOUT_MS);
+
+        worker.ref();
+        worker.on("message", onMessage);
+        worker.on("error", onError);
+        worker.on("exit", onExit);
+        worker.postMessage({ id: reqId, ...req });
+      })
+  );
+  workerQueue = task.catch(() => {});
+  return task;
 }
 
 function readViewerHtml() {
@@ -240,12 +320,20 @@ async function evaluateAoclang({
   maxSteps = DEFAULT_MAX_STEPS,
 }) {
   try {
-    const wasm = await ensureWasm();
     const blockName = sanitizeBlockName(
       filePath ? path.basename(filePath) : title
     );
+    const partFilter = part === 1 || part === 2 ? part : 0;
 
-    const lintRaw = wasm.lint_program(blockName, code);
+    const { lintRaw, resRaw } = await runInWasmWorker({
+      blockName,
+      code,
+      input,
+      shouldRun,
+      partFilter,
+      maxSteps,
+    });
+
     const lintJson = parseJsonSafe(lintRaw, {
       ok: false,
       diagnostics: [],
@@ -253,12 +341,7 @@ async function evaluateAoclang({
     });
 
     if (shouldRun) {
-      const partFilter = part === 1 || part === 2 ? part : 0;
-      const raw =
-        partFilter === 0
-          ? wasm.run_program(blockName, code, input, maxSteps)
-          : wasm.run_program_part(blockName, code, input, partFilter, maxSteps);
-      const res = parseJsonSafe(raw, {
+      const res = parseJsonSafe(resRaw, {
         ok: false,
         diagnostics: [
           { line: 0, stage: "internal", message: "Failed to parse WASM run result" },
@@ -306,8 +389,7 @@ async function evaluateAoclang({
       };
     }
 
-    const checkRaw = wasm.check_program(blockName, code);
-    const res = parseJsonSafe(checkRaw, {
+    const res = parseJsonSafe(resRaw, {
       ok: false,
       diagnostics: [
         { line: 0, stage: "internal", message: "Failed to parse WASM check result" },
@@ -343,7 +425,7 @@ async function evaluateAoclang({
       ran: false,
     };
   } catch (err) {
-    wasmMod = null;
+    terminateWasmWorker();
     const message = err instanceof Error ? err.message : String(err);
     return {
       mode: "studio",
@@ -452,6 +534,56 @@ function resolveUserFilePath(rawFilePath) {
   return path.resolve(trimmed);
 }
 
+function makeIoDiagnostic(message) {
+  return {
+    line: 0,
+    col: null,
+    end_line: null,
+    end_col: null,
+    message,
+    severity: "error",
+    code: "io",
+    suggestion: null,
+  };
+}
+
+function readUserSourceFile(resolved) {
+  const ext = path.extname(resolved).toLowerCase();
+  if (!ALLOWED_SOURCE_EXTS.has(ext)) {
+    return {
+      ok: false,
+      error: `Only .aoc and .rs files can be read via file_path: ${resolved}`,
+    };
+  }
+  try {
+    const stat = fs.statSync(resolved);
+    if (!stat.isFile()) {
+      return { ok: false, error: `File not found: ${resolved}` };
+    }
+    if (stat.size > MAX_FILE_BYTES) {
+      return {
+        ok: false,
+        error: `File exceeds ${MAX_FILE_BYTES} byte limit: ${resolved} (${stat.size} bytes)`,
+      };
+    }
+    return { ok: true, content: fs.readFileSync(resolved, "utf8") };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { ok: false, error: msg };
+  }
+}
+
+function isVerifiedExistingSourceFile(resolved) {
+  const ext = path.extname(resolved).toLowerCase();
+  if (!ALLOWED_SOURCE_EXTS.has(ext)) return false;
+  try {
+    const stat = fs.statSync(resolved);
+    return stat.isFile() && stat.size <= MAX_FILE_BYTES;
+  } catch {
+    return false;
+  }
+}
+
 function tryReadSiblingInput(filePath) {
   const dir = path.dirname(filePath);
   const ext = path.extname(filePath);
@@ -461,13 +593,14 @@ function tryReadSiblingInput(filePath) {
     path.join(dir, "input.txt"),
   ];
   for (const candidate of candidates) {
-    if (candidate !== filePath && fs.existsSync(candidate)) {
+    if (candidate !== filePath) {
       try {
-        if (fs.statSync(candidate).isFile()) {
+        const stat = fs.statSync(candidate);
+        if (stat.isFile() && stat.size <= MAX_FILE_BYTES) {
           return fs.readFileSync(candidate, "utf8");
         }
       } catch {
-        // Ignore unreadable sibling file
+        // Ignore missing or unreadable sibling file
       }
     }
   }
@@ -571,15 +704,16 @@ async function handleRenderCodeOnly(args = {}) {
     const resolved = resolveUserFilePath(rawFilePath);
     filePath = resolved;
     if (code === undefined) {
-      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+      const readRes = readUserSourceFile(resolved);
+      if (!readRes.ok) {
         const payload = {
           mode: "code",
           title: title || path.basename(resolved),
-          code: `// File not found: ${resolved}`,
+          code: `// ${readRes.error}`,
           input: "",
           filePath: resolved,
           ok: false,
-          diagnostics: [],
+          diagnostics: [makeIoDiagnostic(readRes.error)],
           lints: [],
           generatedRust: "",
           setupMs: 0,
@@ -591,11 +725,11 @@ async function handleRenderCodeOnly(args = {}) {
           ran: false,
         };
         return {
-          content: [{ type: "text", text: `File not found: ${resolved}` }],
+          content: [{ type: "text", text: readRes.error }],
           structuredContent: payload,
         };
       }
-      code = fs.readFileSync(resolved, "utf8");
+      code = readRes.content;
     }
     if (!title) {
       title = path.basename(resolved);
@@ -646,8 +780,10 @@ async function handleRenderStudio(args = {}) {
   if (rawFilePath && rawFilePath.trim()) {
     const resolved = resolveUserFilePath(rawFilePath);
     filePath = resolved;
+    let verifiedSourceFile = false;
     if (code === undefined) {
-      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+      const readRes = readUserSourceFile(resolved);
+      if (!readRes.ok) {
         const payload = {
           mode: "studio",
           title: title || path.basename(resolved),
@@ -655,18 +791,7 @@ async function handleRenderStudio(args = {}) {
           input: input ?? "",
           filePath: resolved,
           ok: false,
-          diagnostics: [
-            {
-              line: 0,
-              col: null,
-              end_line: null,
-              end_col: null,
-              message: `File not found: ${resolved}`,
-              severity: "error",
-              code: "io",
-              suggestion: null,
-            },
-          ],
+          diagnostics: [makeIoDiagnostic(readRes.error)],
           lints: [],
           generatedRust: "",
           setupMs: 0,
@@ -682,12 +807,15 @@ async function handleRenderStudio(args = {}) {
           structuredContent: payload,
         };
       }
-      code = fs.readFileSync(resolved, "utf8");
+      code = readRes.content;
+      verifiedSourceFile = true;
+    } else {
+      verifiedSourceFile = isVerifiedExistingSourceFile(resolved);
     }
     if (!title) {
       title = path.basename(resolved);
     }
-    if (input === undefined) {
+    if (input === undefined && verifiedSourceFile) {
       const sibling = tryReadSiblingInput(resolved);
       if (sibling !== null) {
         input = sibling;
@@ -846,6 +974,9 @@ server.registerTool(
     };
   }
 );
+
+process.stdin.on("end", terminateWasmWorker);
+process.stdin.on("close", terminateWasmWorker);
 
 const transport = new StdioServerTransport();
 await server.connect(transport);

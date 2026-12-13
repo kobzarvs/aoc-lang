@@ -31,14 +31,18 @@ pub fn count_paths_dag(edges: &[Vec<usize>], goal: usize) -> Vec<i64> {
     let order = crate::graph::toposort(&nodes, |&v| edges.get(v).cloned().unwrap_or_default())
         .expect("граф должен быть без циклов");
     let mut ways = vec![0i64; edges.len()];
-    ways[goal] = 1;
+    if let Some(slot) = ways.get_mut(goal) {
+        *slot = 1;
+    }
     for &v in order.iter().rev() {
         if v == goal {
             continue;
         }
-        ways[v] = edges
-            .get(v)
-            .map_or(0, |ns| ns.iter().map(|&n| ways[n]).sum());
+        ways[v] = edges.get(v).map_or(0, |ns| {
+            ns.iter()
+                .map(|&n| ways.get(n).copied().unwrap_or_else(|| i64::from(n == goal)))
+                .sum()
+        });
     }
     ways
 }
@@ -86,6 +90,8 @@ mod tests {
         assert_eq!(count_paths_memo(&edges, 0, 3), 2);
         assert_eq!(count_paths_dag(&edges, 3), vec![2, 1, 1, 1]);
         assert_eq!(count_paths_dag(&edges, 0), vec![1, 0, 0, 0]);
+        assert_eq!(count_paths_dag(&[vec![]], 5), vec![0]);
+        assert_eq!(count_paths_dag(&[vec![5, 9], vec![]], 5), vec![1, 0]);
     }
 
     #[test]

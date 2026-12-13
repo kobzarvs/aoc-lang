@@ -131,16 +131,32 @@ function shouldUseProjectApi(profile?: CompileProfile, files?: ProjectFilesMap):
 function buildCaseExecutionResult(
   tc: SuiteTestCaseInput,
   runParsed: ReturnType<typeof RunResultSchema.parse>,
+  profile: CompileProfile = 'aoc',
 ): CaseExecutionResult {
   const coreStdout = runParsed.main_output ?? runParsed.stdout ?? runParsed.output ?? null;
-  const rawPart1 =
-    tc.partFilter === 2
-      ? null
-      : (runParsed.part1 ??
-        (coreStdout !== null
-          ? { output: coreStdout, ms: 0, interrupted: false }
-          : null));
-  const rawPart2 = tc.partFilter === 1 ? null : runParsed.part2;
+  let rawPart1: ReturnType<typeof RunResultSchema.parse>['part1'] = null;
+  let rawPart2: ReturnType<typeof RunResultSchema.parse>['part2'] = null;
+  if (profile === 'core') {
+    const mainRun =
+      runParsed.part1 ??
+      (coreStdout !== null
+        ? { output: coreStdout, ms: 0, interrupted: false }
+        : null);
+    if (tc.partFilter === 2) {
+      rawPart2 = mainRun;
+    } else {
+      rawPart1 = mainRun;
+    }
+  } else {
+    rawPart1 =
+      tc.partFilter === 2
+        ? null
+        : (runParsed.part1 ??
+          (coreStdout !== null
+            ? { output: coreStdout, ms: 0, interrupted: false }
+            : null));
+    rawPart2 = tc.partFilter === 1 ? null : runParsed.part2;
+  }
 
   const p1Ans = normalizeAnswerOutput(rawPart1?.output);
   const p2Ans = normalizeAnswerOutput(rawPart2?.output);
@@ -376,7 +392,7 @@ export function createWasmWorkerHandler(
             postFn({
               type: 'CASE_DONE',
               reqId: req.reqId,
-              result: buildCaseExecutionResult(tc, runParsed),
+              result: buildCaseExecutionResult(tc, runParsed, profileArg),
             });
           }
 
@@ -388,7 +404,25 @@ export function createWasmWorkerHandler(
         let trapped = false;
         try {
           compiled = bindings.compile_program(req.blockName, req.source);
-          const check = CheckResultSchema.parse(JSON.parse(compiled.check_json()));
+          let checkJson: string;
+          try {
+            checkJson = compiled.check_json();
+          } catch (trapErr) {
+            const info = classifyTrap(trapErr);
+            if (info.isTrap) {
+              trapped = true;
+              poisoned = true;
+              postFn({
+                type: 'WORKER_TRAP',
+                reqId: req.reqId,
+                message: info.message,
+                isStackOverflow: info.isStackOverflow,
+              });
+              return;
+            }
+            throw trapErr;
+          }
+          const check = CheckResultSchema.parse(JSON.parse(checkJson));
           if (!req.skipCompiledEvent) {
             postFn({ type: 'SUITE_COMPILED', reqId: req.reqId, check });
           }
@@ -427,7 +461,7 @@ export function createWasmWorkerHandler(
             postFn({
               type: 'CASE_DONE',
               reqId: req.reqId,
-              result: buildCaseExecutionResult(tc, runParsed),
+              result: buildCaseExecutionResult(tc, runParsed, req.profile ?? 'aoc'),
             });
           }
 

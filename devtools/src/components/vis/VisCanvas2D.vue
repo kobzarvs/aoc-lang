@@ -1630,6 +1630,7 @@ function syncHostSize(): void {
     const nextW = Math.round(rect.width);
     const nextH = Math.round(rect.height);
     if (nextW !== hostWidth.value || nextH !== hostHeight.value) {
+      cancelCameraAnimation();
       hostWidth.value = nextW;
       hostHeight.value = nextH;
       if (!userOverrodeCamera.value) {

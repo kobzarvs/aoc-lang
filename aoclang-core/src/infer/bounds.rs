@@ -925,7 +925,14 @@ impl<'a> Infer<'a> {
                     Self::add_bound_for_type(&node_ty, "Clone", gen_params, out);
                 }
             }
-            "bfs" | "dfs" | "dijkstra" | "dijkstra_best" | "count_paths" | "fixpoint" | "cycle" => {
+            "fixpoint" => {
+                if let Some(a0) = pos_args.first() {
+                    let node_ty = self.resolved_expr_ty(a0);
+                    Self::add_bound_for_type(&node_ty, "PartialEq", gen_params, out);
+                    Self::add_bound_for_type(&node_ty, "Clone", gen_params, out);
+                }
+            }
+            "bfs" | "dfs" | "dijkstra" | "dijkstra_best" | "count_paths" | "cycle" => {
                 if let Some(a0) = pos_args.first() {
                     let node_ty = self.resolved_expr_ty(a0);
                     Self::add_bound_for_type(&node_ty, "Ord", gen_params, out);
@@ -1049,7 +1056,7 @@ impl<'a> Infer<'a> {
                 Self::add_bound_for_type(elem, "AocCmp", gen_params, out);
             }
             (
-                Type::List(elem) | Type::Set(elem),
+                Type::List(elem),
                 "copy" | "clone" | "reversed" | "filter" | "take" | "drop" | "windows" | "chunks"
                 | "partition" | "rotate" | "roll" | "repeat_to" | "flatten" | "enumerate",
             ) => {
@@ -1059,7 +1066,16 @@ impl<'a> Infer<'a> {
                 Self::add_bound_for_type(elem, "Ord", gen_params, out);
                 if matches!(
                     name,
-                    "add" | "insert" | "union" | "intersection" | "difference" | "sym_diff"
+                    "add"
+                        | "insert"
+                        | "union"
+                        | "intersection"
+                        | "difference"
+                        | "sym_diff"
+                        | "copy"
+                        | "clone"
+                        | "filter"
+                        | "partition"
                 ) {
                     Self::add_bound_for_type(elem, "Clone", gen_params, out);
                 }
@@ -1068,7 +1084,14 @@ impl<'a> Infer<'a> {
                 Self::add_bound_for_type(k, "Ord", gen_params, out);
                 if matches!(
                     name,
-                    "keys" | "items" | "copy" | "clone" | "set" | "insert" | "setdefault"
+                    "keys"
+                        | "items"
+                        | "copy"
+                        | "clone"
+                        | "set"
+                        | "insert"
+                        | "setdefault"
+                        | "update"
                 ) {
                     Self::add_bound_for_type(k, "Clone", gen_params, out);
                 }
@@ -1083,6 +1106,7 @@ impl<'a> Infer<'a> {
                         | "set"
                         | "insert"
                         | "setdefault"
+                        | "update"
                 ) {
                     Self::add_bound_for_type(v, "Clone", gen_params, out);
                 }
@@ -1093,6 +1117,9 @@ impl<'a> Infer<'a> {
             (Type::Result(ok, err), "unwrap" | "unwrap_or") => {
                 Self::add_bound_for_type(ok, "Clone", gen_params, out);
                 Self::add_bound_for_type(err, "Debug", gen_params, out);
+            }
+            (Type::Ptr { inner, .. }, "as_ref") | (Type::NonNull(inner), "as_ref" | "as_mut") => {
+                Self::add_bound_for_type(inner, "Clone", gen_params, out);
             }
             (_, "clone" | "copy") => {
                 Self::add_bound_for_type(&rty, "Clone", gen_params, out);

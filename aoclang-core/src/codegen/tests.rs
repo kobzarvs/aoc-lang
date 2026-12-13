@@ -807,9 +807,9 @@ fn bitwise_ops_and_tuple_coordinate_arithmetic() {
         "{code}"
     );
     assert!(code.contains("aoclang::grid::north()"), "{code}");
-    assert!(code.contains("(__p.0 * __k, __p.1 * __k)"), "{code}");
+    assert!(code.contains("((__p.0 * __k), (__p.1 * __k))"), "{code}");
     assert!(
-        code.contains("(__a.0 - __b.0, __a.1 - __b.1, __a.2 - __b.2)"),
+        code.contains("((__a.0 - __b.0), (__a.1 - __b.1), (__a.2 - __b.2))"),
         "{code}"
     );
 }

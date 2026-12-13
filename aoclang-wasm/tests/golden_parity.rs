@@ -649,7 +649,7 @@ fn phase3_wasm_native_ffi_diagnostics_and_parity() {
         (
             "when_c_import_core",
             "when target(os = \"linux\"):\n    import c::posix\nelse:\n    import c::fallback\nfn main():\n    pass\n",
-            2,
+            if cfg!(target_os = "linux") { 2 } else { 4 },
         ),
         (
             "wrapped_aoc_import_rust_line_offset",

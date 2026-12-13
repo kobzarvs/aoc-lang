@@ -54,6 +54,14 @@ pub fn step_range_policy(
 }
 
 use core::fmt;
+use core::sync::atomic::{AtomicPtr, Ordering};
+
+static EXIT101_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Регистрирует обработчик остановки для `RuntimePolicy::Exit101` (например, из `aoclang-rt-std`).
+pub fn register_exit101_hook(hook: fn(u32, &str) -> !) {
+    EXIT101_HOOK.store(hook as *mut (), Ordering::Release);
+}
 
 /// Классификация ошибок времени выполнения.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -96,7 +104,10 @@ pub fn trap_abort() -> ! {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        panic!("aoclang runtime trap")
+        extern "C" fn __aoc_trap_abort() -> ! {
+            panic!("aoclang runtime trap")
+        }
+        __aoc_trap_abort()
     }
 }
 
@@ -105,7 +116,16 @@ pub fn trap_abort() -> ! {
 pub fn fail_core(policy: RuntimePolicy, _kind: RuntimeErrorKind, line: u32, message: &str) -> ! {
     match policy {
         RuntimePolicy::TrapAbort => trap_abort(),
-        RuntimePolicy::Exit101 | RuntimePolicy::Panic | RuntimePolicy::ReturnResult => {
+        RuntimePolicy::Exit101 => {
+            let raw = EXIT101_HOOK.load(Ordering::Acquire);
+            if !raw.is_null() {
+                // SAFETY: `raw` сохраняется только через `register_exit101_hook(fn(u32, &str) -> !)`.
+                let hook = unsafe { core::mem::transmute::<*mut (), fn(u32, &str) -> !>(raw) };
+                hook(line, message);
+            }
+            panic!("aoclang, строка {line}: {message}")
+        }
+        RuntimePolicy::Panic | RuntimePolicy::ReturnResult => {
             panic!("aoclang, строка {line}: {message}")
         }
     }
@@ -191,6 +211,9 @@ macro_rules! impl_signed_div_mod {
             pub fn $try_rem_trunc(a: $ty, b: $ty) -> Result<$ty, (&'static str, RuntimeErrorKind)> {
                 if b == 0 {
                     return Err(("деление на ноль", RuntimeErrorKind::DivByZero));
+                }
+                if b == -1 {
+                    return Ok(0);
                 }
                 a.checked_rem(b)
                     .ok_or(("переполнение при делении", RuntimeErrorKind::Overflow))
@@ -814,6 +837,13 @@ mod tests {
         assert_eq!(udiv_u8(7, 2, 1), 3);
         assert_eq!(urem_u8(7, 2, 1), 1);
         assert!(try_div_trunc_i8(i8::MIN, -1).is_err());
+        assert_eq!(try_rem_trunc_i8(i8::MIN, -1), Ok(0));
+        assert_eq!(try_rem_trunc_i16(i16::MIN, -1), Ok(0));
+        assert_eq!(try_rem_trunc_i32(i32::MIN, -1), Ok(0));
+        assert_eq!(try_rem_trunc_i64(i64::MIN, -1), Ok(0));
+        assert_eq!(try_rem_trunc_i128(i128::MIN, -1), Ok(0));
+        assert_eq!(try_rem_trunc_isize(isize::MIN, -1), Ok(0));
+        assert_eq!(rem_trunc_i64(i64::MIN, -1, 1), 0);
         assert!(try_udiv_u8(1, 0).is_err());
         assert_eq!(idiv_policy(-7, 2, 1, RuntimePolicy::TrapAbort), -4);
         assert_eq!(imod_policy(-7, 3, 1, RuntimePolicy::TrapAbort), 2);
@@ -853,5 +883,20 @@ mod tests {
         };
         mut_slice.show_core_top(&mut buf).unwrap();
         assert_eq!(core::str::from_utf8(&buf.data[..buf.len]), Ok("[1, 2, 3]"));
+    }
+
+    #[test]
+    #[should_panic(expected = "hooked:42:boom")]
+    fn exit101_hook_is_invoked_by_fail_core() {
+        fn hook(line: u32, message: &str) -> ! {
+            panic!("hooked:{line}:{message}");
+        }
+        register_exit101_hook(hook);
+        fail_core(
+            RuntimePolicy::Exit101,
+            RuntimeErrorKind::UserFail,
+            42,
+            "boom",
+        );
     }
 }

@@ -139,11 +139,21 @@ pub fn sized_int_neg(a: &SizedIntVal, overflow: OverflowPolicy, line: u32) -> Ev
     }
 }
 
-pub fn sized_int_abs(a: &SizedIntVal, line: u32) -> EvalResult<Value> {
+pub fn sized_int_abs(
+    a: &SizedIntVal,
+    forbid_implicit_panics: bool,
+    line: u32,
+) -> EvalResult<Value> {
     match a {
         SizedIntVal::Signed(kind, v) => {
             let (min, _, _) = signed_bounds(*kind);
             if *v == min {
+                if forbid_implicit_panics {
+                    return Ok(Value::sized_int(SizedIntVal::wrap_signed(
+                        *kind,
+                        v.wrapping_neg(),
+                    )));
+                }
                 return Err(EvalError::runtime(line, "переполнение при взятии модуля"));
             }
             Ok(Value::sized_int(SizedIntVal::wrap_signed(*kind, v.abs())))
@@ -303,16 +313,45 @@ pub fn sized_int_binop_with_policy(
                     let exp = u32::try_from(*y).map_err(|_| {
                         EvalError::runtime(line, "переполнение при возведении в степень")
                     })?;
-                    let pow_val = x.checked_pow(exp).ok_or_else(|| {
-                        EvalError::runtime(line, "переполнение при возведении в степень")
-                    })?;
-                    if overflow == OverflowPolicy::Checked && (pow_val < min || pow_val > max) {
-                        return Err(EvalError::runtime(
-                            line,
-                            "переполнение при возведении в степень",
-                        ));
+                    match overflow {
+                        OverflowPolicy::Checked => {
+                            let pow_val = x.checked_pow(exp).ok_or_else(|| {
+                                EvalError::runtime(line, "переполнение при возведении в степень")
+                            })?;
+                            if pow_val < min || pow_val > max {
+                                return Err(EvalError::runtime(
+                                    line,
+                                    "переполнение при возведении в степень",
+                                ));
+                            }
+                            pow_val
+                        }
+                        OverflowPolicy::Saturating => {
+                            if exp == 0 {
+                                1
+                            } else if *x == 0 {
+                                0
+                            } else if *x == 1 {
+                                1
+                            } else if *x == -1 {
+                                if exp.is_multiple_of(2) { 1 } else { -1 }
+                            } else {
+                                match x.checked_pow(exp) {
+                                    Some(pow_val) => pow_val.clamp(min, max),
+                                    None => {
+                                        if *x < 0 && !exp.is_multiple_of(2) {
+                                            min
+                                        } else {
+                                            max
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        OverflowPolicy::Wrapping | OverflowPolicy::CargoDefault => {
+                            (*x).wrapping_pow(exp)
+                        }
                     }
-                    pow_val
                 }
                 BinOp::Intersect => *x & *y,
                 BinOp::Union => *x | *y,
@@ -361,16 +400,34 @@ pub fn sized_int_binop_with_policy(
                     let exp = u32::try_from(*y).map_err(|_| {
                         EvalError::runtime(line, "переполнение при возведении в степень")
                     })?;
-                    let pow_val = x.checked_pow(exp).ok_or_else(|| {
-                        EvalError::runtime(line, "переполнение при возведении в степень")
-                    })?;
-                    if overflow == OverflowPolicy::Checked && pow_val > max {
-                        return Err(EvalError::runtime(
-                            line,
-                            "переполнение при возведении в степень",
-                        ));
+                    match overflow {
+                        OverflowPolicy::Checked => {
+                            let pow_val = x.checked_pow(exp).ok_or_else(|| {
+                                EvalError::runtime(line, "переполнение при возведении в степень")
+                            })?;
+                            if pow_val > max {
+                                return Err(EvalError::runtime(
+                                    line,
+                                    "переполнение при возведении в степень",
+                                ));
+                            }
+                            pow_val
+                        }
+                        OverflowPolicy::Saturating => {
+                            if exp == 0 {
+                                1
+                            } else if *x == 0 {
+                                0
+                            } else if *x == 1 {
+                                1
+                            } else {
+                                x.checked_pow(exp).map_or(max, |pow_val| pow_val.min(max))
+                            }
+                        }
+                        OverflowPolicy::Wrapping | OverflowPolicy::CargoDefault => {
+                            x.wrapping_pow(exp)
+                        }
                     }
-                    pow_val
                 }
                 BinOp::Intersect => *x & *y,
                 BinOp::Union => *x | *y,
@@ -635,7 +692,10 @@ pub fn ishr(a: i64, b: i64, line: u32) -> EvalResult<i64> {
     Ok(a.wrapping_shr(b as u32))
 }
 
-pub fn int_abs(value: i64, line: u32) -> EvalResult<i64> {
+pub fn int_abs(value: i64, forbid_implicit_panics: bool, line: u32) -> EvalResult<i64> {
+    if forbid_implicit_panics {
+        return Ok(value.wrapping_abs());
+    }
     value
         .checked_abs()
         .ok_or_else(|| EvalError::runtime(line, "abs: результат не помещается в целое число"))
@@ -844,22 +904,30 @@ pub fn parse_float(text: &str, line: u32) -> EvalResult<f64> {
         .map_err(|_| EvalError::runtime(line, format!("«{text}» не число")))
 }
 
-pub fn nums(text: &str, line: u32) -> EvalResult<Vec<i64>> {
+pub fn nums(
+    text: &str,
+    line: u32,
+    reserve: &mut impl FnMut(usize, &str, u32) -> EvalResult<()>,
+) -> EvalResult<Vec<i64>> {
     const MIN_MAG: u64 = i64::MIN.unsigned_abs();
     const MAX_MAG: u64 = i64::MAX as u64;
-    let chars: Vec<char> = text.chars().collect();
+    let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut index = 0;
-    while index < chars.len() {
-        if chars[index].is_ascii_digit() {
+    let mut reserved_cap = 0usize;
+    while index < bytes.len() {
+        if bytes[index].is_ascii_digit() {
             let mut end = index + 1;
-            while end < chars.len() && chars[end].is_ascii_digit() {
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
                 end += 1;
             }
             let negative = index > 0
-                && chars[index - 1] == '-'
-                && (index < 2 || !chars[index - 2].is_alphanumeric());
-            let digits: String = chars[index..end].iter().collect();
+                && bytes[index - 1] == b'-'
+                && text[..index - 1]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_alphanumeric());
+            let digits = &text[index..end];
             let value = match digits.parse::<u64>() {
                 Ok(mag) if negative && mag == MIN_MAG => i64::MIN,
                 Ok(mag) if negative && mag <= MAX_MAG => -(mag as i64),
@@ -871,6 +939,16 @@ pub fn nums(text: &str, line: u32) -> EvalResult<Vec<i64>> {
                     ));
                 }
             };
+            if out.len() >= reserved_cap {
+                let next_cap = reserved_cap.max(8).saturating_mul(2);
+                let delta = next_cap - reserved_cap;
+                reserve(
+                    delta.saturating_mul(std::mem::size_of::<i64>()),
+                    "nums",
+                    line,
+                )?;
+                reserved_cap = next_cap;
+            }
             out.push(value);
             index = end;
         } else {
@@ -880,6 +958,7 @@ pub fn nums(text: &str, line: u32) -> EvalResult<Vec<i64>> {
     Ok(out)
 }
 
+#[allow(dead_code)]
 pub fn blocks(text: &str) -> Vec<Vec<String>> {
     let mut out: Vec<Vec<String>> = Vec::new();
     let mut current: Vec<String> = Vec::new();
@@ -999,7 +1078,7 @@ pub fn rotate_val(val: Value, k: i64, dir: i64, line: u32) -> EvalResult<Value> 
             let shift = rotate_left_amount(rc.len(), k, dir, "rotate", line)?;
             let mut xs = Rc::unwrap_or_clone(rc);
             xs.rotate_left(shift);
-            Ok(Value::list(xs))
+            Ok(Value::list(xs).fork_if_shared())
         }
         Value::Str(s) => {
             let mut chars: Vec<char> = s.chars().collect();
@@ -1017,7 +1096,10 @@ pub fn rotate_to_val(val: Value, target: &Value, dir: i64, line: u32) -> EvalRes
             Some((idx, steps)) => {
                 let mut xs = Rc::unwrap_or_clone(rc);
                 xs.rotate_left(idx);
-                Ok(Value::tuple(vec![Value::list(xs), Value::Int(steps)]))
+                Ok(Value::tuple(vec![
+                    Value::list(xs).fork_if_shared(),
+                    Value::Int(steps),
+                ]))
             }
             None => Ok(Value::tuple(vec![Value::list(Vec::new()), Value::Int(0)])),
         },
@@ -1046,8 +1128,17 @@ pub fn rotate_val_in_place(val: &mut Value, k: i64, dir: i64, line: u32) -> Eval
     match val {
         Value::List(rc) => {
             let shift = rotate_left_amount(rc.len(), k, dir, "rotate!", line)?;
-            if shift != 0 {
-                Rc::make_mut(rc).rotate_left(shift);
+            let was_shared = Rc::strong_count(rc) > 1;
+            if shift != 0 || was_shared {
+                let list = Rc::make_mut(rc);
+                if shift != 0 {
+                    list.rotate_left(shift);
+                }
+                if was_shared {
+                    for elem in list.iter_mut() {
+                        *elem = std::mem::replace(elem, Value::Unit).fork_if_shared();
+                    }
+                }
             }
             Ok(Value::Unit)
         }
@@ -1074,8 +1165,17 @@ pub fn rotate_to_val_in_place(
     match val {
         Value::List(rc) => match find_rotate_to_val(rc, target, dir, "rotate_to!", line)? {
             Some((idx, steps)) => {
-                if idx != 0 {
-                    Rc::make_mut(rc).rotate_left(idx);
+                let was_shared = Rc::strong_count(rc) > 1;
+                if idx != 0 || was_shared {
+                    let list = Rc::make_mut(rc);
+                    if idx != 0 {
+                        list.rotate_left(idx);
+                    }
+                    if was_shared {
+                        for elem in list.iter_mut() {
+                            *elem = std::mem::replace(elem, Value::Unit).fork_if_shared();
+                        }
+                    }
                 }
                 Ok(Value::Int(steps))
             }
@@ -1878,11 +1978,33 @@ pub fn clamp_sized_int(
     Ok(Value::sized_int(chosen.clone()))
 }
 
-pub fn solve(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
+pub fn solve(
+    a: &[Vec<f64>],
+    b: &[f64],
+    line: u32,
+    tick_n: &mut impl FnMut(u32) -> EvalResult<()>,
+    reserve: &mut impl FnMut(usize, &str, u32) -> EvalResult<()>,
+) -> EvalResult<Option<Vec<f64>>> {
     let n = b.len();
-    if a.len() != n || a.iter().any(|row| row.len() != n) {
-        return None;
+    if a.len() != n
+        || a.iter()
+            .any(|row| row.len() != n || row.iter().any(|x| !x.is_finite()))
+        || b.iter().any(|x| !x.is_finite())
+    {
+        return Ok(None);
     }
+    let matrix_bytes = n
+        .saturating_mul(n.saturating_add(1))
+        .saturating_mul(std::mem::size_of::<f64>())
+        .saturating_add(
+            n.saturating_mul(std::mem::size_of::<Vec<f64>>() + std::mem::size_of::<f64>()),
+        )
+        .saturating_add(
+            n.saturating_add(1)
+                .saturating_mul(std::mem::size_of::<f64>()),
+        );
+    reserve(matrix_bytes, "solve", line)?;
+
     let mut m: Vec<Vec<f64>> = a
         .iter()
         .zip(b)
@@ -1897,13 +2019,17 @@ pub fn solve(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
         .map(|row| row.iter().fold(0.0_f64, |scale, x| scale.max(x.abs())))
         .collect();
     if scales.contains(&0.0) {
-        return None;
+        return Ok(None);
     }
     for column in 0..n {
+        tick_n(1)?;
         let relative = |row: usize| m[row][column].abs() / scales[row];
-        let pivot = (column..n).max_by(|&x, &y| relative(x).total_cmp(&relative(y)))?;
-        if relative(pivot) <= f64::EPSILON * n as f64 {
-            return None;
+        let Some(pivot) = (column..n).max_by(|&x, &y| relative(x).total_cmp(&relative(y))) else {
+            return Ok(None);
+        };
+        let rel = relative(pivot);
+        if !rel.is_finite() || rel <= f64::EPSILON * n as f64 {
+            return Ok(None);
         }
         m.swap(column, pivot);
         scales.swap(column, pivot);
@@ -1912,31 +2038,51 @@ pub fn solve(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
             *value /= divisor;
         }
         let pivot_row = m[column].clone();
+        let row_work = u32::try_from((n - column).max(1)).unwrap_or(u32::MAX);
         for (index, row) in m.iter_mut().enumerate() {
             if index == column {
                 continue;
             }
+            tick_n(row_work)?;
             let factor = row[column];
             for (k, value) in row.iter_mut().enumerate().skip(column) {
                 *value -= factor * pivot_row[k];
             }
         }
     }
-    Some((0..n).map(|i| m[i][n]).collect())
+    let res: Vec<f64> = (0..n).map(|i| m[i][n]).collect();
+    if !res.iter().all(|x| x.is_finite()) {
+        return Ok(None);
+    }
+    Ok(Some(res))
 }
 
-pub fn extrapolate(ys: &[f64], x: f64) -> f64 {
+pub fn extrapolate(
+    ys: &[f64],
+    x: f64,
+    tick_n: &mut impl FnMut(u32) -> EvalResult<()>,
+) -> EvalResult<f64> {
     let mut total = 0.0;
     for (i, yi) in ys.iter().enumerate() {
+        tick_n(1)?;
         let mut term = *yi;
+        let mut inner = 0u32;
         for j in 0..ys.len() {
             if i != j {
                 term *= (x - j as f64) / (i as f64 - j as f64);
             }
+            inner += 1;
+            if inner >= 256 {
+                tick_n(inner)?;
+                inner = 0;
+            }
+        }
+        if inner > 0 {
+            tick_n(inner)?;
         }
         total += term;
     }
-    total
+    Ok(total)
 }
 
 fn shoelace_sum(points: &[(i64, i64)]) -> (i64, i128) {
@@ -2114,8 +2260,16 @@ fn count_intersect_sorted(a: &[usize], b: &[usize]) -> usize {
 pub fn max_clique(
     adj: &BTreeMap<OrdValue, Vec<OrdValue>>,
     line: u32,
-    tick: &mut impl FnMut() -> EvalResult<()>,
+    tick_n: &mut impl FnMut(u32) -> EvalResult<()>,
+    reserve: &mut impl FnMut(usize, &str, u32) -> EvalResult<()>,
 ) -> EvalResult<Vec<Value>> {
+    let edge_entries: usize = adj.values().map(|v| v.len()).sum();
+    let est_bytes = adj
+        .len()
+        .saturating_mul(std::mem::size_of::<OrdValue>() + std::mem::size_of::<Vec<usize>>())
+        .saturating_add(edge_entries.saturating_mul(2 * std::mem::size_of::<usize>()));
+    reserve(est_bytes, "max_clique", line)?;
+
     let mut node_set: BTreeSet<OrdValue> = BTreeSet::new();
     for (u, neighbors) in adj {
         node_set.insert(u.clone());
@@ -2128,6 +2282,11 @@ pub fn max_clique(
     if n == 0 {
         return Ok(Vec::new());
     }
+    let graph_bytes = n
+        .saturating_mul(std::mem::size_of::<OrdValue>() + std::mem::size_of::<Vec<usize>>())
+        .saturating_add(n.saturating_mul(std::mem::size_of::<usize>()));
+    reserve(graph_bytes, "max_clique", line)?;
+
     let mut adj_idx: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (u, neighbors) in adj {
         let ui = nodes.binary_search(u).expect("node exists");
@@ -2148,10 +2307,10 @@ pub fn max_clique(
         adj: &'a [Vec<usize>],
         best: Vec<usize>,
         line: u32,
-        tick: &'a mut F,
+        tick_n: &'a mut F,
     }
 
-    impl<F: FnMut() -> EvalResult<()>> BkCtx<'_, F> {
+    impl<F: FnMut(u32) -> EvalResult<()>> BkCtx<'_, F> {
         fn run(
             &mut self,
             r: &mut Vec<usize>,
@@ -2167,7 +2326,7 @@ pub fn max_clique(
                     ),
                 ));
             }
-            (self.tick)()?;
+            (self.tick_n)(1)?;
             if r.len() + p.len() <= self.best.len() {
                 return Ok(());
             }
@@ -2180,6 +2339,9 @@ pub fn max_clique(
             let mut pivot = p[0];
             let mut max_common = count_intersect_sorted(&p, &self.adj[pivot]);
             for &u in p.iter().skip(1).chain(x.iter()) {
+                let work =
+                    u32::try_from(((p.len() + self.adj[u].len()) / 64).max(1)).unwrap_or(u32::MAX);
+                (self.tick_n)(work)?;
                 let common = count_intersect_sorted(&p, &self.adj[u]);
                 if common > max_common {
                     max_common = common;
@@ -2193,6 +2355,7 @@ pub fn max_clique(
                 .filter(|v| pivot_neighbors.binary_search(v).is_err())
                 .collect();
             for v in candidates {
+                (self.tick_n)(1)?;
                 r.push(v);
                 let next_p = intersect_sorted(&p, &self.adj[v]);
                 let next_x = intersect_sorted(&x, &self.adj[v]);
@@ -2219,10 +2382,15 @@ pub fn max_clique(
         adj: &adj_idx,
         best: Vec::new(),
         line,
-        tick,
+        tick_n,
     };
     ctx.run(&mut r, p, x, 1)?;
     ctx.best.sort_unstable();
+    reserve(
+        ctx.best.len().saturating_mul(std::mem::size_of::<Value>()),
+        "max_clique",
+        line,
+    )?;
     Ok(ctx.best.into_iter().map(|i| nodes[i].0.clone()).collect())
 }
 
@@ -2605,8 +2773,13 @@ pub fn period_val(
 }
 
 pub fn parse_sized_num(name: &str, text: &str, line: u32) -> EvalResult<Value> {
-    let t = text.trim();
-    let err = || EvalError::runtime(line, format!("«{text}» не удаётся преобразовать в {name}"));
+    let t = text;
+    let err = || {
+        EvalError::runtime(
+            line,
+            format!("parse error: «{text}» не удаётся преобразовать в {name}"),
+        )
+    };
     match name {
         "i8" => Ok(Value::sized_int(SizedIntVal::Signed(
             SizedIntKind::I8,
@@ -2667,8 +2840,6 @@ pub fn cast_value(val: Value, target: &Type, line: u32) -> EvalResult<Value> {
                 SizedIntVal::Signed(_, x) => *x,
                 SizedIntVal::Unsigned(_, x) => *x as i128,
             }),
-            Value::Float(f) => Some(*f as i128),
-            Value::F32(f) => Some(*f as i128),
             Value::Bool(b) => Some(i128::from(*b)),
             Value::Char(c) => Some(i128::from(*c as u32)),
             _ => None,
@@ -2681,8 +2852,6 @@ pub fn cast_value(val: Value, target: &Type, line: u32) -> EvalResult<Value> {
                 SizedIntVal::Signed(_, x) => *x as u128,
                 SizedIntVal::Unsigned(_, x) => *x,
             }),
-            Value::Float(f) => Some(*f as u128),
-            Value::F32(f) => Some(*f as u128),
             Value::Bool(b) => Some(u128::from(*b)),
             Value::Char(c) => Some(u128::from(*c as u32)),
             _ => None,
@@ -2697,14 +2866,50 @@ pub fn cast_value(val: Value, target: &Type, line: u32) -> EvalResult<Value> {
             _ => None,
         }
     };
+    let as_f32 = |v: &Value| -> Option<f32> {
+        match v {
+            Value::Int(n) => Some(*n as f32),
+            Value::SizedInt(s) => Some(match s.as_ref() {
+                SizedIntVal::Signed(_, x) => *x as f32,
+                SizedIntVal::Unsigned(_, x) => *x as f32,
+            }),
+            Value::Float(f) => Some(*f as f32),
+            Value::F32(f) => Some(*f),
+            _ => None,
+        }
+    };
 
     match target {
-        Type::Int => {
-            let n = as_signed_i128(&val)
-                .ok_or_else(|| EvalError::runtime(line, "недопустимое приведение к int"))?;
-            Ok(Value::Int(n as i64))
-        }
+        Type::Int => match val {
+            Value::Float(f) => Ok(Value::Int(f as i64)),
+            Value::F32(f) => Ok(Value::Int(f as i64)),
+            _ => {
+                let n = as_signed_i128(&val)
+                    .ok_or_else(|| EvalError::runtime(line, "недопустимое приведение к int"))?;
+                Ok(Value::Int(n as i64))
+            }
+        },
         Type::I8 | Type::I16 | Type::I32 | Type::I128 | Type::Isize => {
+            let n = match val {
+                Value::Float(f) => match target {
+                    Type::I8 => i128::from(f as i8),
+                    Type::I16 => i128::from(f as i16),
+                    Type::I32 => i128::from(f as i32),
+                    Type::I128 => f as i128,
+                    Type::Isize => (f as isize) as i128,
+                    _ => unreachable!(),
+                },
+                Value::F32(f) => match target {
+                    Type::I8 => i128::from(f as i8),
+                    Type::I16 => i128::from(f as i16),
+                    Type::I32 => i128::from(f as i32),
+                    Type::I128 => f as i128,
+                    Type::Isize => (f as isize) as i128,
+                    _ => unreachable!(),
+                },
+                _ => as_signed_i128(&val)
+                    .ok_or_else(|| EvalError::runtime(line, "недопустимое приведение к целому"))?,
+            };
             let kind = match target {
                 Type::I8 => SizedIntKind::I8,
                 Type::I16 => SizedIntKind::I16,
@@ -2713,11 +2918,32 @@ pub fn cast_value(val: Value, target: &Type, line: u32) -> EvalResult<Value> {
                 Type::Isize => SizedIntKind::Isize,
                 _ => unreachable!(),
             };
-            let n = as_signed_i128(&val)
-                .ok_or_else(|| EvalError::runtime(line, "недопустимое приведение к целому"))?;
             Ok(Value::sized_int(SizedIntVal::wrap_signed(kind, n)))
         }
         Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::U128 | Type::Usize => {
+            let n = match val {
+                Value::Float(f) => match target {
+                    Type::U8 => u128::from(f as u8),
+                    Type::U16 => u128::from(f as u16),
+                    Type::U32 => u128::from(f as u32),
+                    Type::U64 => u128::from(f as u64),
+                    Type::U128 => f as u128,
+                    Type::Usize => (f as usize) as u128,
+                    _ => unreachable!(),
+                },
+                Value::F32(f) => match target {
+                    Type::U8 => u128::from(f as u8),
+                    Type::U16 => u128::from(f as u16),
+                    Type::U32 => u128::from(f as u32),
+                    Type::U64 => u128::from(f as u64),
+                    Type::U128 => f as u128,
+                    Type::Usize => (f as usize) as u128,
+                    _ => unreachable!(),
+                },
+                _ => as_unsigned_u128(&val).ok_or_else(|| {
+                    EvalError::runtime(line, "недопустимое приведение к беззнаковому целому")
+                })?,
+            };
             let kind = match target {
                 Type::U8 => SizedIntKind::U8,
                 Type::U16 => SizedIntKind::U16,
@@ -2727,9 +2953,6 @@ pub fn cast_value(val: Value, target: &Type, line: u32) -> EvalResult<Value> {
                 Type::Usize => SizedIntKind::Usize,
                 _ => unreachable!(),
             };
-            let n = as_unsigned_u128(&val).ok_or_else(|| {
-                EvalError::runtime(line, "недопустимое приведение к беззнаковому целому")
-            })?;
             Ok(Value::sized_int(SizedIntVal::wrap_unsigned(kind, n)))
         }
         Type::Float => {
@@ -2738,9 +2961,9 @@ pub fn cast_value(val: Value, target: &Type, line: u32) -> EvalResult<Value> {
             Ok(Value::Float(f))
         }
         Type::F32 => {
-            let f = as_f64(&val)
+            let f = as_f32(&val)
                 .ok_or_else(|| EvalError::runtime(line, "недопустимое приведение к f32"))?;
-            Ok(Value::F32(f as f32))
+            Ok(Value::F32(f))
         }
         Type::Char => match val {
             Value::Char(c) => Ok(Value::Char(c)),

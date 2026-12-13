@@ -12,8 +12,6 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::CompileOptions;
-use crate::CompileProfile;
 use crate::ast::{
     Attr, BinOp, Cond, Expr, ExprKind, ExternItem, MatchPat, PipeOp, Program, Stmt, StmtKind,
     TopItem, TypeExpr,
@@ -22,7 +20,8 @@ use crate::diag::CompileError;
 use crate::hir::extract_isr_and_irql;
 use crate::infer::{Analysis, ROOT_MODULE_ID, ResolvedRef, Scope};
 use crate::module_graph::LoadedModule;
-use crate::types::{FuncTier, Type};
+use crate::types::{FuncTier, Type, TypeId};
+use crate::{CompileOptions, CompileProfile, OverflowPolicy};
 
 const DIRQL_DEFAULT: u32 = 3;
 
@@ -81,95 +80,27 @@ pub fn is_nonzero_type(ty: &Type) -> bool {
     matches!(
         ty,
         Type::ForeignRust { path, .. }
-            if path.starts_with("core::num::NonZero") || path.starts_with("NonZero")
+            if path.starts_with("core::num::NonZero")
+                || path.starts_with("std::num::NonZero")
+                || path.starts_with("NonZero")
     )
 }
 
-fn contains_alloc_type(ty: &Type) -> bool {
-    match ty {
-        Type::Str
-        | Type::List(_)
-        | Type::Dict(..)
-        | Type::Set(_)
-        | Type::Grid
-        | Type::Bytes
-        | Type::CString => true,
-        Type::Tuple(items) => items.iter().any(contains_alloc_type),
-        Type::Opt(inner)
-        | Type::Array { elem: inner, .. }
-        | Type::Slice { elem: inner, .. }
-        | Type::Ptr { inner, .. }
-        | Type::NonNull(inner)
-        | Type::Future(inner) => contains_alloc_type(inner),
-        Type::Result(ok, err) => contains_alloc_type(ok) || contains_alloc_type(err),
-        Type::Func {
-            tier, params, ret, ..
-        } => {
-            !matches!(tier, FuncTier::FnPtr | FuncTier::ExternC)
-                || params.iter().any(contains_alloc_type)
-                || contains_alloc_type(ret)
-        }
-        Type::Struct { args, .. } | Type::Enum { args, .. } | Type::ForeignRust { args, .. } => {
-            args.iter().any(contains_alloc_type)
-        }
-        _ => false,
-    }
-}
-
-fn contains_float_type(ty: &Type) -> bool {
-    match ty {
-        Type::Float | Type::F32 => true,
-        Type::Tuple(items) => items.iter().any(contains_float_type),
-        Type::List(inner)
-        | Type::Set(inner)
-        | Type::Opt(inner)
-        | Type::Array { elem: inner, .. }
-        | Type::Slice { elem: inner, .. }
-        | Type::Ptr { inner, .. }
-        | Type::NonNull(inner)
-        | Type::Future(inner) => contains_float_type(inner),
-        Type::Dict(k, v) | Type::Result(k, v) => contains_float_type(k) || contains_float_type(v),
-        Type::Func { params, ret, .. } => {
-            params.iter().any(contains_float_type) || contains_float_type(ret)
-        }
-        Type::Struct { args, .. } | Type::Enum { args, .. } | Type::ForeignRust { args, .. } => {
-            args.iter().any(contains_float_type)
-        }
-        _ => false,
-    }
-}
-
-/// Для `fpu_isolated` ABI `extern "C"` допускает только указатели и целые/bool/(), без `f32`/`f64` по значению.
-fn contains_fpu_by_value(ty: &Type) -> bool {
-    match ty {
-        Type::Float | Type::F32 => true,
-        Type::Ptr { .. } | Type::NonNull(_) => false,
-        Type::Tuple(items) => items.iter().any(contains_fpu_by_value),
-        Type::Array { elem, .. } | Type::Opt(elem) => contains_fpu_by_value(elem),
-        Type::Result(ok, err) => contains_fpu_by_value(ok) || contains_fpu_by_value(err),
-        Type::Struct { args, .. } | Type::Enum { args, .. } => {
-            args.iter().any(contains_fpu_by_value)
-        }
-        _ => false,
-    }
-}
-
-fn type_expr_uses_float_by_value(te: &TypeExpr) -> bool {
-    match te {
-        TypeExpr::Named { path, args } => {
-            let last = path.last().map(String::as_str).unwrap_or("");
-            if matches!(last, "float" | "f32" | "f64") {
-                return true;
-            }
-            args.iter().any(type_expr_uses_float_by_value)
-        }
-        TypeExpr::Ptr { .. } => false,
-        TypeExpr::Opt(inner) | TypeExpr::Array { elem: inner, .. } => {
-            type_expr_uses_float_by_value(inner)
-        }
-        TypeExpr::Tuple(items) => items.iter().any(type_expr_uses_float_by_value),
-        _ => false,
-    }
+fn is_unsigned_nonzero_type(ty: &Type) -> bool {
+    let Type::ForeignRust { path, .. } = ty else {
+        return false;
+    };
+    let tail = path.rsplit("::").next().unwrap_or(path);
+    matches!(
+        tail,
+        "NonZeroU8" | "NonZeroU16" | "NonZeroU32" | "NonZeroU64" | "NonZeroU128" | "NonZeroUsize"
+    ) || (tail.starts_with("NonZero<")
+        && (tail.contains("u8")
+            || tail.contains("u16")
+            || tail.contains("u32")
+            || tail.contains("u64")
+            || tail.contains("u128")
+            || tail.contains("usize")))
 }
 
 fn program_has_driver_attrs(program: &Program) -> bool {
@@ -239,6 +170,7 @@ struct CheckCtx {
     in_isr: bool,
     caller_irql: Option<u32>,
     in_test: bool,
+    loop_entry_depth: Option<usize>,
 }
 
 struct DriverVerifier<'a> {
@@ -274,6 +206,396 @@ impl<'a> DriverVerifier<'a> {
             .retain(|e| seen.insert((e.line, e.col, e.message.clone())));
     }
 
+    fn contains_alloc_type(&self, ty: &Type) -> bool {
+        let mut visited = HashSet::new();
+        self.contains_alloc_type_rec(ty, &mut visited)
+    }
+
+    fn contains_alloc_type_rec(&self, ty: &Type, visited: &mut HashSet<TypeId>) -> bool {
+        let ty = self.analysis.table.resolve_default(ty);
+        match &ty {
+            Type::Str
+            | Type::List(_)
+            | Type::Dict(..)
+            | Type::Set(_)
+            | Type::Grid
+            | Type::Bytes
+            | Type::CString
+            | Type::RectIndex
+            | Type::Bits
+            | Type::VisScene => true,
+            Type::Tuple(items) => items
+                .iter()
+                .any(|t| self.contains_alloc_type_rec(t, visited)),
+            Type::Opt(inner)
+            | Type::Array { elem: inner, .. }
+            | Type::Slice { elem: inner, .. }
+            | Type::Ptr { inner, .. }
+            | Type::NonNull(inner)
+            | Type::Future(inner) => self.contains_alloc_type_rec(inner, visited),
+            Type::Result(ok, err) => {
+                self.contains_alloc_type_rec(ok, visited)
+                    || self.contains_alloc_type_rec(err, visited)
+            }
+            Type::Func {
+                tier, params, ret, ..
+            } => {
+                !matches!(tier, FuncTier::FnPtr | FuncTier::ExternC)
+                    || params
+                        .iter()
+                        .any(|p| self.contains_alloc_type_rec(p, visited))
+                    || self.contains_alloc_type_rec(ret, visited)
+            }
+            Type::Struct { id, args } => {
+                if args
+                    .iter()
+                    .any(|a| self.contains_alloc_type_rec(a, visited))
+                {
+                    return true;
+                }
+                if let Some(sdef) = self.analysis.struct_defs.get(id)
+                    && visited.insert(*id)
+                {
+                    let gmap: HashMap<String, Type> = sdef
+                        .generics
+                        .iter()
+                        .zip(args.iter())
+                        .map(|(g, a)| (g.name.clone(), self.analysis.table.resolve_default(a)))
+                        .collect();
+                    let found = sdef.fields.iter().any(|(_, _, fty)| {
+                        let resolved = self.analysis.table.resolve_default(fty);
+                        let sub = crate::codegen::subst_generic_type(&resolved, &gmap);
+                        self.contains_alloc_type_rec(&sub, visited)
+                    });
+                    visited.remove(id);
+                    return found;
+                }
+                false
+            }
+            Type::Enum { id, args } => {
+                if args
+                    .iter()
+                    .any(|a| self.contains_alloc_type_rec(a, visited))
+                {
+                    return true;
+                }
+                if let Some(edef) = self.analysis.enum_defs.get(id)
+                    && visited.insert(*id)
+                {
+                    let gmap: HashMap<String, Type> = edef
+                        .generics
+                        .iter()
+                        .zip(args.iter())
+                        .map(|(g, a)| (g.name.clone(), self.analysis.table.resolve_default(a)))
+                        .collect();
+                    let found = edef.variants.iter().any(|(_, vk)| match vk {
+                        crate::infer::EnumVariantInfo::Unit => false,
+                        crate::infer::EnumVariantInfo::Tuple(ts) => ts.iter().any(|t| {
+                            let resolved = self.analysis.table.resolve_default(t);
+                            let sub = crate::codegen::subst_generic_type(&resolved, &gmap);
+                            self.contains_alloc_type_rec(&sub, visited)
+                        }),
+                        crate::infer::EnumVariantInfo::Struct(fs) => fs.iter().any(|(_, _, t)| {
+                            let resolved = self.analysis.table.resolve_default(t);
+                            let sub = crate::codegen::subst_generic_type(&resolved, &gmap);
+                            self.contains_alloc_type_rec(&sub, visited)
+                        }),
+                    });
+                    visited.remove(id);
+                    return found;
+                }
+                false
+            }
+            Type::ForeignRust { args, .. } => args
+                .iter()
+                .any(|a| self.contains_alloc_type_rec(a, visited)),
+            _ => false,
+        }
+    }
+
+    fn contains_float_type(&self, ty: &Type) -> bool {
+        let mut visited = HashSet::new();
+        self.contains_float_type_rec(ty, &mut visited)
+    }
+
+    fn contains_float_type_rec(&self, ty: &Type, visited: &mut HashSet<TypeId>) -> bool {
+        let ty = self.analysis.table.resolve_default(ty);
+        match &ty {
+            Type::Float
+            | Type::F32
+            | Type::Segment(_)
+            | Type::Ray(_)
+            | Type::Line(_)
+            | Type::Ball(_) => true,
+            Type::Tuple(items) => items
+                .iter()
+                .any(|t| self.contains_float_type_rec(t, visited)),
+            Type::List(inner)
+            | Type::Set(inner)
+            | Type::Opt(inner)
+            | Type::Array { elem: inner, .. }
+            | Type::Slice { elem: inner, .. }
+            | Type::Ptr { inner, .. }
+            | Type::NonNull(inner)
+            | Type::Future(inner) => self.contains_float_type_rec(inner, visited),
+            Type::Dict(k, v) | Type::Result(k, v) => {
+                self.contains_float_type_rec(k, visited) || self.contains_float_type_rec(v, visited)
+            }
+            Type::Func { params, ret, .. } => {
+                params
+                    .iter()
+                    .any(|p| self.contains_float_type_rec(p, visited))
+                    || self.contains_float_type_rec(ret, visited)
+            }
+            Type::Struct { id, args } => {
+                if args
+                    .iter()
+                    .any(|a| self.contains_float_type_rec(a, visited))
+                {
+                    return true;
+                }
+                if let Some(sdef) = self.analysis.struct_defs.get(id)
+                    && visited.insert(*id)
+                {
+                    let gmap: HashMap<String, Type> = sdef
+                        .generics
+                        .iter()
+                        .zip(args.iter())
+                        .map(|(g, a)| (g.name.clone(), self.analysis.table.resolve_default(a)))
+                        .collect();
+                    let found = sdef.fields.iter().any(|(_, _, fty)| {
+                        let resolved = self.analysis.table.resolve_default(fty);
+                        let sub = crate::codegen::subst_generic_type(&resolved, &gmap);
+                        self.contains_float_type_rec(&sub, visited)
+                    });
+                    visited.remove(id);
+                    return found;
+                }
+                false
+            }
+            Type::Enum { id, args } => {
+                if args
+                    .iter()
+                    .any(|a| self.contains_float_type_rec(a, visited))
+                {
+                    return true;
+                }
+                if let Some(edef) = self.analysis.enum_defs.get(id)
+                    && visited.insert(*id)
+                {
+                    let gmap: HashMap<String, Type> = edef
+                        .generics
+                        .iter()
+                        .zip(args.iter())
+                        .map(|(g, a)| (g.name.clone(), self.analysis.table.resolve_default(a)))
+                        .collect();
+                    let found = edef.variants.iter().any(|(_, vk)| match vk {
+                        crate::infer::EnumVariantInfo::Unit => false,
+                        crate::infer::EnumVariantInfo::Tuple(ts) => ts.iter().any(|t| {
+                            let resolved = self.analysis.table.resolve_default(t);
+                            let sub = crate::codegen::subst_generic_type(&resolved, &gmap);
+                            self.contains_float_type_rec(&sub, visited)
+                        }),
+                        crate::infer::EnumVariantInfo::Struct(fs) => fs.iter().any(|(_, _, t)| {
+                            let resolved = self.analysis.table.resolve_default(t);
+                            let sub = crate::codegen::subst_generic_type(&resolved, &gmap);
+                            self.contains_float_type_rec(&sub, visited)
+                        }),
+                    });
+                    visited.remove(id);
+                    return found;
+                }
+                false
+            }
+            Type::ForeignRust { args, .. } => args
+                .iter()
+                .any(|a| self.contains_float_type_rec(a, visited)),
+            _ => false,
+        }
+    }
+
+    fn contains_fpu_by_value(&self, ty: &Type) -> bool {
+        let mut visited = HashSet::new();
+        self.contains_fpu_by_value_rec(ty, &mut visited)
+    }
+
+    fn contains_fpu_by_value_rec(&self, ty: &Type, visited: &mut HashSet<TypeId>) -> bool {
+        let ty = self.analysis.table.resolve_default(ty);
+        match &ty {
+            Type::Float
+            | Type::F32
+            | Type::Segment(_)
+            | Type::Ray(_)
+            | Type::Line(_)
+            | Type::Ball(_) => true,
+            Type::Ptr { .. } | Type::NonNull(_) => false,
+            Type::Tuple(items) => items
+                .iter()
+                .any(|t| self.contains_fpu_by_value_rec(t, visited)),
+            Type::Array { elem, .. } | Type::Opt(elem) => {
+                self.contains_fpu_by_value_rec(elem, visited)
+            }
+            Type::Result(ok, err) => {
+                self.contains_fpu_by_value_rec(ok, visited)
+                    || self.contains_fpu_by_value_rec(err, visited)
+            }
+            Type::Struct { id, args } => {
+                if args
+                    .iter()
+                    .any(|a| self.contains_fpu_by_value_rec(a, visited))
+                {
+                    return true;
+                }
+                if let Some(sdef) = self.analysis.struct_defs.get(id)
+                    && visited.insert(*id)
+                {
+                    let gmap: HashMap<String, Type> = sdef
+                        .generics
+                        .iter()
+                        .zip(args.iter())
+                        .map(|(g, a)| (g.name.clone(), self.analysis.table.resolve_default(a)))
+                        .collect();
+                    let found = sdef.fields.iter().any(|(_, _, fty)| {
+                        let resolved = self.analysis.table.resolve_default(fty);
+                        let sub = crate::codegen::subst_generic_type(&resolved, &gmap);
+                        self.contains_fpu_by_value_rec(&sub, visited)
+                    });
+                    visited.remove(id);
+                    return found;
+                }
+                false
+            }
+            Type::Enum { id, args } => {
+                if args
+                    .iter()
+                    .any(|a| self.contains_fpu_by_value_rec(a, visited))
+                {
+                    return true;
+                }
+                if let Some(edef) = self.analysis.enum_defs.get(id)
+                    && visited.insert(*id)
+                {
+                    let gmap: HashMap<String, Type> = edef
+                        .generics
+                        .iter()
+                        .zip(args.iter())
+                        .map(|(g, a)| (g.name.clone(), self.analysis.table.resolve_default(a)))
+                        .collect();
+                    let found = edef.variants.iter().any(|(_, vk)| match vk {
+                        crate::infer::EnumVariantInfo::Unit => false,
+                        crate::infer::EnumVariantInfo::Tuple(ts) => ts.iter().any(|t| {
+                            let resolved = self.analysis.table.resolve_default(t);
+                            let sub = crate::codegen::subst_generic_type(&resolved, &gmap);
+                            self.contains_fpu_by_value_rec(&sub, visited)
+                        }),
+                        crate::infer::EnumVariantInfo::Struct(fs) => fs.iter().any(|(_, _, t)| {
+                            let resolved = self.analysis.table.resolve_default(t);
+                            let sub = crate::codegen::subst_generic_type(&resolved, &gmap);
+                            self.contains_fpu_by_value_rec(&sub, visited)
+                        }),
+                    });
+                    visited.remove(id);
+                    return found;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn type_expr_uses_float_by_value(&self, module_id: usize, te: &TypeExpr) -> bool {
+        let mut visited = HashSet::new();
+        self.type_expr_uses_float_by_value_rec(module_id, te, &mut visited)
+    }
+
+    fn type_expr_uses_float_by_value_rec(
+        &self,
+        module_id: usize,
+        te: &TypeExpr,
+        visited: &mut HashSet<TypeId>,
+    ) -> bool {
+        match te {
+            TypeExpr::Named { path, args } => {
+                let last = path.last().map(String::as_str).unwrap_or("");
+                if matches!(
+                    last,
+                    "float" | "f32" | "f64" | "Segment" | "Ray" | "Line" | "Ball"
+                ) {
+                    return true;
+                }
+                if args
+                    .iter()
+                    .any(|a| self.type_expr_uses_float_by_value_rec(module_id, a, visited))
+                {
+                    return true;
+                }
+                if let Some(sdef) = self
+                    .analysis
+                    .struct_defs
+                    .values()
+                    .find(|s| s.module_id == module_id && s.name == last)
+                    .or_else(|| self.analysis.struct_defs.values().find(|s| s.name == last))
+                    && visited.insert(sdef.id)
+                {
+                    let found = sdef
+                        .fields
+                        .iter()
+                        .any(|(_, _, fty)| self.contains_fpu_by_value_rec(fty, visited));
+                    visited.remove(&sdef.id);
+                    if found {
+                        return true;
+                    }
+                }
+                if let Some(edef) = self
+                    .analysis
+                    .enum_defs
+                    .values()
+                    .find(|e| e.module_id == module_id && e.name == last)
+                    .or_else(|| self.analysis.enum_defs.values().find(|e| e.name == last))
+                    && visited.insert(edef.id)
+                {
+                    let found = edef.variants.iter().any(|(_, vk)| match vk {
+                        crate::infer::EnumVariantInfo::Unit => false,
+                        crate::infer::EnumVariantInfo::Tuple(ts) => ts
+                            .iter()
+                            .any(|t| self.contains_fpu_by_value_rec(t, visited)),
+                        crate::infer::EnumVariantInfo::Struct(fs) => fs
+                            .iter()
+                            .any(|(_, _, t)| self.contains_fpu_by_value_rec(t, visited)),
+                    });
+                    visited.remove(&edef.id);
+                    if found {
+                        return true;
+                    }
+                }
+                false
+            }
+            TypeExpr::Ptr { .. } => false,
+            TypeExpr::Opt(inner) | TypeExpr::Array { elem: inner, .. } => {
+                self.type_expr_uses_float_by_value_rec(module_id, inner, visited)
+            }
+            TypeExpr::Tuple(items) => items
+                .iter()
+                .any(|t| self.type_expr_uses_float_by_value_rec(module_id, t, visited)),
+            _ => false,
+        }
+    }
+
+    fn validate_fn_attrs(&mut self, attrs: &[Attr]) {
+        for a in attrs {
+            if a.name == "irql"
+                && let Some(arg) = a.args.first()
+                && crate::hir::parse_irql_level(arg).is_none()
+            {
+                self.push_err(
+                    a.line,
+                    None,
+                    format!("E_ISR_FORBIDDEN: неизвестный уровень @irql({arg})"),
+                );
+            }
+        }
+    }
+
     fn collect_fn_metas(&mut self, module_id: usize, program: &Program) {
         let mod_scope = Scope::Module(module_id);
         for item in &program.items {
@@ -286,20 +608,7 @@ impl<'a> DriverVerifier<'a> {
                             .map(|s| extract_isr_and_irql(&s.attrs))
                             .unwrap_or((false, None));
                         if let Some(s) = sig {
-                            for a in &s.attrs {
-                                if a.name == "irql"
-                                    && let Some(arg) = a.args.first()
-                                    && crate::hir::parse_irql_level(arg).is_none()
-                                {
-                                    self.push_err(
-                                        a.line,
-                                        None,
-                                        format!(
-                                            "E_ISR_FORBIDDEN: неизвестный уровень @irql({arg})"
-                                        ),
-                                    );
-                                }
-                            }
+                            self.validate_fn_attrs(&s.attrs);
                         }
                         if is_isr && irql.is_none() {
                             irql = Some(DIRQL_DEFAULT);
@@ -338,6 +647,9 @@ impl<'a> DriverVerifier<'a> {
                                 let mkey_name = format!("__impl_{tid}_{name}");
                                 let key = (mod_scope.clone(), mkey_name);
                                 let sig = program.fn_sigs.get(&m_stmt.id);
+                                if let Some(s) = sig {
+                                    self.validate_fn_attrs(&s.attrs);
+                                }
                                 let (is_isr, mut irql) = sig
                                     .map(|s| extract_isr_and_irql(&s.attrs))
                                     .unwrap_or((false, None));
@@ -366,20 +678,21 @@ impl<'a> DriverVerifier<'a> {
     }
 
     fn scan_direct_effects_stmts(&self, stmts: &[Stmt], meta: &mut FnMeta) {
+        let mut visited = HashSet::new();
         for s in stmts {
             match &s.kind {
                 StmtKind::For { iter, body, .. } => {
                     if !matches!(iter.kind, ExprKind::Range { .. }) {
-                        self.scan_direct_effects_expr(iter, meta, false);
+                        self.scan_direct_effects_expr(iter, meta, false, &mut visited);
                     } else if let ExprKind::Range { start, stop, .. } = &iter.kind {
-                        self.scan_direct_effects_expr(start, meta, false);
-                        self.scan_direct_effects_expr(stop, meta, false);
+                        self.scan_direct_effects_expr(start, meta, false, &mut visited);
+                        self.scan_direct_effects_expr(stop, meta, false, &mut visited);
                     }
                     self.scan_direct_effects_stmts(body, meta);
                 }
                 StmtKind::If { arms, otherwise } => {
                     for (c, b) in arms {
-                        self.scan_direct_effects_expr(c.expr(), meta, false);
+                        self.scan_direct_effects_expr(c.expr(), meta, false, &mut visited);
                         self.scan_direct_effects_stmts(b, meta);
                     }
                     if let Some(alt) = otherwise {
@@ -387,14 +700,14 @@ impl<'a> DriverVerifier<'a> {
                     }
                 }
                 StmtKind::While { cond, body } => {
-                    self.scan_direct_effects_expr(cond.expr(), meta, false);
+                    self.scan_direct_effects_expr(cond.expr(), meta, false, &mut visited);
                     self.scan_direct_effects_stmts(body, meta);
                 }
                 StmtKind::Match { subject, arms } => {
-                    self.scan_direct_effects_expr(subject, meta, false);
+                    self.scan_direct_effects_expr(subject, meta, false, &mut visited);
                     for arm in arms {
                         if let Some(g) = &arm.guard {
-                            self.scan_direct_effects_expr(g, meta, false);
+                            self.scan_direct_effects_expr(g, meta, false, &mut visited);
                         }
                         self.scan_direct_effects_stmts(&arm.body, meta);
                     }
@@ -413,21 +726,36 @@ impl<'a> DriverVerifier<'a> {
                     }
                 }
                 _ => {
-                    s.for_each_expr(&mut |e| self.scan_direct_effects_expr(e, meta, false));
+                    s.for_each_expr(&mut |e| {
+                        self.scan_direct_effects_expr(e, meta, false, &mut visited)
+                    });
                 }
             }
         }
     }
 
-    fn scan_direct_effects_expr(&self, expr: &Expr, meta: &mut FnMeta, in_for_iter: bool) {
+    fn scan_direct_effects_expr(
+        &self,
+        expr: &Expr,
+        meta: &mut FnMeta,
+        in_for_iter: bool,
+        visited: &mut HashSet<usize>,
+    ) {
         if let Some(ty) = self.analysis.expr_types.get(&expr.id) {
             let resolved = self.analysis.table.resolve_default(ty);
-            if contains_alloc_type(&resolved) {
+            if self.contains_alloc_type(&resolved) {
                 meta.uses_alloc = true;
             }
-            if contains_float_type(&resolved) {
+            if self.contains_float_type(&resolved) {
                 meta.uses_fpu = true;
             }
+        }
+        if let Some(low) = self.analysis.lowered.get(&expr.id)
+            && visited.insert(expr.id)
+        {
+            self.scan_direct_effects_expr(low, meta, in_for_iter, visited);
+            visited.remove(&expr.id);
+            return;
         }
         match &expr.kind {
             ExprKind::Float(_) => meta.uses_fpu = true,
@@ -471,14 +799,14 @@ impl<'a> DriverVerifier<'a> {
                 }
                 self.scan_direct_effects_stmts(stmts, meta);
                 if let Some(tail) = result {
-                    self.scan_direct_effects_expr(tail, meta, false);
+                    self.scan_direct_effects_expr(tail, meta, false, visited);
                 }
                 return;
             }
             _ => {}
         }
         expr.kind.for_each_child(&mut |child| {
-            self.scan_direct_effects_expr(child, meta, false);
+            self.scan_direct_effects_expr(child, meta, false, visited);
         });
     }
 
@@ -551,20 +879,33 @@ impl<'a> DriverVerifier<'a> {
     }
 
     fn collect_calls_stmts(&mut self, caller: &(Scope, String), stmts: &[Stmt]) {
+        let mut visited = HashSet::new();
         for s in stmts {
-            s.for_each_expr(&mut |e| self.collect_calls_expr(caller, e));
+            s.for_each_expr(&mut |e| self.collect_calls_expr(caller, e, &mut visited));
         }
     }
 
-    fn collect_calls_expr(&mut self, caller: &(Scope, String), expr: &Expr) {
+    fn collect_calls_expr(
+        &mut self,
+        caller: &(Scope, String),
+        expr: &Expr,
+        visited: &mut HashSet<usize>,
+    ) {
         if let Some(target) = self.resolve_call_target(expr) {
             self.call_edges
                 .entry(caller.clone())
                 .or_default()
                 .insert(target);
         }
+        if let Some(low) = self.analysis.lowered.get(&expr.id)
+            && visited.insert(expr.id)
+        {
+            self.collect_calls_expr(caller, low, visited);
+            visited.remove(&expr.id);
+            return;
+        }
         expr.kind
-            .for_each_child(&mut |child| self.collect_calls_expr(caller, child));
+            .for_each_child(&mut |child| self.collect_calls_expr(caller, child, visited));
     }
 
     fn resolve_call_target(&self, expr: &Expr) -> Option<(Scope, String)> {
@@ -648,13 +989,15 @@ impl<'a> DriverVerifier<'a> {
             in_isr: false,
             caller_irql: None,
             in_test: false,
+            loop_entry_depth: None,
         };
 
         for item in &program.items {
             match item {
                 TopItem::Const(c) => {
                     let mut depth = 0usize;
-                    self.check_expr(&c.value, base_ctx, false, &mut depth);
+                    let mut visited = HashSet::new();
+                    self.check_expr(&c.value, base_ctx, false, &mut depth, &mut visited);
                 }
                 TopItem::Struct(s) => {
                     if let Some(sdef) = self
@@ -665,7 +1008,7 @@ impl<'a> DriverVerifier<'a> {
                     {
                         for ((_, _, fty), fdecl) in sdef.fields.iter().zip(&s.fields) {
                             let r = self.analysis.table.resolve_default(fty);
-                            if !self.opts.alloc && contains_alloc_type(&r) {
+                            if !self.opts.alloc && self.contains_alloc_type(&r) {
                                 self.push_err(
                                     fdecl.line,
                                     None,
@@ -677,13 +1020,47 @@ impl<'a> DriverVerifier<'a> {
                                     ),
                                 );
                             }
-                            if self.opts.fpu_forbid && contains_float_type(&r) {
+                            if self.opts.fpu_forbid && self.contains_float_type(&r) {
                                 self.push_err(
                                     fdecl.line,
                                     None,
                                     format!(
                                         "E_KERNEL_FPU_FORBIDDEN: поле «{}» структуры «{}» использует тип с плавающей точкой при fpu = \"forbid\"",
                                         fdecl.name, s.name
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+                TopItem::Union(u) => {
+                    if let Some(sdef) = self
+                        .analysis
+                        .struct_defs
+                        .values()
+                        .find(|sd| sd.module_id == module_id && sd.name == u.name)
+                    {
+                        for ((_, _, fty), fdecl) in sdef.fields.iter().zip(&u.fields) {
+                            let r = self.analysis.table.resolve_default(fty);
+                            if !self.opts.alloc && self.contains_alloc_type(&r) {
+                                self.push_err(
+                                    fdecl.line,
+                                    None,
+                                    format!(
+                                        "E_NO_ALLOC_TYPE: поле «{}» объединения «{}» использует тип с кучей ({}) при alloc = false",
+                                        fdecl.name,
+                                        u.name,
+                                        crate::types::name(&r)
+                                    ),
+                                );
+                            }
+                            if self.opts.fpu_forbid && self.contains_float_type(&r) {
+                                self.push_err(
+                                    fdecl.line,
+                                    None,
+                                    format!(
+                                        "E_KERNEL_FPU_FORBIDDEN: поле «{}» объединения «{}» использует тип с плавающей точкой при fpu = \"forbid\"",
+                                        fdecl.name, u.name
                                     ),
                                 );
                             }
@@ -707,7 +1084,7 @@ impl<'a> DriverVerifier<'a> {
                             };
                             for t in tys {
                                 let r = self.analysis.table.resolve_default(&t);
-                                if !self.opts.alloc && contains_alloc_type(&r) {
+                                if !self.opts.alloc && self.contains_alloc_type(&r) {
                                     self.push_err(
                                         vdecl.line,
                                         None,
@@ -717,7 +1094,7 @@ impl<'a> DriverVerifier<'a> {
                                         ),
                                     );
                                 }
-                                if self.opts.fpu_forbid && contains_float_type(&r) {
+                                if self.opts.fpu_forbid && self.contains_float_type(&r) {
                                     self.push_err(
                                         vdecl.line,
                                         None,
@@ -739,12 +1116,10 @@ impl<'a> DriverVerifier<'a> {
                                 .params
                                 .iter()
                                 .filter_map(|p| p.ty.as_ref())
-                                .any(type_expr_uses_float_by_value)
-                                || ef
-                                    .sig
-                                    .ret
-                                    .as_ref()
-                                    .is_some_and(type_expr_uses_float_by_value);
+                                .any(|t| self.type_expr_uses_float_by_value(module_id, t))
+                                || ef.sig.ret.as_ref().is_some_and(|t| {
+                                    self.type_expr_uses_float_by_value(module_id, t)
+                                });
                             if (self.opts.fpu_forbid || self.opts.fpu_isolated) && has_fpu_val {
                                 self.push_err(
                                     ef.line,
@@ -793,7 +1168,18 @@ impl<'a> DriverVerifier<'a> {
                         ..base_ctx
                     };
                     let mut depth = 0usize;
-                    self.check_stmts(&t.body, test_ctx, &mut depth);
+                    let mut visited = HashSet::new();
+                    let diverged = self.check_stmts(&t.body, test_ctx, &mut depth, &mut visited);
+                    if self.opts.fpu_forbid && !diverged && depth > 0 {
+                        self.push_err(
+                            t.line,
+                            None,
+                            format!(
+                                "E_KERNEL_FPU_FORBIDDEN: в тесте «{}» вызов kernel_fpu_begin() не закрыт kernel_fpu_end()",
+                                t.desc
+                            ),
+                        );
+                    }
                 }
                 _ => {}
             }
@@ -815,6 +1201,7 @@ impl<'a> DriverVerifier<'a> {
             in_isr: meta.is_isr,
             caller_irql: meta.effective_irql(),
             in_test: false,
+            loop_entry_depth: None,
         };
 
         if meta.is_isr && meta.is_async {
@@ -831,7 +1218,7 @@ impl<'a> DriverVerifier<'a> {
             sig_tys.push(info.ret.clone());
             for ty in &sig_tys {
                 let r = self.analysis.table.resolve_default(ty);
-                if ctx.no_alloc && contains_alloc_type(&r) {
+                if ctx.no_alloc && self.contains_alloc_type(&r) {
                     let tag = if ctx.in_isr {
                         "E_NO_ALLOC_TYPE (E_ISR_FORBIDDEN)"
                     } else {
@@ -846,7 +1233,7 @@ impl<'a> DriverVerifier<'a> {
                         ),
                     );
                 }
-                if ctx.no_fpu && contains_float_type(&r) {
+                if ctx.no_fpu && self.contains_float_type(&r) {
                     let tag = if ctx.in_isr {
                         "E_ISR_FORBIDDEN (E_KERNEL_FPU_FORBIDDEN)"
                     } else {
@@ -869,7 +1256,7 @@ impl<'a> DriverVerifier<'a> {
                     && is_pub
                     && sig_tys.iter().any(|t| {
                         let r = self.analysis.table.resolve_default(t);
-                        contains_fpu_by_value(&r)
+                        self.contains_fpu_by_value(&r)
                     })
                 {
                     self.push_err(
@@ -883,7 +1270,7 @@ impl<'a> DriverVerifier<'a> {
                 if meta.extern_abi.is_some()
                     && sig_tys.iter().any(|t| {
                         let r = self.analysis.table.resolve_default(t);
-                        contains_fpu_by_value(&r)
+                        self.contains_fpu_by_value(&r)
                     })
                 {
                     self.push_err(
@@ -898,8 +1285,9 @@ impl<'a> DriverVerifier<'a> {
         }
 
         let mut fpu_depth = 0usize;
-        self.check_stmts(body, ctx, &mut fpu_depth);
-        if self.opts.fpu_forbid && fpu_depth > 0 {
+        let mut visited = HashSet::new();
+        let diverged = self.check_stmts(body, ctx, &mut fpu_depth, &mut visited);
+        if self.opts.fpu_forbid && !diverged && fpu_depth > 0 {
             self.push_err(
                 line,
                 None,
@@ -910,31 +1298,210 @@ impl<'a> DriverVerifier<'a> {
         }
     }
 
-    fn check_stmts(&mut self, stmts: &[Stmt], ctx: CheckCtx, fpu_depth: &mut usize) {
+    fn check_panic_binop(
+        &mut self,
+        line: u32,
+        col: Option<u32>,
+        op: BinOp,
+        lhs: &Expr,
+        rhs: &Expr,
+    ) {
+        if !self.opts.forbid_implicit_panics {
+            return;
+        }
+        let lhs_ty = self
+            .analysis
+            .expr_types
+            .get(&lhs.id)
+            .map(|t| self.analysis.table.resolve_default(t));
+        let rhs_ty = self
+            .analysis
+            .expr_types
+            .get(&rhs.id)
+            .map(|t| self.analysis.table.resolve_default(t));
+        match op {
+            BinOp::Div | BinOp::Mod => {
+                if !self.is_safe_divisor(lhs, rhs) {
+                    self.push_err(
+                        line,
+                        col,
+                        "E_PANIC_FREE_UNWRAP: непроверенное деление / или остаток % запрещены при forbid_implicit_panics (используйте беззнаковый NonZeroU* или checked_div/checked_rem)".to_string(),
+                    );
+                }
+            }
+            BinOp::Pow => {
+                let is_float = matches!(lhs_ty, Some(Type::Float | Type::F32))
+                    || matches!(rhs_ty, Some(Type::Float | Type::F32));
+                if is_float {
+                    return;
+                }
+                let panics = if lhs_ty == Some(Type::Int) {
+                    true
+                } else if lhs_ty.as_ref().is_some_and(Type::is_int) {
+                    matches!(
+                        self.opts.overflow,
+                        OverflowPolicy::Checked | OverflowPolicy::CargoDefault
+                    ) || (matches!(
+                        self.opts.overflow,
+                        OverflowPolicy::Wrapping | OverflowPolicy::Saturating
+                    ) && !matches!(rhs_ty, Some(Type::U8 | Type::U16 | Type::U32)))
+                } else {
+                    false
+                };
+                if panics {
+                    self.push_err(
+                        line,
+                        col,
+                        "E_PANIC_FREE_UNWRAP: возведение в степень `**` может завершаться ошибкой при forbid_implicit_panics (используйте wrapping_pow / checked_pow)".to_string(),
+                    );
+                }
+            }
+            BinOp::Shl | BinOp::Shr => {
+                let panics = if lhs_ty == Some(Type::Int) {
+                    true
+                } else if lhs_ty.as_ref().is_some_and(Type::is_int) {
+                    self.opts.overflow != OverflowPolicy::Wrapping
+                } else {
+                    false
+                };
+                if panics {
+                    self.push_err(
+                        line,
+                        col,
+                        "E_PANIC_FREE_UNWRAP: сдвиг `<<` / `>>` может паниковать при выходе за разрядность (используйте wrapping_shl/wrapping_shr или OverflowPolicy::Wrapping)".to_string(),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn match_subject_type(&self, subject: &Expr) -> Option<Type> {
+        let ty = self
+            .analysis
+            .expr_types
+            .get(&subject.id)
+            .map(|t| self.analysis.table.resolve_default(t))?;
+        let is_scalar_lit = matches!(
+            subject.kind,
+            ExprKind::Int { .. } | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Str(_)
+        );
+        match ty {
+            Type::Opt(inner) if is_scalar_lit => Some(*inner),
+            other => Some(other),
+        }
+    }
+
+    fn match_stmt_is_exhaustive(
+        &self,
+        stmt_id: usize,
+        subj_ty: &Type,
+        arms: &[crate::ast::MatchStmtArm],
+    ) -> bool {
+        let empty = HashMap::new();
+        if arms.is_empty() {
+            return false;
+        }
+        if arms.last().is_some_and(|arm| {
+            arm.guard.is_none()
+                && crate::codegen::is_catchall_pat(
+                    &arm.pat,
+                    subj_ty,
+                    self.analysis
+                        .match_stmt_vars
+                        .get(&(stmt_id, arms.len() - 1))
+                        .unwrap_or(&empty),
+                )
+        }) {
+            return true;
+        }
+        if arms.len() == 2 && arms.iter().all(|a| a.guard.is_none()) {
+            let v0 = self
+                .analysis
+                .match_stmt_vars
+                .get(&(stmt_id, 0))
+                .unwrap_or(&empty);
+            let v1 = self
+                .analysis
+                .match_stmt_vars
+                .get(&(stmt_id, 1))
+                .unwrap_or(&empty);
+            return crate::codegen::two_arms_exhaustive(
+                subj_ty,
+                (&arms[0].pat, v0),
+                (&arms[1].pat, v1),
+            );
+        }
+        false
+    }
+
+    fn match_expr_is_exhaustive(
+        &self,
+        expr_id: usize,
+        subj_ty: &Type,
+        arms: &[crate::ast::MatchExprArm],
+    ) -> bool {
+        let empty = HashMap::new();
+        if arms.is_empty() {
+            return false;
+        }
+        if arms.last().is_some_and(|arm| {
+            arm.guard.is_none()
+                && crate::codegen::is_catchall_pat(
+                    &arm.pat,
+                    subj_ty,
+                    self.analysis
+                        .match_expr_vars
+                        .get(&(expr_id, arms.len() - 1))
+                        .unwrap_or(&empty),
+                )
+        }) {
+            return true;
+        }
+        if arms.len() == 2 && arms.iter().all(|a| a.guard.is_none()) {
+            let v0 = self
+                .analysis
+                .match_expr_vars
+                .get(&(expr_id, 0))
+                .unwrap_or(&empty);
+            let v1 = self
+                .analysis
+                .match_expr_vars
+                .get(&(expr_id, 1))
+                .unwrap_or(&empty);
+            return crate::codegen::two_arms_exhaustive(
+                subj_ty,
+                (&arms[0].pat, v0),
+                (&arms[1].pat, v1),
+            );
+        }
+        false
+    }
+
+    fn check_stmts(
+        &mut self,
+        stmts: &[Stmt],
+        ctx: CheckCtx,
+        fpu_depth: &mut usize,
+        visited: &mut HashSet<usize>,
+    ) -> bool {
+        let mut diverged = false;
         for s in stmts {
+            let mut stmt_diverges = false;
             match &s.kind {
                 StmtKind::Assign { targets, value } => {
                     for t in targets {
-                        self.check_expr(t, ctx, false, fpu_depth);
+                        self.check_expr(t, ctx, false, fpu_depth, visited);
                     }
-                    self.check_expr(value, ctx, false, fpu_depth);
+                    self.check_expr(value, ctx, false, fpu_depth, visited);
                 }
                 StmtKind::TypedAssign { value, .. } => {
-                    self.check_expr(value, ctx, false, fpu_depth);
+                    self.check_expr(value, ctx, false, fpu_depth, visited);
                 }
                 StmtKind::AugAssign { target, op, value } => {
-                    self.check_expr(target, ctx, false, fpu_depth);
-                    self.check_expr(value, ctx, false, fpu_depth);
-                    if self.opts.forbid_implicit_panics
-                        && matches!(op, BinOp::Div | BinOp::Mod)
-                        && !self.is_safe_divisor(target, value)
-                    {
-                        self.push_err(
-                            s.line,
-                            None,
-                            "E_PANIC_FREE_UNWRAP: непроверенное деление/остаток /= или %= запрещено при forbid_implicit_panics (используйте NonZero* или checked_div)".to_string(),
-                        );
-                    }
+                    self.check_expr(target, ctx, false, fpu_depth, visited);
+                    self.check_expr(value, ctx, false, fpu_depth, visited);
+                    self.check_panic_binop(s.line, None, *op, target, value);
                     if ctx.no_alloc && matches!(op, BinOp::Concat | BinOp::Exclude) {
                         self.push_err(
                             s.line,
@@ -944,7 +1511,14 @@ impl<'a> DriverVerifier<'a> {
                         );
                     }
                 }
-                StmtKind::Expr(e) => self.check_expr(e, ctx, false, fpu_depth),
+                StmtKind::Expr(e) => {
+                    self.check_expr(e, ctx, false, fpu_depth, visited);
+                    if self.analysis.expr_types.get(&e.id).is_some_and(|t| {
+                        matches!(self.analysis.table.resolve_default(t), Type::Never)
+                    }) {
+                        stmt_diverges = true;
+                    }
+                }
                 StmtKind::Assert(e) => {
                     if self.opts.forbid_implicit_panics && !ctx.in_test {
                         self.push_err(
@@ -954,28 +1528,102 @@ impl<'a> DriverVerifier<'a> {
                                 .to_string(),
                         );
                     }
-                    self.check_expr(e, ctx, false, fpu_depth);
+                    self.check_expr(e, ctx, false, fpu_depth, visited);
                 }
                 StmtKind::Return(opt) => {
                     if let Some(e) = opt {
-                        self.check_expr(e, ctx, false, fpu_depth);
+                        self.check_expr(e, ctx, false, fpu_depth, visited);
                     }
+                    if self.opts.fpu_forbid && *fpu_depth > 0 {
+                        self.push_err(
+                            s.line,
+                            None,
+                            "E_KERNEL_FPU_FORBIDDEN: возврат `return` с незакрытым `kernel_fpu_begin()`".to_string(),
+                        );
+                    }
+                    stmt_diverges = true;
+                }
+                StmtKind::Break => {
+                    if self.opts.fpu_forbid
+                        && ctx
+                            .loop_entry_depth
+                            .is_some_and(|entry| *fpu_depth != entry)
+                    {
+                        self.push_err(
+                            s.line,
+                            None,
+                            "E_KERNEL_FPU_FORBIDDEN: выход `break` с несбалансированным `kernel_fpu_begin()` внутри цикла".to_string(),
+                        );
+                    }
+                    stmt_diverges = true;
+                }
+                StmtKind::Continue => {
+                    if self.opts.fpu_forbid
+                        && ctx
+                            .loop_entry_depth
+                            .is_some_and(|entry| *fpu_depth != entry)
+                    {
+                        self.push_err(
+                            s.line,
+                            None,
+                            "E_KERNEL_FPU_FORBIDDEN: переход `continue` с несбалансированным `kernel_fpu_begin()` внутри цикла".to_string(),
+                        );
+                    }
+                    stmt_diverges = true;
                 }
                 StmtKind::If { arms, otherwise } => {
+                    let mut cond_depth = *fpu_depth;
+                    let mut out_depths: Vec<(u32, usize)> = Vec::new();
                     for (cond, body) in arms {
                         match cond {
                             Cond::Expr(e) | Cond::Let { value: e, .. } => {
-                                self.check_expr(e, ctx, false, fpu_depth);
+                                self.check_expr(e, ctx, false, &mut cond_depth, visited);
                             }
                         }
-                        self.check_stmts(body, ctx, fpu_depth);
+                        let mut arm_depth = cond_depth;
+                        let arm_div = self.check_stmts(body, ctx, &mut arm_depth, visited);
+                        if !arm_div {
+                            out_depths.push((body.last().map_or(s.line, |st| st.line), arm_depth));
+                        }
                     }
                     if let Some(alt) = otherwise {
-                        self.check_stmts(alt, ctx, fpu_depth);
+                        let mut alt_depth = cond_depth;
+                        let alt_div = self.check_stmts(alt, ctx, &mut alt_depth, visited);
+                        if !alt_div {
+                            out_depths.push((alt.last().map_or(s.line, |st| st.line), alt_depth));
+                        }
+                    } else {
+                        out_depths.push((s.line, cond_depth));
+                    }
+                    if out_depths.is_empty() {
+                        stmt_diverges = true;
+                    } else {
+                        let expected = out_depths[0].1;
+                        if self.opts.fpu_forbid && out_depths.iter().any(|(_, d)| *d != expected) {
+                            self.push_err(
+                                s.line,
+                                None,
+                                "E_KERNEL_FPU_FORBIDDEN: несогласованное состояние `kernel_fpu_begin()`/`kernel_fpu_end()` по ветвям `if`".to_string(),
+                            );
+                        }
+                        *fpu_depth = expected;
                     }
                 }
                 StmtKind::Match { subject, arms } => {
-                    self.check_expr(subject, ctx, false, fpu_depth);
+                    self.check_expr(subject, ctx, false, fpu_depth, visited);
+                    let subj_ty = self.match_subject_type(subject);
+                    let exhaustive = subj_ty
+                        .as_ref()
+                        .is_some_and(|ty| self.match_stmt_is_exhaustive(s.id, ty, arms));
+                    if self.opts.forbid_implicit_panics && !exhaustive {
+                        self.push_err(
+                            s.line,
+                            None,
+                            "E_PANIC_FREE_UNWRAP: неисчерпывающий `match` запрещён при forbid_implicit_panics".to_string(),
+                        );
+                    }
+                    let entry_depth = *fpu_depth;
+                    let mut out_depths: Vec<usize> = Vec::new();
                     for arm in arms {
                         if ctx.no_fpu && pat_has_float(&arm.pat) {
                             let tag = if ctx.in_isr {
@@ -989,21 +1637,67 @@ impl<'a> DriverVerifier<'a> {
                                 format!("{tag}: шаблон с плавающей точкой запрещён при fpu_forbid / @isr"),
                             );
                         }
+                        let mut arm_depth = entry_depth;
                         if let Some(g) = &arm.guard {
-                            self.check_expr(g, ctx, false, fpu_depth);
+                            self.check_expr(g, ctx, false, &mut arm_depth, visited);
                         }
-                        self.check_stmts(&arm.body, ctx, fpu_depth);
+                        let arm_div = self.check_stmts(&arm.body, ctx, &mut arm_depth, visited);
+                        if !arm_div {
+                            out_depths.push(arm_depth);
+                        }
+                    }
+                    if !exhaustive {
+                        out_depths.push(entry_depth);
+                    }
+                    if out_depths.is_empty() {
+                        stmt_diverges = true;
+                    } else {
+                        let expected = out_depths[0];
+                        if self.opts.fpu_forbid && out_depths.iter().any(|&d| d != expected) {
+                            self.push_err(
+                                s.line,
+                                None,
+                                "E_KERNEL_FPU_FORBIDDEN: несогласованное состояние `kernel_fpu_begin()`/`kernel_fpu_end()` по ветвям `match`".to_string(),
+                            );
+                        }
+                        *fpu_depth = expected;
                     }
                 }
                 StmtKind::While { cond, body } => {
-                    self.check_expr(cond.expr(), ctx, false, fpu_depth);
-                    self.check_stmts(body, ctx, fpu_depth);
+                    self.check_expr(cond.expr(), ctx, false, fpu_depth, visited);
+                    let entry_depth = *fpu_depth;
+                    let mut body_depth = entry_depth;
+                    let mut loop_ctx = ctx;
+                    loop_ctx.loop_entry_depth = Some(entry_depth);
+                    let body_div = self.check_stmts(body, loop_ctx, &mut body_depth, visited);
+                    if self.opts.fpu_forbid && !body_div && body_depth != entry_depth {
+                        self.push_err(
+                            s.line,
+                            None,
+                            "E_KERNEL_FPU_FORBIDDEN: несбалансированный `kernel_fpu_begin()`/`kernel_fpu_end()` в теле цикла `while`".to_string(),
+                        );
+                    }
+                    *fpu_depth = entry_depth;
                 }
                 StmtKind::For { iter, body, .. } => {
-                    self.check_expr(iter, ctx, true, fpu_depth);
-                    self.check_stmts(body, ctx, fpu_depth);
+                    self.check_expr(iter, ctx, true, fpu_depth, visited);
+                    let entry_depth = *fpu_depth;
+                    let mut body_depth = entry_depth;
+                    let mut loop_ctx = ctx;
+                    loop_ctx.loop_entry_depth = Some(entry_depth);
+                    let body_div = self.check_stmts(body, loop_ctx, &mut body_depth, visited);
+                    if self.opts.fpu_forbid && !body_div && body_depth != entry_depth {
+                        self.push_err(
+                            s.line,
+                            None,
+                            "E_KERNEL_FPU_FORBIDDEN: несбалансированный `kernel_fpu_begin()`/`kernel_fpu_end()` в теле цикла `for`".to_string(),
+                        );
+                    }
+                    *fpu_depth = entry_depth;
                 }
-                StmtKind::Unsafe { body } => self.check_stmts(body, ctx, fpu_depth),
+                StmtKind::Unsafe { body } => {
+                    stmt_diverges = self.check_stmts(body, ctx, fpu_depth, visited);
+                }
                 StmtKind::When {
                     cond,
                     body,
@@ -1011,14 +1705,18 @@ impl<'a> DriverVerifier<'a> {
                     ..
                 } => {
                     if crate::module_graph::eval_when_cond(cond, self.opts) {
-                        self.check_stmts(body, ctx, fpu_depth);
+                        stmt_diverges = self.check_stmts(body, ctx, fpu_depth, visited);
                     } else if let Some(alt) = otherwise {
-                        self.check_stmts(alt, ctx, fpu_depth);
+                        stmt_diverges = self.check_stmts(alt, ctx, fpu_depth, visited);
                     }
                 }
-                StmtKind::FnDef { .. } | StmtKind::Break | StmtKind::Continue | StmtKind::Pass => {}
+                StmtKind::FnDef { .. } | StmtKind::Pass => {}
+            }
+            if stmt_diverges {
+                diverged = true;
             }
         }
+        diverged
     }
 
     fn is_safe_divisor(&self, lhs: &Expr, rhs: &Expr) -> bool {
@@ -1037,10 +1735,92 @@ impl<'a> DriverVerifier<'a> {
         {
             return true;
         }
-        rhs_ty.as_ref().is_some_and(is_nonzero_type)
+        rhs_ty.as_ref().is_some_and(is_unsigned_nonzero_type)
     }
 
-    fn check_expr(&mut self, expr: &Expr, ctx: CheckCtx, in_for_iter: bool, fpu_depth: &mut usize) {
+    fn check_call_or_method_effects(
+        &mut self,
+        expr: &Expr,
+        func_opt: Option<&Expr>,
+        is_method: bool,
+        display_name: &str,
+        ctx: CheckCtx,
+        fpu_depth: usize,
+    ) {
+        let col = (expr.col > 0).then_some(expr.col);
+        if let Some(target_key) = self.resolve_call_target(expr)
+            && let Some(tmeta) = self.fn_metas.get(&target_key).cloned()
+        {
+            let kind_noun = if is_method {
+                "метод"
+            } else {
+                "функцию"
+            };
+            let target_label = if is_method {
+                display_name
+            } else {
+                &target_key.1
+            };
+            if let (Some(c_lvl), Some(t_lvl)) = (ctx.caller_irql, tmeta.irql)
+                && t_lvl < c_lvl
+            {
+                self.push_err(
+                    expr.line,
+                    col,
+                    format!(
+                        "E_ISR_FORBIDDEN: функция с IRQL={c_lvl} не может вызывать {kind_noun} «{target_label}» с более низким IRQL={t_lvl}"
+                    ),
+                );
+            }
+            if (ctx.in_isr || ctx.caller_irql.is_some_and(|lvl| lvl >= 2)) && tmeta.is_blocking {
+                self.push_err(
+                    expr.line,
+                    col,
+                    format!(
+                        "E_ISR_FORBIDDEN: @isr / повышенный IRQL не может вызывать блокирующий(ую) {kind_noun} «{target_label}»"
+                    ),
+                );
+            }
+            if ctx.in_isr {
+                if tmeta.uses_alloc {
+                    self.push_err(
+                        expr.line,
+                        col,
+                        format!(
+                            "E_NO_ALLOC_TYPE (E_ISR_FORBIDDEN): @isr не может вызывать аллоцирующий(ую) {kind_noun} «{target_label}»"
+                        ),
+                    );
+                }
+                if tmeta.uses_fpu {
+                    self.push_err(
+                        expr.line,
+                        col,
+                        format!(
+                            "E_ISR_FORBIDDEN (E_KERNEL_FPU_FORBIDDEN): @isr не может вызывать FPU-{kind_noun} «{target_label}»"
+                        ),
+                    );
+                }
+            }
+        }
+
+        if self.opts.fpu_forbid && fpu_depth == 0 && self.call_targets_isolated_fpu(expr, func_opt)
+        {
+            self.push_err(
+                expr.line,
+                col,
+                "E_KERNEL_FPU_FORBIDDEN: вызов FPU-подкрейта в режиме fpu = \"forbid\" должен быть обёрнут в kernel_fpu_begin()/kernel_fpu_end()".to_string(),
+            );
+        }
+    }
+
+    fn check_expr(
+        &mut self,
+        expr: &Expr,
+        ctx: CheckCtx,
+        in_for_iter: bool,
+        fpu_depth: &mut usize,
+        visited: &mut HashSet<usize>,
+    ) {
         let col = (expr.col > 0).then_some(expr.col);
         let expr_ty = self
             .analysis
@@ -1051,7 +1831,7 @@ impl<'a> DriverVerifier<'a> {
         // Проверка типа самого выражения (кроме прямого заголовка `for i in 0..N:`)
         if let Some(ref ty) = expr_ty {
             let allow_for_range = in_for_iter && matches!(expr.kind, ExprKind::Range { .. });
-            if ctx.no_alloc && !allow_for_range && contains_alloc_type(ty) {
+            if ctx.no_alloc && !allow_for_range && self.contains_alloc_type(ty) {
                 let tag = if ctx.in_isr {
                     "E_NO_ALLOC_TYPE (E_ISR_FORBIDDEN)"
                 } else {
@@ -1066,7 +1846,7 @@ impl<'a> DriverVerifier<'a> {
                     ),
                 );
             }
-            if ctx.no_fpu && contains_float_type(ty) {
+            if ctx.no_fpu && self.contains_float_type(ty) {
                 let tag = if ctx.in_isr {
                     "E_ISR_FORBIDDEN (E_KERNEL_FPU_FORBIDDEN)"
                 } else {
@@ -1081,6 +1861,49 @@ impl<'a> DriverVerifier<'a> {
                     ),
                 );
             }
+        }
+
+        if matches!(
+            expr.kind,
+            ExprKind::Comprehension { .. } | ExprKind::SetComp { .. } | ExprKind::DictComp { .. }
+        ) && ctx.no_alloc
+        {
+            let tag = if ctx.in_isr {
+                "E_NO_ALLOC_COMPREHENSION (E_ISR_FORBIDDEN)"
+            } else {
+                "E_NO_ALLOC_COMPREHENSION"
+            };
+            self.push_err(
+                expr.line,
+                col,
+                format!("{tag}: списочные/словарные/множественные включения [...] запрещены при alloc = false / @isr"),
+            );
+        } else if matches!(
+            expr.kind,
+            ExprKind::Pipe {
+                op: PipeOp::Map | PipeOp::FilterMap,
+                ..
+            }
+        ) && ctx.no_alloc
+        {
+            let tag = if ctx.in_isr {
+                "E_NO_ALLOC_COMPREHENSION (E_ISR_FORBIDDEN)"
+            } else {
+                "E_NO_ALLOC_COMPREHENSION"
+            };
+            self.push_err(
+                expr.line,
+                col,
+                format!("{tag}: конвейер |>> / |?>> требует аллокацию и запрещён при alloc = false / @isr"),
+            );
+        }
+
+        if let Some(low) = self.analysis.lowered.get(&expr.id)
+            && visited.insert(expr.id)
+        {
+            self.check_expr(low, ctx, in_for_iter, fpu_depth, visited);
+            visited.remove(&expr.id);
+            return;
         }
 
         match &expr.kind {
@@ -1099,52 +1922,31 @@ impl<'a> DriverVerifier<'a> {
                 }
             }
             ExprKind::Cast { expr: inner, .. } => {
-                if ctx.no_fpu && expr_ty.as_ref().is_some_and(contains_float_type) {
+                if ctx.no_fpu
+                    && expr_ty
+                        .as_ref()
+                        .is_some_and(|t| self.contains_float_type(t))
+                {
                     self.push_err(
                         expr.line,
                         col,
                         "E_KERNEL_FPU_FORBIDDEN: приведение `as` к float/f32 запрещено".to_string(),
                     );
                 }
-                self.check_expr(inner, ctx, false, fpu_depth);
+                self.check_expr(inner, ctx, false, fpu_depth, visited);
                 return;
             }
             ExprKind::Comprehension { .. }
             | ExprKind::SetComp { .. }
-            | ExprKind::DictComp { .. } => {
-                if ctx.no_alloc {
-                    let tag = if ctx.in_isr {
-                        "E_NO_ALLOC_COMPREHENSION (E_ISR_FORBIDDEN)"
-                    } else {
-                        "E_NO_ALLOC_COMPREHENSION"
-                    };
-                    self.push_err(
-                        expr.line,
-                        col,
-                        format!("{tag}: списочные/словарные/множественные включения [...] запрещены при alloc = false / @isr"),
-                    );
-                }
-            }
+            | ExprKind::DictComp { .. } => {}
             ExprKind::Pipe {
                 op: PipeOp::Map | PipeOp::FilterMap,
                 lhs,
                 rhs,
                 ..
             } => {
-                if ctx.no_alloc {
-                    let tag = if ctx.in_isr {
-                        "E_NO_ALLOC_COMPREHENSION (E_ISR_FORBIDDEN)"
-                    } else {
-                        "E_NO_ALLOC_COMPREHENSION"
-                    };
-                    self.push_err(
-                        expr.line,
-                        col,
-                        format!("{tag}: конвейер |>> / |?>> требует аллокацию и запрещён при alloc = false / @isr"),
-                    );
-                }
-                self.check_expr(lhs, ctx, false, fpu_depth);
-                self.check_expr(rhs, ctx, false, fpu_depth);
+                self.check_expr(lhs, ctx, false, fpu_depth, visited);
+                self.check_expr(rhs, ctx, false, fpu_depth, visited);
                 return;
             }
             ExprKind::PipeBind(pb) => {
@@ -1160,8 +1962,8 @@ impl<'a> DriverVerifier<'a> {
                         format!("{tag}: конвейерное включение запрещено при alloc = false / @isr"),
                     );
                 }
-                self.check_expr(&pb.input, ctx, false, fpu_depth);
-                self.check_expr(&pb.body, ctx, false, fpu_depth);
+                self.check_expr(&pb.input, ctx, false, fpu_depth, visited);
+                self.check_expr(&pb.body, ctx, false, fpu_depth, visited);
                 return;
             }
             ExprKind::List(items) => {
@@ -1178,7 +1980,7 @@ impl<'a> DriverVerifier<'a> {
                     );
                 }
                 for item in items {
-                    self.check_expr(item, ctx, false, fpu_depth);
+                    self.check_expr(item, ctx, false, fpu_depth, visited);
                 }
                 return;
             }
@@ -1211,8 +2013,8 @@ impl<'a> DriverVerifier<'a> {
                         format!("{tag}: материализованный диапазон range_vec запрещён при alloc = false / @isr (разрешён только прямой цикл `for i in 0..N:`)"),
                     );
                 }
-                self.check_expr(start, ctx, false, fpu_depth);
-                self.check_expr(stop, ctx, false, fpu_depth);
+                self.check_expr(start, ctx, false, fpu_depth, visited);
+                self.check_expr(stop, ctx, false, fpu_depth, visited);
                 return;
             }
             ExprKind::Slice {
@@ -1240,15 +2042,15 @@ impl<'a> DriverVerifier<'a> {
                         "E_PANIC_FREE_UNWRAP: непроверенный срез xs[a:b] может паниковать (используйте split_at_checked)".to_string(),
                     );
                 }
-                self.check_expr(recv, ctx, false, fpu_depth);
+                self.check_expr(recv, ctx, false, fpu_depth, visited);
                 if let Some(s) = start {
-                    self.check_expr(s, ctx, false, fpu_depth);
+                    self.check_expr(s, ctx, false, fpu_depth, visited);
                 }
                 if let Some(e) = stop {
-                    self.check_expr(e, ctx, false, fpu_depth);
+                    self.check_expr(e, ctx, false, fpu_depth, visited);
                 }
                 if let Some(st) = step {
-                    self.check_expr(st, ctx, false, fpu_depth);
+                    self.check_expr(st, ctx, false, fpu_depth, visited);
                 }
                 return;
             }
@@ -1267,8 +2069,8 @@ impl<'a> DriverVerifier<'a> {
                         );
                     }
                 }
-                self.check_expr(recv, ctx, false, fpu_depth);
-                self.check_expr(index, ctx, false, fpu_depth);
+                self.check_expr(recv, ctx, false, fpu_depth, visited);
+                self.check_expr(index, ctx, false, fpu_depth, visited);
                 return;
             }
             ExprKind::Unwrap(inner) => {
@@ -1279,7 +2081,7 @@ impl<'a> DriverVerifier<'a> {
                         "E_PANIC_FREE_UNWRAP: постфиксное разыменование «!» запрещено при forbid_implicit_panics (используйте match или ?)".to_string(),
                     );
                 }
-                self.check_expr(inner, ctx, false, fpu_depth);
+                self.check_expr(inner, ctx, false, fpu_depth, visited);
                 return;
             }
             ExprKind::Binary { op, lhs, rhs } => {
@@ -1295,18 +2097,103 @@ impl<'a> DriverVerifier<'a> {
                         format!("{tag}: операция ++ / -- запрещена при alloc = false / @isr"),
                     );
                 }
-                if self.opts.forbid_implicit_panics
-                    && matches!(op, BinOp::Div | BinOp::Mod)
-                    && !self.is_safe_divisor(lhs, rhs)
-                {
+                self.check_panic_binop(expr.line, col, *op, lhs, rhs);
+                self.check_expr(lhs, ctx, false, fpu_depth, visited);
+                self.check_expr(rhs, ctx, false, fpu_depth, visited);
+                return;
+            }
+            ExprKind::IfExp {
+                cond,
+                then,
+                otherwise,
+            } => {
+                self.check_expr(cond, ctx, false, fpu_depth, visited);
+                let entry_depth = *fpu_depth;
+                let mut then_depth = entry_depth;
+                let mut else_depth = entry_depth;
+                self.check_expr(then, ctx, false, &mut then_depth, visited);
+                self.check_expr(otherwise, ctx, false, &mut else_depth, visited);
+                let then_never =
+                    self.analysis.expr_types.get(&then.id).is_some_and(|t| {
+                        matches!(self.analysis.table.resolve_default(t), Type::Never)
+                    });
+                let else_never = self
+                    .analysis
+                    .expr_types
+                    .get(&otherwise.id)
+                    .is_some_and(|t| matches!(self.analysis.table.resolve_default(t), Type::Never));
+                match (then_never, else_never) {
+                    (true, true) => {}
+                    (true, false) => *fpu_depth = else_depth,
+                    (false, true) => *fpu_depth = then_depth,
+                    (false, false) => {
+                        if self.opts.fpu_forbid && then_depth != else_depth {
+                            self.push_err(
+                                expr.line,
+                                col,
+                                "E_KERNEL_FPU_FORBIDDEN: несогласованное состояние `kernel_fpu_begin()`/`kernel_fpu_end()` по ветвям условного выражения".to_string(),
+                            );
+                        }
+                        *fpu_depth = then_depth;
+                    }
+                }
+                return;
+            }
+            ExprKind::Match { subject, arms } => {
+                self.check_expr(subject, ctx, false, fpu_depth, visited);
+                let subj_ty = self.match_subject_type(subject);
+                let exhaustive = subj_ty
+                    .as_ref()
+                    .is_some_and(|ty| self.match_expr_is_exhaustive(expr.id, ty, arms));
+                if self.opts.forbid_implicit_panics && !exhaustive {
                     self.push_err(
                         expr.line,
                         col,
-                        "E_PANIC_FREE_UNWRAP: непроверенное деление / или остаток % запрещены при forbid_implicit_panics (используйте NonZero* или checked_div/checked_rem)".to_string(),
+                        "E_PANIC_FREE_UNWRAP: неисчерпывающий `match` запрещён при forbid_implicit_panics".to_string(),
                     );
                 }
-                self.check_expr(lhs, ctx, false, fpu_depth);
-                self.check_expr(rhs, ctx, false, fpu_depth);
+                let entry_depth = *fpu_depth;
+                let mut out_depths: Vec<usize> = Vec::new();
+                for arm in arms {
+                    if ctx.no_fpu && pat_has_float(&arm.pat) {
+                        let tag = if ctx.in_isr {
+                            "E_ISR_FORBIDDEN (E_KERNEL_FPU_FORBIDDEN)"
+                        } else {
+                            "E_KERNEL_FPU_FORBIDDEN"
+                        };
+                        self.push_err(
+                            arm.body.line,
+                            col,
+                            format!(
+                                "{tag}: шаблон с плавающей точкой запрещён при fpu_forbid / @isr"
+                            ),
+                        );
+                    }
+                    let mut arm_depth = entry_depth;
+                    if let Some(g) = &arm.guard {
+                        self.check_expr(g, ctx, false, &mut arm_depth, visited);
+                    }
+                    self.check_expr(&arm.body, ctx, false, &mut arm_depth, visited);
+                    let arm_never = self.analysis.expr_types.get(&arm.body.id).is_some_and(|t| {
+                        matches!(self.analysis.table.resolve_default(t), Type::Never)
+                    });
+                    if !arm_never {
+                        out_depths.push(arm_depth);
+                    }
+                }
+                if !exhaustive {
+                    out_depths.push(entry_depth);
+                }
+                if let Some(&expected) = out_depths.first() {
+                    if self.opts.fpu_forbid && out_depths.iter().any(|&d| d != expected) {
+                        self.push_err(
+                            expr.line,
+                            col,
+                            "E_KERNEL_FPU_FORBIDDEN: несогласованное состояние `kernel_fpu_begin()`/`kernel_fpu_end()` по ветвям `match`".to_string(),
+                        );
+                    }
+                    *fpu_depth = expected;
+                }
                 return;
             }
             ExprKind::Lambda { body, .. } => {
@@ -1331,7 +2218,17 @@ impl<'a> DriverVerifier<'a> {
                         );
                     }
                 }
-                self.check_expr(body, ctx, false, fpu_depth);
+                let mut lambda_depth = 0usize;
+                let mut lambda_ctx = ctx;
+                lambda_ctx.loop_entry_depth = None;
+                self.check_expr(body, lambda_ctx, false, &mut lambda_depth, visited);
+                if self.opts.fpu_forbid && lambda_depth > 0 {
+                    self.push_err(
+                        expr.line,
+                        col,
+                        "E_KERNEL_FPU_FORBIDDEN: внутри лямбды вызов `kernel_fpu_begin()` не закрыт `kernel_fpu_end()`".to_string(),
+                    );
+                }
                 return;
             }
             ExprKind::Await(inner) => {
@@ -1343,7 +2240,7 @@ impl<'a> DriverVerifier<'a> {
                             .to_string(),
                     );
                 }
-                self.check_expr(inner, ctx, false, fpu_depth);
+                self.check_expr(inner, ctx, false, fpu_depth, visited);
                 return;
             }
             ExprKind::Attr { recv, name } if name == "await" => {
@@ -1355,13 +2252,18 @@ impl<'a> DriverVerifier<'a> {
                             .to_string(),
                     );
                 }
-                self.check_expr(recv, ctx, false, fpu_depth);
+                self.check_expr(recv, ctx, false, fpu_depth, visited);
                 return;
             }
             ExprKind::DoBlock { stmts, result } | ExprKind::UnsafeBlock { stmts, result } => {
-                self.check_stmts(stmts, ctx, fpu_depth);
-                if let Some(r) = result {
-                    self.check_expr(r, ctx, false, fpu_depth);
+                let block_div = self.check_stmts(stmts, ctx, fpu_depth, visited);
+                if let Some(r) = result
+                    && !block_div
+                {
+                    self.check_expr(r, ctx, false, fpu_depth, visited);
+                } else if let Some(r) = result {
+                    let mut dead_depth = *fpu_depth;
+                    self.check_expr(r, ctx, false, &mut dead_depth, visited);
                 }
                 return;
             }
@@ -1374,9 +2276,14 @@ impl<'a> DriverVerifier<'a> {
                             .to_string(),
                     );
                 }
-                self.check_stmts(stmts, ctx, fpu_depth);
-                if let Some(r) = result {
-                    self.check_expr(r, ctx, false, fpu_depth);
+                let block_div = self.check_stmts(stmts, ctx, fpu_depth, visited);
+                if let Some(r) = result
+                    && !block_div
+                {
+                    self.check_expr(r, ctx, false, fpu_depth, visited);
+                } else if let Some(r) = result {
+                    let mut dead_depth = *fpu_depth;
+                    self.check_expr(r, ctx, false, &mut dead_depth, visited);
                 }
                 return;
             }
@@ -1451,7 +2358,6 @@ impl<'a> DriverVerifier<'a> {
                     }
                 }
 
-                // Проверка блокирующих вызовов и IRQL / транзитивных эффектов
                 if (ctx.in_isr || ctx.caller_irql.is_some_and(|lvl| lvl >= 2))
                     && self.is_blocking_call(func)
                 {
@@ -1462,70 +2368,11 @@ impl<'a> DriverVerifier<'a> {
                     );
                 }
 
-                if let Some(target_key) = self.resolve_call_target(expr)
-                    && let Some(tmeta) = self.fn_metas.get(&target_key).cloned()
-                {
-                    if let (Some(c_lvl), Some(t_lvl)) = (ctx.caller_irql, tmeta.irql)
-                        && t_lvl < c_lvl
-                    {
-                        self.push_err(
-                            expr.line,
-                            col,
-                            format!(
-                                "E_ISR_FORBIDDEN: функция с IRQL={c_lvl} не может вызывать «{}» с более низким IRQL={t_lvl}",
-                                target_key.1
-                            ),
-                        );
-                    }
-                    if ctx.in_isr {
-                        if tmeta.is_blocking {
-                            self.push_err(
-                                expr.line,
-                                col,
-                                format!(
-                                    "E_ISR_FORBIDDEN: @isr не может вызывать блокирующую функцию «{}»",
-                                    target_key.1
-                                ),
-                            );
-                        }
-                        if tmeta.uses_alloc {
-                            self.push_err(
-                                expr.line,
-                                col,
-                                format!(
-                                    "E_NO_ALLOC_TYPE (E_ISR_FORBIDDEN): @isr не может вызывать аллоцирующую функцию «{}»",
-                                    target_key.1
-                                ),
-                            );
-                        }
-                        if tmeta.uses_fpu {
-                            self.push_err(
-                                expr.line,
-                                col,
-                                format!(
-                                    "E_ISR_FORBIDDEN (E_KERNEL_FPU_FORBIDDEN): @isr не может вызывать FPU-функцию «{}»",
-                                    target_key.1
-                                ),
-                            );
-                        }
-                    }
-                }
+                self.check_call_or_method_effects(expr, Some(func), false, "", ctx, *fpu_depth);
 
-                // Проверка extern "C" FPU-функции из изолированного подкрейта (требует kernel_fpu_begin/end)
-                if self.opts.fpu_forbid
-                    && *fpu_depth == 0
-                    && self.call_targets_isolated_fpu(expr, func)
-                {
-                    self.push_err(
-                        expr.line,
-                        col,
-                        "E_KERNEL_FPU_FORBIDDEN: вызов FPU-подкрейта в режиме fpu = \"forbid\" должен быть обёрнут в kernel_fpu_begin()/kernel_fpu_end()".to_string(),
-                    );
-                }
-
-                self.check_expr(func, ctx, false, fpu_depth);
+                self.check_expr(func, ctx, false, fpu_depth, visited);
                 for a in args {
-                    self.check_expr(&a.value, ctx, false, fpu_depth);
+                    self.check_expr(&a.value, ctx, false, fpu_depth, visited);
                 }
                 return;
             }
@@ -1555,33 +2402,10 @@ impl<'a> DriverVerifier<'a> {
                         ),
                     );
                 }
-                if let Some(target_key) = self.resolve_call_target(expr)
-                    && let Some(tmeta) = self.fn_metas.get(&target_key).cloned()
-                {
-                    if let (Some(c_lvl), Some(t_lvl)) = (ctx.caller_irql, tmeta.irql)
-                        && t_lvl < c_lvl
-                    {
-                        self.push_err(
-                            expr.line,
-                            col,
-                            format!(
-                                "E_ISR_FORBIDDEN: функция с IRQL={c_lvl} не может вызывать метод «{name}» с более низким IRQL={t_lvl}"
-                            ),
-                        );
-                    }
-                    if ctx.in_isr && tmeta.is_blocking {
-                        self.push_err(
-                            expr.line,
-                            col,
-                            format!(
-                                "E_ISR_FORBIDDEN: @isr не может вызывать блокирующий метод «{name}»"
-                            ),
-                        );
-                    }
-                }
-                self.check_expr(recv, ctx, false, fpu_depth);
+                self.check_call_or_method_effects(expr, None, true, name, ctx, *fpu_depth);
+                self.check_expr(recv, ctx, false, fpu_depth, visited);
                 for a in args {
-                    self.check_expr(&a.value, ctx, false, fpu_depth);
+                    self.check_expr(&a.value, ctx, false, fpu_depth, visited);
                 }
                 return;
             }
@@ -1589,12 +2413,14 @@ impl<'a> DriverVerifier<'a> {
         }
 
         expr.kind.for_each_child(&mut |child| {
-            self.check_expr(child, ctx, false, fpu_depth);
+            self.check_expr(child, ctx, false, fpu_depth, visited);
         });
     }
 
-    fn call_targets_isolated_fpu(&self, expr: &Expr, func: &Expr) -> bool {
-        if let Some(ResolvedRef::ExternalPath(full)) = self.analysis.resolved_refs.get(&func.id) {
+    fn call_targets_isolated_fpu(&self, expr: &Expr, func_opt: Option<&Expr>) -> bool {
+        if let Some(func) = func_opt
+            && let Some(ResolvedRef::ExternalPath(full)) = self.analysis.resolved_refs.get(&func.id)
+        {
             for meta in &self.opts.extern_metas {
                 if meta.effects.uses_float
                     && (full.starts_with(&format!("{}::", meta.module_name))

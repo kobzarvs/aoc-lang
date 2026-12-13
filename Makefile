@@ -174,10 +174,25 @@ ci:
 	$(PYTHON) editors/vscode/install.py --verify-only
 	$(MAKE) build-wasm-bundle
 	$(NPM) --prefix devtools run verify:wasm
-	node devtools/scripts/test-wasm.mjs --built
-	node devtools/scripts/test-wasm.mjs
-	node editors/vscode/test-run.cjs
+	$(NODE) devtools/scripts/test-wasm.mjs --built
+	$(NODE) devtools/scripts/test-wasm.mjs
+	$(NODE) editors/vscode/test-run.cjs
 	$(PYTHON) -m unittest discover -s editors/helix
+	@if [ ! -d editors/antigravity-plugin/server/node_modules ]; then \
+		$(NPM) --prefix editors/antigravity-plugin/server ci --omit=dev; \
+	fi
+	@if [ ! -d editors/antigravity-plugin/ui/node_modules ]; then \
+		$(NPM) --prefix editors/antigravity-plugin/ui ci; \
+	fi
+	$(NPM) --prefix editors/antigravity-plugin/ui run typecheck
+	$(NPM) --prefix editors/antigravity-plugin/ui run build
+	$(NODE) editors/antigravity-plugin/test/revisions.mjs
+	@tmp_agy_dir=$$(mktemp -d); \
+	rc=0; \
+	$(NODE) editors/antigravity-plugin/install.mjs --dest "$$tmp_agy_dir" && \
+	$(NODE) editors/antigravity-plugin/test/e2e.mjs --plugin-dir "$$tmp_agy_dir" || rc=$$?; \
+	rm -rf "$$tmp_agy_dir"; \
+	exit $$rc
 	@if [ ! -d docs/node_modules ]; then $(NPM) --prefix docs ci; fi
 	@if [ ! -d devtools/node_modules ]; then $(NPM) --prefix devtools ci; fi
 	$(NPM) --prefix devtools run typecheck

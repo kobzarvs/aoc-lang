@@ -8,7 +8,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::ast::*;
 use crate::diag::CompileError;
-use crate::infer::{Analysis, FnInfo, ParamMode, Scope, assigned_names};
+use crate::infer::{
+    Analysis, FnInfo, ParamMode, ResolvedRef, Scope, direct_non_let_assigned_names,
+    reassigned_param_names,
+};
 use crate::types::Type;
 
 pub type ParamAnalysis = HashMap<(Scope, String), Vec<ParamMode>>;
@@ -67,6 +70,35 @@ pub fn analyze_with_modules_and_impls(
     lowered: &HashMap<usize, Expr>,
     resolved_call_targets: &HashMap<usize, (Scope, String)>,
     impl_targets: &HashMap<usize, crate::types::TypeId>,
+) -> ParamAnalysis {
+    analyze_with_modules_and_sigs(
+        program,
+        modules,
+        root_module_id,
+        functions,
+        mutated,
+        names,
+        lowered,
+        resolved_call_targets,
+        impl_targets,
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn analyze_with_modules_and_sigs(
+    program: &Program,
+    modules: &[crate::module_graph::LoadedModule],
+    root_module_id: Option<usize>,
+    functions: &HashMap<(Scope, String), FnInfo>,
+    mutated: &HashSet<(Scope, String)>,
+    names: &HashMap<usize, String>,
+    lowered: &HashMap<usize, Expr>,
+    resolved_call_targets: &HashMap<usize, (Scope, String)>,
+    impl_targets: &HashMap<usize, crate::types::TypeId>,
+    explicit_ownerships: &HashMap<(Scope, String), Vec<OwnershipMode>>,
+    typed_assign_vars: &HashMap<usize, String>,
 ) -> ParamAnalysis {
     // ключ функции — её параметры и тело
     let mut signatures: Vec<(Scope, Scope, Vec<String>, &[Stmt])> = Vec::new();
@@ -129,24 +161,40 @@ pub fn analyze_with_modules_and_impls(
 
     // прямые изменения: параметр меняется на месте в теле своей функции
     let mut changing: HashMap<(Scope, String), HashSet<usize>> = HashMap::new();
+    for (key, ownerships) in explicit_ownerships {
+        for (idx, mode) in ownerships.iter().enumerate() {
+            if *mode == OwnershipMode::Mut {
+                changing.entry(key.clone()).or_default().insert(idx);
+            }
+        }
+    }
     let mut reassigned: HashMap<(Scope, String), HashSet<usize>> = HashMap::new();
     for (_, scope, params, body) in &signatures {
         let key = fn_key(scope);
-        let mut assigned = assigned_names(body);
-        // Присваивания параметрам внутри выражений `do { ... }` также требуют `ParamMode::Value`.
+        let mut assigned = reassigned_param_names(body);
+        // Присваивания параметрам внутри выражений `do { ... }` также требуют `ParamMode::Value`,
+        // но затенённые лямбдой, циклом или `let` присваивания внешний параметр не затрагивают.
         let mut bound = Vec::new();
-        walk_statements_scoped(body, lowered, &mut bound, &mut |sub, _| match &sub.kind {
-            ExprKind::DoBlock { stmts, .. }
-            | ExprKind::UnsafeBlock { stmts, .. }
-            | ExprKind::AsyncBlock { stmts, .. } => {
-                for n in assigned_names(stmts) {
-                    if params.contains(&n) {
-                        assigned.insert(n);
-                    }
+        walk_statements_scoped(
+            body,
+            lowered,
+            &mut bound,
+            &mut |sub, bound| match &sub.kind {
+                ExprKind::DoBlock { stmts, .. }
+                | ExprKind::UnsafeBlock { stmts, .. }
+                | ExprKind::AsyncBlock { stmts, .. } => {
+                    collect_unshadowed_reassigned_in_block(
+                        stmts,
+                        params,
+                        names,
+                        typed_assign_vars,
+                        bound,
+                        &mut assigned,
+                    );
                 }
-            }
-            _ => {}
-        });
+                _ => {}
+            },
+        );
         for (index, param) in params.iter().enumerate() {
             if mutated.contains(&(scope.clone(), param.clone())) {
                 changing.entry(key.clone()).or_default().insert(index);
@@ -278,45 +326,6 @@ fn fn_key(scope: &Scope) -> (Scope, String) {
     }
 }
 
-fn body_of<'p>(
-    program: &'p Program,
-    modules: &'p [crate::module_graph::LoadedModule],
-    root_module_id: Option<usize>,
-    scope: &Scope,
-) -> &'p [Stmt] {
-    match scope {
-        Scope::Fn { section, name } => program
-            .section(*section)
-            .and_then(|s| {
-                s.body.iter().find_map(|stmt| match &stmt.kind {
-                    StmtKind::FnDef { name: n, body, .. } if n == name => Some(body.as_slice()),
-                    _ => None,
-                })
-            })
-            .unwrap_or(&[]),
-        Scope::ModFn { module_id, name } => {
-            let items = if root_module_id == Some(*module_id) {
-                &program.items
-            } else if let Some(m) = modules.get(*module_id) {
-                &m.program.items
-            } else {
-                return &[];
-            };
-            items
-                .iter()
-                .find_map(|item| match item {
-                    TopItem::Fn { stmt, .. } => match &stmt.kind {
-                        StmtKind::FnDef { name: n, body, .. } if n == name => Some(body.as_slice()),
-                        _ => None,
-                    },
-                    _ => None,
-                })
-                .unwrap_or(&[])
-        }
-        _ => unreachable!(),
-    }
-}
-
 /// Вызов, передающий параметр вызывающей функции в параметр вызываемой:
 /// (вызывающая, номер параметра, вызываемая, номер параметра).
 type Edge = ((Scope, String), usize, (Scope, String), usize);
@@ -324,60 +333,6 @@ type Edge = ((Scope, String), usize, (Scope, String), usize);
 /// Копируемые типы передаются по значению.
 fn is_copy(ty: &Type) -> bool {
     crate::codegen::is_copy(ty)
-}
-
-fn walk_statements(stmts: &[Stmt], lowered: &HashMap<usize, Expr>, visit: &mut impl FnMut(&Expr)) {
-    for stmt in stmts {
-        match &stmt.kind {
-            StmtKind::Assign { targets, value } => {
-                targets.iter().for_each(|t| walk_expr(t, lowered, visit));
-                walk_expr(value, lowered, visit);
-            }
-            StmtKind::TypedAssign { value, .. } => {
-                walk_expr(value, lowered, visit);
-            }
-            StmtKind::AugAssign { target, value, .. } => {
-                walk_expr(target, lowered, visit);
-                walk_expr(value, lowered, visit);
-            }
-            StmtKind::Expr(expr) | StmtKind::Assert(expr) => walk_expr(expr, lowered, visit),
-            StmtKind::If { arms, otherwise } => {
-                for (cond, body) in arms {
-                    walk_expr(cond.expr(), lowered, visit);
-                    walk_statements(body, lowered, visit);
-                }
-                otherwise
-                    .iter()
-                    .for_each(|body| walk_statements(body, lowered, visit));
-            }
-            StmtKind::Match { subject, arms } => {
-                walk_expr(subject, lowered, visit);
-                for arm in arms {
-                    arm.guard.iter().for_each(|g| walk_expr(g, lowered, visit));
-                    walk_statements(&arm.body, lowered, visit);
-                }
-            }
-            StmtKind::While { cond, body } => {
-                walk_expr(cond.expr(), lowered, visit);
-                walk_statements(body, lowered, visit);
-            }
-            StmtKind::For { iter, body, .. } => {
-                walk_expr(iter, lowered, visit);
-                walk_statements(body, lowered, visit);
-            }
-            StmtKind::Return(value) => value.iter().for_each(|e| walk_expr(e, lowered, visit)),
-            StmtKind::Unsafe { body } => walk_statements(body, lowered, visit),
-            StmtKind::When {
-                body, otherwise, ..
-            } => {
-                walk_statements(body, lowered, visit);
-                otherwise
-                    .iter()
-                    .for_each(|b| walk_statements(b, lowered, visit));
-            }
-            StmtKind::FnDef { .. } | StmtKind::Break | StmtKind::Continue | StmtKind::Pass => {}
-        }
-    }
 }
 
 /// Обходит выражение и все вложенные, вызывая `visit` для каждого узла.
@@ -802,25 +757,41 @@ pub(crate) fn record_indirect_common_mutations_with_modules(
             };
             let mut bound = Vec::new();
             walk_statements_scoped(body, lowered, &mut bound, &mut |expr, bound| {
-                let ExprKind::Call { func, args } = &expr.kind else {
-                    return;
-                };
-                let Some(key) = resolve_callee_expr(&owner, func, functions, resolved_call_targets)
-                else {
-                    return;
+                let (key, call_args): ((Scope, String), Vec<&Expr>) = match &expr.kind {
+                    ExprKind::Call { func, args } => {
+                        let Some(key) =
+                            resolve_callee_expr(&owner, func, functions, resolved_call_targets)
+                        else {
+                            return;
+                        };
+                        (key, args.iter().map(|a| &a.value).collect())
+                    }
+                    ExprKind::Method { recv, args, .. } => {
+                        let Some(key) = resolved_call_targets.get(&expr.id).cloned() else {
+                            return;
+                        };
+                        let arity = functions.get(&key).map_or(0, |f| f.params.len());
+                        let mut all = Vec::with_capacity(args.len() + 1);
+                        if arity == args.len() + 1 {
+                            all.push(recv.as_ref());
+                        }
+                        all.extend(args.iter().map(|a| &a.value));
+                        (key, all)
+                    }
+                    _ => return,
                 };
                 let Some(param_modes) = modes.get(&key) else {
                     return;
                 };
-                if param_modes.len() != args.len() {
+                if param_modes.len() != call_args.len() {
                     return;
                 }
-                for (idx, arg) in args.iter().enumerate() {
+                for (idx, arg_expr) in call_args.iter().enumerate() {
                     if param_modes[idx] != ParamMode::Mutate {
                         continue;
                     }
                     if let Some(x) = is_common_root(
-                        &arg.value,
+                        arg_expr,
                         lowered,
                         &common,
                         vars,
@@ -847,10 +818,12 @@ fn transitive_common_access(
     program: &Program,
     functions: &HashMap<(Scope, String), FnInfo>,
     lowered: &HashMap<usize, Expr>,
+    resolved_call_targets: &HashMap<usize, (Scope, String)>,
     common_reads: &HashMap<Scope, BTreeSet<String>>,
     mutated_where: &HashMap<Scope, BTreeSet<String>>,
     lambda_roots: &HashMap<Scope, Scope>,
     vars: &HashMap<(Scope, String), Type>,
+    names: &HashMap<usize, String>,
     common: &BTreeSet<String>,
 ) -> CommonAccess {
     let mut trans_reads: HashMap<(Scope, String), BTreeSet<String>> = HashMap::new();
@@ -861,7 +834,7 @@ fn transitive_common_access(
         {
             let key = (section_scope(*section), name.clone());
             for n in read_names {
-                if common.contains(n) {
+                if common.contains(n) && !vars.contains_key(&(owner.clone(), n.clone())) {
                     trans_reads
                         .entry(key.clone())
                         .or_default()
@@ -889,23 +862,29 @@ fn transitive_common_access(
     for section in &program.sections {
         let owner = section_scope(section.kind);
         for stmt in &section.body {
-            let StmtKind::FnDef { name, body, .. } = &stmt.kind else {
+            let StmtKind::FnDef { name, params, body } = &stmt.kind else {
                 continue;
             };
+            let fn_scope = Scope::Fn {
+                section: section.kind,
+                name: name.clone(),
+            };
             let caller = (owner.clone(), name.clone());
-            let mut callees = Vec::new();
-            walk_statements(body, lowered, &mut |expr| {
-                if let ExprKind::Call { func, .. } = &expr.kind
-                    && let ExprKind::Name(callee) = &func.kind
-                {
-                    callees.push(callee.clone());
+            let mut bound: Vec<&[String]> = vec![params.as_slice()];
+            walk_statements_scoped(body, lowered, &mut bound, &mut |expr, bound| {
+                if let ExprKind::Call { func, .. } = &expr.kind {
+                    if let Some(target) = resolved_call_targets.get(&func.id) {
+                        edges.push((caller.clone(), target.clone()));
+                    } else if let ExprKind::Name(callee) = &func.kind
+                        && !vars.contains_key(&(fn_scope.clone(), callee.clone()))
+                        && !bound.iter().any(|ps| ps.iter().any(|p| p == callee))
+                        && !names.get(&func.id).is_some_and(|n| n.contains('#'))
+                        && let Some(target) = resolve_callee(&owner, callee, functions)
+                    {
+                        edges.push((caller.clone(), target));
+                    }
                 }
             });
-            for callee in callees {
-                if let Some(target) = resolve_callee(&owner, &callee, functions) {
-                    edges.push((caller.clone(), target));
-                }
-            }
         }
     }
     propagate_access(&mut trans_reads, &edges);
@@ -938,6 +917,8 @@ fn is_mutating_method(name: &str) -> bool {
     matches!(
         name,
         "append"
+            | "push"
+            | "clear"
             | "extend"
             | "pop"
             | "insert"
@@ -955,6 +936,331 @@ fn is_mutating_method(name: &str) -> bool {
     )
 }
 
+fn collect_unshadowed_reassigned_in_block(
+    stmts: &[Stmt],
+    params: &[String],
+    names: &HashMap<usize, String>,
+    typed_assign_vars: &HashMap<usize, String>,
+    bound: &[&[String]],
+    out: &mut HashSet<String>,
+) {
+    fn target_exprs<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+        match &expr.kind {
+            ExprKind::Name(_) => out.push(expr),
+            ExprKind::Tuple(parts) => {
+                for p in parts {
+                    target_exprs(p, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn walk(
+        stmts: &[Stmt],
+        params: &[String],
+        names: &HashMap<usize, String>,
+        typed_assign_vars: &HashMap<usize, String>,
+        bound: &[&[String]],
+        inherited_let: &HashSet<String>,
+        out: &mut HashSet<String>,
+    ) {
+        let mut let_bound: HashSet<String> = inherited_let.clone();
+        for stmt in stmts {
+            match &stmt.kind {
+                StmtKind::Unsafe { body } => walk(
+                    body,
+                    params,
+                    names,
+                    typed_assign_vars,
+                    bound,
+                    &let_bound,
+                    out,
+                ),
+                StmtKind::When {
+                    body, otherwise, ..
+                } => {
+                    walk(
+                        body,
+                        params,
+                        names,
+                        typed_assign_vars,
+                        bound,
+                        &let_bound,
+                        out,
+                    );
+                    if let Some(alt) = otherwise {
+                        walk(
+                            alt,
+                            params,
+                            names,
+                            typed_assign_vars,
+                            bound,
+                            &let_bound,
+                            out,
+                        );
+                    }
+                }
+                StmtKind::Assign { targets, .. } => {
+                    let mut leaves = Vec::new();
+                    for t in targets {
+                        target_exprs(t, &mut leaves);
+                    }
+                    for leaf in leaves {
+                        if let ExprKind::Name(n) = &leaf.kind
+                            && n != "_"
+                            && params.contains(n)
+                            && !let_bound.contains(n)
+                            && !bound.iter().any(|ps| ps.iter().any(|p| p == n))
+                            && !names.get(&leaf.id).is_some_and(|s| s.contains('#'))
+                        {
+                            out.insert(n.clone());
+                        }
+                    }
+                }
+                StmtKind::TypedAssign {
+                    name, is_let: true, ..
+                } => {
+                    if name != "_" {
+                        let_bound.insert(name.clone());
+                    }
+                }
+                StmtKind::TypedAssign {
+                    name,
+                    is_let: false,
+                    ..
+                } => {
+                    if name != "_"
+                        && params.contains(name)
+                        && !let_bound.contains(name)
+                        && !bound.iter().any(|ps| ps.iter().any(|p| p == name))
+                        && !typed_assign_vars
+                            .get(&stmt.id)
+                            .is_some_and(|s| s.contains('#'))
+                    {
+                        out.insert(name.clone());
+                    }
+                }
+                StmtKind::AugAssign { target, .. } => {
+                    let mut leaves = Vec::new();
+                    target_exprs(target, &mut leaves);
+                    for leaf in leaves {
+                        if let ExprKind::Name(n) = &leaf.kind
+                            && n != "_"
+                            && params.contains(n)
+                            && !let_bound.contains(n)
+                            && !bound.iter().any(|ps| ps.iter().any(|p| p == n))
+                            && !names.get(&leaf.id).is_some_and(|s| s.contains('#'))
+                        {
+                            out.insert(n.clone());
+                        }
+                    }
+                }
+                StmtKind::If { arms, otherwise } => {
+                    for (cond, body) in arms {
+                        let mut pat_names = HashSet::new();
+                        if let Cond::Let { pattern, .. } = cond {
+                            collect_pat_names(pattern, &mut pat_names);
+                        }
+                        if pat_names.is_empty() {
+                            walk(
+                                body,
+                                params,
+                                names,
+                                typed_assign_vars,
+                                bound,
+                                &let_bound,
+                                out,
+                            );
+                        } else {
+                            let extra: Vec<String> = pat_names.into_iter().collect();
+                            let mut next_bound = bound.to_vec();
+                            next_bound.push(&extra);
+                            walk(
+                                body,
+                                params,
+                                names,
+                                typed_assign_vars,
+                                &next_bound,
+                                &let_bound,
+                                out,
+                            );
+                        }
+                    }
+                    if let Some(alt) = otherwise {
+                        walk(
+                            alt,
+                            params,
+                            names,
+                            typed_assign_vars,
+                            bound,
+                            &let_bound,
+                            out,
+                        );
+                    }
+                }
+                StmtKind::While { cond, body } => {
+                    let mut pat_names = HashSet::new();
+                    if let Cond::Let { pattern, .. } = cond {
+                        collect_pat_names(pattern, &mut pat_names);
+                    }
+                    if pat_names.is_empty() {
+                        walk(
+                            body,
+                            params,
+                            names,
+                            typed_assign_vars,
+                            bound,
+                            &let_bound,
+                            out,
+                        );
+                    } else {
+                        let extra: Vec<String> = pat_names.into_iter().collect();
+                        let mut next_bound = bound.to_vec();
+                        next_bound.push(&extra);
+                        walk(
+                            body,
+                            params,
+                            names,
+                            typed_assign_vars,
+                            &next_bound,
+                            &let_bound,
+                            out,
+                        );
+                    }
+                }
+                StmtKind::For { pattern, body, .. } => {
+                    let mut pat_names = HashSet::new();
+                    collect_pat_names(pattern, &mut pat_names);
+                    if pat_names.is_empty() {
+                        walk(
+                            body,
+                            params,
+                            names,
+                            typed_assign_vars,
+                            bound,
+                            &let_bound,
+                            out,
+                        );
+                    } else {
+                        let extra: Vec<String> = pat_names.into_iter().collect();
+                        let mut next_bound = bound.to_vec();
+                        next_bound.push(&extra);
+                        walk(
+                            body,
+                            params,
+                            names,
+                            typed_assign_vars,
+                            &next_bound,
+                            &let_bound,
+                            out,
+                        );
+                    }
+                }
+                StmtKind::Match { arms, .. } => {
+                    for arm in arms {
+                        let mut pat_names = HashSet::new();
+                        collect_match_pat_names(&arm.pat, &mut pat_names);
+                        if pat_names.is_empty() {
+                            walk(
+                                &arm.body,
+                                params,
+                                names,
+                                typed_assign_vars,
+                                bound,
+                                &let_bound,
+                                out,
+                            );
+                        } else {
+                            let extra: Vec<String> = pat_names.into_iter().collect();
+                            let mut next_bound = bound.to_vec();
+                            next_bound.push(&extra);
+                            walk(
+                                &arm.body,
+                                params,
+                                names,
+                                typed_assign_vars,
+                                &next_bound,
+                                &let_bound,
+                                out,
+                            );
+                        }
+                    }
+                }
+                StmtKind::FnDef { body, .. } => walk(
+                    body,
+                    params,
+                    names,
+                    typed_assign_vars,
+                    bound,
+                    &let_bound,
+                    out,
+                ),
+                _ => {}
+            }
+        }
+    }
+    let empty_let = HashSet::new();
+    walk(
+        stmts,
+        params,
+        names,
+        typed_assign_vars,
+        bound,
+        &empty_let,
+        out,
+    );
+}
+
+fn collect_pat_names(pattern: &Pattern, out: &mut HashSet<String>) {
+    match pattern {
+        Pattern::Wild => {}
+        Pattern::Name(n) => {
+            out.insert(n.clone());
+        }
+        Pattern::Tuple { parts, .. } => {
+            for p in parts {
+                collect_pat_names(p, out);
+            }
+        }
+    }
+}
+
+fn collect_match_pat_names(pat: &MatchPat, out: &mut HashSet<String>) {
+    match pat {
+        MatchPat::Name(n) => {
+            out.insert(n.clone());
+        }
+        MatchPat::Tuple(ps) | MatchPat::Or(ps) => {
+            for p in ps {
+                collect_match_pat_names(p, out);
+            }
+        }
+        MatchPat::List { prefix, rest } => {
+            for p in prefix {
+                collect_match_pat_names(p, out);
+            }
+            if let Some(r) = rest {
+                collect_match_pat_names(r, out);
+            }
+        }
+        MatchPat::Parse { inner: Some(p), .. } => {
+            collect_match_pat_names(p, out);
+        }
+        MatchPat::Parse { inner: None, .. } => {}
+        MatchPat::Variant { args, .. } => {
+            for a in args {
+                collect_match_pat_names(a, out);
+            }
+        }
+        MatchPat::Struct { fields, .. } => {
+            for (_, p) in fields {
+                collect_match_pat_names(p, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_inline_callback_mutations(
     containers: &[&Expr],
@@ -970,6 +1276,7 @@ fn check_inline_callback_mutations(
     names: &HashMap<usize, String>,
     lowered: &HashMap<usize, Expr>,
     stored_lambdas: &HashSet<usize>,
+    typed_assign_vars: &HashMap<usize, String>,
     errors: &mut Vec<CompileError>,
 ) {
     let outer_depth = outer_bound.len();
@@ -1030,53 +1337,140 @@ fn check_inline_callback_mutations(
                         ExprKind::DoBlock { stmts, .. }
                         | ExprKind::UnsafeBlock { stmts, .. }
                         | ExprKind::AsyncBlock { stmts, .. } => {
-                            let mut check_stmts = |ss: &[Stmt]| {
-                                fn walk_targets(ss: &[Stmt], f: &mut impl FnMut(&Expr)) {
-                                    for s in ss {
-                                        match &s.kind {
-                                            StmtKind::Assign { targets, .. } => {
-                                                for t in targets {
-                                                    f(t);
+                            fn walk_targets(
+                                ss: &[Stmt],
+                                root_name: &str,
+                                container_internal: Option<&str>,
+                                outer_shadowed: bool,
+                                typed_assign_vars: &HashMap<usize, String>,
+                                same_var: &impl Fn(&Expr) -> bool,
+                                mutated: &mut bool,
+                            ) {
+                                for s in ss {
+                                    if *mutated {
+                                        return;
+                                    }
+                                    match &s.kind {
+                                        StmtKind::Assign { targets, .. } => {
+                                            for t in targets {
+                                                if same_var(t) {
+                                                    *mutated = true;
+                                                    return;
                                                 }
                                             }
-                                            StmtKind::AugAssign { target, .. } => f(target),
-                                            StmtKind::If { arms, otherwise } => {
-                                                for (_, b) in arms {
-                                                    walk_targets(b, f);
-                                                }
-                                                if let Some(b) = otherwise {
-                                                    walk_targets(b, f);
-                                                }
-                                            }
-                                            StmtKind::Match { arms, .. } => {
-                                                for a in arms {
-                                                    walk_targets(&a.body, f);
-                                                }
-                                            }
-                                            StmtKind::While { body, .. }
-                                            | StmtKind::For { body, .. }
-                                            | StmtKind::Unsafe { body } => {
-                                                walk_targets(body, f);
-                                            }
-                                            StmtKind::When {
-                                                body, otherwise, ..
-                                            } => {
-                                                walk_targets(body, f);
-                                                if let Some(b) = otherwise {
-                                                    walk_targets(b, f);
-                                                }
-                                            }
-                                            _ => {}
                                         }
+                                        StmtKind::TypedAssign {
+                                            is_let: false,
+                                            name,
+                                            ..
+                                        } if name != "_"
+                                            && name == root_name
+                                            && !outer_shadowed =>
+                                        {
+                                            let internal =
+                                                typed_assign_vars.get(&s.id).map(String::as_str);
+                                            if internal.is_none() || internal == container_internal
+                                            {
+                                                *mutated = true;
+                                                return;
+                                            }
+                                        }
+                                        StmtKind::AugAssign { target, .. } => {
+                                            if same_var(target) {
+                                                *mutated = true;
+                                                return;
+                                            }
+                                        }
+                                        StmtKind::If { arms, otherwise } => {
+                                            for (_, b) in arms {
+                                                walk_targets(
+                                                    b,
+                                                    root_name,
+                                                    container_internal,
+                                                    outer_shadowed,
+                                                    typed_assign_vars,
+                                                    same_var,
+                                                    mutated,
+                                                );
+                                            }
+                                            if let Some(b) = otherwise {
+                                                walk_targets(
+                                                    b,
+                                                    root_name,
+                                                    container_internal,
+                                                    outer_shadowed,
+                                                    typed_assign_vars,
+                                                    same_var,
+                                                    mutated,
+                                                );
+                                            }
+                                        }
+                                        StmtKind::Match { arms, .. } => {
+                                            for a in arms {
+                                                walk_targets(
+                                                    &a.body,
+                                                    root_name,
+                                                    container_internal,
+                                                    outer_shadowed,
+                                                    typed_assign_vars,
+                                                    same_var,
+                                                    mutated,
+                                                );
+                                            }
+                                        }
+                                        StmtKind::While { body, .. }
+                                        | StmtKind::For { body, .. }
+                                        | StmtKind::Unsafe { body } => {
+                                            walk_targets(
+                                                body,
+                                                root_name,
+                                                container_internal,
+                                                outer_shadowed,
+                                                typed_assign_vars,
+                                                same_var,
+                                                mutated,
+                                            );
+                                        }
+                                        StmtKind::When {
+                                            body, otherwise, ..
+                                        } => {
+                                            walk_targets(
+                                                body,
+                                                root_name,
+                                                container_internal,
+                                                outer_shadowed,
+                                                typed_assign_vars,
+                                                same_var,
+                                                mutated,
+                                            );
+                                            if let Some(b) = otherwise {
+                                                walk_targets(
+                                                    b,
+                                                    root_name,
+                                                    container_internal,
+                                                    outer_shadowed,
+                                                    typed_assign_vars,
+                                                    same_var,
+                                                    mutated,
+                                                );
+                                            }
+                                        }
+                                        _ => {}
                                     }
                                 }
-                                walk_targets(ss, &mut |t| {
-                                    if same_var(t) {
-                                        mutated = true;
-                                    }
-                                });
-                            };
-                            check_stmts(stmts);
+                            }
+                            let outer_shadowed = inner_bound[outer_depth..]
+                                .iter()
+                                .any(|ps| ps.iter().any(|p| p == root_name));
+                            walk_targets(
+                                stmts,
+                                root_name,
+                                names.get(&container_root.id).map(String::as_str),
+                                outer_shadowed,
+                                typed_assign_vars,
+                                &same_var,
+                                &mut mutated,
+                            );
                         }
                         ExprKind::Call {
                             func,
@@ -1230,6 +1624,53 @@ pub fn aliasing_errors_with_modules_and_impls(
     constants: &BTreeSet<String>,
     stored_lambdas: &HashSet<usize>,
 ) -> Vec<CompileError> {
+    aliasing_errors_full(
+        program,
+        modules,
+        root_module_id,
+        functions,
+        modes,
+        vars,
+        expr_types,
+        names,
+        lowered,
+        resolved_call_targets,
+        impl_targets,
+        common_reads,
+        mutated_where,
+        lambda_roots,
+        constants,
+        stored_lambdas,
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn aliasing_errors_full(
+    program: &Program,
+    modules: &[crate::module_graph::LoadedModule],
+    root_module_id: Option<usize>,
+    functions: &HashMap<(Scope, String), FnInfo>,
+    modes: &HashMap<(Scope, String), Vec<ParamMode>>,
+    vars: &HashMap<(Scope, String), Type>,
+    expr_types: &HashMap<usize, Type>,
+    names: &HashMap<usize, String>,
+    lowered: &HashMap<usize, Expr>,
+    resolved_call_targets: &HashMap<usize, (Scope, String)>,
+    impl_targets: &HashMap<usize, crate::types::TypeId>,
+    common_reads: &HashMap<Scope, BTreeSet<String>>,
+    mutated_where: &HashMap<Scope, BTreeSet<String>>,
+    lambda_roots: &HashMap<Scope, Scope>,
+    constants: &BTreeSet<String>,
+    stored_lambdas: &HashSet<usize>,
+    module_constants: &HashSet<(usize, String)>,
+    imported_consts_by_mod: &HashMap<usize, HashMap<String, (usize, String)>>,
+    resolved_refs: &HashMap<usize, ResolvedRef>,
+    typed_assign_vars: &HashMap<usize, String>,
+) -> Vec<CompileError> {
     let common: BTreeSet<String> = vars
         .keys()
         .filter(|(scope, name)| *scope == Scope::Common && !name.contains('#'))
@@ -1239,14 +1680,42 @@ pub fn aliasing_errors_with_modules_and_impls(
         program,
         functions,
         lowered,
+        resolved_call_targets,
         common_reads,
         mutated_where,
         lambda_roots,
         vars,
+        names,
         &common,
     );
+    let visible_consts_for_owner = |owner: &Scope| -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        let mod_id = match owner {
+            Scope::Module(m) => Some(*m),
+            _ => {
+                out.extend(constants.iter().cloned());
+                root_module_id
+            }
+        };
+        if let Some(mid) = mod_id {
+            for (m, cname) in module_constants {
+                if *m == mid {
+                    out.insert(cname.clone());
+                }
+            }
+            if let Some(imports) = imported_consts_by_mod.get(&mid) {
+                for (alias, (target_id, orig_name)) in imports {
+                    if module_constants.contains(&(*target_id, orig_name.clone())) {
+                        out.insert(alias.clone());
+                    }
+                }
+            }
+        }
+        out
+    };
     let mut errors = Vec::new();
     let mut check = |body: &[Stmt], scope: &Scope, caller_fn_scope: Option<&Scope>| {
+        let visible_consts = visible_consts_for_owner(scope);
         let mut bound = Vec::new();
         walk_statements_scoped(body, lowered, &mut bound, &mut |expr, bound| {
             let (callee, key, call_args): (String, (Scope, String), Vec<&Expr>) = match &expr.kind {
@@ -1280,6 +1749,7 @@ pub fn aliasing_errors_with_modules_and_impls(
                             names,
                             lowered,
                             stored_lambdas,
+                            typed_assign_vars,
                             &mut errors,
                         );
                         return;
@@ -1319,6 +1789,7 @@ pub fn aliasing_errors_with_modules_and_impls(
                                 names,
                                 lowered,
                                 stored_lambdas,
+                                typed_assign_vars,
                                 &mut errors,
                             );
                         }
@@ -1356,23 +1827,30 @@ pub fn aliasing_errors_with_modules_and_impls(
                         ),
                     ));
                 }
-                if *mode == ParamMode::Mutate
-                    && let Some(c) = is_common_root(
+                if *mode == ParamMode::Mutate {
+                    if let Some(c) = is_common_root(
                         arg_expr,
                         lowered,
-                        constants,
+                        &visible_consts,
                         vars,
                         names,
                         caller_fn_scope,
                         bound,
-                    )
-                {
-                    errors.push(error_at_expr(
-                        arg_expr,
-                        format!(
-                            "константу «{c}» нельзя передавать в «{callee}», которая меняет аргумент — скопируйте её в переменную"
-                        ),
-                    ));
+                    ) {
+                        errors.push(error_at_expr(
+                            arg_expr,
+                            format!(
+                                "константу «{c}» нельзя передавать в «{callee}», которая меняет аргумент — скопируйте её в переменную"
+                            ),
+                        ));
+                    } else if let Some(c) = mod_const_path_root(arg_expr, lowered, resolved_refs) {
+                        errors.push(error_at_expr(
+                            arg_expr,
+                            format!(
+                                "константу «{c}» нельзя передавать в «{callee}», которая меняет аргумент — скопируйте её в переменную"
+                            ),
+                        ));
+                    }
                 }
             }
             for first in 0..call_args.len() {
@@ -1540,44 +2018,58 @@ pub fn ctx_mutable(
     lambda_roots: &HashMap<Scope, Scope>,
     common: &BTreeSet<String>,
 ) -> HashSet<(Scope, String)> {
-    let mut signatures: Vec<(Scope, Scope, String)> = Vec::new();
+    let mut signatures: Vec<(Scope, Scope, Vec<String>, &[Stmt])> = Vec::new();
+    let mut fn_shadows: HashMap<(Scope, String), HashSet<String>> = HashMap::new();
     for section in &program.sections {
         let owner = match section.kind {
             SectionKind::Const | SectionKind::Common => Scope::Common,
             other => Scope::Part(other),
         };
         for stmt in &section.body {
-            if let StmtKind::FnDef { name, .. } = &stmt.kind {
+            if let StmtKind::FnDef { name, params, body } = &stmt.kind {
+                let mut shadowed = direct_non_let_assigned_names(body);
+                for p in params {
+                    shadowed.insert(p.clone());
+                }
+                fn_shadows.insert((owner.clone(), name.clone()), shadowed);
                 signatures.push((
                     owner.clone(),
                     Scope::Fn {
                         section: section.kind,
                         name: name.clone(),
                     },
-                    name.clone(),
+                    params.clone(),
+                    body.as_slice(),
                 ));
             }
         }
     }
     let mut direct: HashSet<(Scope, String)> = HashSet::new();
     for (scope, names) in mutated_where {
-        if names.iter().any(|n| common.contains(n)) {
-            // место изменения — сама функция или стрелочная функция в ней
-            let owner = lambda_roots.get(scope).unwrap_or(scope);
-            if let Scope::Fn { section, name } = owner
-                && !name.starts_with('λ')
-            {
-                let key = match section {
+        // место изменения — сама функция или стрелочная функция в ней
+        let owner = lambda_roots.get(scope).unwrap_or(scope);
+        if let Scope::Fn { section, name } = owner
+            && !name.starts_with('λ')
+        {
+            let key = (
+                match section {
                     SectionKind::Const | SectionKind::Common => Scope::Common,
                     other => Scope::Part(*other),
-                };
-                direct.insert((key, name.clone()));
+                },
+                name.clone(),
+            );
+            let shadowed = fn_shadows.get(&key);
+            if names
+                .iter()
+                .any(|n| common.contains(n) && !shadowed.is_some_and(|s| s.contains(n)))
+            {
+                direct.insert(key);
             }
         }
     }
     // вызовы между функциями пользователя
     let mut edges: Vec<((Scope, String), (Scope, String))> = Vec::new();
-    for (owner, scope, _) in &signatures {
+    for (owner, scope, params, body) in &signatures {
         let caller = match scope {
             Scope::Fn { section, name } => (
                 match section {
@@ -1588,14 +2080,12 @@ pub fn ctx_mutable(
             ),
             _ => unreachable!(),
         };
+        let fn_shadowed: Vec<String> = fn_shadows
+            .get(&caller)
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_else(|| params.clone());
         let mut callees = Vec::new();
-        walk_statements(body_of(program, &[], None, scope), lowered, &mut |expr| {
-            if let ExprKind::Call { func, .. } = &expr.kind
-                && let ExprKind::Name(callee) = &func.kind
-            {
-                callees.push(callee.clone());
-            }
-        });
+        collect_unshadowed_callees(body, lowered, &[&fn_shadowed], &mut callees);
         for callee in callees {
             if functions.contains_key(&(owner.clone(), callee.clone())) {
                 edges.push((caller.clone(), (owner.clone(), callee)));
@@ -1618,6 +2108,264 @@ pub fn ctx_mutable(
         }
     }
     direct
+}
+
+fn mod_const_path_root(
+    expr: &Expr,
+    lowered: &HashMap<usize, Expr>,
+    resolved_refs: &HashMap<usize, ResolvedRef>,
+) -> Option<String> {
+    if let Some(low) = lowered.get(&expr.id) {
+        return mod_const_path_root(low, lowered, resolved_refs);
+    }
+    match &expr.kind {
+        ExprKind::Path(segs)
+            if matches!(
+                resolved_refs.get(&expr.id),
+                Some(ResolvedRef::ModConst { .. })
+            ) =>
+        {
+            Some(segs.join("::"))
+        }
+        ExprKind::Index { recv, .. } | ExprKind::Unwrap(recv) | ExprKind::Attr { recv, .. } => {
+            mod_const_path_root(recv, lowered, resolved_refs)
+        }
+        _ => None,
+    }
+}
+
+fn collect_unshadowed_callees(
+    stmts: &[Stmt],
+    lowered: &HashMap<usize, Expr>,
+    bound: &[&[String]],
+    out: &mut Vec<String>,
+) {
+    fn walk_expr_callees(
+        expr: &Expr,
+        lowered: &HashMap<usize, Expr>,
+        bound: &mut Vec<Vec<String>>,
+        out: &mut Vec<String>,
+    ) {
+        if let Some(low) = lowered.get(&expr.id) {
+            walk_expr_callees(low, lowered, bound, out);
+            return;
+        }
+        match &expr.kind {
+            ExprKind::Call { func, args } => {
+                if let ExprKind::Name(callee) = &func.kind
+                    && !bound.iter().any(|ps| ps.iter().any(|p| p == callee))
+                {
+                    out.push(callee.clone());
+                }
+                walk_expr_callees(func, lowered, bound, out);
+                for a in args {
+                    walk_expr_callees(&a.value, lowered, bound, out);
+                }
+            }
+            ExprKind::Lambda { params, body } => {
+                bound.push(params.clone());
+                walk_expr_callees(body, lowered, bound, out);
+                bound.pop();
+            }
+            ExprKind::PipeBind(pb) => {
+                walk_expr_callees(&pb.input, lowered, bound, out);
+                bound.push(vec![pb.var.clone()]);
+                walk_expr_callees(&pb.body, lowered, bound, out);
+                bound.pop();
+            }
+            ExprKind::Match { subject, arms } => {
+                walk_expr_callees(subject, lowered, bound, out);
+                for arm in arms {
+                    let mut p = HashSet::new();
+                    collect_match_pat_names(&arm.pat, &mut p);
+                    bound.push(p.into_iter().collect());
+                    if let Some(g) = &arm.guard {
+                        walk_expr_callees(g, lowered, bound, out);
+                    }
+                    walk_expr_callees(&arm.body, lowered, bound, out);
+                    bound.pop();
+                }
+            }
+            ExprKind::Comprehension {
+                expr: item,
+                clauses,
+            }
+            | ExprKind::SetComp {
+                expr: item,
+                clauses,
+            } => {
+                let mut pushed = 0usize;
+                for c in clauses {
+                    walk_expr_callees(&c.iter, lowered, bound, out);
+                    let mut p = HashSet::new();
+                    collect_pat_names(&c.pattern, &mut p);
+                    bound.push(p.into_iter().collect());
+                    pushed += 1;
+                    if let Some(cond) = &c.cond {
+                        walk_expr_callees(cond, lowered, bound, out);
+                    }
+                }
+                walk_expr_callees(item, lowered, bound, out);
+                for _ in 0..pushed {
+                    bound.pop();
+                }
+            }
+            ExprKind::DictComp {
+                key,
+                value,
+                clauses,
+            } => {
+                let mut pushed = 0usize;
+                for c in clauses {
+                    walk_expr_callees(&c.iter, lowered, bound, out);
+                    let mut p = HashSet::new();
+                    collect_pat_names(&c.pattern, &mut p);
+                    bound.push(p.into_iter().collect());
+                    pushed += 1;
+                    if let Some(cond) = &c.cond {
+                        walk_expr_callees(cond, lowered, bound, out);
+                    }
+                }
+                walk_expr_callees(key, lowered, bound, out);
+                walk_expr_callees(value, lowered, bound, out);
+                for _ in 0..pushed {
+                    bound.pop();
+                }
+            }
+            ExprKind::DoBlock { stmts, result }
+            | ExprKind::UnsafeBlock { stmts, result }
+            | ExprKind::AsyncBlock { stmts, result, .. } => {
+                let base_len = bound.len();
+                let mut let_names = Vec::new();
+                for s in stmts {
+                    walk_stmt_callees(s, lowered, bound, &mut let_names, out);
+                }
+                if let Some(r) = result {
+                    walk_expr_callees(r, lowered, bound, out);
+                }
+                bound.truncate(base_len);
+            }
+            _ => {
+                expr.kind
+                    .for_each_child(&mut |child| walk_expr_callees(child, lowered, bound, out));
+            }
+        }
+    }
+    fn walk_stmt_callees(
+        stmt: &Stmt,
+        lowered: &HashMap<usize, Expr>,
+        bound: &mut Vec<Vec<String>>,
+        block_lets: &mut Vec<String>,
+        out: &mut Vec<String>,
+    ) {
+        match &stmt.kind {
+            StmtKind::Assign { targets, value } => {
+                for t in targets {
+                    walk_expr_callees(t, lowered, bound, out);
+                }
+                walk_expr_callees(value, lowered, bound, out);
+            }
+            StmtKind::TypedAssign {
+                name,
+                is_let,
+                value,
+                ..
+            } => {
+                walk_expr_callees(value, lowered, bound, out);
+                if *is_let && name != "_" {
+                    block_lets.push(name.clone());
+                    bound.push(vec![name.clone()]);
+                }
+            }
+            StmtKind::AugAssign { target, value, .. } => {
+                walk_expr_callees(target, lowered, bound, out);
+                walk_expr_callees(value, lowered, bound, out);
+            }
+            StmtKind::Expr(e) | StmtKind::Assert(e) => {
+                walk_expr_callees(e, lowered, bound, out);
+            }
+            StmtKind::Return(opt) => {
+                if let Some(e) = opt {
+                    walk_expr_callees(e, lowered, bound, out);
+                }
+            }
+            StmtKind::If { arms, otherwise } => {
+                for (cond, body) in arms {
+                    walk_expr_callees(cond.expr(), lowered, bound, out);
+                    let mut p = HashSet::new();
+                    if let Cond::Let { pattern, .. } = cond {
+                        collect_pat_names(pattern, &mut p);
+                    }
+                    bound.push(p.into_iter().collect());
+                    walk_stmts_callees(body, lowered, bound, out);
+                    bound.pop();
+                }
+                if let Some(alt) = otherwise {
+                    walk_stmts_callees(alt, lowered, bound, out);
+                }
+            }
+            StmtKind::Match { subject, arms } => {
+                walk_expr_callees(subject, lowered, bound, out);
+                for arm in arms {
+                    let mut p = HashSet::new();
+                    collect_match_pat_names(&arm.pat, &mut p);
+                    bound.push(p.into_iter().collect());
+                    if let Some(g) = &arm.guard {
+                        walk_expr_callees(g, lowered, bound, out);
+                    }
+                    walk_stmts_callees(&arm.body, lowered, bound, out);
+                    bound.pop();
+                }
+            }
+            StmtKind::While { cond, body } => {
+                walk_expr_callees(cond.expr(), lowered, bound, out);
+                let mut p = HashSet::new();
+                if let Cond::Let { pattern, .. } = cond {
+                    collect_pat_names(pattern, &mut p);
+                }
+                bound.push(p.into_iter().collect());
+                walk_stmts_callees(body, lowered, bound, out);
+                bound.pop();
+            }
+            StmtKind::For {
+                pattern,
+                iter,
+                body,
+            } => {
+                walk_expr_callees(iter, lowered, bound, out);
+                let mut p = HashSet::new();
+                collect_pat_names(pattern, &mut p);
+                bound.push(p.into_iter().collect());
+                walk_stmts_callees(body, lowered, bound, out);
+                bound.pop();
+            }
+            StmtKind::Unsafe { body } => walk_stmts_callees(body, lowered, bound, out),
+            StmtKind::When {
+                body, otherwise, ..
+            } => {
+                walk_stmts_callees(body, lowered, bound, out);
+                if let Some(alt) = otherwise {
+                    walk_stmts_callees(alt, lowered, bound, out);
+                }
+            }
+            StmtKind::FnDef { .. } | StmtKind::Break | StmtKind::Continue | StmtKind::Pass => {}
+        }
+    }
+    fn walk_stmts_callees(
+        stmts: &[Stmt],
+        lowered: &HashMap<usize, Expr>,
+        bound: &mut Vec<Vec<String>>,
+        out: &mut Vec<String>,
+    ) {
+        let base_len = bound.len();
+        let mut block_lets = Vec::new();
+        for s in stmts {
+            walk_stmt_callees(s, lowered, bound, &mut block_lets, out);
+        }
+        bound.truncate(base_len);
+    }
+    let mut stack: Vec<Vec<String>> = bound.iter().map(|s| s.to_vec()).collect();
+    walk_stmts_callees(stmts, lowered, &mut stack, out);
 }
 
 /// Множество внутренних имён переменных (из `analysis.names` или исходных), которые могут
@@ -1693,7 +2441,14 @@ fn collect_loop_mods_stmts(
                 collect_loop_mods_expr(analysis, fn_owner, value, out, may_touch_common);
             }
             StmtKind::TypedAssign { name, value, .. } => {
-                out.insert(name.clone());
+                if name != "_" {
+                    let key = analysis
+                        .typed_assign_vars
+                        .get(&stmt.id)
+                        .cloned()
+                        .unwrap_or_else(|| name.clone());
+                    out.insert(key);
+                }
                 collect_loop_mods_expr(analysis, fn_owner, value, out, may_touch_common);
             }
             StmtKind::AugAssign { target, value, .. } => {
@@ -1867,7 +2622,25 @@ fn collect_loop_mods_expr(
             }
         }
         ExprKind::Method { recv, args, .. } => {
-            if has_func_arg(analysis, args) {
+            if let Some(target) = analysis.resolved_call_targets.get(&expr.id) {
+                if let Some(modes) = analysis.param_modes.get(target) {
+                    let arity = analysis.functions.get(target).map_or(0, |f| f.params.len());
+                    let mut all = Vec::with_capacity(args.len() + 1);
+                    if arity == args.len() + 1 {
+                        all.push(recv.as_ref());
+                    }
+                    all.extend(args.iter().map(|a| &a.value));
+                    for (pos, arg_expr) in all.iter().enumerate() {
+                        if modes.get(pos) == Some(&ParamMode::Mutate)
+                            && let Some((root_expr, n)) =
+                                place_root_expr(arg_expr, &analysis.lowered)
+                        {
+                            out.insert(resolved_key(analysis, root_expr.id, n));
+                        }
+                    }
+                }
+                *may_touch_common = true;
+            } else if has_func_arg(analysis, args) {
                 *may_touch_common = true;
             }
             collect_loop_mods_expr(analysis, fn_owner, recv, out, may_touch_common);

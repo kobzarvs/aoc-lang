@@ -1,6 +1,17 @@
 //! Комбинаторика: перестановки, сочетания, декартовы произведения, подмножества, факториал.
 
-use crate::rt::{MAX_NATIVE_ALLOC_BYTES, fail, try_check_alloc, try_vec_with_capacity};
+use crate::rt::{
+    MAX_NATIVE_ALLOC_BYTES, fail, max_single_alloc_bytes, try_check_alloc, try_vec_with_capacity,
+};
+
+fn comb_limit_error(op: &str) -> String {
+    let limit = max_single_alloc_bytes();
+    if limit == MAX_NATIVE_ALLOC_BYTES {
+        format!("{op}: превышен лимит памяти (1 ГиБ)")
+    } else {
+        format!("{op}: превышен лимит памяти ({limit} байт)")
+    }
+}
 
 fn try_check_comb_alloc<T>(
     card: Option<u128>,
@@ -15,11 +26,11 @@ fn try_check_comb_alloc<T>(
         let elems = c.checked_mul(k)?.checked_mul(elem_size)?;
         headers.checked_add(elems)?.checked_add(extra_bytes)
     });
-    if total.is_none_or(|bytes| bytes > MAX_NATIVE_ALLOC_BYTES) {
-        return Err(format!("{op}: превышен лимит памяти (1 ГиБ)"));
-    }
-    usize::try_from(card.unwrap_or(u128::MAX))
-        .map_err(|_| format!("{op}: превышен лимит памяти (1 ГиБ)"))
+    let Some(bytes) = total else {
+        return Err(comb_limit_error(op));
+    };
+    let _ = try_check_alloc::<u8>(bytes, 0, op)?;
+    usize::try_from(card.unwrap_or(u128::MAX)).map_err(|_| comb_limit_error(op))
 }
 
 fn binom_u128(n: u128, k: u128) -> Option<u128> {
@@ -328,24 +339,30 @@ pub fn subsets<T: Clone>(xs: &[T], line: u32) -> Vec<Vec<T>> {
 
 fn try_subsets<T: Clone>(xs: &[T]) -> Result<Vec<Vec<T>>, String> {
     // На каждом уровне по 2^(n-1) копий каждого элемента, всего 2^n векторов.
-    const MAX_BYTES: usize = 64 * 1024 * 1024;
+    const MAX_BYTES: u128 = 64 * 1024 * 1024;
     let n = xs.len();
     let count = u32::try_from(n)
         .ok()
-        .and_then(|bits| 1usize.checked_shl(bits));
+        .and_then(|bits| 1u128.checked_shl(bits));
     let bytes = count.and_then(|count| {
-        let headers = count.checked_mul(size_of::<Vec<T>>())?;
-        let elements = (count / 2).checked_mul(n)?.checked_mul(size_of::<T>())?;
+        let headers = count.checked_mul(size_of::<Vec<T>>() as u128)?;
+        let elements = (count / 2)
+            .checked_mul(n as u128)?
+            .checked_mul(size_of::<T>() as u128)?;
         headers.checked_add(elements)
     });
-    if bytes.is_none_or(|size| size > MAX_BYTES) {
+    let limit = MAX_BYTES.min(max_single_alloc_bytes());
+    if bytes.is_none_or(|size| size > limit || size > usize::MAX as u128) {
+        if limit < MAX_BYTES {
+            return Err(format!("subsets: превышен лимит памяти ({limit} байт)"));
+        }
         return Err(format!(
             "subsets: слишком длинный список ({n}), результат превышает 64 МиБ"
         ));
     }
-    let mut out = Vec::new();
-    out.try_reserve_exact(count.expect("размер результата проверен"))
-        .map_err(|_| "subsets: не удалось выделить память".to_string())?;
+    let cap = usize::try_from(count.expect("размер результата проверен"))
+        .map_err(|_| "subsets: превышен лимит памяти".to_string())?;
+    let mut out = try_vec_with_capacity::<Vec<T>>(cap, "subsets")?;
     for k in 0..=xs.len() {
         push_combinations(xs, k, &mut out);
     }

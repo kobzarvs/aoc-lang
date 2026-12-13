@@ -8,6 +8,10 @@
       "required": false,
       "types": [
         {
+          "type": "attribute",
+          "named": true
+        },
+        {
           "type": "axis_constant",
           "named": true
         },
@@ -33,6 +37,10 @@
         },
         {
           "type": "direction_constant",
+          "named": true
+        },
+        {
+          "type": "directive",
           "named": true
         },
         {
@@ -149,6 +157,10 @@
       "required": false,
       "types": [
         {
+          "type": "attribute",
+          "named": true
+        },
+        {
           "type": "axis_constant",
           "named": true
         },
@@ -174,6 +186,10 @@
         },
         {
           "type": "direction_constant",
+          "named": true
+        },
+        {
+          "type": "directive",
           "named": true
         },
         {
@@ -280,6 +296,10 @@
       "required": false,
       "types": [
         {
+          "type": "attribute",
+          "named": true
+        },
+        {
           "type": "axis_constant",
           "named": true
         },
@@ -305,6 +325,10 @@
         },
         {
           "type": "direction_constant",
+          "named": true
+        },
+        {
+          "type": "directive",
           "named": true
         },
         {
@@ -462,6 +486,10 @@
       "required": false,
       "types": [
         {
+          "type": "attribute",
+          "named": true
+        },
+        {
           "type": "axis_constant",
           "named": true
         },
@@ -487,6 +515,10 @@
         },
         {
           "type": "direction_constant",
+          "named": true
+        },
+        {
+          "type": "directive",
           "named": true
         },
         {
@@ -711,6 +743,11 @@
     }
   },
   {
+    "type": "mut_identifier",
+    "named": true,
+    "fields": {}
+  },
+  {
     "type": "operator",
     "named": true,
     "fields": {}
@@ -723,6 +760,10 @@
       "multiple": true,
       "required": false,
       "types": [
+        {
+          "type": "attribute",
+          "named": true
+        },
         {
           "type": "axis_constant",
           "named": true
@@ -749,6 +790,10 @@
         },
         {
           "type": "direction_constant",
+          "named": true
+        },
+        {
+          "type": "directive",
           "named": true
         },
         {
@@ -923,14 +968,6 @@
         {
           "type": "escape_sequence",
           "named": true
-        },
-        {
-          "type": "escaped_brace",
-          "named": true
-        },
-        {
-          "type": "template_placeholder",
-          "named": true
         }
       ]
     }
@@ -944,6 +981,10 @@
       "multiple": true,
       "required": false,
       "types": [
+        {
+          "type": "attribute",
+          "named": true
+        },
         {
           "type": "axis_constant",
           "named": true
@@ -970,6 +1011,10 @@
         },
         {
           "type": "direction_constant",
+          "named": true
+        },
+        {
+          "type": "directive",
           "named": true
         },
         {
@@ -1223,6 +1268,10 @@
     "named": false
   },
   {
+    "type": "?",
+    "named": false
+  },
+  {
     "type": "??",
     "named": false
   },
@@ -1299,6 +1348,10 @@
     "named": false
   },
   {
+    "type": "attribute",
+    "named": true
+  },
+  {
     "type": "break",
     "named": false
   },
@@ -1322,6 +1375,10 @@
   {
     "type": "continue",
     "named": false
+  },
+  {
+    "type": "directive",
+    "named": true
   },
   {
     "type": "elif",
@@ -1380,8 +1437,8 @@
     "named": false
   },
   {
-    "type": "mut_identifier",
-    "named": true
+    "type": "name",
+    "named": false
   },
   {
     "type": "not",

@@ -294,15 +294,21 @@ fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
 // =========================================================================
 
 pub fn dot2_int(a: (i64, i64), b: (i64, i64), line: u32) -> i64 {
-    let s = i128::from(a.0) * i128::from(b.0) + i128::from(a.1) * i128::from(b.1);
-    i64::try_from(s).unwrap_or_else(|_| fail(line, "dot: результат не помещается в i64"))
+    let p0 = i128::from(a.0) * i128::from(b.0);
+    let p1 = i128::from(a.1) * i128::from(b.1);
+    p0.checked_add(p1)
+        .and_then(|s| i64::try_from(s).ok())
+        .unwrap_or_else(|| fail(line, "dot: результат не помещается в i64"))
 }
 
 pub fn dot3_int(a: (i64, i64, i64), b: (i64, i64, i64), line: u32) -> i64 {
-    let s = i128::from(a.0) * i128::from(b.0)
-        + i128::from(a.1) * i128::from(b.1)
-        + i128::from(a.2) * i128::from(b.2);
-    i64::try_from(s).unwrap_or_else(|_| fail(line, "dot: результат не помещается в i64"))
+    let p0 = i128::from(a.0) * i128::from(b.0);
+    let p1 = i128::from(a.1) * i128::from(b.1);
+    let p2 = i128::from(a.2) * i128::from(b.2);
+    p0.checked_add(p1)
+        .and_then(|s| s.checked_add(p2))
+        .and_then(|s| i64::try_from(s).ok())
+        .unwrap_or_else(|| fail(line, "dot: результат не помещается в i64"))
 }
 
 #[inline]
@@ -1223,24 +1229,29 @@ enum ParamKind {
 }
 
 #[inline]
-fn param_ok_f64(kind: ParamKind, t: f64, border: bool) -> bool {
+fn param_ok_f64_tol(kind: ParamKind, t: f64, border: bool, t_tol: f64) -> bool {
     match kind {
         ParamKind::Line => true,
         ParamKind::Ray => {
             if border {
-                t >= -EPS
+                t >= -t_tol
             } else {
-                t > EPS
+                t > t_tol
             }
         }
         ParamKind::Segment => {
             if border {
-                (-EPS..=1.0 + EPS).contains(&t)
+                (-t_tol..=1.0 + t_tol).contains(&t)
             } else {
-                t > EPS && t < 1.0 - EPS
+                t > t_tol && t < 1.0 - t_tol
             }
         }
     }
+}
+
+#[inline]
+fn param_ok_f64(kind: ParamKind, t: f64, border: bool) -> bool {
+    param_ok_f64_tol(kind, t, border, EPS)
 }
 
 /// Проверка `num / den` (`den != 0`) попадания в диапазон параметра линейного примитива точно в i128.
@@ -2062,38 +2073,59 @@ impl Ball<2> {
     pub fn tangents_from(&self, p: (f64, f64)) -> Vec<(f64, f64)> {
         let vx = p.0 - self.center[0];
         let vy = p.1 - self.center[1];
-        let d2 = vx * vx + vy * vy;
-        let r2 = self.r * self.r;
-        let tol = EPS * r2.max(d2).max(1.0);
-        if d2 < r2 - tol {
+        let d = vx.hypot(vy);
+        let r_scale = self
+            .r
+            .max(d)
+            .max(self.center[0].abs())
+            .max(self.center[1].abs())
+            .max(p.0.abs())
+            .max(p.1.abs())
+            .max(1.0);
+        let tol = EPS.max(64.0 * f64::EPSILON * r_scale);
+        if d < self.r - tol {
             return Vec::new();
         }
-        if self.r <= EPS {
+        if self.r <= tol {
             return vec![(self.center[0], self.center[1])];
         }
-        if (d2 - r2).abs() <= tol {
+        if (d - self.r).abs() <= tol {
             return vec![p];
         }
-        let k1 = r2 / d2;
-        let k2 = self.r * (d2 - r2).max(0.0).sqrt() / d2;
-        let bx = self.center[0] + k1 * vx;
-        let by = self.center[1] + k1 * vy;
-        let px = -vy * k2;
-        let py = vx * k2;
-        vec![(bx + px, by + py), (bx - px, by - py)]
+        let h = ((d - self.r) * (d + self.r)).max(0.0).sqrt();
+        let ux = vx / d;
+        let uy = vy / d;
+        let k1 = self.r / d;
+        let b_dist = self.r * k1;
+        let h_dist = h * k1;
+        let bx = self.center[0] + b_dist * ux;
+        let by = self.center[1] + b_dist * uy;
+        let px = -uy * h_dist;
+        let py = ux * h_dist;
+        vec![
+            (norm_f64(bx + px), norm_f64(by + py)),
+            (norm_f64(bx - px), norm_f64(by - py)),
+        ]
     }
 
     /// Прямые-касательные к окружности, проходящие через точку `p` (в т.ч. когда `p` лежит на окружности).
     pub fn tangent_lines(&self, p: (f64, f64)) -> Vec<Line<2>> {
         let vx = p.0 - self.center[0];
         let vy = p.1 - self.center[1];
-        let d2 = vx * vx + vy * vy;
-        let r2 = self.r * self.r;
-        let tol = EPS * r2.max(d2).max(1.0);
-        if d2 < r2 - tol || self.r <= EPS {
+        let d = vx.hypot(vy);
+        let r_scale = self
+            .r
+            .max(d)
+            .max(self.center[0].abs())
+            .max(self.center[1].abs())
+            .max(p.0.abs())
+            .max(p.1.abs())
+            .max(1.0);
+        let tol = EPS.max(64.0 * f64::EPSILON * r_scale);
+        if d < self.r - tol || self.r <= tol {
             return Vec::new();
         }
-        if (d2 - r2).abs() <= tol {
+        if (d - self.r).abs() <= tol {
             // Касательная в точке на самой окружности перпендикулярна радиус-вектору
             return vec![Line::from_point_dir_float([p.0, p.1], [-vy, vx])];
         }
@@ -2327,7 +2359,8 @@ pub fn linear_intersects(a: &impl IntoLinear2, b: &impl IntoLinear2, border: boo
 
     // Параллельны или один из векторов вырожден
     if r_norm <= EPS && s_norm <= EPS {
-        return border && (p[0] - q[0]).hypot(p[1] - q[1]) <= EPS;
+        let tol = linear_float_tol(p, p, q);
+        return border && (p[0] - q[0]).hypot(p[1] - q[1]) <= tol;
     }
     if r_norm <= EPS {
         return point_on_linear2(p, &l2, border);
@@ -2339,7 +2372,10 @@ pub fn linear_intersects(a: &impl IntoLinear2, b: &impl IntoLinear2, border: boo
     let qpx = q[0] - p[0];
     let qpy = q[1] - p[1];
     let cross_qp = (qpx * r[1] - qpy * r[0]).abs();
-    if cross_qp > EPS * r_norm * qpx.hypot(qpy).max(1.0) {
+    let p_end = [p[0] + r[0], p[1] + r[1]];
+    let q_end = [q[0] + s[0], q[1] + s[1]];
+    let tol = linear_float_tol(p, p_end, q).max(linear_float_tol(q, q_end, p));
+    if cross_qp > tol * r_norm {
         return false;
     }
     // Проектируем оба на доминирующую ось (0 или 1)
@@ -2349,15 +2385,17 @@ pub fn linear_intersects(a: &impl IntoLinear2, b: &impl IntoLinear2, border: boo
     let lo = a_lo.max(b_lo);
     let hi = a_hi.min(b_hi);
     if border {
-        lo <= hi + EPS
+        lo <= hi + tol
     } else {
-        lo < hi - EPS
+        lo < hi - tol
     }
 }
 
 fn point_on_linear2(pt: [f64; 2], l: &Linear2, border: bool) -> bool {
     let proj = project_linear(l.origin, l.dir, l.kind, pt);
-    if dist_arr(proj, pt) > EPS * l.dir[0].hypot(l.dir[1]).max(1.0) {
+    let second = [l.origin[0] + l.dir[0], l.origin[1] + l.dir[1]];
+    let tol = linear_float_tol(l.origin, second, pt);
+    if dist_arr(proj, pt) > tol {
         return false;
     }
     if border {
@@ -2365,11 +2403,8 @@ fn point_on_linear2(pt: [f64; 2], l: &Linear2, border: bool) -> bool {
     }
     match l.kind {
         ParamKind::Line => true,
-        ParamKind::Ray => dist_arr(pt, l.origin) > EPS,
-        ParamKind::Segment => {
-            let end = [l.origin[0] + l.dir[0], l.origin[1] + l.dir[1]];
-            dist_arr(pt, l.origin) > EPS && dist_arr(pt, end) > EPS
-        }
+        ParamKind::Ray => dist_arr(pt, l.origin) > tol,
+        ParamKind::Segment => dist_arr(pt, l.origin) > tol && dist_arr(pt, second) > tol,
     }
 }
 
@@ -2470,8 +2505,11 @@ pub fn linear_intersect_point(
     if !border {
         return None;
     }
+    let p_end = [p[0] + r[0], p[1] + r[1]];
+    let q_end = [q[0] + s[0], q[1] + s[1]];
+    let tol = linear_float_tol(p, p_end, q).max(linear_float_tol(q, q_end, p));
     if r_norm <= EPS && s_norm <= EPS {
-        return ((p[0] - q[0]).hypot(p[1] - q[1]) <= EPS).then_some((p[0], p[1]));
+        return ((p[0] - q[0]).hypot(p[1] - q[1]) <= tol).then_some((p[0], p[1]));
     }
     if r_norm <= EPS {
         return point_on_linear2(p, &l2, true).then_some((p[0], p[1]));
@@ -2481,7 +2519,7 @@ pub fn linear_intersect_point(
     }
     let qpx = q[0] - p[0];
     let qpy = q[1] - p[1];
-    if (qpx * r[1] - qpy * r[0]).abs() > EPS * r_norm * qpx.hypot(qpy).max(1.0) {
+    if (qpx * r[1] - qpy * r[0]).abs() > tol * r_norm {
         return None;
     }
     let axis = usize::from(r[1].abs() > r[0].abs());
@@ -2489,7 +2527,7 @@ pub fn linear_intersect_point(
     let (b_lo, b_hi, _, _) = linear_1d_interval(q[axis], s[axis], l2.kind);
     let lo = a_lo.max(b_lo);
     let hi = a_hi.min(b_hi);
-    if lo.is_finite() && hi.is_finite() && (lo - hi).abs() <= EPS {
+    if lo.is_finite() && hi.is_finite() && (lo - hi).abs() <= tol {
         let t = (lo - p[axis]) / r[axis];
         return Some((norm_f64(p[0] + t * r[0]), norm_f64(p[1] + t * r[1])));
     }
@@ -2506,9 +2544,86 @@ pub fn linear_box_intersect_points(
         return Vec::new();
     }
     let lin = l.to_linear2();
-    if lin.exact.is_some() && !linear_box_intersects(l, rect, border) {
-        return Vec::new();
+    if let Some((p, r)) = lin.exact {
+        if !border && (rect.lo[0] >= rect.hi[0] || rect.lo[1] >= rect.hi[1]) {
+            return Vec::new();
+        }
+        let (mut t_min, mut t_max) = match lin.kind {
+            ParamKind::Line => (RatBound::NegInf, RatBound::PosInf),
+            ParamKind::Ray => (RatBound::Val(0, 1), RatBound::PosInf),
+            ParamKind::Segment => (RatBound::Val(0, 1), RatBound::Val(1, 1)),
+        };
+        for i in 0..2 {
+            let lo = i128::from(rect.lo[i]);
+            let hi = i128::from(rect.hi[i]);
+            let o = p[i];
+            let d = r[i];
+            if d == 0 {
+                if border {
+                    if o < lo || o > hi {
+                        return Vec::new();
+                    }
+                } else if o <= lo || o >= hi {
+                    return Vec::new();
+                }
+            } else if d > 0 {
+                t_min = t_min.max(RatBound::Val(lo - o, d));
+                t_max = t_max.min(RatBound::Val(hi - o, d));
+            } else {
+                t_min = t_min.max(RatBound::Val(o - hi, -d));
+                t_max = t_max.min(RatBound::Val(o - lo, -d));
+            }
+            if border {
+                if t_min > t_max {
+                    return Vec::new();
+                }
+            } else if t_min >= t_max {
+                return Vec::new();
+            }
+        }
+        if r == [0, 0] {
+            let on_b = p[0] == i128::from(rect.lo[0])
+                || p[0] == i128::from(rect.hi[0])
+                || p[1] == i128::from(rect.lo[1])
+                || p[1] == i128::from(rect.hi[1]);
+            return if border && on_b {
+                vec![(norm_f64(p[0] as f64), norm_f64(p[1] as f64))]
+            } else {
+                Vec::new()
+            };
+        }
+        let mut out = Vec::new();
+        let lo0 = i128::from(rect.lo[0]);
+        let hi0 = i128::from(rect.hi[0]);
+        let lo1 = i128::from(rect.lo[1]);
+        let hi1 = i128::from(rect.hi[1]);
+        for bound in [t_min, t_max] {
+            let RatBound::Val(num, den) = bound else {
+                continue;
+            };
+            if !param_ok_rat(lin.kind, num, den, border) {
+                continue;
+            }
+            let x_num = I256::mul_i128(p[0], den).add(I256::mul_i128(r[0], num));
+            let y_num = I256::mul_i128(p[1], den).add(I256::mul_i128(r[1], num));
+            let on_border = x_num == I256::mul_i128(lo0, den)
+                || x_num == I256::mul_i128(hi0, den)
+                || y_num == I256::mul_i128(lo1, den)
+                || y_num == I256::mul_i128(hi1, den);
+            if on_border {
+                let den_f = den as f64;
+                let pt = (
+                    norm_f64(x_num.to_f64() / den_f),
+                    norm_f64(y_num.to_f64() / den_f),
+                );
+                if !out.contains(&pt) {
+                    out.push(pt);
+                }
+            }
+        }
+        return out;
     }
+
     let (mut t_min, mut t_max) = match lin.kind {
         ParamKind::Line => (f64::NEG_INFINITY, f64::INFINITY),
         ParamKind::Ray => (0.0, f64::INFINITY),
@@ -2518,10 +2633,22 @@ pub fn linear_box_intersect_points(
     let (dx, dy) = (lin.dir[0], lin.dir[1]);
     let (lx, rx) = (rect.lo[0] as f64, rect.hi[0] as f64);
     let (ty, by) = (rect.lo[1] as f64, rect.hi[1] as f64);
+    if !border && (lx >= rx || ty >= by) {
+        return Vec::new();
+    }
+    let dir_len = dx.hypot(dy);
+    let p_tol = EPS * dir_len.max(1.0);
+    let t_tol = EPS / dir_len.max(1.0);
+    let end = [x0 + dx, y0 + dy];
+    let tol = linear_float_tol([lx, ty], [rx, by], lin.origin).max(linear_float_tol(
+        [lx, ty],
+        [rx, by],
+        end,
+    ));
 
     for (p, q) in [(-dx, x0 - lx), (dx, rx - x0), (-dy, y0 - ty), (dy, by - y0)] {
-        if p.abs() <= EPS {
-            if q < -EPS {
+        if p.abs() <= p_tol {
+            if if border { q < -tol } else { q <= tol } {
                 return Vec::new();
             }
         } else {
@@ -2531,32 +2658,51 @@ pub fn linear_box_intersect_points(
             } else {
                 t_max = t_max.min(r);
             }
-            if t_min > t_max + EPS {
+            if if border {
+                t_min > t_max + t_tol
+            } else {
+                t_min >= t_max - t_tol
+            } {
                 return Vec::new();
             }
         }
     }
-    if !border && (t_max - t_min) <= EPS {
+    if !border && (t_max - t_min) <= t_tol {
         // При border = false касание границы углом или внешней касательной без входа внутрь не считается
         return Vec::new();
     }
+    let param_tol = t_tol.max(64.0 * f64::EPSILON);
     // Оставляем точки, реально лежащие на границе прямоугольника
     let mut out = Vec::new();
     for t in [t_min, t_max] {
-        if !t.is_finite() || !param_ok_f64(lin.kind, t, border) {
+        if !t.is_finite() || !param_ok_f64_tol(lin.kind, t, border, param_tol) {
             continue;
         }
-        let pt = (x0 + t * dx, y0 + t * dy);
-        let on_border = (pt.0 - lx).abs() <= 1e-7
-            || (pt.0 - rx).abs() <= 1e-7
-            || (pt.1 - ty).abs() <= 1e-7
-            || (pt.1 - by).abs() <= 1e-7;
-        if on_border
-            && !out
+        let mut pt = (x0 + t * dx, y0 + t * dy);
+        let in_x_slab = pt.0 >= lx - tol && pt.0 <= rx + tol;
+        let in_y_slab = pt.1 >= ty - tol && pt.1 <= by + tol;
+        let on_border = (pt.0 - lx).abs() <= tol
+            || (pt.0 - rx).abs() <= tol
+            || (pt.1 - ty).abs() <= tol
+            || (pt.1 - by).abs() <= tol;
+        if on_border && in_x_slab && in_y_slab {
+            if (pt.0 - lx).abs() <= tol {
+                pt.0 = lx;
+            } else if (pt.0 - rx).abs() <= tol {
+                pt.0 = rx;
+            }
+            if (pt.1 - ty).abs() <= tol {
+                pt.1 = ty;
+            } else if (pt.1 - by).abs() <= tol {
+                pt.1 = by;
+            }
+            pt = (norm_f64(pt.0), norm_f64(pt.1));
+            if !out
                 .iter()
-                .any(|&(ox, oy): &(f64, f64)| (ox - pt.0).hypot(oy - pt.1) <= 1e-7)
-        {
-            out.push(pt);
+                .any(|&(ox, oy): &(f64, f64)| (ox - pt.0).hypot(oy - pt.1) <= tol)
+            {
+                out.push(pt);
+            }
         }
     }
     out
@@ -2614,6 +2760,7 @@ pub fn linear_box_intersects(l: &impl IntoLinear2, rect: &AABox<2>, border: bool
     };
     let (x0, y0) = (lin.origin[0], lin.origin[1]);
     let (dx, dy) = (lin.dir[0], lin.dir[1]);
+    let p_tol = EPS * dx.hypot(dy).max(1.0);
     let pad = if border { EPS } else { -EPS };
     let (lx, rx) = (rect.lo[0] as f64 - pad, rect.hi[0] as f64 + pad);
     let (ty, by) = (rect.lo[1] as f64 - pad, rect.hi[1] as f64 + pad);
@@ -2621,7 +2768,7 @@ pub fn linear_box_intersects(l: &impl IntoLinear2, rect: &AABox<2>, border: bool
         return false;
     }
     for (p, q) in [(-dx, x0 - lx), (dx, rx - x0), (-dy, y0 - ty), (dy, by - y0)] {
-        if p.abs() <= EPS {
+        if p.abs() <= p_tol {
             if q < 0.0 {
                 return false;
             }
@@ -2652,40 +2799,50 @@ pub fn linear_circle_intersect(l: &impl IntoLinear2, c: &Ball<2>, border: bool) 
     }
     let (ox, oy) = (lin.origin[0] - c.center[0], lin.origin[1] - c.center[1]);
     let (dx, dy) = (lin.dir[0], lin.dir[1]);
-    let a = dx * dx + dy * dy;
-    if a <= EPS * EPS {
-        let on = (ox.hypot(oy) - c.r).abs() <= EPS * c.r.max(1.0);
+    let dir_len = dx.hypot(dy);
+    let r_scale = c.r.max(c.center[0].abs()).max(c.center[1].abs()).max(1.0);
+    let tol = EPS.max(64.0 * f64::EPSILON * r_scale);
+    if dir_len <= EPS {
+        let on = (ox.hypot(oy) - c.r).abs() <= tol;
         return if border && on {
             vec![(lin.origin[0], lin.origin[1])]
         } else {
             Vec::new()
         };
     }
-    let half_b = ox * dx + oy * dy;
-    let c_term = ox * ox + oy * oy - c.r * c.r;
-    let disc = half_b * half_b - a * c_term;
-    let tol = EPS * a * c.r.max(1.0).powi(2);
-    if disc < -tol {
+    let ux = dx / dir_len;
+    let uy = dy / dir_len;
+    let s_mid = -(ox * ux + oy * uy);
+    let t_mid = s_mid / dir_len;
+    let px = ox + s_mid * ux;
+    let py = oy + s_mid * uy;
+    let d_perp = px.hypot(py);
+    let tol = EPS.max(64.0 * f64::EPSILON * r_scale.max(d_perp));
+    if d_perp > c.r + tol {
         return Vec::new();
     }
-    if disc.abs() <= tol {
-        let t = -half_b / a;
-        return if param_ok_f64(lin.kind, t, border) {
-            vec![(lin.origin[0] + t * dx, lin.origin[1] + t * dy)]
+    let t_tol = (tol / dir_len).max(64.0 * f64::EPSILON);
+    if (c.r - d_perp).abs() <= tol {
+        return if param_ok_f64_tol(lin.kind, t_mid, border, t_tol) {
+            vec![(norm_f64(c.center[0] + px), norm_f64(c.center[1] + py))]
         } else {
             Vec::new()
         };
     }
-    let s = disc.max(0.0).sqrt();
-    let t1 = (-half_b - s) / a;
-    let t2 = (-half_b + s) / a;
+    let ds = ((c.r - d_perp) * (c.r + d_perp)).max(0.0).sqrt();
+    let dt = ds / dir_len;
+    let t1 = t_mid - dt;
+    let t2 = t_mid + dt;
     let mut out = Vec::new();
     for t in [t1, t2] {
-        if param_ok_f64(lin.kind, t, border) {
-            let pt = (lin.origin[0] + t * dx, lin.origin[1] + t * dy);
+        if param_ok_f64_tol(lin.kind, t, border, t_tol) {
+            let pt = (
+                norm_f64(lin.origin[0] + t * dx),
+                norm_f64(lin.origin[1] + t * dy),
+            );
             if !out
                 .iter()
-                .any(|&(px, py): &(f64, f64)| (px - pt.0).hypot(py - pt.1) <= 1e-7)
+                .any(|&(qx, qy): &(f64, f64)| (qx - pt.0).hypot(qy - pt.1) <= tol)
             {
                 out.push(pt);
             }
@@ -2761,27 +2918,38 @@ pub fn circle_circle_intersect(c1: &Ball<2>, c2: &Ball<2>) -> Vec<(f64, f64)> {
     let dx = c2.center[0] - c1.center[0];
     let dy = c2.center[1] - c1.center[1];
     let d = dx.hypot(dy);
-    let scale = (c1.r + c2.r).max(1.0);
-    if d <= EPS * scale {
-        if c1.r <= EPS && c2.r <= EPS {
+    let r_scale = (c1.r + c2.r)
+        .max(c1.center[0].abs())
+        .max(c1.center[1].abs())
+        .max(c2.center[0].abs())
+        .max(c2.center[1].abs())
+        .max(1.0);
+    let tol = EPS.max(64.0 * f64::EPSILON * r_scale);
+    if d <= tol {
+        if c1.r <= tol && c2.r <= tol {
             return vec![(c1.center[0], c1.center[1])];
         }
         return Vec::new();
     }
-    if d > c1.r + c2.r + EPS * scale || d < (c1.r - c2.r).abs() - EPS * scale {
+    if d > c1.r + c2.r + tol || d < (c1.r - c2.r).abs() - tol {
         return Vec::new();
     }
-    let a = (c1.r * c1.r - c2.r * c2.r + d * d) / (2.0 * d);
-    let h2 = c1.r * c1.r - a * a;
-    let xm = c1.center[0] + a * dx / d;
-    let ym = c1.center[1] + a * dy / d;
-    if h2 <= EPS * scale * scale {
+    let a = ((c1.r - c2.r) * (c1.r + c2.r) / d + d) * 0.5;
+    let xm = norm_f64(c1.center[0] + a * (dx / d));
+    let ym = norm_f64(c1.center[1] + a * (dy / d));
+    if (c1.r - a.abs()).abs() <= tol {
         return vec![(xm, ym)];
     }
-    let h = h2.sqrt();
+    if a.abs() > c1.r + tol {
+        return Vec::new();
+    }
+    let h = ((c1.r - a) * (c1.r + a)).max(0.0).sqrt();
     let rx = -dy * (h / d);
     let ry = dx * (h / d);
-    vec![(xm + rx, ym + ry), (xm - rx, ym - ry)]
+    vec![
+        (norm_f64(xm + rx), norm_f64(ym + ry)),
+        (norm_f64(xm - rx), norm_f64(ym - ry)),
+    ]
 }
 
 pub fn ball_intersects<const D: usize>(c1: &Ball<D>, c2: &Ball<D>, border: bool) -> bool {
@@ -3198,5 +3366,84 @@ mod tests {
         let long_line = Line::from_point_dir_float([0.0, 0.0], [2_000_000_000.0, 0.0]);
         assert!(long_line.contains_arr([1_000_000_000.0, 0.0]));
         assert!(!long_line.contains_arr([1_000_000_000.0, 1.0]));
+
+        // #42: linear_box_intersect_points на длинных отрезках, на параллельных рёбрах и с внеперпендикулярной проверкой
+        let unit_box = AABox::new2((0, 0), (1, 1));
+        let long_cross = Segment::from_float([-1e10, 0.5], [1e10, 0.5]);
+        assert!(linear_box_intersects(&long_cross, &unit_box, false));
+        assert_eq!(
+            linear_box_intersect_points(&long_cross, &unit_box, false),
+            vec![(0.0, 0.5), (1.0, 0.5)]
+        );
+        let box10 = AABox::new2((0, 0), (10, 10));
+        let edge_seg = Segment::from_float([-5.0, 0.0], [15.0, 0.0]);
+        assert!(!linear_box_intersects(&edge_seg, &box10, false));
+        assert!(linear_box_intersect_points(&edge_seg, &box10, false).is_empty());
+        assert_eq!(
+            linear_box_intersect_points(&edge_seg, &box10, true),
+            vec![(0.0, 0.0), (10.0, 0.0)]
+        );
+        let near_miss = Segment::from_float([0.0, -5e-10], [1e6, -1.0 - 5e-10]);
+        assert!(linear_box_intersect_points(&near_miss, &unit_box, true).is_empty());
+        // Exact RatBound path
+        let exact_cross = Segment::from_int([-5, 5], [15, 5]);
+        assert_eq!(
+            linear_box_intersect_points(&exact_cross, &box10, false),
+            vec![(0.0, 5.0), (10.0, 5.0)]
+        );
+        let exact_edge = Segment::from_int([-5, 0], [15, 0]);
+        assert!(linear_box_intersect_points(&exact_edge, &box10, false).is_empty());
+
+        // #43: линейные допуски для окружностей радиуса 10^9
+        let big_c = Ball::from_float([0.0, 0.0], 1e9, "Circle", 1);
+        let out_line = Line::from_point_dir_float([0.0, 1e9 + 0.4], [1.0, 0.0]);
+        assert!(linear_circle_intersect(&out_line, &big_c, true).is_empty());
+        let sec_line = Line::from_point_dir_float([0.0, 1e9 - 0.4], [1.0, 0.0]);
+        assert_eq!(linear_circle_intersect(&sec_line, &big_c, true).len(), 2);
+        let big_c2 = Ball::from_float([100.0, 0.0], 1e9, "Circle", 1);
+        assert_eq!(circle_circle_intersect(&big_c, &big_c2).len(), 2);
+        assert!(big_c.tangents_from((1e9 - 0.4, 0.0)).is_empty());
+        assert_eq!(big_c.tangent_lines((1e9 + 0.4, 0.0)).len(), 2);
+
+        // #115: linear_intersects и linear_intersect_point на больших координатах не масштабируют перпендикуляр на длину
+        let par1 = Line::from_point_dir_float([0.0, 0.0], [1.0, 0.0]);
+        let par2 = Line::from_point_dir_float([1e10, 5.0], [1.0, 0.0]);
+        assert!(!linear_intersects(&par1, &par2, true));
+        assert!(linear_intersect_point(&par1, &par2, true).is_none());
+        let long_s = Segment::from_float([0.0, 0.0], [2e9, 0.0]);
+        let off_pt = Segment::from_float([1e9, 1.5], [1e9, 1.5]);
+        assert!(!linear_intersects(&long_s, &off_pt, true));
+        assert!(linear_intersect_point(&long_s, &off_pt, true).is_none());
+    }
+
+    #[test]
+    fn dot_int_i128_overflow_routes_through_fail_policy() {
+        const CHILD_ENV: &str = "AOC_TEST_DOT_OVERFLOW_CHILD";
+        if let Ok(mode) = std::env::var(CHILD_ENV) {
+            if mode == "2d" {
+                let _ = dot2_int((i64::MIN, i64::MIN), (i64::MIN, i64::MIN), 12);
+            } else {
+                let _ = dot3_int((i64::MIN, i64::MIN, 0), (i64::MIN, i64::MIN, 0), 13);
+            }
+            std::process::exit(0);
+        }
+        for (mode, line) in [("2d", "12"), ("3d", "13")] {
+            let output = std::process::Command::new(std::env::current_exe().expect("test exe"))
+                .args([
+                    "--exact",
+                    "geom::tests::dot_int_i128_overflow_routes_through_fail_policy",
+                ])
+                .env(CHILD_ENV, mode)
+                .output()
+                .expect("spawn child test");
+            assert_eq!(output.status.code(), Some(101));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains(&format!(
+                    "строка {line}: dot: результат не помещается в i64"
+                )),
+                "{stderr}"
+            );
+        }
     }
 }

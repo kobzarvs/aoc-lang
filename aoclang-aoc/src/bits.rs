@@ -1199,7 +1199,11 @@ impl Bits {
             return Self(BitsRepr::Inline(mask)).and_not(self);
         }
 
-        let mut out = vec![u64::MAX; total_words];
+        let cap = crate::rt::try_check_alloc::<u64>(total_words as u128, 0, "Bits.invert")
+            .unwrap_or_else(|msg| aoc_panic(line, msg));
+        let mut out = crate::rt::try_vec_with_capacity::<u64>(cap, "Bits.invert")
+            .unwrap_or_else(|msg| aoc_panic(line, msg));
+        out.resize(total_words, u64::MAX);
         if rem_bits != 0 {
             out[full_words] = tail_mask;
         }
@@ -1563,11 +1567,15 @@ impl Bits {
         }
     }
 
-    /// Список всех установленных битов по возрастанию.
-    pub fn bits(&self) -> Vec<i64> {
+    /// Список всех установленных битов по возрастанию с проверкой лимита памяти.
+    pub fn bits_at(&self, line: u32) -> Vec<i64> {
+        let cnt = self.count() as u128;
+        let cap = crate::rt::try_check_alloc::<i64>(cnt, 0, "Bits.bits")
+            .unwrap_or_else(|msg| aoc_panic(line, msg));
+        let mut out = crate::rt::try_vec_with_capacity::<i64>(cap, "Bits.bits")
+            .unwrap_or_else(|msg| aoc_panic(line, msg));
         match &self.0 {
             BitsRepr::Inline(a) => {
-                let mut out = Vec::with_capacity(inline_count(a));
                 for (wi, &word_init) in a.iter().enumerate() {
                     let mut word = word_init;
                     let base = (wi << 6) as i64;
@@ -1576,14 +1584,13 @@ impl Bits {
                         word &= word - 1;
                     }
                 }
-                out
             }
-            BitsRepr::Sparse { len, bits } => bits[..*len as usize]
-                .iter()
-                .map(|&b| i64::from(b))
-                .collect(),
+            BitsRepr::Sparse { len, bits } => {
+                for &b in &bits[..*len as usize] {
+                    out.push(i64::from(b));
+                }
+            }
             BitsRepr::Dense(words) => {
-                let mut out = Vec::with_capacity(self.count() as usize);
                 for (wi, &word_init) in words.iter().enumerate() {
                     let mut word = word_init;
                     let base = (wi << 6) as i64;
@@ -1592,9 +1599,14 @@ impl Bits {
                         word &= word - 1;
                     }
                 }
-                out
             }
         }
+        out
+    }
+
+    /// Список всех установленных битов по возрастанию.
+    pub fn bits(&self) -> Vec<i64> {
+        self.bits_at(0)
     }
 
     /// Максимум `weights[i]` по всем установленным битам `i` (`0`, если пусто).

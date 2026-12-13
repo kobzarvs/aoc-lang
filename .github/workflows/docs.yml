@@ -122,6 +122,8 @@ jobs:
           cache-dependency-path: |
             docs/package-lock.json
             devtools/package-lock.json
+            editors/antigravity-plugin/server/package-lock.json
+            editors/antigravity-plugin/ui/package-lock.json
 
       - name: Verify devtools WASM bundle freshness and bindings parity
         run: |
@@ -148,6 +150,18 @@ jobs:
       - name: Type-check Astro & TypeScript
         working-directory: docs
         run: npm run check
+
+      - name: Install, typecheck, build, and test Antigravity MCP plugin
+        run: |
+          npm --prefix editors/antigravity-plugin/server ci --omit=dev
+          npm --prefix editors/antigravity-plugin/ui ci
+          npm --prefix editors/antigravity-plugin/ui run typecheck
+          npm --prefix editors/antigravity-plugin/ui run build
+          node editors/antigravity-plugin/test/revisions.mjs
+          tmp_agy_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_agy_dir"' EXIT
+          node editors/antigravity-plugin/install.mjs --dest "$tmp_agy_dir"
+          node editors/antigravity-plugin/test/e2e.mjs --plugin-dir "$tmp_agy_dir"
 
       - name: Build Astro Starlight site
         working-directory: docs

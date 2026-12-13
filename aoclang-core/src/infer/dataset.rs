@@ -104,29 +104,39 @@ impl<'a> Infer<'a> {
         }
     }
 
-    /// Сравнение со списком даёт маску: `xs > 2`, `a == b`. `None` — списков среди операндов нет.
+    /// Сравнение со списком даёт маску: `xs > 2`, `a == b`. `None` — маска не применима
+    /// (скалярное сравнение, включая `Set == Set` и `Set != Set`).
     pub(super) fn dataset_compare(
         &mut self,
         line: u32,
-        left: &Type,
+        op: CmpOp,
+        raw_left: &Type,
         left_expr: &Expr,
-        right: &Type,
+        raw_right: &Type,
         right_expr: &Expr,
     ) -> Option<Type> {
-        let left = self.resolved_fresh(line, left, Some(left_expr));
-        let right = self.resolved_fresh(line, right, Some(right_expr));
+        let left = self.resolved_fresh(line, raw_left, Some(left_expr));
+        let right = self.resolved_fresh(line, raw_right, Some(right_expr));
         if matches!(left, Type::Error) || matches!(right, Type::Error) {
             return Some(Type::Error);
         }
         let a = container_element(&left);
         let b = container_element(&right);
+        let push_site = |this: &mut Self, item: &Type| {
+            if matches!(op, CmpOp::Eq | CmpOp::Ne) {
+                this.eq_sites.push((line, item.clone()));
+            } else {
+                this.ord_sites.push((line, item.clone()));
+            }
+        };
         match (a, b) {
             (Some(a), Some(b)) => match (&left, &right) {
                 (Type::List(_), Type::List(_)) => {
-                    self.cmp_sites.push((line, a.clone()));
+                    push_site(self, a);
                     self.unify(line, a, b);
                     Some(Type::List(Box::new(Type::Bool)))
                 }
+                (Type::Set(_), Type::Set(_)) if matches!(op, CmpOp::Eq | CmpOp::Ne) => None,
                 _ => {
                     let what = self.type_name(&right);
                     self.error(line, format!("маска получается при сравнении двух списков или списка с числом, а здесь {what}"));
@@ -134,13 +144,13 @@ impl<'a> Infer<'a> {
                 }
             },
             (Some(item), None) if matches!(left, Type::List(_)) => {
-                self.cmp_sites.push((line, item.clone()));
-                self.unify(line, item, &right);
+                push_site(self, item);
+                self.unify(line, item, raw_right);
                 Some(Type::List(Box::new(Type::Bool)))
             }
             (None, Some(item)) if matches!(right, Type::List(_)) => {
-                self.cmp_sites.push((line, item.clone()));
-                self.unify(line, &left, item);
+                push_site(self, item);
+                self.unify(line, raw_left, item);
                 Some(Type::List(Box::new(Type::Bool)))
             }
             _ => None,

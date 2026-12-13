@@ -1436,8 +1436,7 @@ pub fn analyze_with_host_properties(
         &module_graph.modules,
         opts,
         &module_graph.root_imports,
-        &third.resolved_refs,
-        &third.resolved_call_targets,
+        &third,
     );
     errors.extend(taint_errors);
     let driver_errors = driver::verify_driver(program, &module_graph.modules, opts, &third);
@@ -1779,6 +1778,16 @@ struct DeferredGenericBound {
     explicit_bounds: Vec<String>,
 }
 
+#[derive(Clone)]
+struct LetBinding {
+    scope: Scope,
+    name: String,
+    prev_defined: bool,
+    prev_nonnull: bool,
+    break_mark: usize,
+    continue_mark: usize,
+}
+
 struct Infer<'a> {
     host_properties: &'a [HostProperty],
     needs_aoc_runtime: bool,
@@ -1801,11 +1810,11 @@ struct Infer<'a> {
     unsafe_calls: HashSet<usize>,
     unsafe_fns: HashSet<(Scope, String)>,
     extern_blocks: Vec<ExternBlock>,
-    int_lit_exprs: Vec<(u32, Option<u32>, Type, bool)>,
+    int_lit_exprs: Vec<(u32, Option<u32>, Type, bool, u128, bool)>,
     typed_assign_vars: HashMap<usize, String>,
     lambda_has_capture: HashMap<Scope, bool>,
     lambda_rets: HashMap<Scope, Type>,
-    let_scopes: Vec<Vec<(Scope, String)>>,
+    let_scopes: Vec<Vec<LetBinding>>,
     table: TypeTable,
     /// Результат предыдущего прохода: в первом проходе его нет.
     previous: Option<&'a Analysis>,
@@ -2099,17 +2108,27 @@ fn check_sections(program: &Program) -> Result<(), String> {
 
 /// Имена, которым присваивается внутри тела (включая `+=` и т. п.).
 pub(crate) fn assigned_names(stmts: &[Stmt]) -> HashSet<String> {
-    collect_assigned_names(stmts, true)
+    collect_assigned_names(stmts, true, false)
 }
 
 /// Имена, которым непосредственно присваивается (`=` или `x: T =`) внутри тела:
 /// для функции это её локальные переменные; составное присваивание (`c += 1`) само по себе
 /// не создаёт локальную переменную, чтобы можно было обновлять общие переменные `common`.
 pub(crate) fn direct_assigned_names(stmts: &[Stmt]) -> HashSet<String> {
-    collect_assigned_names(stmts, false)
+    collect_assigned_names(stmts, false, false)
 }
 
-fn collect_assigned_names(stmts: &[Stmt], include_aug: bool) -> HashSet<String> {
+/// Имена параметров/внешних переменных, которым присваивается в теле без предшествующего `let`-затенения.
+pub(crate) fn reassigned_param_names(stmts: &[Stmt]) -> HashSet<String> {
+    collect_assigned_names(stmts, true, true)
+}
+
+/// Имена локальных переменных функции (без `let`-объявлений и без `+=`).
+pub(crate) fn direct_non_let_assigned_names(stmts: &[Stmt]) -> HashSet<String> {
+    collect_assigned_names(stmts, false, true)
+}
+
+fn collect_assigned_names(stmts: &[Stmt], include_aug: bool, exclude_let: bool) -> HashSet<String> {
     fn pattern_names(pattern: &Pattern, out: &mut HashSet<String>) {
         match pattern {
             Pattern::Wild => {}
@@ -2166,55 +2185,90 @@ fn collect_assigned_names(stmts: &[Stmt], include_aug: bool) -> HashSet<String> 
             _ => {}
         }
     }
-    fn walk(stmts: &[Stmt], include_aug: bool, out: &mut HashSet<String>) {
+    fn walk(
+        stmts: &[Stmt],
+        include_aug: bool,
+        exclude_let: bool,
+        inherited_let: &HashSet<String>,
+        out: &mut HashSet<String>,
+    ) {
+        let mut let_bound = inherited_let.clone();
         for stmt in stmts {
             match &stmt.kind {
-                StmtKind::Unsafe { body } => walk(body, include_aug, out),
+                StmtKind::Unsafe { body } => {
+                    walk(body, include_aug, exclude_let, &let_bound, out);
+                }
                 StmtKind::When {
                     body, otherwise, ..
                 } => {
-                    walk(body, include_aug, out);
+                    walk(body, include_aug, exclude_let, &let_bound, out);
                     if let Some(alt) = otherwise {
-                        walk(alt, include_aug, out);
+                        walk(alt, include_aug, exclude_let, &let_bound, out);
                     }
                 }
                 StmtKind::Assign { targets, .. } => {
-                    targets.iter().for_each(|t| target_names(t, out))
+                    let mut tnames = HashSet::new();
+                    targets.iter().for_each(|t| target_names(t, &mut tnames));
+                    for name in tnames {
+                        if !let_bound.contains(&name) {
+                            out.insert(name);
+                        }
+                    }
                 }
-                StmtKind::TypedAssign { name, .. } if name != "_" => {
-                    out.insert(name.clone());
+                StmtKind::TypedAssign { name, is_let, .. } if name != "_" => {
+                    if exclude_let && *is_let {
+                        let_bound.insert(name.clone());
+                    } else if !let_bound.contains(name) {
+                        out.insert(name.clone());
+                    }
                 }
-                StmtKind::AugAssign { target, .. } if include_aug => target_names(target, out),
+                StmtKind::AugAssign { target, .. } if include_aug => {
+                    let mut tnames = HashSet::new();
+                    target_names(target, &mut tnames);
+                    for name in tnames {
+                        if !let_bound.contains(&name) {
+                            out.insert(name);
+                        }
+                    }
+                }
                 StmtKind::For { pattern, body, .. } => {
                     let mut bound = HashSet::new();
                     pattern_names(pattern, &mut bound);
                     let mut assigned = HashSet::new();
-                    walk(body, include_aug, &mut assigned);
+                    walk(body, include_aug, exclude_let, &let_bound, &mut assigned);
                     out.extend(assigned.difference(&bound).cloned());
                 }
                 StmtKind::If { arms, otherwise } => {
                     for (cond, body) in arms {
                         match cond {
-                            Cond::Expr(_) => walk(body, include_aug, out),
+                            Cond::Expr(_) => {
+                                walk(body, include_aug, exclude_let, &let_bound, out);
+                            }
                             Cond::Let { pattern, .. } => {
                                 let mut bound = HashSet::new();
                                 pattern_names(pattern, &mut bound);
                                 let mut assigned = HashSet::new();
-                                walk(body, include_aug, &mut assigned);
+                                walk(body, include_aug, exclude_let, &let_bound, &mut assigned);
                                 out.extend(assigned.difference(&bound).cloned());
                             }
                         }
                     }
                     otherwise
                         .iter()
-                        .for_each(|body| walk(body, include_aug, out));
+                        .for_each(|body| walk(body, include_aug, exclude_let, &let_bound, out));
                 }
                 StmtKind::Match { arms, .. } => {
                     for arm in arms {
                         let mut pat_bound = HashSet::new();
                         match_pat_names(&arm.pat, &mut pat_bound);
                         let mut arm_assigned = HashSet::new();
-                        walk(&arm.body, include_aug, &mut arm_assigned);
+                        walk(
+                            &arm.body,
+                            include_aug,
+                            exclude_let,
+                            &let_bound,
+                            &mut arm_assigned,
+                        );
                         for name in arm_assigned {
                             if !pat_bound.contains(&name) {
                                 out.insert(name);
@@ -2223,22 +2277,25 @@ fn collect_assigned_names(stmts: &[Stmt], include_aug: bool) -> HashSet<String> 
                     }
                 }
                 StmtKind::While { cond, body } => match cond {
-                    Cond::Expr(_) => walk(body, include_aug, out),
+                    Cond::Expr(_) => walk(body, include_aug, exclude_let, &let_bound, out),
                     Cond::Let { pattern, .. } => {
                         let mut bound = HashSet::new();
                         pattern_names(pattern, &mut bound);
                         let mut assigned = HashSet::new();
-                        walk(body, include_aug, &mut assigned);
+                        walk(body, include_aug, exclude_let, &let_bound, &mut assigned);
                         out.extend(assigned.difference(&bound).cloned());
                     }
                 },
-                StmtKind::FnDef { body, .. } => walk(body, include_aug, out),
+                StmtKind::FnDef { body, .. } => {
+                    walk(body, include_aug, exclude_let, &let_bound, out);
+                }
                 _ => {}
             }
         }
     }
     let mut names = HashSet::new();
-    walk(stmts, include_aug, &mut names);
+    let empty_let = HashSet::new();
+    walk(stmts, include_aug, exclude_let, &empty_let, &mut names);
     names
 }
 
@@ -3299,7 +3356,16 @@ impl<'a> Infer<'a> {
                     }
                 }
                 TopItem::Enum(e) => {
-                    self.validate_item_repr(crate::meta::ReprTargetKind::Enum, &e.attrs);
+                    let repr_kind = if e
+                        .variants
+                        .iter()
+                        .all(|v| matches!(v.kind, EnumVariantKind::Unit))
+                    {
+                        crate::meta::ReprTargetKind::UnitEnum
+                    } else {
+                        crate::meta::ReprTargetKind::Enum
+                    };
+                    self.validate_item_repr(repr_kind, &e.attrs);
                     let id = self.next_type_id;
                     self.next_type_id += 1;
                     let (repr, derives) = Self::extract_repr_and_derives(&e.attrs);
@@ -3537,10 +3603,12 @@ impl<'a> Infer<'a> {
                     let backing =
                         self.resolve_type_expr(module_id, &bf.backing, &HashMap::new(), bf.line);
                     let pointer_bits = usize::from(self.opts.target.pointer_width);
+                    let ptr_bytes = usize::from(self.opts.target.pointer_width / 8).max(1);
                     let width = |ty: &Type| match ty {
                         Type::Usize | Type::Isize => Some(pointer_bits),
                         _ if ty.is_int() => {
-                            crate::meta::estimated_primitive_layout(ty).map(|(bytes, _)| bytes * 8)
+                            crate::meta::estimated_primitive_layout_for_pointer_width(ty, ptr_bytes)
+                                .map(|(bytes, _)| bytes * 8)
                         }
                         _ => None,
                     };
@@ -5511,33 +5579,29 @@ impl<'a> Infer<'a> {
             .map(|s| s.generics.clone())
             .or_else(|| self.enum_defs.get(&id).map(|e| e.generics.clone()))
             .unwrap_or_default();
-        for (g, targ) in type_generics.iter().zip(type_args) {
-            gmap.insert(g.name.clone(), targ.clone());
-        }
-        let mut generic_bounds: Vec<(String, Vec<String>)> = Vec::new();
-        for g in &type_generics {
-            generic_bounds.push((g.name.clone(), g.bounds.clone()));
-        }
+        let mut bound_checks: Vec<(String, Type, Vec<String>, bool)> = Vec::new();
         if let Some(imp_gens) = self.impl_method_generics.get(&key).cloned() {
-            for g in &imp_gens {
-                gmap.entry(g.name.clone())
-                    .or_insert_with(|| self.table.fresh());
-                if let Some((_, existing)) = generic_bounds.iter_mut().find(|(n, _)| *n == g.name) {
-                    existing.extend(g.bounds.iter().cloned());
-                } else {
-                    generic_bounds.push((g.name.clone(), g.bounds.clone()));
+            for (g, targ) in type_generics.iter().zip(type_args) {
+                if !g.bounds.is_empty() {
+                    bound_checks.push((g.name.clone(), targ.clone(), g.bounds.clone(), false));
                 }
+            }
+            for g in &imp_gens {
+                let tv = self.table.fresh();
+                gmap.insert(g.name.clone(), tv.clone());
+                bound_checks.push((g.name.clone(), tv, g.bounds.clone(), true));
+            }
+        } else {
+            for (g, targ) in type_generics.iter().zip(type_args) {
+                gmap.insert(g.name.clone(), targ.clone());
+                bound_checks.push((g.name.clone(), targ.clone(), g.bounds.clone(), true));
             }
         }
         if let Some(sig) = &sig_opt {
             for g in &sig.sig.generics {
-                gmap.entry(g.name.clone())
-                    .or_insert_with(|| self.table.fresh());
-                if let Some((_, existing)) = generic_bounds.iter_mut().find(|(n, _)| *n == g.name) {
-                    existing.extend(g.bounds.iter().cloned());
-                } else {
-                    generic_bounds.push((g.name.clone(), g.bounds.clone()));
-                }
+                let tv = self.table.fresh();
+                gmap.insert(g.name.clone(), tv.clone());
+                bound_checks.push((g.name.clone(), tv, g.bounds.clone(), true));
             }
         }
         let mut offset = 0usize;
@@ -5564,7 +5628,14 @@ impl<'a> Infer<'a> {
             }
             offset = 1;
         }
-        for (arg, param_ty) in args.iter().zip(info.params.iter().skip(offset)) {
+        for (idx, (arg, param_ty)) in args.iter().zip(info.params.iter().skip(offset)).enumerate() {
+            if sig_opt
+                .as_ref()
+                .and_then(|s| s.sig.params.get(offset + idx))
+                .is_some_and(|p| p.ownership == crate::ast::OwnershipMode::Mut)
+            {
+                self.mark_mutated(scope, &arg.value);
+            }
             let ty = self.expr(scope, &arg.value, state);
             if let ExprKind::Name(arg_name) = &arg.value.kind {
                 self.check_stored_lambda_use(arg.value.line, scope, arg_name, state);
@@ -5575,24 +5646,22 @@ impl<'a> Infer<'a> {
         let callee_scope = Self::body_scope_for_fn_key(&key);
         let caller_root = self.lambda_root(scope);
         let caller_is_fn = matches!(caller_root, Scope::Fn { .. } | Scope::ModFn { .. });
-        for (gname, bounds) in generic_bounds {
-            if let Some(bound_ty) = gmap.get(&gname) {
-                if caller_is_fn {
-                    self.generic_call_edges.push((
-                        caller_root.clone(),
-                        callee_scope.clone(),
-                        gname.clone(),
-                        bound_ty.clone(),
-                    ));
-                }
-                self.deferred_generic_bounds.push(DeferredGenericBound {
-                    line: expr.line,
-                    callee_scope: Some(callee_scope.clone()),
-                    param_name: gname,
-                    concrete: bound_ty.clone(),
-                    explicit_bounds: bounds,
-                });
+        for (gname, bound_ty, bounds, attach_callee) in bound_checks {
+            if attach_callee && caller_is_fn {
+                self.generic_call_edges.push((
+                    caller_root.clone(),
+                    callee_scope.clone(),
+                    gname.clone(),
+                    bound_ty.clone(),
+                ));
             }
+            self.deferred_generic_bounds.push(DeferredGenericBound {
+                line: expr.line,
+                callee_scope: attach_callee.then(|| callee_scope.clone()),
+                param_name: gname,
+                concrete: bound_ty,
+                explicit_bounds: bounds,
+            });
         }
         let ret = match self.table.resolve(&info.ret) {
             Type::Var(_) => self
@@ -5933,8 +6002,8 @@ impl<'a> Infer<'a> {
             }
             self.table.pointer_width_64 = saved_ptr64;
         }
-        for (line, col, lit_ty, ptr64) in std::mem::take(&mut self.int_lit_exprs) {
-            if let Some(crate::types::Flex::IntLit { neg, mag }) = self.table.flex_of(&lit_ty)
+        for (line, col, lit_ty, neg, mag, ptr64) in std::mem::take(&mut self.int_lit_exprs) {
+            if self.table.flex_of(&lit_ty).is_some()
                 && !crate::types::fits_int_literal(neg, mag, &Type::Int, ptr64)
             {
                 let msg = "целый литерал выходит за пределы типа int (i64): укажите явный тип (например, u64 или u128)".to_string();
@@ -6178,11 +6247,12 @@ impl<'a> Infer<'a> {
                     || p_vars.iter().any(|v| !reported_lambda_tvars.contains(v))
             });
             let has_explicit_sig = self.fn_sigs.get(key).is_some_and(|s| {
-                s.is_pub
-                    || s.sig
-                        .params
-                        .iter()
-                        .all(|p| p.ty.is_some() || p.name == "self")
+                s.sig.params.len() == params.len()
+                    && (s.is_pub
+                        || s.sig
+                            .params
+                            .iter()
+                            .all(|p| p.ty.is_some() || p.name == "self"))
             });
             if has_unreported && !has_explicit_sig {
                 let message = format!(
@@ -6242,13 +6312,22 @@ impl<'a> Infer<'a> {
             errors = unresolved;
         }
         // способ передачи параметров зависит от всех функций сразу — считается отдельно
-        let root_mod_opt = matches!(
-            self.opts.profile,
-            CompileProfile::Core | CompileProfile::NoStd
-        )
-        .then_some(ROOT_MODULE_ID);
+        let root_mod_opt = Some(ROOT_MODULE_ID);
+        let mut explicit_ownerships: HashMap<(Scope, String), Vec<crate::ast::OwnershipMode>> =
+            HashMap::new();
+        for (key, resolved_sig) in &self.fn_sigs {
+            explicit_ownerships.insert(
+                key.clone(),
+                resolved_sig
+                    .sig
+                    .params
+                    .iter()
+                    .map(|p| p.ownership)
+                    .collect(),
+            );
+        }
         let mut param_modes = if errors.is_empty() {
-            crate::params::analyze_with_modules_and_impls(
+            crate::params::analyze_with_modules_and_sigs(
                 program,
                 self.modules,
                 root_mod_opt,
@@ -6258,6 +6337,8 @@ impl<'a> Infer<'a> {
                 &self.lowered,
                 &self.resolved_call_targets,
                 &self.impl_targets,
+                &explicit_ownerships,
+                &self.typed_assign_vars,
             )
         } else {
             HashMap::new()
@@ -6278,11 +6359,6 @@ impl<'a> Infer<'a> {
                             crate::ast::OwnershipMode::Default => {
                                 if force_value {
                                     *slot = ParamMode::Value;
-                                } else if matches!(
-                                    functions.get(key).and_then(|f| f.params.get(idx)),
-                                    Some(Type::Generic(_))
-                                ) {
-                                    *slot = ParamMode::Read;
                                 }
                             }
                         }
@@ -6304,9 +6380,14 @@ impl<'a> Infer<'a> {
                 &self.resolved_call_targets,
                 &mut self.mutated_where,
             );
+            let imported_consts_by_mod: HashMap<usize, HashMap<String, (usize, String)>> = self
+                .module_envs
+                .iter()
+                .map(|(mid, env)| (*mid, env.imported_consts.clone()))
+                .collect();
             // одному контейнеру нельзя занимать два аргумента вызова по ссылке
             // либо передаваться параметром функции, которая сама обращается к той же общей переменной
-            errors = crate::params::aliasing_errors_with_modules_and_impls(
+            errors = crate::params::aliasing_errors_full(
                 program,
                 self.modules,
                 root_mod_opt,
@@ -6323,6 +6404,10 @@ impl<'a> Infer<'a> {
                 &self.lambda_roots,
                 &self.constants,
                 &self.stored_lambdas,
+                &self.module_constants,
+                &imported_consts_by_mod,
+                &self.resolved_refs,
+                &self.typed_assign_vars,
             );
         }
         let aocmeta = Some(self.build_aocmeta(&vars, &functions, &param_modes));
@@ -6573,6 +6658,7 @@ impl<'a> Infer<'a> {
             let layout = crate::meta::ReprAlignment::from_repr(sdef.repr.as_deref());
             let pack_align = layout.packed;
             let explicit_align = layout.aligned;
+            let ptr_bytes = usize::from(self.opts.target.pointer_width / 8).max(1);
             let (final_size, final_align) = if sdef.is_bitfield {
                 // A bitfield has repr(transparent) over its unsigned backing.
                 let layout = sdef.bitfield_backing.as_ref().and_then(|ty| {
@@ -6580,7 +6666,7 @@ impl<'a> Infer<'a> {
                         let bytes = usize::from(self.opts.target.pointer_width) / 8;
                         Some((bytes, bytes))
                     } else {
-                        estimated_primitive_layout(ty)
+                        crate::meta::estimated_primitive_layout_for_pointer_width(ty, ptr_bytes)
                     }
                 });
                 layout.unzip()
@@ -6588,7 +6674,9 @@ impl<'a> Infer<'a> {
                 let mut max_size = Some(0usize);
                 let mut max_align = 1usize;
                 for (_, _, fty) in &sdef.fields {
-                    if let Some((sz, al)) = estimated_primitive_layout(fty) {
+                    if let Some((sz, al)) =
+                        crate::meta::estimated_primitive_layout_for_pointer_width(fty, ptr_bytes)
+                    {
                         let eff_al = pack_align.map_or(al, |p| al.min(p)).max(1);
                         max_align = max_align.max(eff_al);
                         if let Some(cur) = max_size {
@@ -6610,7 +6698,9 @@ impl<'a> Infer<'a> {
                 let mut total_size = Some(0usize);
                 let mut max_align = 1usize;
                 for (_, _, fty) in &sdef.fields {
-                    if let Some((sz, al)) = estimated_primitive_layout(fty) {
+                    if let Some((sz, al)) =
+                        crate::meta::estimated_primitive_layout_for_pointer_width(fty, ptr_bytes)
+                    {
                         let eff_al = pack_align.map_or(al, |p| al.min(p)).max(1);
                         max_align = max_align.max(eff_al);
                         if let Some(cur) = total_size {
@@ -6734,8 +6824,12 @@ impl<'a> Infer<'a> {
             self.program,
             self.modules,
             self.opts,
+            self.root_local_imports,
             &self.resolved_refs,
             &self.resolved_call_targets,
+            &self.lowered,
+            &self.struct_defs,
+            &self.enum_defs,
         );
         AocMeta {
             schema_version: 2,
@@ -7343,6 +7437,16 @@ impl<'a> Infer<'a> {
             .contains(&(module_id, name.to_string()))
     }
 
+    pub(super) fn is_imported_module_const(&self, module_id: usize, name: &str) -> bool {
+        self.module_envs
+            .get(&module_id)
+            .and_then(|e| e.imported_consts.get(name))
+            .is_some_and(|(target_id, orig_name)| {
+                self.module_constants
+                    .contains(&(*target_id, orig_name.clone()))
+            })
+    }
+
     pub(super) fn resolve_builtin_name(&self, scope: &Scope, name: &str) -> Option<String> {
         let env = self.module_envs.get(&Self::env_id_for_scope(scope))?;
         if let Some(mapped) = env.imported_builtins.get(name) {
@@ -7529,27 +7633,16 @@ impl<'a> Infer<'a> {
         body: &[Stmt],
         state: &mut FlowState,
     ) {
-        let (names, elem) = match pattern {
-            Pattern::Wild => (
-                vec![("_".to_string(), "_".to_string(), elem_ty.clone())],
-                elem_ty.clone(),
-            ),
-            Pattern::Name(n) => {
-                let internal = self.bind_key(scope, n);
-                (
-                    vec![(n.clone(), internal, elem_ty.clone())],
-                    elem_ty.clone(),
-                )
-            }
+        let mut raw_names: Vec<(Option<String>, Type)> = Vec::new();
+        let elem = elem_ty.clone();
+        match pattern {
+            Pattern::Wild => raw_names.push((None, elem_ty.clone())),
+            Pattern::Name(n) => raw_names.push((Some(n.clone()), elem_ty.clone())),
             Pattern::Tuple { parts, .. } if parts.len() == 2 => {
-                let mut out = Vec::new();
                 for (p, t) in parts.iter().zip([Type::Usize, elem_ty.clone()]) {
                     match p {
-                        Pattern::Wild => out.push(("_".to_string(), "_".to_string(), t)),
-                        Pattern::Name(n) => {
-                            let internal = self.bind_key(scope, n);
-                            out.push((n.clone(), internal, t));
-                        }
+                        Pattern::Wild => raw_names.push((None, t)),
+                        Pattern::Name(n) => raw_names.push((Some(n.clone()), t)),
                         _ => {
                             self.error(
                                 stmt.line,
@@ -7559,7 +7652,6 @@ impl<'a> Infer<'a> {
                         }
                     }
                 }
-                (out, elem_ty.clone())
             }
             _ => {
                 self.error(
@@ -7568,7 +7660,17 @@ impl<'a> Infer<'a> {
                 );
                 return;
             }
-        };
+        }
+        let names: Vec<(String, String, Type)> = raw_names
+            .into_iter()
+            .map(|(opt_name, ty)| match opt_name {
+                None => ("_".to_string(), "_".to_string(), ty),
+                Some(n) => {
+                    let internal = self.push_binding(scope, &n);
+                    (n, internal, ty)
+                }
+            })
+            .collect();
         self.loop_vars.insert(
             stmt.id,
             names
@@ -7605,10 +7707,7 @@ impl<'a> Infer<'a> {
             let mut probe = current.clone();
             for (source, internal, ty) in &names {
                 if internal != "_" {
-                    self.vars
-                        .insert((scope.clone(), internal.clone()), ty.clone());
-                    probe.defined.insert(source.clone());
-                    probe.nonnull.insert(source.clone());
+                    self.define_loop_var(scope, source, internal, ty, iter, &mut probe);
                 }
             }
             self.continue_states.push(Vec::new());
@@ -7641,35 +7740,41 @@ impl<'a> Infer<'a> {
         let mut body_state = current.clone();
         for (source, internal, ty) in &names {
             if internal != "_" {
-                self.vars
-                    .insert((scope.clone(), internal.clone()), ty.clone());
-                body_state.defined.insert(source.clone());
-                body_state.nonnull.insert(source.clone());
+                self.define_loop_var(scope, source, internal, ty, iter, &mut body_state);
             }
         }
-        let _ = iter;
         self.continue_states.push(Vec::new());
-        let _ = self.block(scope, body, &mut body_state);
-        let _ = self.continue_states.pop();
-        let breaks = self.break_states.pop().unwrap_or_default();
+        let final_diverged = self.block(scope, body, &mut body_state);
+        let final_continues = self.continue_states.pop().unwrap_or_default();
         self.loop_depth -= 1;
-        let mut after = FlowState::merge(&entry, &current);
-        for b in breaks {
-            after = FlowState::merge(&after, &b);
-        }
-        for (source, was_defined, was_nonnull) in saved {
-            if was_defined {
-                after.defined.insert(source.clone());
-            } else {
-                after.defined.remove(&source);
-            }
-            if was_nonnull {
-                after.nonnull.insert(source);
-            } else {
-                after.nonnull.remove(&source);
-            }
+        let breaks = self.break_states.pop().unwrap_or_default();
+        let mut after = entry;
+        for exit in (!final_diverged)
+            .then_some(body_state)
+            .into_iter()
+            .chain(final_continues)
+            .chain(breaks)
+        {
+            after = FlowState::merge(&after, &exit);
         }
         *state = after;
+        for (source, was_defined, was_nonnull) in saved {
+            if was_defined {
+                state.defined.insert(source.clone());
+            } else {
+                state.defined.remove(&source);
+            }
+            if was_nonnull {
+                state.nonnull.insert(source);
+            } else {
+                state.nonnull.remove(&source);
+            }
+        }
+        for (source, internal, _) in names.iter().rev() {
+            if internal != "_" {
+                self.pop_binding(scope, source);
+            }
+        }
     }
 
     // ---------------------------------------------------------------- операторы
@@ -7682,6 +7787,48 @@ impl<'a> Infer<'a> {
         result
     }
 
+    fn restore_let_binding(&mut self, binding: LetBinding, state: &mut FlowState) {
+        if let Some(exits) = self.break_states.last_mut() {
+            for exit in &mut exits[binding.break_mark..] {
+                if binding.prev_defined {
+                    exit.defined.insert(binding.name.clone());
+                } else {
+                    exit.defined.remove(&binding.name);
+                }
+                if binding.prev_nonnull {
+                    exit.nonnull.insert(binding.name.clone());
+                } else {
+                    exit.nonnull.remove(&binding.name);
+                }
+            }
+        }
+        if let Some(continues) = self.continue_states.last_mut() {
+            for cont in &mut continues[binding.continue_mark..] {
+                if binding.prev_defined {
+                    cont.defined.insert(binding.name.clone());
+                } else {
+                    cont.defined.remove(&binding.name);
+                }
+                if binding.prev_nonnull {
+                    cont.nonnull.insert(binding.name.clone());
+                } else {
+                    cont.nonnull.remove(&binding.name);
+                }
+            }
+        }
+        if binding.prev_defined {
+            state.defined.insert(binding.name.clone());
+        } else {
+            state.defined.remove(&binding.name);
+        }
+        if binding.prev_nonnull {
+            state.nonnull.insert(binding.name.clone());
+        } else {
+            state.nonnull.remove(&binding.name);
+        }
+        self.pop_binding(&binding.scope, &binding.name);
+    }
+
     fn block_inner(&mut self, scope: &Scope, stmts: &[Stmt], state: &mut FlowState) -> bool {
         self.let_scopes.push(Vec::new());
         let mut diverges = false;
@@ -7692,8 +7839,8 @@ impl<'a> Infer<'a> {
             diverges = self.stmt(scope, stmt, state);
         }
         if let Some(frame) = self.let_scopes.pop() {
-            for (bscope, bname) in frame.into_iter().rev() {
-                self.pop_binding(&bscope, &bname);
+            for binding in frame.into_iter().rev() {
+                self.restore_let_binding(binding, state);
             }
         }
         diverges
@@ -7835,8 +7982,7 @@ impl<'a> Infer<'a> {
                             }
                             if !self.try_unify_array_literal(stmt.line, &ret_resolved, expr, &ty) {
                                 self.record_fn_tier_check(expr.line, &ret, &ty, expr);
-                                let val_src = self.unwrap_fnptr_source(&ty);
-                                self.unify_expr(expr, &ret, &val_src);
+                                self.unify_to_expected(expr.line, expr, &ret, &ty);
                             }
                             return true;
                         }
@@ -7852,13 +7998,11 @@ impl<'a> Infer<'a> {
                             true
                         } else if let Type::Opt(inner) = resolved {
                             let ret = self.functions[&key].ret.clone();
-                            let val_src = self.unwrap_fnptr_source(&inner);
-                            self.unify(expr.line, &ret, &val_src);
+                            self.unify_to_expected(expr.line, expr, &ret, &inner);
                             true
                         } else {
                             let ret = self.functions[&key].ret.clone();
-                            let val_src = self.unwrap_fnptr_source(&ty);
-                            self.unify(expr.line, &ret, &val_src);
+                            self.unify_to_expected(expr.line, expr, &ret, &ty);
                             false
                         };
                         if may_return_null {
@@ -7896,10 +8040,21 @@ impl<'a> Infer<'a> {
                 let resolved_name = if name == "_" {
                     "_".to_string()
                 } else {
-                    if *is_let && self.find_var(scope, name).is_some() {
+                    if *is_let && (self.block_depth > 0 || self.find_var(scope, name).is_some()) {
+                        let prev_defined = state.defined.contains(name);
+                        let prev_nonnull = state.nonnull.contains(name);
+                        let break_mark = self.break_states.last().map_or(0, Vec::len);
+                        let continue_mark = self.continue_states.last().map_or(0, Vec::len);
                         self.push_binding(scope, name);
                         if let Some(frame) = self.let_scopes.last_mut() {
-                            frame.push((scope.clone(), name.clone()));
+                            frame.push(LetBinding {
+                                scope: scope.clone(),
+                                name: name.clone(),
+                                prev_defined,
+                                prev_nonnull,
+                                break_mark,
+                                continue_mark,
+                            });
                         }
                     }
                     let key = self.bind_key(scope, name);
@@ -7916,7 +8071,8 @@ impl<'a> Infer<'a> {
                 };
                 if let Some(te) = ty_ann {
                     let mod_id = Self::env_id_for_scope(scope);
-                    let ann_ty = self.resolve_type_expr(mod_id, te, &HashMap::new(), stmt.line);
+                    let scope_gens = self.scope_generics_map(scope);
+                    let ann_ty = self.resolve_type_expr(mod_id, te, &scope_gens, stmt.line);
                     if name != "_" {
                         self.explicit_var_types
                             .insert((scope.clone(), resolved_name.clone()), ann_ty.clone());
@@ -7925,8 +8081,7 @@ impl<'a> Infer<'a> {
                     if !self.check_explicit_optional(value, Some(value), &ann_ty, &val_ty, false)
                         && !self.try_unify_array_literal(stmt.line, &ann_ty, value, &val_ty)
                     {
-                        let val_src = self.unwrap_fnptr_source(&val_ty);
-                        self.unify_at_expr(stmt.line, value, &ann_ty, &val_src);
+                        self.unify_to_expected(stmt.line, value, &ann_ty, &val_ty);
                     }
                     self.bind_target(scope, &target, &ann_ty, value, state);
                 } else {
@@ -8220,8 +8375,9 @@ impl<'a> Infer<'a> {
             ExprKind::Name(name) => {
                 // генерации нужно внутреннее имя и для цели присваивания
                 let internal = self.bind_key(scope, name);
-                let is_mod_const =
-                    Self::module_of(scope).is_some_and(|m| self.is_module_const(m, name));
+                let env_id = Self::env_id_for_scope(scope);
+                let is_mod_const = self.is_module_const(env_id, name)
+                    || (is_aug && self.is_imported_module_const(env_id, name));
                 if self.building_const && *scope == Scope::Common && internal == *name {
                     let declaration = self
                         .const_declarations
@@ -8316,6 +8472,36 @@ impl<'a> Infer<'a> {
             }
             ExprKind::Attr { recv, name } => {
                 self.assign_attr(scope, target, recv, name, value, value_expr, state);
+            }
+            ExprKind::Path(segs) => {
+                let env_id = Self::env_id_for_scope(scope);
+                let is_mod_const_path = matches!(
+                    self.resolved_refs.get(&target.id),
+                    Some(ResolvedRef::ModConst { .. })
+                ) || (segs.len() == 2
+                    && self
+                        .module_envs
+                        .get(&env_id)
+                        .and_then(|e| e.imported_modules.get(&segs[0]))
+                        .and_then(|ns| match ns {
+                            ImportedNamespace::LocalModule(mid) => Some(*mid),
+                            _ => None,
+                        })
+                        .is_some_and(|mid| self.is_module_const(mid, &segs[1])));
+                if is_mod_const_path {
+                    self.error(
+                        target.line,
+                        format!(
+                            "константу «{}» нельзя изменять — скопируйте её в другую переменную",
+                            segs.join("::")
+                        ),
+                    );
+                } else {
+                    self.error(
+                        target.line,
+                        "слева от «=» может стоять только имя или элемент контейнера",
+                    );
+                }
             }
             _ => {
                 self.error(
@@ -8870,12 +9056,11 @@ impl<'a> Infer<'a> {
             self.table.rebind_optional(&var, index);
             self.pending_strip
                 .push((Type::Var(index), value.clone(), value_expr.line));
-        } else if from_name && let Some(inner) = self.table.optional_inner(&var) {
-            let rhs = self.unwrap_fnptr_source(value);
-            self.unify(value_expr.line, &inner, &rhs);
-        } else {
+        } else if self.table.resolve(value) == Type::Null {
             let rhs = self.unwrap_fnptr_source(value);
             self.unify(value_expr.line, &var, &rhs);
+        } else {
+            self.unify_to_expected(value_expr.line, value_expr, &var, value);
         }
         state.defined.insert(name.to_string());
         if *scope == Scope::Common && name == internal {
@@ -8916,6 +9101,8 @@ impl<'a> Infer<'a> {
                     expr.line,
                     (expr.col > 0).then_some(expr.col),
                     ty.clone(),
+                    *neg,
+                    *mag,
                     ptr64,
                 ));
                 ty
@@ -8969,6 +9156,8 @@ impl<'a> Infer<'a> {
                         expr.line,
                         (expr.col > 0).then_some(expr.col),
                         folded.clone(),
+                        !*neg,
+                        *mag,
                         ptr64,
                     ));
                     return folded;
@@ -9538,7 +9727,8 @@ impl<'a> Infer<'a> {
             ExprKind::Cast { expr: inner, ty } => {
                 let _src_ty = self.expr(scope, inner, state);
                 let mod_id = Self::env_id_for_scope(scope);
-                let target_ty = self.resolve_type_expr(mod_id, ty, &HashMap::new(), expr.line);
+                let scope_gens = self.scope_generics_map(scope);
+                let target_ty = self.resolve_type_expr(mod_id, ty, &scope_gens, expr.line);
                 if matches!(target_ty, Type::Float | Type::F32) && self.opts.fpu_forbid {
                     return self.error_expr(
                         expr,
@@ -9566,6 +9756,40 @@ impl<'a> Infer<'a> {
         }
     }
 
+    fn scope_generics_map(&self, scope: &Scope) -> HashMap<String, Type> {
+        let mut map = HashMap::new();
+        let root = self.lambda_root(scope);
+        let key = match root {
+            Scope::Fn { section, name } => Some((Scope::from_section(section), name)),
+            Scope::ModFn { module_id, name } => Some((Scope::Module(module_id), name)),
+            _ => None,
+        };
+        if let Some(key) = key {
+            if let Some(imp_gens) = self.impl_method_generics.get(&key) {
+                for g in imp_gens {
+                    map.insert(g.name.clone(), Type::Generic(g.name.clone()));
+                }
+            } else if let Some(rsig) = self.fn_sigs.get(&key)
+                && rsig.is_method_of.is_some()
+                && let Some(info) = self.functions.get(&key)
+                && let Some(Type::Struct { args, .. } | Type::Enum { args, .. }) =
+                    info.params.first()
+            {
+                for arg in args {
+                    if let Type::Generic(gname) = arg {
+                        map.insert(gname.clone(), Type::Generic(gname.clone()));
+                    }
+                }
+            }
+            if let Some(rsig) = self.fn_sigs.get(&key) {
+                for g in &rsig.sig.generics {
+                    map.insert(g.name.clone(), Type::Generic(g.name.clone()));
+                }
+            }
+        }
+        map
+    }
+
     fn do_block(
         &mut self,
         scope: &Scope,
@@ -9574,19 +9798,22 @@ impl<'a> Infer<'a> {
         result: Option<&Expr>,
         state: &FlowState,
     ) -> Type {
-        let mut candidates: Vec<String> = assigned_names(stmts).into_iter().collect();
+        let mut candidates: Vec<String> = reassigned_param_names(stmts).into_iter().collect();
+        let direct_local_assigns = direct_non_let_assigned_names(stmts);
         candidates.sort();
         let mut local_names = Vec::new();
         let in_user_fn = matches!(
             self.lambda_root(scope),
             Scope::Fn { .. } | Scope::ModFn { .. }
         );
-        let mod_id_opt = Self::module_of(scope);
+        let env_id = Self::env_id_for_scope(scope);
         for name in candidates {
             let has_writable_outer = self.find_var(scope, &name).is_some_and(|(owner, _, _)| {
                 !matches!(owner, Scope::Common | Scope::Module(_)) || !in_user_fn
             });
-            let is_mod_const = mod_id_opt.is_some_and(|m| self.is_module_const(m, &name));
+            let is_mod_const = self.is_module_const(env_id, &name)
+                || (!direct_local_assigns.contains(&name)
+                    && self.is_imported_module_const(env_id, &name));
             if !state.defined.contains(&name)
                 && !has_writable_outer
                 && !self.constants.contains(&name)
@@ -9609,6 +9836,16 @@ impl<'a> Infer<'a> {
             }
             diverged = self.stmt(scope, s, &mut body_state);
         }
+        let res_ty = match result {
+            Some(tail) => self.expr(scope, tail, &body_state),
+            None => Type::Unit,
+        };
+        if let Some(frame) = self.let_scopes.pop() {
+            for binding in frame.into_iter().rev() {
+                self.restore_let_binding(binding, &mut body_state);
+            }
+        }
+        self.block_depth -= 1;
         for outer in &state.nonnull {
             if !local_names.contains(outer) && !body_state.nonnull.contains(outer) {
                 self.error(
@@ -9619,16 +9856,6 @@ impl<'a> Infer<'a> {
                 );
             }
         }
-        let res_ty = match result {
-            Some(tail) => self.expr(scope, tail, &body_state),
-            None => Type::Unit,
-        };
-        if let Some(frame) = self.let_scopes.pop() {
-            for (bscope, bname) in frame.into_iter().rev() {
-                self.pop_binding(&bscope, &bname);
-            }
-        }
-        self.block_depth -= 1;
         for name in local_names.iter().rev() {
             self.pop_binding(scope, name);
         }
@@ -9709,16 +9936,20 @@ impl<'a> Infer<'a> {
                     let val_ty = self.expr(scope, val_expr, state);
                     if let Some((_, _, fty)) = vfields.iter().find(|(n, _, _)| n == fname) {
                         let sub = Self::substitute_type(fty, &gmap);
+                        self.record_fn_tier_check(val_expr.line, &sub, &val_ty, val_expr);
                         if !self.check_explicit_optional(
                             val_expr,
                             Some(val_expr),
                             &sub,
                             &val_ty,
                             false,
+                        ) && !self.try_unify_array_literal(
+                            val_expr.line,
+                            &sub,
+                            val_expr,
+                            &val_ty,
                         ) {
-                            self.record_fn_tier_check(val_expr.line, &sub, &val_ty, val_expr);
-                            let val_src = self.unwrap_fnptr_source(&val_ty);
-                            self.unify_expr(val_expr, &sub, &val_src);
+                            self.unify_to_expected(val_expr.line, val_expr, &sub, &val_ty);
                         }
                     } else {
                         self.error_expr(
@@ -9795,8 +10026,7 @@ impl<'a> Infer<'a> {
                     if !self.check_explicit_optional(val_expr, Some(val_expr), &sub, &val_ty, false)
                         && !self.try_unify_array_literal(val_expr.line, &sub, val_expr, &val_ty)
                     {
-                        let val_src = self.unwrap_fnptr_source(&val_ty);
-                        self.unify_expr(val_expr, &sub, &val_src);
+                        self.unify_to_expected(val_expr.line, val_expr, &sub, &val_ty);
                     }
                 }
             } else {
@@ -9837,7 +10067,16 @@ impl<'a> Infer<'a> {
 
     fn try_expr(&mut self, scope: &Scope, expr: &Expr, inner: &Expr, state: &FlowState) -> Type {
         self.null_handled_uses.insert(inner.id);
-        let inner_ty = self.expr(scope, inner, state);
+        let inner_ty = if let ExprKind::Name(n) = &inner.kind
+            && self.name_is_optional(scope, n, state)
+            && state.nonnull.contains(n)
+        {
+            let mut raw_state = state.clone();
+            raw_state.nonnull.remove(n);
+            self.expr(scope, inner, &raw_state)
+        } else {
+            self.expr(scope, inner, state)
+        };
         if is_lambda(scope) {
             let fret = self
                 .lambda_rets
@@ -10183,9 +10422,6 @@ impl<'a> Infer<'a> {
                     self.unify_expr(rhs, &Type::Int, right);
                     return Type::Error;
                 }
-                if matches!(right_kind, Type::Var(_)) {
-                    self.unify_expr(rhs, &Type::Int, right);
-                }
                 return Type::Bits;
             }
             if !left_kind.is_int() && !matches!(left_kind, Type::Var(_) | Type::Never | Type::Error)
@@ -10204,16 +10440,13 @@ impl<'a> Infer<'a> {
                 self.unify_expr(rhs, &target, right);
                 return Type::Error;
             }
-            if matches!(left_kind, Type::Var(_))
-                && !matches!(right_kind, Type::Var(_))
-                && right_kind.is_int()
+            if self.previous.is_none()
+                && ((self.table.is_free(left) && !self.table.is_flex_literal(left))
+                    || (self.table.is_free(right) && !self.table.is_flex_literal(right)))
             {
-                self.unify_expr(lhs, &right_kind, left);
-            } else if matches!(left_kind, Type::Var(_)) && matches!(right_kind, Type::Var(_)) {
-                self.unify_expr(lhs, &Type::Int, left);
-                self.unify_expr(rhs, &Type::Int, right);
+                return self.silent();
             }
-            return self.table.resolve(left);
+            return left.clone();
         }
         // битовые операции над битбордом Bits (&, |, ^, --)
         if matches!(left_kind, Type::Bits) || matches!(right_kind, Type::Bits) {
@@ -11324,6 +11557,30 @@ impl<'a> Infer<'a> {
         }
     }
 
+    pub(super) fn unify_to_expected(
+        &mut self,
+        line: u32,
+        expr: &Expr,
+        expected: &Type,
+        actual: &Type,
+    ) {
+        if self.is_optional(actual, Some(expr)) {
+            let inner = self.inner_type(actual, expr.line);
+            self.unify_at_expr(line, expr, expected, &Type::Opt(Box::new(inner)));
+            return;
+        }
+        let actual_src = self.unwrap_fnptr_source(actual);
+        match self.table.resolve(expected) {
+            Type::Opt(exp_inner) => self.unify_at_expr(line, expr, &exp_inner, &actual_src),
+            Type::Null => {
+                let idx = self.table.fresh_index();
+                self.table.rebind_optional(expected, idx);
+                self.unify_at_expr(line, expr, &Type::Var(idx), &actual_src);
+            }
+            _ => self.unify_at_expr(line, expr, expected, &actual_src),
+        }
+    }
+
     /// Имя не обозначает переменную: объясняем, почему.
     fn unknown_var(&mut self, scope: &Scope, expr: &Expr, name: &str) -> Type {
         if name == "_" {
@@ -11874,11 +12131,19 @@ impl<'a> Infer<'a> {
             );
         }
         let mut gmap: HashMap<String, Type> = HashMap::new();
-        let mut generic_bounds: Vec<(String, Vec<String>)> = Vec::new();
+        let mut bound_checks: Vec<(String, Type, Vec<String>)> = Vec::new();
+        if let Some(imp_gens) = self.impl_method_generics.get(key) {
+            for g in imp_gens {
+                let tv = self.table.fresh();
+                gmap.insert(g.name.clone(), tv.clone());
+                bound_checks.push((g.name.clone(), tv, g.bounds.clone()));
+            }
+        }
         if let Some(sig) = &sig_opt {
             for g in &sig.sig.generics {
-                gmap.insert(g.name.clone(), self.table.fresh());
-                generic_bounds.push((g.name.clone(), g.bounds.clone()));
+                let tv = self.table.fresh();
+                gmap.insert(g.name.clone(), tv.clone());
+                bound_checks.push((g.name.clone(), tv, g.bounds.clone()));
             }
         }
         for (idx, (arg, param)) in args.iter().zip(&info.params).enumerate() {
@@ -11904,24 +12169,22 @@ impl<'a> Infer<'a> {
         let callee_scope = Self::body_scope_for_fn_key(key);
         let caller_root = self.lambda_root(scope);
         let caller_is_fn = matches!(caller_root, Scope::Fn { .. } | Scope::ModFn { .. });
-        for (gname, bounds) in generic_bounds {
-            if let Some(bound_ty) = gmap.get(&gname) {
-                if caller_is_fn {
-                    self.generic_call_edges.push((
-                        caller_root.clone(),
-                        callee_scope.clone(),
-                        gname.clone(),
-                        bound_ty.clone(),
-                    ));
-                }
-                self.deferred_generic_bounds.push(DeferredGenericBound {
-                    line: expr.line,
-                    callee_scope: Some(callee_scope.clone()),
-                    param_name: gname,
-                    concrete: bound_ty.clone(),
-                    explicit_bounds: bounds,
-                });
+        for (gname, bound_ty, bounds) in bound_checks {
+            if caller_is_fn {
+                self.generic_call_edges.push((
+                    caller_root.clone(),
+                    callee_scope.clone(),
+                    gname.clone(),
+                    bound_ty.clone(),
+                ));
             }
+            self.deferred_generic_bounds.push(DeferredGenericBound {
+                line: expr.line,
+                callee_scope: Some(callee_scope.clone()),
+                param_name: gname,
+                concrete: bound_ty,
+                explicit_bounds: bounds,
+            });
         }
         // тип результата мог стать известен только в первом проходе (функция определена позже);
         // процедура (без return со значением) возвращает отсутствие значения

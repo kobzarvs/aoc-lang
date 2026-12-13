@@ -1026,7 +1026,7 @@ export function isSymbolVisibleInScope(sym: WasmSymbolInfo, scope: CursorScope):
     if (scope.section === null) return true;
     return scope.section === sym.scope;
   }
-  return true;
+  return false;
 }
 
 export function symbolScopePriority(sym: WasmSymbolInfo, scope: CursorScope): number {
@@ -1701,6 +1701,21 @@ function inferMethodReturnType(
           return T_UNKNOWN;
       }
 
+    case 'Slice':
+    case 'Array':
+      switch (methodName) {
+        case 'len':
+          return T_USIZE;
+        case 'is_empty':
+          return T_BOOL;
+        case 'get':
+          return tOpt(type.elem);
+        case 'split_at_checked':
+          return tOpt(tTuple([tSlice(type.elem), tSlice(type.elem)]));
+        default:
+          return T_UNKNOWN;
+      }
+
     case 'str':
       if (methodName === 'as_bytes') return tSlice(T_U8);
       if (methodName === 'as_str') return T_STR_SLICE;
@@ -1781,6 +1796,8 @@ function inferAttrType(recv: AocType, attrName: string): AocType {
 function listItemOf(ty: AocType): AocType {
   const { type } = unwrapOpt(ty);
   if (type.kind === 'List' || type.kind === 'Set') return type.item;
+  if (type.kind === 'Slice' || type.kind === 'Array') return type.elem;
+  if (type.kind === 'Bytes') return T_U8;
   if (type.kind === 'Str') return T_CHAR;
   return T_UNKNOWN;
 }
@@ -2558,10 +2575,17 @@ function inferPipeStepOutput(
       const u = unwrapOpt(baseTy).type;
       const isSlice = splitTopLevel(pf.content, ':').length > 1;
       if (isSlice) {
-        baseTy = u.kind === 'List' || u.kind === 'Str' ? u : T_UNKNOWN;
+        if (u.kind === 'List' || u.kind === 'Str') baseTy = u;
+        else if (u.kind === 'Slice' || u.kind === 'Array') baseTy = tSlice(u.elem);
+        else if (u.kind === 'Bytes') baseTy = tSlice(T_U8);
+        else baseTy = T_UNKNOWN;
       } else if (u.kind === 'List') {
         const idxTy = inferExprTypeInternal(pf.content, env, fnEnv, depth + 1);
         baseTy = idxTy.kind === 'List' && idxTy.item.kind === 'Bool' ? u : u.item;
+      } else if (u.kind === 'Slice' || u.kind === 'Array') {
+        baseTy = u.elem;
+      } else if (u.kind === 'Bytes') {
+        baseTy = T_U8;
       } else if (u.kind === 'Str' || u.kind === 'Grid') {
         baseTy = T_CHAR;
       } else if (u.kind === 'Dict') {
@@ -2873,6 +2897,8 @@ function inferExprTypeInternal(
       const isSlice = splitTopLevel(idxContent, ':').length > 1;
       if (isSlice) {
         if (baseTy.kind === 'List' || baseTy.kind === 'Str') return baseTy;
+        if (baseTy.kind === 'Slice' || baseTy.kind === 'Array') return tSlice(baseTy.elem);
+        if (baseTy.kind === 'Bytes') return tSlice(T_U8);
         return T_UNKNOWN;
       }
       if (baseTy.kind === 'List') {
@@ -2880,6 +2906,8 @@ function inferExprTypeInternal(
         if (idxTy.kind === 'List' && idxTy.item.kind === 'Bool') return baseTy;
         return baseTy.item;
       }
+      if (baseTy.kind === 'Slice' || baseTy.kind === 'Array') return baseTy.elem;
+      if (baseTy.kind === 'Bytes') return T_U8;
       if (baseTy.kind === 'Str' || baseTy.kind === 'Grid') return T_CHAR;
       if (baseTy.kind === 'Dict') return baseTy.value;
       if (baseTy.kind === 'Tuple') {
@@ -3184,6 +3212,8 @@ function bindLoopPattern(
   const iterTy = iterable.ty;
   let elementTy: AocType = T_UNKNOWN;
   if (iterTy.kind === 'List' || iterTy.kind === 'Set') elementTy = iterTy.item;
+  else if (iterTy.kind === 'Slice' || iterTy.kind === 'Array') elementTy = iterTy.elem;
+  else if (iterTy.kind === 'Bytes') elementTy = T_U8;
   else if (iterTy.kind === 'Str') elementTy = T_CHAR;
   else if (iterTy.kind === 'Dict') elementTy = tTuple([iterTy.key, iterTy.value]);
   else if (iterTy.kind === 'Grid' || iterTy.kind === 'Rectangle') elementTy = T_POINT;
@@ -3202,7 +3232,11 @@ function bindLoopPattern(
     return;
   }
   if (!hasOuterParen && parts.length === 2) {
-    bindUnpackNames(env, parts[0]!, T_INT);
+    const idxTy =
+      iterTy.kind === 'Slice' || iterTy.kind === 'Array' || iterTy.kind === 'Bytes'
+        ? T_USIZE
+        : T_INT;
+    bindUnpackNames(env, parts[0]!, idxTy);
     bindUnpackNames(env, parts[1]!, elementTy);
     return;
   }
@@ -4109,6 +4143,11 @@ function instantiateTemplate(template: string, receiverType: AocType): string {
     if (itemStr !== '?') {
       return template.replace(/\bT\b/g, itemStr);
     }
+  } else if (receiverType.kind === 'Slice' || receiverType.kind === 'Array') {
+    const elemStr = formatAocType(receiverType.elem);
+    if (elemStr !== '?') {
+      return template.replace(/\bT\b/g, elemStr);
+    }
   } else if (receiverType.kind === 'Dict') {
     const kStr = formatAocType(receiverType.key);
     const vStr = formatAocType(receiverType.value);
@@ -4145,6 +4184,8 @@ export function isReceiverKindWithMembers(ty: AocType): ty is Extract<
 > {
   return (
     ty.kind === 'List' ||
+    ty.kind === 'Slice' ||
+    ty.kind === 'Array' ||
     ty.kind === 'Str' ||
     ty.kind === 'str' ||
     ty.kind === 'Bytes' ||
@@ -4514,6 +4555,10 @@ export function receiverSectionLabel(receiverType: AocType): string {
   switch (receiverType.kind) {
     case 'List':
       return `Список · ${formatAocType(receiverType)}`;
+    case 'Slice':
+      return `Срез · ${formatAocType(receiverType)}`;
+    case 'Array':
+      return `Массив · ${formatAocType(receiverType)}`;
     case 'Str':
       return 'Строка · Str';
     case 'str':

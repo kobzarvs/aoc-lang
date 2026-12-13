@@ -8,7 +8,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use aoclang_rt_alloc::{Show, to_str};
@@ -100,16 +100,17 @@ pub fn sanitize_f64(v: f64) -> f64 {
 
 static VIS_ENV_ENABLED: OnceLock<bool> = OnceLock::new();
 static VIS_TEST_CAPTURE_COUNT: AtomicUsize = AtomicUsize::new(0);
-static DISABLED_SCENE_COUNTER: AtomicU64 = AtomicU64::new(0);
+static DISABLED_SCENE_COUNTER: AtomicU32 = AtomicU32::new(0);
 static GLOBAL_COLLECTOR: OnceLock<Mutex<VisState>> = OnceLock::new();
 
 #[inline]
 fn next_disabled_scene_id() -> VisScene {
-    let id = DISABLED_SCENE_COUNTER
-        .fetch_add(1, Ordering::Relaxed)
-        .saturating_add(1)
-        .min(u64::from(u32::MAX)) as u32;
-    VisScene(id)
+    let prev = DISABLED_SCENE_COUNTER
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some(cur.saturating_add(1))
+        })
+        .unwrap_or(u32::MAX);
+    VisScene(prev.saturating_add(1))
 }
 
 thread_local! {
@@ -882,6 +883,8 @@ fn push_json_f64(out: &mut String, v: f64) {
     let clean = sanitize_f64(v);
     if clean.fract() == 0.0 && clean.abs() < 9_007_199_254_740_992.0 {
         let _ = write!(out, "{}", clean as i64);
+    } else if clean != 0.0 && (clean.abs() >= 1e16 || clean.abs() < 1e-6) {
+        let _ = write!(out, "{clean:e}");
     } else {
         let _ = write!(out, "{clean}");
     }
@@ -2985,5 +2988,24 @@ mod tests {
             trace.contains("{\"name\":\"Target\",\"color\":\"amber\"}"),
             "{trace}"
         );
+    }
+
+    #[test]
+    fn push_json_f64_uses_scientific_notation_for_extreme_floats() {
+        let mut out = String::new();
+        push_json_f64(&mut out, f64::MAX);
+        assert!(out.contains('e') && out.len() < 32, "{out}");
+        out.clear();
+        push_json_f64(&mut out, f64::MIN_POSITIVE);
+        assert!(out.contains('e') && out.len() < 32, "{out}");
+        out.clear();
+        push_json_f64(&mut out, 0.0);
+        assert_eq!(out, "0");
+        out.clear();
+        push_json_f64(&mut out, -0.0);
+        assert_eq!(out, "0");
+        out.clear();
+        push_json_f64(&mut out, 1.5);
+        assert_eq!(out, "1.5");
     }
 }

@@ -200,6 +200,10 @@ impl AocMap {
     pub fn from_json(text: &str) -> Result<Self, String> {
         let mut p = JsonParser::new(text);
         let root = p.parse_value()?;
+        p.ws();
+        if p.pos != p.bytes.len() {
+            return Err("лишние символы после JSON".to_string());
+        }
         let JsonVal::Obj(obj) = root else {
             return Err("ожидался JSON-объект .aocmap".to_string());
         };
@@ -308,9 +312,12 @@ fn get_usize(obj: &[(String, JsonVal)], key: &str) -> Option<usize> {
     }
 }
 
+const MAX_JSON_DEPTH: usize = 64;
+
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -318,6 +325,7 @@ impl<'a> JsonParser<'a> {
         Self {
             bytes: s.as_bytes(),
             pos: 0,
+            depth: 0,
         }
     }
 
@@ -332,44 +340,71 @@ impl<'a> JsonParser<'a> {
         self.bytes.get(self.pos).copied()
     }
 
+    fn expect_bytes(&mut self, expected: &[u8]) -> Result<(), String> {
+        if self.bytes.get(self.pos..self.pos + expected.len()) == Some(expected) {
+            self.pos += expected.len();
+            Ok(())
+        } else {
+            Err("некорректный литерал JSON".to_string())
+        }
+    }
+
     fn parse_value(&mut self) -> Result<JsonVal, String> {
         match self.peek() {
             Some(b'{') => self.parse_obj(),
             Some(b'[') => self.parse_arr(),
             Some(b'"') => self.parse_str().map(JsonVal::Str),
-            Some(b) if b.is_ascii_digit() || b == b'-' => self.parse_num(),
-            Some(_) => {
-                while self.pos < self.bytes.len()
-                    && !matches!(self.bytes[self.pos], b',' | b'}' | b']')
-                {
-                    self.pos += 1;
-                }
+            Some(b't') => {
+                self.expect_bytes(b"true")?;
                 Ok(JsonVal::Other)
             }
+            Some(b'f') => {
+                self.expect_bytes(b"false")?;
+                Ok(JsonVal::Other)
+            }
+            Some(b'n') => {
+                self.expect_bytes(b"null")?;
+                Ok(JsonVal::Other)
+            }
+            Some(b) if b.is_ascii_digit() || b == b'-' => self.parse_num(),
+            Some(other) => Err(format!("неожиданный символ '{}' в JSON", other as char)),
             None => Err("неожиданный конец JSON".to_string()),
         }
     }
 
     fn parse_obj(&mut self) -> Result<JsonVal, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("слишком глубокая вложенность JSON".to_string());
+        }
+        self.depth += 1;
+        let res = self.parse_obj_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_obj_inner(&mut self) -> Result<JsonVal, String> {
         self.pos += 1;
         let mut fields = Vec::new();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(JsonVal::Obj(fields));
+        }
         loop {
+            if self.peek() != Some(b'"') {
+                return Err("ожидался строковый ключ в JSON".to_string());
+            }
+            let key = self.parse_str()?;
+            if self.peek() != Some(b':') {
+                return Err("ожидалось ':' в JSON".to_string());
+            }
+            self.pos += 1;
+            let val = self.parse_value()?;
+            fields.push((key, val));
             match self.peek() {
+                Some(b',') => self.pos += 1,
                 Some(b'}') => {
                     self.pos += 1;
                     return Ok(JsonVal::Obj(fields));
-                }
-                Some(b'"') => {
-                    let key = self.parse_str()?;
-                    if self.peek() != Some(b':') {
-                        return Err("ожидалось ':' в JSON".to_string());
-                    }
-                    self.pos += 1;
-                    let val = self.parse_value()?;
-                    fields.push((key, val));
-                    if self.peek() == Some(b',') {
-                        self.pos += 1;
-                    }
                 }
                 _ => return Err("некорректный JSON-объект".to_string()),
             }
@@ -377,20 +412,31 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_arr(&mut self) -> Result<JsonVal, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("слишком глубокая вложенность JSON".to_string());
+        }
+        self.depth += 1;
+        let res = self.parse_arr_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_arr_inner(&mut self) -> Result<JsonVal, String> {
         self.pos += 1;
         let mut items = Vec::new();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(JsonVal::Arr(items));
+        }
         loop {
+            items.push(self.parse_value()?);
             match self.peek() {
+                Some(b',') => self.pos += 1,
                 Some(b']') => {
                     self.pos += 1;
                     return Ok(JsonVal::Arr(items));
                 }
-                Some(_) => {
-                    items.push(self.parse_value()?);
-                    if self.peek() == Some(b',') {
-                        self.pos += 1;
-                    }
-                }
+                Some(_) => return Err("ожидались ',' или ']' в JSON-массиве".to_string()),
                 None => return Err("незакрытый JSON-массив".to_string()),
             }
         }
@@ -419,8 +465,8 @@ impl<'a> JsonParser<'a> {
             if b == b'"' {
                 return Ok(out);
             }
-            if b == b'\\' && self.pos < self.bytes.len() {
-                let esc = self.bytes[self.pos];
+            if b == b'\\' {
+                let esc = *self.bytes.get(self.pos).ok_or("незакрытая строка JSON")?;
                 self.pos += 1;
                 match esc {
                     b'"' => out.push('"'),
@@ -471,8 +517,12 @@ impl<'a> JsonParser<'a> {
         if self.bytes.get(self.pos) == Some(&b'-') {
             self.pos += 1;
         }
+        let digits_start = self.pos;
         while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
             self.pos += 1;
+        }
+        if self.pos == digits_start {
+            return Err("некорректное число JSON".to_string());
         }
         let s = std::str::from_utf8(&self.bytes[start..self.pos]).unwrap_or("0");
         Ok(JsonVal::Num(s.parse::<usize>().unwrap_or(0)))

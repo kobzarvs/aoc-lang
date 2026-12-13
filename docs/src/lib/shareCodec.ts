@@ -92,7 +92,7 @@ export function parseShareUrl(
   if (hash) {
     const hp = new URLSearchParams(hash);
     const encCode = hp.get('code');
-    if (encCode) {
+    if (encCode !== null) {
       const decodedCode = decodeBase64Url(encCode);
       if (decodedCode !== null) {
         const encInput = hp.get('input');
@@ -107,7 +107,7 @@ export function parseShareUrl(
         const profile: ShareProfile = rawProfile === 'core' ? 'core' : 'aoc';
         let files: Record<string, string> = {};
         const encFiles = hp.get('files');
-        if (encFiles) {
+        if (encFiles !== null) {
           const decodedFiles = decodeBase64Url(encFiles);
           if (decodedFiles) {
             try {

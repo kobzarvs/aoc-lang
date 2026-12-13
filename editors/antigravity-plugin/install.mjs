@@ -11,6 +11,7 @@ const REPO_ROOT = path.resolve(__dirname, "../..");
 const PLUGIN_SRC_DIR = path.join(__dirname, "plugin");
 const SERVER_DIR = path.join(__dirname, "server");
 const SERVER_ENTRY_SRC = path.join(SERVER_DIR, "src", "server.mjs");
+const SERVER_WORKER_SRC = path.join(SERVER_DIR, "src", "wasm-worker.mjs");
 const SERVER_NODE_MODULES_SRC = path.join(SERVER_DIR, "node_modules");
 const WASM_SRC_DIR = path.join(REPO_ROOT, "docs", "public", "wasm");
 const UI_HTML_SRC = path.join(__dirname, "ui", "dist", "index.html");
@@ -186,6 +187,10 @@ function main() {
     "Expected MCP server source at editors/antigravity-plugin/server/src/server.mjs"
   );
   assertExists(
+    SERVER_WORKER_SRC,
+    "Expected MCP server WASM worker at editors/antigravity-plugin/server/src/wasm-worker.mjs"
+  );
+  assertExists(
     SERVER_NODE_MODULES_SRC,
     "Run `npm --prefix editors/antigravity-plugin/server install` first."
   );
@@ -230,6 +235,10 @@ function main() {
   const serverDest = path.join(binDir, "server.mjs");
   fs.copyFileSync(SERVER_ENTRY_SRC, serverDest);
   fs.chmodSync(serverDest, 0o755);
+
+  const workerDest = path.join(binDir, "wasm-worker.mjs");
+  fs.copyFileSync(SERVER_WORKER_SRC, workerDest);
+  fs.chmodSync(workerDest, 0o644);
 
   fs.writeFileSync(
     path.join(binDir, "package.json"),

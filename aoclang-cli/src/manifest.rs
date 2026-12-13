@@ -273,7 +273,183 @@ pub fn parse_max_single_alloc_bytes(val: &toml::Value) -> Result<u64, String> {
     }
 }
 
+pub fn validate_safe_path_component(label: &str, raw: &str) -> Result<String, String> {
+    if raw.trim().is_empty() {
+        return Err(format!("некорректный {label}: пустое значение"));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(format!(
+            "некорректный {label}: управляющие символы не допускаются"
+        ));
+    }
+    if raw.contains(['/', '\\', '\0', ':']) || raw == "." || raw == ".." {
+        return Err(format!(
+            "некорректный {label} «{raw}»: ожидается безопасное одиночное имя без разделителей и обхода каталогов"
+        ));
+    }
+    let mut comps = Path::new(raw).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(raw.to_string()),
+        _ => Err(format!(
+            "некорректный {label} «{raw}»: ожидается безопасное одиночное имя"
+        )),
+    }
+}
+
+pub(crate) fn validate_crate_key(key: &str) -> Result<(), String> {
+    if !crate::rustmeta::is_valid_crate_name(key) {
+        return Err(format!(
+            "некорректное имя зависимости «{key}» в [rust-dependencies]"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_no_control_chars(label: &str, value: &str) -> Result<(), String> {
+    if value.trim().is_empty() {
+        return Err(format!("некорректное значение {label}: пустая строка"));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(format!(
+            "некорректное значение {label}: управляющие символы не допускаются"
+        ));
+    }
+    Ok(())
+}
+
 impl AocManifest {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(name) = self.package_name() {
+            validate_safe_path_component("package.name", name)?;
+        }
+        if let Some(prof) = &self.profile {
+            match prof {
+                toml::Value::String(_) => {}
+                toml::Value::Table(tbl) => {
+                    if let Some(rel) = tbl.get("release") {
+                        let spec: ReleaseProfileSpec = rel
+                            .clone()
+                            .try_into()
+                            .map_err(|e| format!("некорректная секция [profile.release]: {e}"))?;
+                        if let Some(opt) = &spec.opt_level
+                            && !matches!(opt, toml::Value::String(_) | toml::Value::Integer(_))
+                        {
+                            return Err(
+                                "некорректное поле [profile.release].opt-level: ожидается строка или целое"
+                                    .to_string(),
+                            );
+                        }
+                        if let Some(lto) = &spec.lto
+                            && !matches!(lto, toml::Value::Boolean(_) | toml::Value::String(_))
+                        {
+                            return Err(
+                                "некорректное поле [profile.release].lto: ожидается bool или строка"
+                                    .to_string(),
+                            );
+                        }
+                        if let Some(strip) = &spec.strip
+                            && !matches!(strip, toml::Value::Boolean(_) | toml::Value::String(_))
+                        {
+                            return Err(
+                                "некорректное поле [profile.release].strip: ожидается bool или строка"
+                                    .to_string(),
+                            );
+                        }
+                        if let Some(panic) = &spec.panic {
+                            validate_no_control_chars("profile.release.panic", panic)?;
+                        }
+                    }
+                }
+                _ => {
+                    return Err(
+                        "некорректное поле profile: ожидается строка или таблица".to_string()
+                    );
+                }
+            }
+        }
+        for key in self.rust_dependencies.keys() {
+            validate_crate_key(key)?;
+        }
+        for (key, val) in &self.targets {
+            let tcfg: TargetConfig = val
+                .clone()
+                .try_into()
+                .map_err(|e| format!("некорректная секция [targets.{key}]: {e}"))?;
+            if let Some(tr) = &tcfg.triple {
+                match tr {
+                    toml::Value::String(s) => {
+                        validate_no_control_chars(&format!("targets.{key}.triple"), s)?;
+                    }
+                    toml::Value::Array(arr) => {
+                        for item in arr {
+                            let s = item.as_str().ok_or_else(|| {
+                                format!(
+                                    "некорректный элемент в targets.{key}.triple: ожидается строка"
+                                )
+                            })?;
+                            validate_no_control_chars(&format!("targets.{key}.triple"), s)?;
+                        }
+                    }
+                    _ => {
+                        return Err(format!(
+                            "некорректное поле targets.{key}.triple: ожидается строка или массив строк"
+                        ));
+                    }
+                }
+            }
+            if let Some(ct) = &tcfg.crate_type {
+                match ct {
+                    toml::Value::String(_) => {}
+                    toml::Value::Array(arr) if arr.iter().all(|v| v.is_str()) => {}
+                    _ => {
+                        return Err(format!(
+                            "некорректное поле targets.{key}.crate-type: ожидается строка или массив строк"
+                        ));
+                    }
+                }
+            }
+            if let Some(sub) = &tcfg.fpu_subcrate {
+                let clean = validate_safe_path_component("fpu-subcrate", sub)?;
+                if matches!(
+                    clean.as_str(),
+                    "src" | ".cargo" | "include" | "rustmeta" | "target"
+                ) {
+                    return Err(format!(
+                        "некорректный fpu-subcrate «{clean}»: зарезервированное имя каталога сборки"
+                    ));
+                }
+            }
+            if let Some(ls) = &tcfg.linker_script
+                && !ls.trim().is_empty()
+            {
+                validate_safe_path_component("linker-script", ls.trim())?;
+            }
+            for dep_key in tcfg.rust_dependencies.keys() {
+                validate_crate_key(dep_key)?;
+            }
+        }
+        if let Some(stdlib) = &self.codegen.cxx_stdlib {
+            validate_no_control_chars("codegen.cxx_stdlib", stdlib)?;
+        }
+        for dep in self.c_deps_parsed() {
+            for lib in &dep.link_libs {
+                validate_no_control_chars(&format!("c-dependencies.{}.libs", dep.name), lib)?;
+            }
+            if let Some(pkg) = &dep.pkg_config {
+                validate_no_control_chars(&format!("c-dependencies.{}.pkg_config", dep.name), pkg)?;
+            }
+        }
+        for dep in self.cpp_deps_parsed() {
+            if let Some(stdlib) = &dep.cxx_stdlib {
+                validate_no_control_chars(
+                    &format!("cpp-dependencies.{}.cxx_stdlib", dep.name),
+                    stdlib,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn package_name(&self) -> Option<&str> {
         self.package
             .as_ref()
@@ -609,23 +785,13 @@ impl AocManifest {
                 *path =
                     toml::Value::String(project_root.join(relative).to_string_lossy().into_owned());
             }
-            out.push_str(&format!("{name} = {val}\n"));
+            out.push_str(&format!("{} = {val}\n", crate::format_toml_key(&name)));
         }
         out
     }
 
     pub fn crt_policy(&self) -> Option<&str> {
-        if let Some(crt) = self.codegen.crt.as_deref() {
-            return Some(crt);
-        }
-        for val in self.targets.values() {
-            if let Some(tbl) = val.as_table()
-                && let Some(crt) = tbl.get("crt").and_then(toml::Value::as_str)
-            {
-                return Some(crt);
-            }
-        }
-        None
+        self.codegen.crt.as_deref()
     }
 
     pub fn rust_dep_local_path(&self, crate_name: &str, manifest_dir: &Path) -> Option<PathBuf> {
@@ -778,8 +944,11 @@ impl AocManifest {
 pub fn load_manifest(path: &Path) -> Result<AocManifest, String> {
     let raw = fs::read_to_string(path)
         .map_err(|err| format!("не удалось прочитать {}: {err}", path.display()))?;
-    toml::from_str::<AocManifest>(&raw)
-        .map_err(|err| format!("ошибка разбора {}: {err}", path.display()))
+    let mf = toml::from_str::<AocManifest>(&raw)
+        .map_err(|err| format!("ошибка разбора {}: {err}", path.display()))?;
+    mf.validate()
+        .map_err(|err| format!("ошибка валидации {}: {err}", path.display()))?;
+    Ok(mf)
 }
 
 pub fn find_manifest(start: &Path) -> Option<PathBuf> {
@@ -807,13 +976,17 @@ pub fn default_manifest_toml(name: &str, profile: &str) -> String {
     };
     format!(
         "lang_edition = \"1\"\n\
-         profile = \"{profile}\"\n\
-         entry = \"{entry}\"\n\
+         profile = \"{}\"\n\
+         entry = \"{}\"\n\
          alloc = {alloc}\n\
-         panic = \"{panic_val}\"\n\n\
+         panic = \"{}\"\n\n\
          [package]\n\
-         name = \"{name}\"\n\
-         version = \"0.1.0\"\n"
+         name = \"{}\"\n\
+         version = \"0.1.0\"\n",
+        crate::escape_toml_string(profile),
+        crate::escape_toml_string(entry),
+        crate::escape_toml_string(panic_val),
+        crate::escape_toml_string(name),
     )
 }
 

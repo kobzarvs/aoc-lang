@@ -60,11 +60,14 @@ function formatTrapMessage(message: string, isStackOverflow: boolean): string {
 
 export class WasmWorkerRunner implements IWasmRunner {
   private worker: Worker | null = null;
+  private workerInitialized = false;
   private compiledModule: WebAssembly.Module | null = null;
   private initPromise: Promise<void> | null = null;
   private nextReqId = 1;
   private epoch = 0;
+  private disposed = false;
   private readonly pending = new Map<number, PendingRequest>();
+  private readonly respawningSuites = new Set<PendingRequest>();
   private readonly workerFactory: () => Worker;
   private readonly initTimeoutMs: number;
   private readonly lintCheckTimeoutMs: number;
@@ -79,6 +82,9 @@ export class WasmWorkerRunner implements IWasmRunner {
   }
 
   async init(): Promise<void> {
+    if (this.disposed) {
+      throw new Error('WasmWorkerRunner disposed');
+    }
     if (this.initPromise) return this.initPromise;
     this.initPromise = this.bootstrap().catch((err) => {
       this.initPromise = null;
@@ -117,6 +123,7 @@ export class WasmWorkerRunner implements IWasmRunner {
   }
 
   private hasActiveSuiteRun(): boolean {
+    if (this.respawningSuites.size > 0) return true;
     for (const entry of this.pending.values()) {
       if (entry.kind === 'RUN_SUITE') return true;
     }
@@ -144,6 +151,7 @@ export class WasmWorkerRunner implements IWasmRunner {
   }
 
   private terminateCurrentWorker(): void {
+    this.workerInitialized = false;
     if (this.worker) {
       this.worker.onmessage = null;
       this.worker.onerror = null;
@@ -153,6 +161,10 @@ export class WasmWorkerRunner implements IWasmRunner {
   }
 
   private scheduleWarmRespawn(): void {
+    if (this.disposed) {
+      this.initPromise = null;
+      return;
+    }
     if (this.compiledModule) {
       this.initPromise = this.spawnFreshWorker().catch(() => {
         this.initPromise = null;
@@ -163,6 +175,9 @@ export class WasmWorkerRunner implements IWasmRunner {
   }
 
   private async spawnFreshWorker(): Promise<void> {
+    if (this.disposed) {
+      throw new Error('WasmWorkerRunner disposed');
+    }
     if (!this.compiledModule) {
       throw new Error('WASM module not compiled');
     }
@@ -178,6 +193,7 @@ export class WasmWorkerRunner implements IWasmRunner {
       this.scheduleWarmRespawn();
     };
     this.worker = worker;
+    this.workerInitialized = false;
 
     const reqId = this.nextReqId++;
     await new Promise<void>((resolve, reject) => {
@@ -188,11 +204,18 @@ export class WasmWorkerRunner implements IWasmRunner {
       };
       this.pending.set(reqId, entry);
       this.armTimeout(reqId, entry, this.initTimeoutMs, 'инициализация');
-      worker.postMessage({
-        type: 'INIT',
-        reqId,
-        module: this.compiledModule!,
-      } satisfies WorkerRequest);
+      try {
+        worker.postMessage({
+          type: 'INIT',
+          reqId,
+          module: this.compiledModule!,
+        } satisfies WorkerRequest);
+      } catch (err) {
+        this.pending.delete(reqId);
+        this.clearTimeoutFor(entry);
+        this.terminateCurrentWorker();
+        reject(err);
+      }
     });
   }
 
@@ -254,6 +277,7 @@ export class WasmWorkerRunner implements IWasmRunner {
       const remainingCases =
         trappedIdx >= 0 ? entry.suiteCases.slice(trappedIdx + 1) : [];
       const capturedEpoch = this.epoch;
+      this.respawningSuites.add(entry);
 
       const respawnPromise = this.spawnFreshWorker();
       this.initPromise = respawnPromise.catch(() => {
@@ -262,6 +286,11 @@ export class WasmWorkerRunner implements IWasmRunner {
 
       void respawnPromise.then(
         () => {
+          if (!this.respawningSuites.delete(entry)) return;
+          if (this.disposed) {
+            entry.reject(new Error('WasmWorkerRunner disposed'));
+            return;
+          }
           if (capturedEpoch !== this.epoch || !this.worker) {
             entry.resolve({
               check: entry.suiteCheck ?? { ok: true, diagnostics: [], generated_rust: '' },
@@ -300,6 +329,21 @@ export class WasmWorkerRunner implements IWasmRunner {
           } satisfies WorkerRequest);
         },
         (respawnErr) => {
+          if (!this.respawningSuites.delete(entry)) return;
+          if (this.disposed) {
+            entry.reject(
+              respawnErr instanceof Error ? respawnErr : new Error('WasmWorkerRunner disposed'),
+            );
+            return;
+          }
+          if (capturedEpoch !== this.epoch) {
+            entry.resolve({
+              check: entry.suiteCheck ?? { ok: true, diagnostics: [], generated_rust: '' },
+              results: entry.suiteResults ?? [],
+              cancelled: true,
+            });
+            return;
+          }
           entry.reject(
             respawnErr instanceof Error
               ? respawnErr
@@ -317,11 +361,29 @@ export class WasmWorkerRunner implements IWasmRunner {
   private handleMessage(sourceWorker: Worker, msg: WorkerResponse): void {
     if (sourceWorker !== this.worker) return;
     const entry = this.pending.get(msg.reqId);
+    if (msg.type === 'WORKER_TRAP') {
+      if (entry) {
+        this.handleWorkerTrap(
+          msg.reqId,
+          entry,
+          msg.caseId,
+          msg.message,
+          msg.isStackOverflow,
+        );
+      } else {
+        this.terminateCurrentWorker();
+        const trapErr = new Error(formatTrapMessage(msg.message, msg.isStackOverflow));
+        this.rejectAll(trapErr);
+        this.scheduleWarmRespawn();
+      }
+      return;
+    }
     if (!entry) return;
 
     if (msg.type === 'INIT_OK') {
       this.pending.delete(msg.reqId);
       this.clearTimeoutFor(entry);
+      this.workerInitialized = true;
       entry.resolve(undefined);
       return;
     }
@@ -380,20 +442,12 @@ export class WasmWorkerRunner implements IWasmRunner {
       return;
     }
 
-    if (msg.type === 'WORKER_TRAP') {
-      this.handleWorkerTrap(
-        msg.reqId,
-        entry,
-        msg.caseId,
-        msg.message,
-        msg.isStackOverflow,
-      );
-      return;
-    }
-
     if (msg.type === 'ERROR') {
       this.pending.delete(msg.reqId);
       this.clearTimeoutFor(entry);
+      if (entry.kind === 'INIT') {
+        this.terminateCurrentWorker();
+      }
       entry.reject(new Error(msg.message));
     }
   }
@@ -419,14 +473,20 @@ export class WasmWorkerRunner implements IWasmRunner {
     source: string,
     options?: WasmProjectOptions,
   ): Promise<WasmLintResult> {
+    if (this.disposed) {
+      throw new Error('WasmWorkerRunner disposed');
+    }
     if (this.hasActiveSuiteRun()) {
       throw new Error('Проверка типов отложена на время выполнения запуска');
     }
     await this.init();
+    if (this.disposed) {
+      throw new Error('WasmWorkerRunner disposed');
+    }
     if (this.hasActiveSuiteRun()) {
       throw new Error('Проверка типов отложена на время выполнения запуска');
     }
-    if (!this.worker) await this.spawnFreshWorker();
+    if (!this.worker || !this.workerInitialized) await this.spawnFreshWorker();
     const reqId = this.nextReqId++;
     const filesCopy = options?.files ? { ...options.files } : undefined;
     return new Promise<WasmLintResult>((resolve, reject) => {
@@ -453,8 +513,14 @@ export class WasmWorkerRunner implements IWasmRunner {
     source: string,
     options?: WasmProjectOptions,
   ): Promise<WasmCheckResult> {
+    if (this.disposed) {
+      throw new Error('WasmWorkerRunner disposed');
+    }
     await this.init();
-    if (!this.worker) await this.spawnFreshWorker();
+    if (this.disposed) {
+      throw new Error('WasmWorkerRunner disposed');
+    }
+    if (!this.worker || !this.workerInitialized) await this.spawnFreshWorker();
     const reqId = this.nextReqId++;
     const filesCopy = options?.files ? { ...options.files } : undefined;
     return new Promise<WasmCheckResult>((resolve, reject) => {
@@ -486,8 +552,14 @@ export class WasmWorkerRunner implements IWasmRunner {
     results: CaseExecutionResult[];
     cancelled: boolean;
   }> {
+    if (this.disposed) {
+      throw new Error('WasmWorkerRunner disposed');
+    }
     await this.init();
-    if (!this.worker) await this.spawnFreshWorker();
+    if (this.disposed) {
+      throw new Error('WasmWorkerRunner disposed');
+    }
+    if (!this.worker || !this.workerInitialized) await this.spawnFreshWorker();
     const reqId = this.nextReqId++;
     const filesCopy = handlers?.files ? { ...handlers.files } : undefined;
     return new Promise((resolve, reject) => {
@@ -538,6 +610,15 @@ export class WasmWorkerRunner implements IWasmRunner {
     this.epoch += 1;
     this.terminateCurrentWorker();
 
+    for (const entry of Array.from(this.respawningSuites)) {
+      this.respawningSuites.delete(entry);
+      entry.resolve({
+        check: entry.suiteCheck ?? { ok: true, diagnostics: [], generated_rust: '' },
+        results: entry.suiteResults ?? [],
+        cancelled: true,
+      });
+    }
+
     for (const [id, entry] of Array.from(this.pending.entries())) {
       this.pending.delete(id);
       this.clearTimeoutFor(entry);
@@ -556,11 +637,18 @@ export class WasmWorkerRunner implements IWasmRunner {
   }
 
   dispose(): void {
+    this.disposed = true;
     this.epoch += 1;
     this.terminateCurrentWorker();
+    const disposeErr = new Error('WasmWorkerRunner disposed');
+    for (const entry of Array.from(this.respawningSuites)) {
+      this.respawningSuites.delete(entry);
+      entry.reject(disposeErr);
+    }
     for (const [id, entry] of Array.from(this.pending.entries())) {
       this.pending.delete(id);
       this.clearTimeoutFor(entry);
+      entry.reject(disposeErr);
     }
     this.initPromise = null;
   }

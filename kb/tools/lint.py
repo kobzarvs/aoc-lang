@@ -48,9 +48,9 @@ def lint(path: Path) -> list[str]:
                 problems.append(f"{path.name}:{number}: неожиданный символ {ch!r} (U+{ord(ch):04X})")
                 break
         # HTML-комментарий, не являющийся корректным маркером или закрывающим маркером; якоря исключены
-        comment = re.search(r"<!--.*?-->", line)
-        if comment and not AUTO_LINE.fullmatch(comment.group(0)) and comment.group(0) != CLOSE:
-            problems.append(f"{path.name}:{number}: подозрительный маркер: {comment.group(0)[:80]}")
+        stripped = line.strip()
+        if ("<!--" in stripped or "-->" in stripped) and not AUTO_LINE.fullmatch(stripped) and stripped != CLOSE:
+            problems.append(f"{path.name}:{number}: подозрительный маркер: {stripped[:80]}")
         for word in PLACEHOLDERS:
             if word in line:
                 problems.append(f"{path.name}:{number}: остался заполнитель {word}")

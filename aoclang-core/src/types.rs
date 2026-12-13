@@ -533,23 +533,41 @@ impl TypeTable {
 
     /// Свободная переменная получает конкретный тип.
     fn bind(&mut self, var: TVar, t: Type) -> Result<(), UnifyError> {
+        if self.occurs(&t, var) {
+            return Err(UnifyError("бесконечный тип".to_string()));
+        }
         if let Type::Opt(inner) = &t
             && self.flex[var] != Flex::None
         {
-            if let Flex::IntLit { neg, mag } = self.flex[var] {
-                let resolved_inner = self.resolve(inner);
-                if resolved_inner.is_int() || resolved_inner.is_float() {
-                    if resolved_inner.is_int() {
-                        self.check_int_lit_bounds(var, neg, mag, &resolved_inner)?;
-                    }
-                    self.links[var] = Some(Type::Opt(Box::new(resolved_inner.clone())));
-                    return self.unify(&resolved_inner, inner);
-                }
+            let resolved_inner = self.resolve(inner);
+            if resolved_inner == Type::Error {
+                return Ok(());
             }
-            // литерал встретил «может отсутствовать»: он принимает тип по умолчанию и становится таким же
-            let default = Self::default_type(self.flex[var]);
-            self.links[var] = Some(Type::Opt(Box::new(default.clone())));
-            return self.unify(&default, inner);
+            match self.flex[var] {
+                Flex::IntLit { neg, mag } => {
+                    if resolved_inner.is_int() || resolved_inner.is_float() {
+                        if resolved_inner.is_int() {
+                            self.check_int_lit_bounds(var, neg, mag, &resolved_inner)?;
+                        }
+                        self.links[var] = Some(Type::Opt(Box::new(resolved_inner.clone())));
+                        return self.unify(&resolved_inner, inner);
+                    }
+                    let default = Self::default_type(self.flex[var]);
+                    self.check_int_lit_bounds(var, neg, mag, &default)?;
+                    self.links[var] = Some(Type::Opt(Box::new(default.clone())));
+                    return self.unify(&default, inner);
+                }
+                Flex::CharLit => {
+                    if matches!(resolved_inner, Type::Char | Type::Str | Type::StrSlice) {
+                        self.links[var] = Some(Type::Opt(Box::new(resolved_inner.clone())));
+                        return self.unify(&resolved_inner, inner);
+                    }
+                    let default = Self::default_type(self.flex[var]);
+                    self.links[var] = Some(Type::Opt(Box::new(default.clone())));
+                    return self.unify(&default, inner);
+                }
+                Flex::None => {}
+            }
         }
         if t == Type::Never {
             if self.flex[var] != Flex::None {
@@ -602,11 +620,17 @@ impl TypeTable {
         b: &Type,
     ) -> Result<(), UnifyError> {
         use Type::*;
-        let rebind = |this: &mut Self, var: Option<TVar>, t: Type| {
-            if let Some(var) = var {
-                this.links[var] = Some(t);
-            }
-        };
+        let rebind =
+            |this: &mut Self, var: Option<TVar>, t: Type| -> core::result::Result<(), UnifyError> {
+                if let Some(var) = var {
+                    let root = this.root_index(var);
+                    if this.occurs(&t, root) {
+                        return Err(UnifyError("бесконечный тип".to_string()));
+                    }
+                    this.links[root] = Some(t);
+                }
+                Ok(())
+            };
         match (a, b) {
             (Error, _) | (_, Error) => Ok(()),
             (Never, Never) => Ok(()),
@@ -637,14 +661,8 @@ impl TypeTable {
                 Ok(())
             }
             (Null, Null) => Ok(()),
-            (Null, Opt(_)) => {
-                rebind(self, var_a, b.clone());
-                Ok(())
-            }
-            (Opt(_), Null) => {
-                rebind(self, var_b, a.clone());
-                Ok(())
-            }
+            (Null, Opt(_)) => rebind(self, var_a, b.clone()),
+            (Opt(_), Null) => rebind(self, var_b, a.clone()),
             (Null, _) => {
                 if var_a.is_none() && var_b.is_none() {
                     return Err(UnifyError(format!(
@@ -659,8 +677,7 @@ impl TypeTable {
                     _ => Opt(Box::new(b.clone())),
                 };
                 // Null может быть литералом без переменной: тогда перевязывается переменная другой стороны
-                rebind(self, var_a.or(var_b), optional);
-                Ok(())
+                rebind(self, var_a.or(var_b), optional)
             }
             (_, Null) => {
                 if var_a.is_none() && var_b.is_none() {
@@ -675,21 +692,18 @@ impl TypeTable {
                     _ => Opt(Box::new(a.clone())),
                 };
                 // Null может быть литералом без переменной: тогда перевязывается переменная другой стороны
-                rebind(self, var_b.or(var_a), optional);
-                Ok(())
+                rebind(self, var_b.or(var_a), optional)
             }
             (Opt(x), Opt(y)) => self.unify(x, y),
             (Opt(x), _) => {
                 self.unify(x, b)?;
                 let inner = self.resolve(x);
-                rebind(self, var_b, Opt(Box::new(inner)));
-                Ok(())
+                rebind(self, var_b, Opt(Box::new(inner)))
             }
             (_, Opt(y)) => {
                 self.unify(a, y)?;
                 let inner = self.resolve(y);
-                rebind(self, var_a, Opt(Box::new(inner)));
-                Ok(())
+                rebind(self, var_a, Opt(Box::new(inner)))
             }
             (List(x), List(y)) => self.unify(x, y),
             (Tuple(xs), Tuple(ys)) if xs.len() == ys.len() => {
@@ -786,7 +800,7 @@ impl TypeTable {
                             params: p1.iter().map(|x| self.resolve(x)).collect(),
                             ret: Box::new(self.resolve(r1)),
                         },
-                    );
+                    )?;
                 }
                 if *t2 != promoted {
                     rebind(
@@ -797,7 +811,7 @@ impl TypeTable {
                             params: p2.iter().map(|y| self.resolve(y)).collect(),
                             ret: Box::new(self.resolve(r2)),
                         },
-                    );
+                    )?;
                 }
                 Ok(())
             }
@@ -889,8 +903,18 @@ impl TypeTable {
     /// Встречается ли переменная `var` внутри типа — с учётом уже сделанных связей.
     /// Без этого `x ≡ y; x ≡ «y или null»» создало бы цикл, и `resolve` не завершился бы.
     fn occurs(&self, t: &Type, var: TVar) -> bool {
+        let target = self.root_index(var);
         match t {
-            Type::Var(v) => self.root_index(*v) == self.root_index(var),
+            Type::Var(v) => {
+                let root = self.root_index(*v);
+                if root == target {
+                    return true;
+                }
+                if let Some(linked) = &self.links[root] {
+                    return self.occurs(linked, target);
+                }
+                false
+            }
             Type::List(x)
             | Type::Set(x)
             | Type::Opt(x)

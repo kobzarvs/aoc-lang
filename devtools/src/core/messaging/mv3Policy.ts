@@ -11,7 +11,7 @@ export function isAllowedAocTabUrl(url: string | undefined | null): boolean {
   if (!url) return false;
   try {
     const parsed = new URL(url);
-    return parsed.protocol === 'https:' && parsed.hostname === 'adventofcode.com';
+    return parsed.protocol === 'https:' && parsed.hostname === 'adventofcode.com' && parsed.port === '';
   } catch {
     return false;
   }

@@ -1,7 +1,7 @@
 //! Разрешение метаданных внешних Rust-крейтов (`import rust::...` и `[rust-dependencies]`)
 //! через `aoclang-rustmeta` с кэшированием в `<build_dir>/rustmeta/`.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use aoclang_core::ast::ImportRoot;
@@ -13,6 +13,16 @@ use aoclang_rustmeta::{
 };
 
 use crate::manifest::AocManifest;
+
+/// Проверяет, является ли строка допустимым именем Rust-крейта (без обхода путей).
+pub(crate) fn is_valid_crate_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty()
+        && !trimmed.starts_with('-')
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
 
 /// Нормализует имя Rust-крейта (`serde-json` -> `serde_json`).
 pub fn normalize_crate_name(name: &str) -> String {
@@ -31,9 +41,11 @@ pub fn collect_rust_crate_names(
 
     if let Some(mf) = manifest {
         for dep in mf.rust_dependencies.keys() {
-            let norm = normalize_crate_name(dep);
-            if !norm.is_empty() {
-                names.insert(norm);
+            if is_valid_crate_name(dep) {
+                let norm = normalize_crate_name(dep);
+                if !norm.is_empty() {
+                    names.insert(norm);
+                }
             }
         }
     }
@@ -50,6 +62,7 @@ pub fn collect_rust_crate_names(
                 if let ImportRoot::Package(pkg) = &decl.root
                     && pkg == "rust"
                     && let Some(crate_seg) = decl.sub_path.first()
+                    && is_valid_crate_name(crate_seg)
                 {
                     let norm = normalize_crate_name(crate_seg);
                     if !norm.is_empty() {
@@ -62,6 +75,7 @@ pub fn collect_rust_crate_names(
                     if let ImportRoot::Package(pkg) = &decl.root
                         && pkg == "rust"
                         && let Some(crate_seg) = decl.sub_path.first()
+                        && is_valid_crate_name(crate_seg)
                     {
                         let norm = normalize_crate_name(crate_seg);
                         if !norm.is_empty() {
@@ -75,6 +89,7 @@ pub fn collect_rust_crate_names(
                 if let ImportRoot::Package(pkg) = &decl.root
                     && pkg == "rust"
                     && let Some(crate_seg) = decl.sub_path.first()
+                    && is_valid_crate_name(crate_seg)
                 {
                     let norm = normalize_crate_name(crate_seg);
                     if !norm.is_empty() {
@@ -118,7 +133,9 @@ fn scan_rust_imports_fallback(source: &str, out: &mut BTreeSet<String>) {
 /// Преобразует `RustCrateMeta` (из `aoclang-rustmeta`) в `ExternCrateMeta` для `aoclang-core`.
 pub fn to_extern_crate_meta(rm: &RustCrateMeta) -> ExternCrateMeta {
     let mut fns = Vec::new();
+    let mut seen_fn_paths: HashSet<String> = HashSet::new();
     let mut fn_by_path: HashMap<String, ExternFnMeta> = HashMap::new();
+    let mut methods_by_type: HashMap<String, Vec<ExternFnMeta>> = HashMap::new();
 
     let mut push_fn =
         |path: String, params: Vec<String>, ret: String, is_unsafe: bool, is_async: bool| {
@@ -129,8 +146,11 @@ pub fn to_extern_crate_meta(rm: &RustCrateMeta) -> ExternCrateMeta {
                 is_unsafe,
                 is_async,
             };
-            fn_by_path.insert(path, entry.clone());
-            fns.push(entry);
+            fn_by_path.insert(path.clone(), entry.clone());
+            if seen_fn_paths.insert(path) {
+                fns.push(entry.clone());
+            }
+            entry
         };
 
     for f in &rm.fns {
@@ -144,31 +164,38 @@ pub fn to_extern_crate_meta(rm: &RustCrateMeta) -> ExternCrateMeta {
         );
     }
     for s in &rm.structs {
+        let mut type_methods = Vec::new();
         for m in &s.methods {
             let params = m.params.iter().map(|p| p.ty.clone()).collect();
-            push_fn(
+            let entry = push_fn(
                 m.path.clone(),
                 params,
                 m.ret.clone(),
                 m.is_unsafe,
                 m.is_async,
             );
+            type_methods.push(entry);
         }
+        methods_by_type.insert(s.path.clone(), type_methods);
     }
     for e in &rm.enums {
+        let mut type_methods = Vec::new();
         for m in &e.methods {
             let params = m.params.iter().map(|p| p.ty.clone()).collect();
-            push_fn(
+            let entry = push_fn(
                 m.path.clone(),
                 params,
                 m.ret.clone(),
                 m.is_unsafe,
                 m.is_async,
             );
+            type_methods.push(entry);
         }
+        methods_by_type.insert(e.path.clone(), type_methods);
     }
 
     let mut structs = Vec::new();
+    let mut seen_struct_paths: HashSet<String> = HashSet::new();
     let mut struct_by_path: HashMap<String, ExternStructMeta> = HashMap::new();
     for s in &rm.structs {
         let entry = ExternStructMeta {
@@ -182,20 +209,118 @@ pub fn to_extern_crate_meta(rm: &RustCrateMeta) -> ExternCrateMeta {
                 .collect(),
         };
         struct_by_path.insert(s.path.clone(), entry.clone());
-        structs.push(entry);
+        if seen_struct_paths.insert(s.path.clone()) {
+            structs.push(entry);
+        }
     }
 
-    // Распространяем реэкспорты (`pub use ser::to_string;` -> `serde_json::to_string`).
+    // Разрешаем многошаговые цепочки и glob-реэкспорты (`::*`) до неподвижной точки.
+    let mut direct_items_by_mod: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    for path in rm
+        .fns
+        .iter()
+        .map(|f| &f.path)
+        .chain(rm.structs.iter().map(|s| &s.path))
+        .chain(rm.enums.iter().map(|e| &e.path))
+    {
+        if let Some((parent, name)) = path.rsplit_once("::") {
+            direct_items_by_mod
+                .entry(parent.to_string())
+                .or_default()
+                .push((name.to_string(), path.clone()));
+        }
+    }
+
+    let mut resolved_reexports: BTreeMap<String, String> = BTreeMap::new();
+    let mut glob_edges: Vec<(String, String)> = Vec::new();
     for (alias_path, target_path) in &rm.reexports {
-        if let Some(orig) = fn_by_path.get(target_path).cloned() {
+        if let Some(alias_mod) = alias_path.strip_suffix("::*") {
+            if let Some(target_mod) = target_path.strip_suffix("::*") {
+                glob_edges.push((alias_mod.to_string(), target_mod.to_string()));
+            }
+        } else {
+            resolved_reexports
+                .entry(alias_path.clone())
+                .or_insert_with(|| target_path.clone());
+        }
+    }
+
+    let mut changed = true;
+    let mut iter_guard = 0usize;
+    while changed && iter_guard < 64 {
+        changed = false;
+        iter_guard += 1;
+
+        let keys: Vec<String> = resolved_reexports.keys().cloned().collect();
+        for k in keys {
+            let mut cur = resolved_reexports[&k].clone();
+            let mut seen = HashSet::from([k.clone()]);
+            while let Some(next) = resolved_reexports.get(&cur) {
+                if !seen.insert(cur.clone()) {
+                    break;
+                }
+                cur = next.clone();
+            }
+            if resolved_reexports[&k] != cur {
+                resolved_reexports.insert(k, cur);
+                changed = true;
+            }
+        }
+
+        for (alias_mod, target_mod) in &glob_edges {
+            let mut additions: Vec<(String, String)> = Vec::new();
+            if let Some(items) = direct_items_by_mod.get(target_mod) {
+                for (name, path) in items {
+                    additions.push((format!("{alias_mod}::{name}"), path.clone()));
+                }
+            }
+            let prefix = format!("{target_mod}::");
+            for (re_alias, re_target) in &resolved_reexports {
+                if let Some(name) = re_alias.strip_prefix(&prefix)
+                    && !name.contains("::")
+                {
+                    additions.push((format!("{alias_mod}::{name}"), re_target.clone()));
+                }
+            }
+            for (new_alias, new_target) in additions {
+                if let std::collections::btree_map::Entry::Vacant(e) =
+                    resolved_reexports.entry(new_alias)
+                {
+                    e.insert(new_target);
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // Распространяем реэкспорты (`pub use ser::to_string;` -> `serde_json::to_string`),
+    // включая методы реэкспортированных структур и перечислений.
+    for (alias_path, target_path) in &resolved_reexports {
+        if let Some(orig) = fn_by_path.get(target_path).cloned()
+            && seen_fn_paths.insert(alias_path.clone())
+        {
             let mut aliased = orig;
             aliased.path = alias_path.clone();
             fns.push(aliased);
         }
-        if let Some(orig) = struct_by_path.get(target_path).cloned() {
+        if let Some(orig) = struct_by_path.get(target_path).cloned()
+            && seen_struct_paths.insert(alias_path.clone())
+        {
             let mut aliased = orig;
             aliased.path = alias_path.clone();
             structs.push(aliased);
+        }
+        if let Some(methods) = methods_by_type.get(target_path) {
+            for m in methods {
+                if let Some((_, m_name)) = m.path.rsplit_once("::") {
+                    let aliased_m_path = format!("{alias_path}::{m_name}");
+                    if seen_fn_paths.insert(aliased_m_path.clone()) {
+                        let mut aliased_m = m.clone();
+                        aliased_m.path = aliased_m_path;
+                        fns.push(aliased_m);
+                    }
+                }
+            }
         }
     }
 
@@ -206,11 +331,8 @@ pub fn to_extern_crate_meta(rm: &RustCrateMeta) -> ExternCrateMeta {
             cfg_out_fns.insert(path.clone());
         }
     }
-    for (alias_path, target_path) in &rm.reexports {
-        if !alias_path.ends_with("::*")
-            && !active_fn_paths.contains(alias_path.as_str())
-            && rm.cfg_out_fns.contains(target_path)
-        {
+    for (alias_path, target_path) in &resolved_reexports {
+        if !active_fn_paths.contains(alias_path.as_str()) && rm.cfg_out_fns.contains(target_path) {
             cfg_out_fns.insert(alias_path.clone());
         }
     }
@@ -314,6 +436,9 @@ fn resolve_extern_crates_with_cfg(
     };
 
     for raw_name in crate_names {
+        if !is_valid_crate_name(raw_name) {
+            continue;
+        }
         let norm = normalize_crate_name(raw_name);
         if norm.is_empty() {
             continue;
@@ -574,7 +699,7 @@ pub(crate) fn populate_manifest_extern_crates(
         return Ok(());
     }
 
-    crate::build_dir::prepare(project_root, build_dir, &["rustmeta-resolve"])?;
+    let _guard = crate::build_dir::prepare(project_root, build_dir, &["rustmeta-resolve"])?;
     let resolve_dir = build_dir.join("rustmeta-resolve");
     let cargo_toml = resolve_dir.join("Cargo.toml");
     let stub_manifest = format!(

@@ -19,22 +19,23 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 pub use aoclang_rt_core::{RuntimeErrorKind, RuntimePolicy, ShowCore};
 
 /// Потолок памяти одной массовой аллокации по умолчанию (1 ГиБ).
 pub const MAX_NATIVE_ALLOC_BYTES: u128 = 1u128 << 30;
 
-static MAX_SINGLE_ALLOC_BYTES: AtomicU64 = AtomicU64::new(1u64 << 30);
+static MAX_SINGLE_ALLOC_BYTES: AtomicUsize = AtomicUsize::new(1usize << 30);
 
 /// Устанавливает глобальный лимит одной массовой аллокации (`u64::MAX` — без искусственного порога до `usize::MAX`).
 pub fn set_max_single_alloc_bytes(bytes: u64) {
-    MAX_SINGLE_ALLOC_BYTES.store(bytes, Ordering::Relaxed);
+    let clamped = usize::try_from(bytes).unwrap_or(usize::MAX);
+    MAX_SINGLE_ALLOC_BYTES.store(clamped, Ordering::Relaxed);
 }
 
 pub fn max_single_alloc_bytes() -> u128 {
-    u128::from(MAX_SINGLE_ALLOC_BYTES.load(Ordering::Relaxed))
+    MAX_SINGLE_ALLOC_BYTES.load(Ordering::Relaxed) as u128
 }
 
 pub(crate) fn limit_error(op: &str) -> String {
@@ -349,6 +350,44 @@ enum LocalCallable<F: ?Sized, V: ?Sized> {
     ByValue(Box<V>),
 }
 
+struct ReentrantCell<F> {
+    cell: core::cell::RefCell<F>,
+    on_reentrant: fn(u32) -> !,
+    line: u32,
+}
+
+impl<F> ReentrantCell<F> {
+    #[inline]
+    fn new(f: F, on_reentrant: fn(u32) -> !, line: u32) -> Self {
+        Self {
+            cell: core::cell::RefCell::new(f),
+            on_reentrant,
+            line,
+        }
+    }
+
+    #[inline]
+    fn borrow_mut_or_fail(&self) -> core::cell::RefMut<'_, F> {
+        match self.cell.try_borrow_mut() {
+            Ok(guard) => guard,
+            Err(_) => (self.on_reentrant)(self.line),
+        }
+    }
+}
+
+impl<F: Clone> Clone for ReentrantCell<F> {
+    fn clone(&self) -> Self {
+        match self.cell.try_borrow() {
+            Ok(guard) => Self {
+                cell: core::cell::RefCell::new(guard.clone()),
+                on_reentrant: self.on_reentrant,
+                line: self.line,
+            },
+            Err(_) => (self.on_reentrant)(self.line),
+        }
+    }
+}
+
 macro_rules! define_tiered_funcs {
     ($(($Local:ident, $Sync:ident, $ValueFn:ident $(, ($arg:ident, $T:ident))*)),* $(,)?) => {
         $(
@@ -421,12 +460,10 @@ macro_rules! define_tiered_funcs {
                 where
                     F: FnMut($(&$T),*) -> R + Clone + 'a,
                 {
-                    let cell = core::cell::RefCell::new(f);
+                    let state = ReentrantCell::new(f, on_reentrant, line);
                     Self::new_value(move |$($arg: &$T),*| {
-                        match cell.try_borrow_mut() {
-                            Ok(mut guard) => (&mut *guard)($($arg),*),
-                            Err(_) => on_reentrant(line),
-                        }
+                        let mut guard = state.borrow_mut_or_fail();
+                        (&mut *guard)($($arg),*)
                     })
                 }
 
@@ -641,5 +678,41 @@ mod tests {
             seq::sorted(&[c_b.clone(), c_a.clone()], false),
             alloc::vec![c_a, c_b]
         );
+        assert_eq!(seq::join_chars(&['а', 'б'], "-"), "а-б");
+        assert_eq!(
+            seq::join_chars_policy(&['x', 'y'], ":", 1, RuntimePolicy::Panic),
+            "x:y"
+        );
+        assert_eq!(
+            seq::join_any_policy(&[1i64, 2], "+", 1, RuntimePolicy::Panic),
+            "1+2"
+        );
+        // Огромное число окон отвергается до выделения памяти
+        let big = alloc::vec![0u8; 100_000];
+        assert!(seq::try_windows(&big, 50_000).is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "reentrant:77")]
+    fn reentrant_clone_in_new_value_mut_with_invokes_handler() {
+        type FuncSlot = Rc<core::cell::RefCell<Option<Rc<LocalFunc1<'static, i64, i64>>>>>;
+        fn on_reentrant(line: u32) -> ! {
+            panic!("reentrant:{line}");
+        }
+        let slot: FuncSlot = Rc::new(core::cell::RefCell::new(None));
+        let slot_cb = Rc::clone(&slot);
+        let mut counter = 0i64;
+        let f = Rc::new(LocalFunc1::new_value_mut_with(
+            on_reentrant,
+            77,
+            move |x: &i64| {
+                counter += *x;
+                let same = slot_cb.borrow().as_ref().unwrap().clone();
+                let _cloned = (*same).clone();
+                counter
+            },
+        ));
+        *slot.borrow_mut() = Some(Rc::clone(&f));
+        let _ = f.call(&5);
     }
 }

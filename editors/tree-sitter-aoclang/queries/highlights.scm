@@ -1,5 +1,8 @@
-; Comments
+; Comments, directives, attributes
 (comment) @comment.line
+((directive) @keyword.directive
+  (#match? @keyword.directive "^#[ \\t]*([dD][eE][fF][iI][nN][eE]|[iI][fF]([nN]?[dD][eE][fF])?|[eE][lL][sS][eE]|[eE][nN][dD][iI][fF]|[uU][nN][dD][eE][fF])$"))
+(attribute) @attribute
 
 ; Strings and template placeholders
 (string) @string
@@ -44,12 +47,12 @@
 ((identifier) @keyword.operator
   (#match? @keyword.operator "^as$"))
 
-; ALL_CAPS constants, PascalCase types, builtin constants and primitive/builtin types
-((identifier) @constant
-  (#match? @constant "^[A-Z][A-Z0-9_]+$"))
-
+; PascalCase types, ALL_CAPS constants, builtin constants and primitive/builtin types
 ((identifier) @type
   (#match? @type "^[A-Z][A-Za-z0-9_]*$"))
+
+((identifier) @constant
+  (#match? @constant "^[A-Z][A-Z0-9_]+$"))
 
 ((identifier) @constant.builtin
   (#match? @constant.builtin "^(Ok|Err)$"))

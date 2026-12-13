@@ -101,7 +101,7 @@ pub fn load_module_graph_with_overlay(
     };
 
     if let Some(entry) = entry_file {
-        let canon = std::fs::canonicalize(entry).unwrap_or_else(|_| entry.to_path_buf());
+        let canon = module_path(entry);
         ctx.push_tracked(canon.clone());
         ctx.visit_state.insert(canon.clone(), VisitState::Visiting);
         ctx.stack.push(canon);
@@ -117,7 +117,7 @@ pub fn load_module_graph_with_overlay(
     }
 
     if let Some(entry) = entry_file {
-        let canon = std::fs::canonicalize(entry).unwrap_or_else(|_| entry.to_path_buf());
+        let canon = module_path(entry);
         ctx.visit_state.insert(canon, VisitState::Visited);
         ctx.stack.pop();
     }
@@ -300,13 +300,37 @@ fn make_module_rust_ident(id: usize, path: &Path) -> String {
 }
 
 pub fn module_path(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| {
-        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-            module_path(parent).join(name)
-        } else {
-            path.to_owned()
+    if path.as_os_str().is_empty() {
+        return PathBuf::new();
+    }
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
+    }
+    let mut out = if path.is_relative() {
+        Path::new(".").canonicalize().unwrap_or_default()
+    } else {
+        PathBuf::new()
+    };
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => out.push(comp),
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir) | Some(Component::Prefix(_)) => {}
+                _ => out.push(".."),
+            },
+            Component::Normal(part) => {
+                out.push(part);
+                if let Ok(canon) = out.canonicalize() {
+                    out = canon;
+                }
+            }
         }
-    })
+    }
+    out
 }
 
 fn resolve_local_path(

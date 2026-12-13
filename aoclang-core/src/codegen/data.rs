@@ -61,6 +61,8 @@ enum CompTarget<'e> {
 /// Методы, меняющие контейнер на месте.
 pub(super) const MUTATING: &[&str] = &[
     "append",
+    "push",
+    "clear",
     "extend",
     "pop",
     "insert",
@@ -393,7 +395,16 @@ impl<'a> Gen<'a> {
                 Val::Owned(format!("(*{})", self.call_rt_at(&target, &i.value(), line)))
             }
             Type::Str => Val::Owned(self.call_rt_char_at(&r.refer(), &i.value(), line)),
-            Type::Dict(..) => Val::Ref(self.call_rt_dict_at(&r.refer(), &i.refer(), line)),
+            Type::Dict(ref k, _) => {
+                let key_ref = if crate::codegen::is_optional(k)
+                    && (i.ty == Type::Null || !crate::codegen::is_optional(&i.ty))
+                {
+                    format!("&({})", self.stored(k, &i))
+                } else {
+                    i.refer()
+                };
+                Val::Ref(self.call_rt_dict_at(&r.refer(), &key_ref, line))
+            }
             Type::Tuple(items) => {
                 let ExprKind::Int { neg: false, mag } = index.kind else {
                     unreachable!("элемент кортежа выбирается номером")
@@ -501,11 +512,20 @@ impl<'a> Gen<'a> {
                 "*{}",
                 self.call_rt_at_mut(&format!("&mut {}", r.place()), &i.value(), line)
             )),
-            Type::Dict(..) => Val::Place(format!(
-                "*{}",
-                self.call_rt_dict_at_mut(&format!("&mut {}", r.place()), &i.refer(), line)
-            )),
-            Type::Array { .. } | Type::Slice { mutable: true, .. } => {
+            Type::Dict(ref k, _) => {
+                let key_ref = if crate::codegen::is_optional(k)
+                    && (i.ty == Type::Null || !crate::codegen::is_optional(&i.ty))
+                {
+                    format!("&({})", self.stored(k, &i))
+                } else {
+                    i.refer()
+                };
+                Val::Place(format!(
+                    "*{}",
+                    self.call_rt_dict_at_mut(&format!("&mut {}", r.place()), &key_ref, line)
+                ))
+            }
+            Type::Bytes | Type::Array { .. } | Type::Slice { mutable: true, .. } => {
                 let oob = self.index_oob_fail(line);
                 let conv = if i.ty == Type::Usize {
                     i.value()
@@ -744,10 +764,8 @@ impl<'a> Gen<'a> {
         };
         if items.is_empty() {
             let elem_ty = elem.map_or_else(|| "()".to_string(), |t| self.rust_type(t));
-            return Code::owned(
-                format!("std::collections::BTreeSet::<{elem_ty}>::new()"),
-                ty,
-            );
+            let col_mod = self.collections_mod();
+            return Code::owned(format!("{col_mod}::BTreeSet::<{elem_ty}>::new()"), ty);
         }
         let (pre, parts, deferred_effect) = self.values_as(items, elem);
         Code {
@@ -771,10 +789,8 @@ impl<'a> Gen<'a> {
         if pairs.is_empty() {
             let kt = key_ty.map_or_else(|| "()".to_string(), |t| self.rust_type(t));
             let vt = val_ty.map_or_else(|| "()".to_string(), |t| self.rust_type(t));
-            return Code::owned(
-                format!("std::collections::BTreeMap::<{kt}, {vt}>::new()"),
-                ty,
-            );
+            let col_mod = self.collections_mod();
+            return Code::owned(format!("{col_mod}::BTreeMap::<{kt}, {vt}>::new()"), ty);
         }
         let mut raw = Vec::with_capacity(pairs.len() * 2);
         for (k, v) in pairs {
@@ -910,7 +926,8 @@ impl<'a> Gen<'a> {
             Type::Bits => {
                 let indices = self.fresh();
                 pre.push(stmt_line(format!(
-                    "let {indices}: Vec<i64> = {source}.bits();"
+                    "let {indices}: Vec<i64> = {source}.bits_at({});",
+                    iter.line
                 )));
                 (indices, None)
             }
@@ -1374,10 +1391,11 @@ impl<'a> Gen<'a> {
         let acc = self.fresh();
         match target {
             CompTarget::List(_) | CompTarget::Set(_) | CompTarget::Dict(..) => {
+                let col_mod = self.collections_mod();
                 let init = match target {
-                    CompTarget::List(_) => "Vec::new()",
-                    CompTarget::Set(_) => "std::collections::BTreeSet::new()",
-                    CompTarget::Dict(..) => "std::collections::BTreeMap::new()",
+                    CompTarget::List(_) => "Vec::new()".to_string(),
+                    CompTarget::Set(_) => format!("{col_mod}::BTreeSet::new()"),
+                    CompTarget::Dict(..) => format!("{col_mod}::BTreeMap::new()"),
                     _ => unreachable!(),
                 };
                 pre.push(stmt_line(format!(
@@ -1588,12 +1606,16 @@ impl<'a> Gen<'a> {
         let saved_by_mut = self.by_mut.clone();
         let saved_captured_common = self.captured_common.clone();
         let saved_ctx_owned = self.ctx_owned;
+        let saved_building_common = self.building_common;
 
         let mut snapshot_lines: Vec<String> = Vec::new();
         if stored {
             for (owner, key) in &captures {
                 let ident = rust_ident(key);
                 if *owner == Scope::Common {
+                    if uses_common_fn {
+                        continue;
+                    }
                     let source = if self.captured_common.contains(key) {
                         ident.clone()
                     } else {
@@ -1618,7 +1640,9 @@ impl<'a> Gen<'a> {
             }
             for (owner, key) in &captures {
                 if *owner == Scope::Common {
-                    self.captured_common.insert(key.clone());
+                    if !uses_common_fn {
+                        self.captured_common.insert(key.clone());
+                    }
                 } else {
                     self.by_ref.remove(key);
                     self.by_mut.remove(key);
@@ -1627,6 +1651,7 @@ impl<'a> Gen<'a> {
             if uses_common_fn {
                 self.ctx_owned = true;
             }
+            self.building_common = false;
         }
 
         let lambda_scope = match crate::codegen::module_of(&self.scope()) {
@@ -1737,20 +1762,7 @@ impl<'a> Gen<'a> {
             if params.contains(&key) {
                 continue;
             }
-            let declaration = if self.needs_generic_default(&ty) {
-                format!(
-                    "let mut {}: {};",
-                    rust_ident(&key),
-                    self.rust_var_type(&lambda_scope, &key, &ty),
-                )
-            } else {
-                format!(
-                    "let mut {}: {} = {};",
-                    rust_ident(&key),
-                    self.rust_var_type(&lambda_scope, &key, &ty),
-                    self.default_value(&ty)
-                )
-            };
+            let declaration = self.local_var_decl(&lambda_scope, &key, &ty);
             self.line(&declaration);
         }
         let code = self.expr_as(body, Some(ret_ty));
@@ -1766,6 +1778,7 @@ impl<'a> Gen<'a> {
         self.by_mut = saved_by_mut;
         self.captured_common = saved_captured_common;
         self.ctx_owned = saved_ctx_owned;
+        self.building_common = saved_building_common;
 
         let closing = INDENT.repeat(self.indent);
         if is_extern_c {
@@ -2414,7 +2427,23 @@ impl<'a> Gen<'a> {
                         mutates_state,
                     );
                 }
-                StmtKind::TypedAssign { value, .. } => {
+                StmtKind::TypedAssign {
+                    is_let,
+                    name,
+                    value,
+                    ..
+                } => {
+                    if !is_let && !bound.iter().any(|b| b == name) {
+                        *mutates_state = true;
+                        if let Some(owner) = self.outer_owner_of(name)
+                            && (!*uses_common_fn || owner != Scope::Common)
+                        {
+                            let cap = (owner, name.clone());
+                            if !out.contains(&cap) {
+                                out.push(cap);
+                            }
+                        }
+                    }
                     self.collect_free_captures_full(
                         value,
                         bound,
@@ -2769,7 +2798,7 @@ impl<'a> Gen<'a> {
         keep_place.push(mutating);
         for arg in args {
             let code = self.expr(&arg.value);
-            let should_snapshot = !matches!(code.ty, Type::Func { .. })
+            let should_snapshot = !self.is_inline_lambda(&arg.value)
                 && (mutating
                     || (cb_mut_ctx && self.touches_common_place(&code))
                     || self.inline_args_mutate_var(args, &arg.value));
@@ -2866,12 +2895,16 @@ impl<'a> Gen<'a> {
             }
             (Type::Str, "join") => {
                 let seq = self.alloc_seq_mod();
+                let pol = self.policy_expr();
                 match &positional[0].ty {
                     Type::List(elem) if **elem == Type::Char => {
-                        format!("{seq}::join_chars({}, {refer})", positional[0].refer())
+                        format!(
+                            "{seq}::join_chars_policy({}, {refer}, {line}, {pol})",
+                            positional[0].refer()
+                        )
                     }
                     Type::Set(elem) if **elem == Type::Char => format!(
-                        "{seq}::join_chars(&{seq}::set_to_vec({}), {refer})",
+                        "{seq}::join_chars_policy(&{seq}::set_to_vec({}), {refer}, {line}, {pol})",
                         positional[0].refer()
                     ),
                     Type::Set(_) => format!(
@@ -3235,6 +3268,7 @@ impl<'a> Gen<'a> {
             (Type::List(_), "to_list") => format!("({place}).clone()"),
             (Type::List(elem), "join") => {
                 let seq = self.alloc_seq_mod();
+                let pol = self.policy_expr();
                 let sep_expr = if positional.is_empty() {
                     "\"\"".to_string()
                 } else {
@@ -3242,8 +3276,10 @@ impl<'a> Gen<'a> {
                 };
                 match elem.as_ref() {
                     Type::Str => format!("({place}).join({sep_expr})"),
-                    Type::Char => format!("{seq}::join_chars({refer}, {sep_expr})"),
-                    _ => format!("{seq}::join_any({refer}, {sep_expr})"),
+                    Type::Char => {
+                        format!("{seq}::join_chars_policy({refer}, {sep_expr}, {line}, {pol})")
+                    }
+                    _ => format!("{seq}::join_any_policy({refer}, {sep_expr}, {line}, {pol})"),
                 }
             }
             // ---- словари
@@ -3493,6 +3529,7 @@ impl<'a> Gen<'a> {
             (Type::Set(_), "to_list") => format!("{}::set_to_vec({refer})", self.alloc_seq_mod()),
             (Type::Set(elem), "join") => {
                 let seq = self.alloc_seq_mod();
+                let pol = self.policy_expr();
                 let sep_expr = if positional.is_empty() {
                     "\"\"".to_string()
                 } else {
@@ -3501,9 +3538,13 @@ impl<'a> Gen<'a> {
                 match elem.as_ref() {
                     Type::Str => format!("{seq}::set_to_vec({refer}).join({sep_expr})"),
                     Type::Char => {
-                        format!("{seq}::join_chars(&{seq}::set_to_vec({refer}), {sep_expr})")
+                        format!(
+                            "{seq}::join_chars_policy(&{seq}::set_to_vec({refer}), {sep_expr}, {line}, {pol})"
+                        )
                     }
-                    _ => format!("{seq}::join_any(&{seq}::set_to_vec({refer}), {sep_expr})"),
+                    _ => format!(
+                        "{seq}::join_any_policy(&{seq}::set_to_vec({refer}), {sep_expr}, {line}, {pol})"
+                    ),
                 }
             }
             (Type::Str, "code") => self.call_rt_policy("code_str", &format!("{refer}, {line}")),
@@ -3591,9 +3632,10 @@ impl<'a> Gen<'a> {
                 format!("{place}.{name}({}, {line})", arg(0))
             }
             (Type::Bits, "get" | "contains") => format!("{place}.contains({})", arg(0)),
-            (Type::Bits, "count" | "any" | "first" | "last" | "bits") => {
+            (Type::Bits, "count" | "any" | "first" | "last") => {
                 format!("{place}.{name}()")
             }
+            (Type::Bits, "bits") => format!("{place}.bits_at({line})"),
             (Type::Bits, "overlaps") => format!("{place}.overlaps({})", arg_ref(0)),
             (Type::Bits, "max_at" | "min_at" | "sum_at") => {
                 format!("{place}.{name}({}, {line})", arg_ref(0))
@@ -3619,22 +3661,27 @@ impl<'a> Gen<'a> {
                 let fail_call = self.fail_expr_call("UnwrapNull", line, "\"unwrap on Err\"");
                 format!("({}).unwrap_or_else(|_| {fail_call})", r.value())
             }
-            (Type::Result(..), "unwrap_or") => {
-                format!("({}).unwrap_or({})", r.value(), arg(0))
+            (Type::Result(ok_ty, _), "unwrap_or") => {
+                format!(
+                    "({}).unwrap_or({})",
+                    r.value(),
+                    self.stored(ok_ty, &positional[0])
+                )
             }
             (Type::Result(..), "expect") => {
                 let fail_call = self.fail_expr_call("UserFail", line, &arg_ref(0));
                 format!("({}).unwrap_or_else(|_| {fail_call})", r.value())
             }
-            (Type::Bytes, "len") => format!("({place}.len() as i64)"),
+            (Type::Bytes, "len") => format!("({place}.len())"),
             (Type::Bytes, "is_empty") => format!("{place}.is_empty()"),
+            (Type::Bytes, "as_slice" | "as_bytes") => format!("{place}.as_slice()"),
             (Type::Bytes, "append" | "push") => format!("{place}.push({})", arg(0)),
             (Type::Bytes, "clear") => format!("{place}.clear()"),
             (Type::Bytes, "to_list") => format!("{place}.clone()"),
             (Type::Bytes, "to_str" | "decode") => {
                 format!("String::from_utf8_lossy(&{place}).into_owned()")
             }
-            (Type::Array { .. } | Type::Slice { .. }, "len") => format!("({place}.len() as i64)"),
+            (Type::Array { .. } | Type::Slice { .. }, "len") => format!("({place}.len())"),
             (Type::Array { .. } | Type::Slice { .. }, "is_empty") => format!("{place}.is_empty()"),
             (Type::Array { .. } | Type::Slice { .. }, "contains") => {
                 format!("{place}.contains({})", arg_ref(0))
@@ -3686,7 +3733,7 @@ impl<'a> Gen<'a> {
                 format!("unsafe {{ ({}).as_mut().clone() }}", r.value())
             }
             (Type::NonNull(_), "cast") => format!("({}).cast()", r.value()),
-            (Type::CStr, "to_str") => format!("({}).to_str().map(|s| s.to_string())", r.value()),
+            (Type::CStr, "to_str") => format!("({}).to_str()", r.value()),
             (Type::CStr, "to_string_lossy") => {
                 format!("({}).to_string_lossy().into_owned()", r.value())
             }
@@ -3757,7 +3804,7 @@ impl<'a> Gen<'a> {
                 self.expr_mut(&arg.value)
             } else {
                 let code = self.expr(&arg.value);
-                let should_snapshot = !matches!(code.ty, Type::Func { .. })
+                let should_snapshot = !self.is_inline_lambda(&arg.value)
                     && (mutating
                         || (cb_mut_ctx && self.touches_common_place(&code))
                         || self.inline_args_mutate_var(args, &arg.value));
@@ -3832,10 +3879,20 @@ impl<'a> Gen<'a> {
         };
         let text = match name {
             "len" => match &codes[0].ty {
-                Type::Grid => format!("(({}.w * {}.h) as i64)", codes[0].place(), codes[0].place()),
+                Type::Grid => {
+                    if is_frozen(&codes[0]) && !codes[0].deferred_effect {
+                        format!("(({}.w * {}.h) as i64)", codes[0].place(), codes[0].place())
+                    } else {
+                        let tmp = self.fresh();
+                        pre.push(stmt_line(format!("let {tmp} = {};", codes[0].value())));
+                        format!("(({tmp}.w * {tmp}.h) as i64)")
+                    }
+                }
                 Type::Bits => format!("{}.count()", codes[0].place()),
                 Type::AABox(_) => format!("{}.cells({line})", codes[0].place()),
-                Type::Str => format!("({}.chars().count() as i64)", codes[0].place()),
+                Type::Str | Type::StrSlice => {
+                    format!("({}.chars().count() as i64)", codes[0].place())
+                }
                 _ => format!("({}.len() as i64)", codes[0].place()),
             },
             "sum" => {
@@ -4317,7 +4374,7 @@ impl<'a> Gen<'a> {
                         Type::Set(item) => self.rust_type(item),
                         _ => "()".to_string(),
                     };
-                    format!("std::collections::BTreeSet::<{elem_ty}>::new()")
+                    format!("{}::BTreeSet::<{elem_ty}>::new()", self.collections_mod())
                 } else if matches!(codes[0].ty, Type::Set(_)) {
                     format!("({}).clone()", codes[0].place())
                 } else {
@@ -4424,12 +4481,15 @@ impl<'a> Gen<'a> {
             "divmod" => {
                 if self.is_standalone_core() && !self.opts.alloc {
                     let pol = self.runtime_policy_expr();
-                    format!(
-                        "(aoclang_rt_core::idiv_policy({}, {}, {line}, {pol}), aoclang_rt_core::imod_policy({}, {}, {line}, {pol}))",
-                        value(0),
-                        value(1),
+                    let da = self.fresh();
+                    let db = self.fresh();
+                    pre.push(stmt_line(format!(
+                        "let ({da}, {db}) = ({}, {});",
                         value(0),
                         value(1)
+                    )));
+                    format!(
+                        "(aoclang_rt_core::idiv_policy({da}, {db}, {line}, {pol}), aoclang_rt_core::imod_policy({da}, {db}, {line}, {pol}))"
                     )
                 } else {
                     self.call_seq_policy("divmod", &format!("{}, {}, {line}", value(0), value(1)))
@@ -4874,9 +4934,10 @@ impl<'a> Gen<'a> {
                     )
                 } else {
                     format!(
-                        "({}).iter().copied().map(|x| {}).collect::<std::collections::BTreeSet<_>>()",
+                        "({}).iter().copied().map(|x| {}).collect::<{}::BTreeSet<_>>()",
                         code.place(),
-                        scalar("x", item, false)
+                        scalar("x", item, false),
+                        self.collections_mod()
                     )
                 }
             }
@@ -5211,20 +5272,7 @@ impl<'a> Gen<'a> {
             if params.contains(&key) {
                 continue;
             }
-            let declaration = if self.needs_generic_default(&ty) {
-                format!(
-                    "let mut {}: {};",
-                    rust_ident(&key),
-                    self.rust_var_type(&lambda_scope, &key, &ty),
-                )
-            } else {
-                format!(
-                    "let mut {}: {} = {};",
-                    rust_ident(&key),
-                    self.rust_var_type(&lambda_scope, &key, &ty),
-                    self.default_value(&ty)
-                )
-            };
+            let declaration = self.local_var_decl(&lambda_scope, &key, &ty);
             self.line(&declaration);
         }
 

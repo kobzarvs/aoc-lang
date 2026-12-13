@@ -90,7 +90,11 @@ pub fn crt(r1: i64, m1: i64, r2: i64, m2: i64) -> Option<(i64, i64)> {
 /// Решение системы `A x = b` методом Гаусса; `None`, если матрица вырождена.
 pub fn solve(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
     let n = b.len();
-    if a.len() != n || a.iter().any(|row| row.len() != n) {
+    if a.len() != n
+        || a.iter()
+            .any(|row| row.len() != n || row.iter().any(|x| !x.is_finite()))
+        || b.iter().any(|x| !x.is_finite())
+    {
         return None;
     }
     let mut m: Vec<Vec<f64>> = a
@@ -114,7 +118,8 @@ pub fn solve(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
     for column in 0..n {
         let relative = |row: usize| m[row][column].abs() / scales[row];
         let pivot = (column..n).max_by(|&x, &y| relative(x).total_cmp(&relative(y)))?;
-        if relative(pivot) <= f64::EPSILON * n as f64 {
+        let rel = relative(pivot);
+        if !rel.is_finite() || rel <= f64::EPSILON * n as f64 {
             return None;
         }
         m.swap(column, pivot);
@@ -134,7 +139,11 @@ pub fn solve(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
             }
         }
     }
-    Some((0..n).map(|i| m[i][n]).collect())
+    let res: Vec<f64> = (0..n).map(|i| m[i][n]).collect();
+    if res.iter().any(|x| !x.is_finite()) {
+        return None;
+    }
+    Some(res)
 }
 
 /// То же для целых чисел: система и результат приводятся к дробным.
@@ -228,5 +237,23 @@ mod tests {
         assert!((extrapolate(&[1.0, 4.0, 9.0], 4.0) - 25.0).abs() < 1e-9);
         assert!((extrapolate(&[0.0, 1.0, 4.0], -1.0) - 1.0).abs() < 1e-9);
         assert!((extrapolate_float(&[1.0, 4.0], 2.0) - 7.0).abs() < 1e-9);
+
+        // #116: NaN / Infinity должны отклоняться и возвращать None
+        assert_eq!(
+            solve(&[vec![f64::NAN, 1.0], vec![0.0, 1.0]], &[1.0, 1.0]),
+            None
+        );
+        assert_eq!(
+            solve(&[vec![f64::INFINITY, 1.0], vec![0.0, 1.0]], &[1.0, 1.0]),
+            None
+        );
+        assert_eq!(
+            solve(&[vec![1.0, 0.0], vec![0.0, 1.0]], &[f64::NAN, 1.0]),
+            None
+        );
+        assert_eq!(
+            solve(&[vec![1.0, 0.0], vec![0.0, 1.0]], &[f64::INFINITY, 1.0]),
+            None
+        );
     }
 }

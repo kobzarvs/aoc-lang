@@ -236,22 +236,182 @@ impl<'a> Scanner<'a> {
     }
 
     fn skip_rust_char_or_lifetime(&mut self) {
-        // Distinguish `'a` lifetime from `'a'` / `'\n'` char literal.
+        // Distinguish `'a` lifetime from `'a'` / `'\n'` / `'\x41'` / `'\u{1F600}'` char literal.
         self.advance(); // '\''
+        let saved = self.pos();
         if self.peek_char() == Some('\\') {
-            self.advance();
-            self.advance();
+            self.advance(); // '\\'
+            match self.advance() {
+                Some('x') => {
+                    let ok = self.peek_char().is_some_and(|c| c.is_ascii_hexdigit()) && {
+                        self.advance();
+                        self.peek_char().is_some_and(|c| c.is_ascii_hexdigit())
+                    };
+                    if ok {
+                        self.advance();
+                    } else {
+                        self.restore(saved);
+                        return;
+                    }
+                }
+                Some('u') => {
+                    if self.advance() != Some('{') {
+                        self.restore(saved);
+                        return;
+                    }
+                    let mut hex_count = 0usize;
+                    let mut closed = false;
+                    while let Some(ch) = self.advance() {
+                        if ch == '}' {
+                            closed = true;
+                            break;
+                        }
+                        if ch == '_' {
+                            if hex_count == 0 {
+                                self.restore(saved);
+                                return;
+                            }
+                            continue;
+                        }
+                        if !ch.is_ascii_hexdigit() || hex_count >= 6 {
+                            self.restore(saved);
+                            return;
+                        }
+                        hex_count += 1;
+                    }
+                    if !closed || hex_count == 0 {
+                        self.restore(saved);
+                        return;
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    self.restore(saved);
+                    return;
+                }
+            }
             if self.peek_char() == Some('\'') {
                 self.advance();
+            } else {
+                self.restore(saved);
             }
             return;
         }
-        let saved = self.pos();
         if self.advance().is_some() && self.peek_char() == Some('\'') {
             self.advance();
         } else {
             self.restore(saved);
         }
+    }
+
+    fn try_read_quoted_string(&mut self) -> Option<(String, bool)> {
+        let saved = self.pos();
+        if self.advance() != Some('"') {
+            self.restore(saved);
+            return None;
+        }
+        let mut out = String::new();
+        let mut leading_physical_nl = false;
+        let mut only_ws_so_far = true;
+        while let Some(c) = self.advance() {
+            if c == '"' {
+                return Some((out, leading_physical_nl));
+            }
+            if c != '\\' {
+                if only_ws_so_far {
+                    if c == '\n' {
+                        leading_physical_nl = true;
+                        only_ws_so_far = false;
+                    } else if !matches!(c, ' ' | '\t' | '\r') {
+                        only_ws_so_far = false;
+                    }
+                }
+                out.push(c);
+                continue;
+            }
+            only_ws_so_far = false;
+            let Some(esc) = self.advance() else {
+                self.restore(saved);
+                return None;
+            };
+            match esc {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '\\' => out.push('\\'),
+                '0' => out.push('\0'),
+                '\'' => out.push('\''),
+                '"' => out.push('"'),
+                'x' => {
+                    let h1 = self.advance()?;
+                    let h2 = self.advance()?;
+                    if !h1.is_ascii_hexdigit() || !h2.is_ascii_hexdigit() {
+                        self.restore(saved);
+                        return None;
+                    }
+                    let val = u8::from_str_radix(&format!("{h1}{h2}"), 16).ok()?;
+                    if val > 0x7f {
+                        self.restore(saved);
+                        return None;
+                    }
+                    out.push(val as char);
+                }
+                'u' => {
+                    if self.advance() != Some('{') {
+                        self.restore(saved);
+                        return None;
+                    }
+                    let mut hex = String::new();
+                    let mut closed = false;
+                    while let Some(ch) = self.advance() {
+                        if ch == '}' {
+                            closed = true;
+                            break;
+                        }
+                        if ch == '_' {
+                            if hex.is_empty() {
+                                self.restore(saved);
+                                return None;
+                            }
+                            continue;
+                        }
+                        if !ch.is_ascii_hexdigit() || hex.len() >= 6 {
+                            self.restore(saved);
+                            return None;
+                        }
+                        hex.push(ch);
+                    }
+                    if !closed || hex.is_empty() {
+                        self.restore(saved);
+                        return None;
+                    }
+                    let Ok(code) = u32::from_str_radix(&hex, 16) else {
+                        self.restore(saved);
+                        return None;
+                    };
+                    let Some(uch) = char::from_u32(code) else {
+                        self.restore(saved);
+                        return None;
+                    };
+                    out.push(uch);
+                }
+                '\n' | '\r' => {
+                    if esc == '\r' && self.advance() != Some('\n') {
+                        self.restore(saved);
+                        return None;
+                    }
+                    while matches!(self.peek_char(), Some(' ' | '\t' | '\n' | '\r')) {
+                        self.advance();
+                    }
+                }
+                _ => {
+                    self.restore(saved);
+                    return None;
+                }
+            }
+        }
+        self.restore(saved);
+        None
     }
 
     fn read_ident(&mut self) -> Option<String> {
@@ -442,6 +602,49 @@ fn parse_macro_inner(
                 body_end_col: lit_end.col0,
             })
         }
+        Some('"') => {
+            let lit_start = sc.pos();
+            let (raw_text, leading_physical_nl) = sc.try_read_quoted_string()?;
+            let lit_end = sc.pos();
+            let after_spaces = raw_text.trim_start_matches([' ', '\t']);
+            let (body, line_delta, first_col_offset) =
+                if let Some(rest) = after_spaces.strip_prefix("\r\n") {
+                    (
+                        rest.to_string(),
+                        u32::from(leading_physical_nl),
+                        if leading_physical_nl {
+                            0
+                        } else {
+                            lit_start.col0 + 1
+                        },
+                    )
+                } else if let Some(rest) = after_spaces.strip_prefix('\n') {
+                    (
+                        rest.to_string(),
+                        u32::from(leading_physical_nl),
+                        if leading_physical_nl {
+                            0
+                        } else {
+                            lit_start.col0 + 1
+                        },
+                    )
+                } else {
+                    (raw_text, 0u32, lit_start.col0 + 1)
+                };
+            sc.skip_ws_and_rust_comments();
+            if sc.peek_char() == Some(outer_close) {
+                sc.advance();
+            }
+            Some(ExtractedBlock {
+                kind,
+                name,
+                body,
+                body_start_line: lit_start.line + line_delta,
+                first_line_col_offset: first_col_offset,
+                body_end_line: lit_end.line,
+                body_end_col: lit_end.col0,
+            })
+        }
         _ => None,
     }
 }
@@ -452,9 +655,13 @@ pub fn unit_pos_to_rs(
     unit_line_1based: u32,
     unit_col_1based: u32,
 ) -> (u32, u32) {
-    let rs_line_1based = block.body_start_line + unit_line_1based.saturating_sub(1);
+    let rs_line_1based = block
+        .body_start_line
+        .saturating_add(unit_line_1based.saturating_sub(1));
     let rs_col_1based = if unit_line_1based <= 1 {
-        block.first_line_col_offset + unit_col_1based.max(1)
+        block
+            .first_line_col_offset
+            .saturating_add(unit_col_1based.max(1))
     } else {
         unit_col_1based.max(1)
     };
@@ -469,7 +676,7 @@ pub fn rs_pos_to_unit(
     lsp_line_0based: u32,
     lsp_char_utf16: u32,
 ) -> Option<(u32, u32)> {
-    let rs_line = lsp_line_0based + 1;
+    let rs_line = lsp_line_0based.checked_add(1)?;
     let line_text = line_slice_trimmed(rs_source, rs_line);
     let rs_col = utf16_to_char_col(line_text, lsp_char_utf16);
 
@@ -483,11 +690,58 @@ pub fn rs_pos_to_unit(
         return None;
     }
 
-    let unit_line = rs_line - block.body_start_line + 1;
+    let unit_line = (rs_line - block.body_start_line).checked_add(1)?;
     let unit_col = if unit_line == 1 {
         rs_col - block.first_line_col_offset
     } else {
         rs_col
     };
     Some((unit_line, unit_col))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_and_unicode_char_escapes_do_not_desync_scanner() {
+        let src = r#"
+fn helper<'a>() {
+    let _pair = ('\x41', '"');
+    let _uni = ('\u{1F600}', '"');
+    let _byte = b'\x22';
+}
+aoc! { day01 {
+part1:
+    x = 1
+    print(x)
+} }
+"#;
+        let blocks = extract_rs_blocks(src);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].name, "day01");
+        assert!(blocks[0].body.contains("print(x)"));
+    }
+
+    #[test]
+    fn ordinary_string_literal_macro_body_is_extracted() {
+        let src = r#"aoc! { day01 "part1:\n    x = 1\n    print(x)" }"#;
+        let blocks = extract_rs_blocks(src);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].name, "day01");
+        assert_eq!(blocks[0].body, "part1:\n    x = 1\n    print(x)");
+        assert_eq!(blocks[0].body_start_line, 1);
+        assert_eq!(blocks[0].first_line_col_offset, 14);
+    }
+
+    #[test]
+    fn rs_pos_to_unit_handles_u32_max_without_overflow() {
+        let src = r#"aoc! { day01 {
+part1:
+    x = 1
+} }"#;
+        let blocks = extract_rs_blocks(src);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(rs_pos_to_unit(&blocks[0], src, u32::MAX, 0), None);
+    }
 }

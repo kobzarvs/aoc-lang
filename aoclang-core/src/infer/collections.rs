@@ -1042,21 +1042,38 @@ impl<'a> Infer<'a> {
                     }
                 }
             }
+            ExprKind::Path(segs)
+                if matches!(
+                    self.resolved_refs.get(&expr.id),
+                    Some(super::ResolvedRef::ModConst { .. })
+                ) =>
+            {
+                let shown = segs.join("::");
+                self.error(
+                    expr.line,
+                    format!("константу «{shown}» нельзя изменять — скопируйте её в переменную"),
+                );
+            }
             ExprKind::IndexDefault { .. } => {
                 self.error(expr.line, crate::params::DEFAULT_READ_ONLY);
             }
             ExprKind::Index { recv, .. } => {
-                if let Some(recv_ty) = self.expr_types.get(&recv.id).cloned()
-                    && matches!(
-                        self.resolved_fresh(expr.line, &recv_ty, Some(recv)),
-                        Type::Tuple(_)
-                    )
-                {
-                    self.error_expr(
-                        expr,
-                        "кортеж неизменяем: нельзя изменять вложенный контейнер через индекс кортежа",
-                    );
-                    return;
+                if let Some(recv_ty) = self.expr_types.get(&recv.id).cloned() {
+                    let resolved = self.resolved_fresh(expr.line, &recv_ty, Some(recv));
+                    match resolved {
+                        Type::Tuple(_) => {
+                            self.error_expr(
+                                expr,
+                                "кортеж неизменяем: нельзя изменять вложенный контейнер через индекс кортежа",
+                            );
+                            return;
+                        }
+                        Type::Slice { mutable: false, .. } => {
+                            self.error_expr(expr, "неизменяемый срез нельзя менять по индексу");
+                            return;
+                        }
+                        _ => {}
+                    }
                 }
                 self.mark_mutated(scope, recv);
             }
@@ -1080,6 +1097,21 @@ impl<'a> Infer<'a> {
         }
         self.unify_expr(index, &Type::Int, ty);
         !self.table.resolve(ty).is_float()
+    }
+
+    /// Тип элемента в `solve`/`extrapolate` должен быть `Int` или `Float`.
+    fn solve_numeric_element(&mut self, line: u32, ty: &Type) -> bool {
+        match self.table.resolve_default(ty) {
+            Type::Int | Type::Float | Type::Var(_) | Type::Never | Type::Error => true,
+            other => {
+                let what = self.type_name(&other);
+                self.error(
+                    line,
+                    format!("ожидалось целое (int) или дробное (float) число, а получено {what}"),
+                );
+                false
+            }
+        }
     }
 
     /// Тип элемента списка должен быть числом: без подстановки типа всего выражения из прошлого прохода.
@@ -1388,6 +1420,8 @@ impl<'a> Infer<'a> {
                 }
                 Type::Char
             }
+            Type::Var(_) => Type::Char,
+            Type::Error => Type::Error,
             Type::Never => Type::Never,
             _ => self.error(index.line, "у сетки индекс — пара координат: g[x, y]"),
         }
@@ -1459,13 +1493,33 @@ impl<'a> Infer<'a> {
         let kind = self.resolved_fresh(target.line, &recv_ty, Some(recv));
         let index_ty = self.expr(scope, index, state);
         let index_ok = !self.unchecked(index, &index_ty);
-        let item_ok = self.check_collection_item(target.line, value_expr, value);
+        let item_allows_opt = matches!(
+            &kind,
+            Type::Array { elem, .. } | Type::Slice { elem, mutable: true }
+                if matches!(self.table.resolve(elem), Type::Opt(_))
+        );
+        let item_ok = if item_allows_opt {
+            if self.resolved(value, Some(value_expr)) == Type::Unit {
+                let col = (target.line == value_expr.line && value_expr.col > 0)
+                    .then_some(value_expr.col);
+                self.error_at(
+                    target.line,
+                    col,
+                    "вызов не возвращает значения: его нельзя поместить в коллекцию",
+                );
+                false
+            } else {
+                true
+            }
+        } else {
+            self.check_collection_item(target.line, value_expr, value)
+        };
         let val_src = self.unwrap_fnptr_source(value);
         match &kind {
             Type::List(item) | Type::Array { elem: item, .. } => {
                 if index_ok && self.integer_index(index, &index_ty) && item_ok {
                     self.record_fn_tier_check(value_expr.line, item, value, value_expr);
-                    self.unify_expr(value_expr, item, &val_src);
+                    self.unify_to_expected(value_expr.line, value_expr, item, &val_src);
                     self.mark_mutated(scope, recv);
                 }
             }
@@ -1474,7 +1528,7 @@ impl<'a> Infer<'a> {
                     self.error(target.line, "неизменяемый срез нельзя менять по индексу");
                 } else if index_ok && self.integer_index(index, &index_ty) && item_ok {
                     self.record_fn_tier_check(value_expr.line, elem, value, value_expr);
-                    self.unify_expr(value_expr, elem, &val_src);
+                    self.unify_to_expected(value_expr.line, value_expr, elem, &val_src);
                     self.mark_mutated(scope, recv);
                 }
             }
@@ -1482,14 +1536,26 @@ impl<'a> Infer<'a> {
                 if index_ok && item_ok {
                     self.unify_expr(index, key, &index_ty);
                     self.record_fn_tier_check(value_expr.line, item, value, value_expr);
-                    self.unify_expr(value_expr, item, &val_src);
+                    self.unify_to_expected(value_expr.line, value_expr, item, &val_src);
+                    self.mark_mutated(scope, recv);
+                }
+            }
+            Type::Bytes => {
+                if index_ok && self.integer_index(index, &index_ty) && item_ok {
+                    self.unify_expr(value_expr, &Type::U8, &val_src);
                     self.mark_mutated(scope, recv);
                 }
             }
             Type::Grid => {
-                self.grid_index(index, &index_ty);
-                self.unify(target.line, &Type::Char, value);
-                self.mark_mutated(scope, recv);
+                if index_ok {
+                    self.grid_index(index, &index_ty);
+                }
+                if item_ok {
+                    self.unify(target.line, &Type::Char, value);
+                }
+                if index_ok && item_ok {
+                    self.mark_mutated(scope, recv);
+                }
             }
             Type::Str => {
                 self.error(
@@ -1627,8 +1693,7 @@ impl<'a> Infer<'a> {
                     value,
                     false,
                 ) {
-                    let val_src = self.unwrap_fnptr_source(value);
-                    self.unify_at_expr(target.line, value_expr, &field_ty, &val_src);
+                    self.unify_to_expected(target.line, value_expr, &field_ty, value);
                 }
             }
             Type::ForeignRust { .. } => {
@@ -1857,7 +1922,8 @@ impl<'a> Infer<'a> {
             }
             // сравнение со списком даёт маску — список логических значений
             if rest.len() == 1
-                && let Some(mask) = self.dataset_compare(expr.line, &left, left_expr, &right, rhs)
+                && let Some(mask) =
+                    self.dataset_compare(expr.line, *op, &left, left_expr, &right, rhs)
             {
                 return mask;
             }
@@ -1867,13 +1933,28 @@ impl<'a> Infer<'a> {
             if func {
                 self.error_expr(expr, "функцию-значение нельзя сравнивать");
             } else {
-                if !self.defer_unknown(&left, &right) {
-                    self.unify(expr.line, &left, &right);
-                }
-                if matches!(op, CmpOp::Eq | CmpOp::Ne) {
-                    self.eq_sites.push((expr.line, left.clone()));
+                let rl = self.resolved(&left, Some(left_expr));
+                let rr = self.resolved(&right, Some(rhs));
+                if !matches!(op, CmpOp::Eq | CmpOp::Ne)
+                    && matches!(rl, Type::Set(_))
+                    && matches!(rr, Type::Set(_))
+                {
+                    let what = self.type_name(&rr);
+                    self.error(
+                        expr.line,
+                        format!(
+                            "маска получается при сравнении двух списков или списка с числом, а здесь {what}"
+                        ),
+                    );
                 } else {
-                    self.ord_sites.push((expr.line, left.clone()));
+                    if !self.defer_unknown(&left, &right) {
+                        self.unify(expr.line, &left, &right);
+                    }
+                    if matches!(op, CmpOp::Eq | CmpOp::Ne) {
+                        self.eq_sites.push((expr.line, left.clone()));
+                    } else {
+                        self.ord_sites.push((expr.line, left.clone()));
+                    }
                 }
             }
             left = right;
@@ -3621,7 +3702,7 @@ impl<'a> Infer<'a> {
                         raw_ret.clone(),
                         state,
                     );
-                    return match self.resolved_fresh(arg_expr.line, &raw_ret, Some(arg_expr)) {
+                    return match self.resolved_fresh(arg_expr.line, &raw_ret, None) {
                         Type::List(inner) | Type::Set(inner) => list(*inner),
                         Type::Var(_) => list(self.table.fresh()),
                         Type::Error => Type::Error,
@@ -3713,7 +3794,7 @@ impl<'a> Infer<'a> {
             }
             (Type::List(item) | Type::Set(item), "rle") => {
                 self.need_element(line, item, name);
-                self.cmp_sites.push((line, (**item).clone()));
+                self.eq_sites.push((line, (**item).clone()));
                 self.arity(line, name, args, 0..=0, &[]);
                 list(Type::Tuple(vec![(**item).clone(), Type::Int]))
             }
@@ -4087,8 +4168,24 @@ impl<'a> Infer<'a> {
                 if self.arity(line, name, args, 1..=1, &[]) {
                     let (def_expr, def_ty) = self.arg(scope, args, 0, state);
                     self.record_fn_tier_check(line, ok, &def_ty, &def_expr);
-                    let src = self.unwrap_fnptr_source(&def_ty);
-                    self.unify_at_expr(line, &def_expr, ok, &src);
+                    if matches!(self.table.resolve(ok), Type::Var(_))
+                        || !self.check_explicit_optional(
+                            &def_expr,
+                            Some(&def_expr),
+                            ok,
+                            &def_ty,
+                            false,
+                        )
+                    {
+                        self.unify_to_expected(line, &def_expr, ok, &def_ty);
+                    }
+                }
+                (**ok).clone()
+            }
+            (Type::Result(ok, _), "expect") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (msg_expr, msg_ty) = self.arg(scope, args, 0, state);
+                    self.expect_str(msg_expr.line, &msg_expr, &msg_ty);
                 }
                 (**ok).clone()
             }
@@ -4109,14 +4206,14 @@ impl<'a> Infer<'a> {
                 self.arity(line, name, args, 0..=0, &[]);
                 Type::Bool
             }
-            (Type::Bytes, "as_slice") => {
+            (Type::Bytes, "as_slice" | "as_bytes") => {
                 self.arity(line, name, args, 0..=0, &[]);
                 Type::Slice {
                     elem: Box::new(Type::U8),
                     mutable: false,
                 }
             }
-            (Type::Bytes, "push") => {
+            (Type::Bytes, "append" | "push") => {
                 if self.arity(line, name, args, 1..=1, &[]) {
                     let (a_expr, a_ty) = self.arg(scope, args, 0, state);
                     self.unify_at_expr(line, &a_expr, &Type::U8, &a_ty);
@@ -4124,12 +4221,36 @@ impl<'a> Infer<'a> {
                 self.mark_mutated(scope, recv);
                 Type::Unit
             }
+            (Type::Bytes, "clear") => {
+                self.arity(line, name, args, 0..=0, &[]);
+                self.mark_mutated(scope, recv);
+                Type::Unit
+            }
+            (Type::Bytes, "to_list") => {
+                self.arity(line, name, args, 0..=0, &[]);
+                list(Type::U8)
+            }
+            (Type::Bytes, "to_str" | "decode") => {
+                self.arity(line, name, args, 0..=0, &[]);
+                Type::Str
+            }
             (Type::Bytes, "get") => {
                 if self.arity(line, name, args, 1..=1, &[]) {
                     let (a_expr, a_ty) = self.arg(scope, args, 0, state);
                     self.integer_index(&a_expr, &a_ty);
                 }
                 Type::Opt(Box::new(Type::U8))
+            }
+            (Type::Bytes, "split_at_checked") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (a_expr, a_ty) = self.arg(scope, args, 0, state);
+                    self.integer_index(&a_expr, &a_ty);
+                }
+                let half = Type::Slice {
+                    elem: Box::new(Type::U8),
+                    mutable: false,
+                };
+                Type::Opt(Box::new(Type::Tuple(vec![half.clone(), half])))
             }
             (Type::Slice { elem, .. } | Type::Array { elem, .. }, "len") => {
                 self.arity(line, name, args, 0..=0, &[]);
@@ -4147,6 +4268,17 @@ impl<'a> Infer<'a> {
                     self.integer_index(&a_expr, &a_ty);
                 }
                 Type::Opt(elem.clone())
+            }
+            (Type::Slice { elem, .. } | Type::Array { elem, .. }, "split_at_checked") => {
+                if self.arity(line, name, args, 1..=1, &[]) {
+                    let (a_expr, a_ty) = self.arg(scope, args, 0, state);
+                    self.integer_index(&a_expr, &a_ty);
+                }
+                let half = Type::Slice {
+                    elem: elem.clone(),
+                    mutable: false,
+                };
+                Type::Opt(Box::new(Type::Tuple(vec![half.clone(), half])))
             }
             // ---- Размерные и знаковые целые методы
             (int_ty, "div_trunc" | "rem_trunc") if int_ty.is_signed_int() => {
@@ -4622,7 +4754,7 @@ impl<'a> Infer<'a> {
                         match self.resolved_fresh(line, &seq_ty, Some(&seq_expr)) {
                             Type::List(item) => {
                                 self.need_element(line, &item, name);
-                                self.cmp_sites.push((line, (*item).clone()));
+                                self.eq_sites.push((line, (*item).clone()));
                                 self.item_option(scope, args, "wild", &item, state);
                                 Type::Int
                             }
@@ -4662,7 +4794,7 @@ impl<'a> Infer<'a> {
                         match self.resolved_fresh(line, &seq_ty, Some(&seq_expr)) {
                             Type::List(item) => {
                                 self.need_element(line, &item, name);
-                                self.cmp_sites.push((line, (*item).clone()));
+                                self.eq_sites.push((line, (*item).clone()));
                                 self.item_option(scope, args, "wild", &item, state);
                                 self.item_option(scope, args, "fill", &item, state);
                                 list(*item)
@@ -4757,7 +4889,7 @@ impl<'a> Infer<'a> {
                         }
                         match resolved {
                             Type::List(item) => {
-                                self.cmp_sites.push((line, (*item).clone()));
+                                self.eq_sites.push((line, (*item).clone()));
                                 if !self.unchecked(&val_expr, &val_ty) {
                                     self.unify(line, &item, &val_ty);
                                 }
@@ -5626,7 +5758,7 @@ impl<'a> Infer<'a> {
             },
             "rle" => match self.element_arg(line, name, args, state, scope).1 {
                 Some(item) => {
-                    self.cmp_sites.push((line, item.clone()));
+                    self.eq_sites.push((line, item.clone()));
                     list(Type::Tuple(vec![item, Type::Int]))
                 }
                 None => Type::Error,
@@ -5713,7 +5845,11 @@ impl<'a> Infer<'a> {
                     let step = self.pos_arg(args, 1);
                     let node = self.table.fresh();
                     self.unify(start.line, &node, &start_ty);
-                    self.cmp_sites.push((line, node.clone()));
+                    if name == "fixpoint" {
+                        self.eq_sites.push((line, node.clone()));
+                    } else {
+                        self.cmp_sites.push((line, node.clone()));
+                    }
                     self.func_arg(scope, step, vec![node.clone()], node.clone(), state);
                     if name == "fixpoint" {
                         Type::Tuple(vec![node, Type::Int])
@@ -5745,7 +5881,7 @@ impl<'a> Infer<'a> {
                     self.unify(a.line, &row, &list(item.clone()));
                     self.unify(b.line, &b_ty, &list(item.clone()));
                     self.need_element(line, &item, name);
-                    if self.numeric_element(line, &item) {
+                    if self.solve_numeric_element(line, &item) {
                         Type::Opt(Box::new(list(Type::Float)))
                     } else {
                         Type::Error
@@ -5761,8 +5897,8 @@ impl<'a> Infer<'a> {
                     let item = self.table.fresh();
                     self.unify(ys.line, &ys_ty, &list(item.clone()));
                     self.need_element(line, &item, name);
-                    let ok =
-                        self.numeric_element(line, &item) & self.numeric_element(x.line, &x_ty);
+                    let ok = self.solve_numeric_element(line, &item)
+                        & self.solve_numeric_element(x.line, &x_ty);
                     if ok { Type::Float } else { Type::Error }
                 }
             }

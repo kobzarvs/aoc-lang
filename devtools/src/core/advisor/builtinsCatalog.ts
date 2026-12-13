@@ -655,6 +655,18 @@ export const AOCLANG_MEMBERS: readonly MemberDoc[] = [
   { name: 'as_bytes', receiver: 'Bytes', kind: 'method', params: '()', returnType: '[u8]', takesArgs: 'none', boost: 14, profile: 'core', summaryRu: 'Возвращает срез байтов [u8] без копирования.' },
   { name: 'split_at_checked', receiver: 'Bytes', kind: 'method', params: '(mid)', returnType: '([u8], [u8])?', takesArgs: 'required', boost: 13, profile: 'core', summaryRu: 'Безопасно делит буфер на два среза ([u8], [u8]) по границе mid или возвращает null.' },
 
+  // ---- Slice ([T])
+  { name: 'len', receiver: 'Slice', kind: 'method', params: '()', returnType: 'usize', takesArgs: 'none', boost: 20, profile: 'core', summaryRu: 'Количество элементов в срезе [T].' },
+  { name: 'is_empty', receiver: 'Slice', kind: 'method', params: '()', returnType: 'Bool', takesArgs: 'none', boost: 19, profile: 'core', summaryRu: 'Истинно, если срез пуст (len() == 0).' },
+  { name: 'get', receiver: 'Slice', kind: 'method', params: '(idx)', returnType: 'T?', takesArgs: 'required', boost: 18, profile: 'core', summaryRu: 'Безопасно возвращает элемент T? по индексу idx или null.' },
+  { name: 'split_at_checked', receiver: 'Slice', kind: 'method', params: '(mid)', returnType: '([T], [T])?', takesArgs: 'required', boost: 14, profile: 'core', summaryRu: 'Безопасно делит срез по границе mid на пару ([T], [T]) или возвращает null.' },
+
+  // ---- Array ([T; N])
+  { name: 'len', receiver: 'Array', kind: 'method', params: '()', returnType: 'usize', takesArgs: 'none', boost: 20, profile: 'core', summaryRu: 'Количество элементов в массиве [T; N].' },
+  { name: 'is_empty', receiver: 'Array', kind: 'method', params: '()', returnType: 'Bool', takesArgs: 'none', boost: 19, profile: 'core', summaryRu: 'Истинно, если массив пуст (len() == 0).' },
+  { name: 'get', receiver: 'Array', kind: 'method', params: '(idx)', returnType: 'T?', takesArgs: 'required', boost: 18, profile: 'core', summaryRu: 'Безопасно возвращает элемент T? по индексу idx или null.' },
+  { name: 'split_at_checked', receiver: 'Array', kind: 'method', params: '(mid)', returnType: '([T], [T])?', takesArgs: 'required', boost: 14, profile: 'core', summaryRu: 'Безопасно делит массив по границе mid на пару срезов ([T], [T]) или возвращает null.' },
+
   // ---- str (borrowed string slice)
   { name: 'as_bytes', receiver: 'str', kind: 'method', params: '()', returnType: '[u8]', takesArgs: 'none', boost: 18, profile: 'core', summaryRu: 'Возвращает UTF-8 байты среза строки как [u8].' },
   { name: 'as_str', receiver: 'str', kind: 'method', params: '()', returnType: 'str', takesArgs: 'none', boost: 15, profile: 'core', summaryRu: 'Возвращает строковый срез str.' },

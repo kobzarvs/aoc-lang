@@ -5,6 +5,7 @@ import type {
   TestCase,
   WasmDiagnostic,
 } from '@/core/domain/schemas';
+import { copyTextToClipboard } from '@/core/extractor/briefMarkdown';
 import AsciiGridView from './AsciiGridView.vue';
 
 const props = withDefaults(
@@ -26,7 +27,7 @@ const emit = defineEmits<{
   toggleCollapse: [];
   close: [];
   rerun: [];
-  jumpToLine: [line: number];
+  jumpToLine: [line: number, file?: string];
 }>();
 
 const copied = ref(false);
@@ -107,11 +108,8 @@ function formatMs(ms: number): string {
 
 async function copyFullOutput(): Promise<void> {
   if (!copyableOutput.value) return;
-  try {
-    await navigator.clipboard.writeText(copyableOutput.value);
-  } catch {
-    // Ignore clipboard errors in headless/restricted contexts
-  }
+  const ok = await copyTextToClipboard(copyableOutput.value);
+  if (!ok) return;
   copied.value = true;
   window.clearTimeout(copyResetTimer);
   copyResetTimer = window.setTimeout(() => {
@@ -236,9 +234,9 @@ onBeforeUnmount(() => {
             :key="idx"
             type="button"
             class="runtime-err-btn"
-            @click="diag.line > 0 && emit('jumpToLine', diag.line)"
+            @click="diag.line > 0 && emit('jumpToLine', diag.line, diag.file)"
           >
-            Строка {{ diag.line }}<template v-if="diag.col">:{{ diag.col }}</template> — {{ diag.message }}
+            <template v-if="diag.file">{{ diag.file }} · </template>Строка {{ diag.line }}<template v-if="diag.col">:{{ diag.col }}</template> — {{ diag.message }}
           </button>
         </div>
 

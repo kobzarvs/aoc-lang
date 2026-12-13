@@ -133,15 +133,23 @@ impl HirType {
     pub fn is_scoped_borrow(&self) -> bool {
         match self {
             Self::Slice { .. } | Self::StrSlice | Self::CStr => true,
-            Self::Opt(inner) | Self::List(inner) | Self::Set(inner) => inner.is_scoped_borrow(),
+            Self::Opt(inner)
+            | Self::List(inner)
+            | Self::Set(inner)
+            | Self::Array { elem: inner, .. }
+            | Self::Future(inner) => inner.is_scoped_borrow(),
             Self::Tuple(items) => items.iter().any(Self::is_scoped_borrow),
-            Self::Result(ok, err) => ok.is_scoped_borrow() || err.is_scoped_borrow(),
-            Self::ForeignRust { path, .. } => {
+            Self::Dict(k, v) | Self::Result(k, v) => k.is_scoped_borrow() || v.is_scoped_borrow(),
+            Self::Struct { args, .. } | Self::Enum { args, .. } => {
+                args.iter().any(Self::is_scoped_borrow)
+            }
+            Self::ForeignRust { path, args, .. } => {
                 path.ends_with("MutexGuard")
                     || path.ends_with("RwLockReadGuard")
                     || path.ends_with("RwLockWriteGuard")
                     || path.ends_with("Ref")
                     || path.ends_with("RefMut")
+                    || args.iter().any(Self::is_scoped_borrow)
             }
             _ => false,
         }
@@ -919,7 +927,21 @@ impl<'a> Lowerer<'a> {
                 mag: *mag,
             },
             ExprKind::Float(v) => HirExprKind::Float(*v),
-            ExprKind::TemplateArg { .. } => unreachable!("resolved template"),
+            ExprKind::TemplateArg { literal, .. } => {
+                if let ExprKind::Str(v) = &literal.kind {
+                    return HirExpr {
+                        id: expr.id,
+                        ty: if ty == HirType::Error {
+                            HirType::Str
+                        } else {
+                            ty
+                        },
+                        span,
+                        kind: HirExprKind::Str(v.clone()),
+                    };
+                }
+                return self.lower_expr(literal);
+            }
             ExprKind::Str(v) => HirExprKind::Str(v.clone()),
             ExprKind::Bool(v) => HirExprKind::Bool(*v),
             ExprKind::Null => HirExprKind::Null,
@@ -1263,7 +1285,7 @@ pub fn lower_program_with_modules(
     for m in modules {
         hir_modules.push(lower_single_module(
             m.id,
-            m.id as u32,
+            (m.id + 1) as u32,
             m.rust_ident.clone(),
             &m.program,
             analysis,
@@ -1531,28 +1553,118 @@ pub fn verify_hir_ffi_and_lifetimes_with_modules(
         .chain(modules.iter().map(|m| (m.id, &m.program)))
     {
         for item in &prog.items {
-            if let TopItem::Struct(s) = item {
-                for f in &s.fields {
+            match item {
+                TopItem::Struct(s) => {
                     if let Some(meta) = analysis
                         .struct_defs
                         .values()
                         .find(|sd| sd.module_id == mod_id && sd.name == s.name)
-                        && let Some((_, _, fty)) = meta.fields.iter().find(|(n, _, _)| n == &f.name)
                     {
-                        let hty = HirType::from_type(fty, &analysis.table);
-                        if hty.is_scoped_borrow() {
-                            errors.push(CompileError::new(
-                                f.line,
-                                format!(
-                                    "E_SCOPED_BORROW_ESCAPE: нельзя хранить заимствованный тип ({}) в поле «{}» структуры «{}»",
-                                    crate::types::name(fty),
-                                    f.name,
-                                    s.name
-                                ),
-                            ));
+                        for f in &s.fields {
+                            if let Some((_, _, fty)) =
+                                meta.fields.iter().find(|(n, _, _)| n == &f.name)
+                            {
+                                let hty = HirType::from_type(fty, &analysis.table);
+                                if hty.is_scoped_borrow() {
+                                    errors.push(CompileError::new(
+                                        f.line,
+                                        format!(
+                                            "E_SCOPED_BORROW_ESCAPE: нельзя хранить заимствованный тип ({}) в поле «{}» структуры «{}»",
+                                            crate::types::name(fty),
+                                            f.name,
+                                            s.name
+                                        ),
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
+                TopItem::Union(u) => {
+                    if let Some(meta) = analysis
+                        .struct_defs
+                        .values()
+                        .find(|sd| sd.module_id == mod_id && sd.name == u.name)
+                    {
+                        for f in &u.fields {
+                            if let Some((_, _, fty)) =
+                                meta.fields.iter().find(|(n, _, _)| n == &f.name)
+                            {
+                                let hty = HirType::from_type(fty, &analysis.table);
+                                if hty.is_scoped_borrow() {
+                                    errors.push(CompileError::new(
+                                        f.line,
+                                        format!(
+                                            "E_SCOPED_BORROW_ESCAPE: нельзя хранить заимствованный тип ({}) в поле «{}» union «{}»",
+                                            crate::types::name(fty),
+                                            f.name,
+                                            u.name
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                TopItem::Enum(e) => {
+                    if let Some(meta) = analysis
+                        .enum_defs
+                        .values()
+                        .find(|ed| ed.module_id == mod_id && ed.name == e.name)
+                    {
+                        for v in &e.variants {
+                            let Some((_, ev_info)) =
+                                meta.variants.iter().find(|(vn, _)| vn == &v.name)
+                            else {
+                                continue;
+                            };
+                            match ev_info {
+                                crate::infer::EnumVariantInfo::Unit => {}
+                                crate::infer::EnumVariantInfo::Tuple(tys) => {
+                                    for ty in tys {
+                                        let hty = HirType::from_type(ty, &analysis.table);
+                                        if hty.is_scoped_borrow() {
+                                            errors.push(CompileError::new(
+                                                v.line,
+                                                format!(
+                                                    "E_SCOPED_BORROW_ESCAPE: нельзя хранить заимствованный тип ({}) в варианте «{}» перечисления «{}»",
+                                                    crate::types::name(ty),
+                                                    v.name,
+                                                    e.name
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                }
+                                crate::infer::EnumVariantInfo::Struct(fields) => {
+                                    for (fname, _, fty) in fields {
+                                        let hty = HirType::from_type(fty, &analysis.table);
+                                        if hty.is_scoped_borrow() {
+                                            let fline = match &v.kind {
+                                                crate::ast::EnumVariantKind::Struct(flds) => flds
+                                                    .iter()
+                                                    .find(|fd| &fd.name == fname)
+                                                    .map_or(v.line, |fd| fd.line),
+                                                _ => v.line,
+                                            };
+                                            errors.push(CompileError::new(
+                                                fline,
+                                                format!(
+                                                    "E_SCOPED_BORROW_ESCAPE: нельзя хранить заимствованный тип ({}) в поле «{}» варианта «{}» перечисления «{}»",
+                                                    crate::types::name(fty),
+                                                    fname,
+                                                    v.name,
+                                                    e.name
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -1931,7 +2043,44 @@ fn check_pinned_expr(
             check_pinned_expr(key, pinned, analysis, errors);
             check_pinned_expr(value, pinned, analysis, errors);
         }
+        HirExprKind::Cast {
+            expr: inner,
+            target_ty,
+        } => {
+            if matches!(
+                inner.kind,
+                HirExprKind::Name { .. } | HirExprKind::Attr { .. }
+            ) && (is_pinned_type(&inner.ty, pinned) || is_pinned_type(target_ty, pinned))
+            {
+                errors.push(crate::diag::CompileError::new(
+                    expr.span.line,
+                    "E_PINNED_MOVE: нельзя перемещать значение типа с @pinned при приведении типа",
+                ));
+            }
+            check_pinned_expr(inner, pinned, analysis, errors);
+        }
         _ => {}
+    }
+}
+
+fn check_pinned_place(
+    place: &HirPlace,
+    pinned: &std::collections::HashSet<crate::types::TypeId>,
+    analysis: &Analysis,
+    errors: &mut Vec<crate::diag::CompileError>,
+) {
+    match place {
+        HirPlace::Local { .. } => {}
+        HirPlace::Index { base, index, .. } => {
+            check_pinned_place(base, pinned, analysis, errors);
+            check_pinned_expr(index, pinned, analysis, errors);
+        }
+        HirPlace::TupleField { base, .. } | HirPlace::Attr { base, .. } => {
+            check_pinned_place(base, pinned, analysis, errors);
+        }
+        HirPlace::DerefExpr { expr, .. } => {
+            check_pinned_expr(expr, pinned, analysis, errors);
+        }
     }
 }
 
@@ -1942,7 +2091,10 @@ fn check_pinned_stmt(
     errors: &mut Vec<crate::diag::CompileError>,
 ) {
     match &stmt.kind {
-        HirStmtKind::Assign { value, .. } | HirStmtKind::TypedAssign { value, .. } => {
+        HirStmtKind::Assign { targets, value } => {
+            for target in targets {
+                check_pinned_place(target, pinned, analysis, errors);
+            }
             if matches!(
                 value.kind,
                 HirExprKind::Name { .. } | HirExprKind::Attr { .. }
@@ -1955,7 +2107,21 @@ fn check_pinned_stmt(
             }
             check_pinned_expr(value, pinned, analysis, errors);
         }
-        HirStmtKind::AugAssign { value, .. } => {
+        HirStmtKind::TypedAssign { value, .. } => {
+            if matches!(
+                value.kind,
+                HirExprKind::Name { .. } | HirExprKind::Attr { .. }
+            ) && is_pinned_type(&value.ty, pinned)
+            {
+                errors.push(crate::diag::CompileError::new(
+                    stmt.span.line,
+                    "E_PINNED_MOVE: нельзя перемещать значение типа с @pinned (используйте Pin или передачу по ссылке)",
+                ));
+            }
+            check_pinned_expr(value, pinned, analysis, errors);
+        }
+        HirStmtKind::AugAssign { target, value, .. } => {
+            check_pinned_place(target, pinned, analysis, errors);
             check_pinned_expr(value, pinned, analysis, errors);
         }
         HirStmtKind::Expr(e) | HirStmtKind::Assert(e) => {

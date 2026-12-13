@@ -298,7 +298,7 @@ OPTIMAL = {
 }
 OPTIMAL_SHORT = {"yes": "да", "fine": "ок", "suboptimal": "нет", "overkill": "изб.", "n/a": "—"}
 
-AUTO = re.compile(r"(<!-- AUTO:(\w+):([\w:-]+) -->\n)(.*?)(<!-- /AUTO -->)", re.S)
+AUTO = re.compile(r"(<!-- AUTO:(\w+):([\w:-]+) -->[ \t]*\n)(.*?)(<!-- /AUTO -->)", re.S)
 ITEM = r"\s*(pub(\(\w+\))? )?(fn|const|static|struct|enum|impl|type) {name}\b"  # шаблон строки, компилируется с именем
 
 
@@ -622,7 +622,13 @@ def write_stats(tasks: list[dict]) -> None:
     out += ["", "### Где есть решение лучше авторского (`better`)", "",
             "| Задача | Оценка | У автора | Лучше |", "|---|---|---|---|"]
     for t in better:
-        link = f"[{t['year']}/{t['day']:02d}]({BASE}) {cell(t['title'])}"
+        first_lang = next((l for l in LANGS if l in t["lang_paths"]), None)
+        url = (
+            f"{BASE}/{t['lang_paths'][first_lang][0]}"
+            if first_lang
+            else f"https://adventofcode.com/{t['year']}/day/{t['day']}"
+        )
+        link = f"[{t['year']}/{t['day']:02d}]({url}) {cell(t['title'])}"
         out.append(f"| {link} | {OPTIMAL.get(t['optimal'], '?')} | {cell(short(t['p2'] or t['p1'], 90))} | {cell(t['better'])} |")
     out.append("")
     (KB / "stats.md").write_text("\n".join(out), encoding="utf-8")
@@ -700,7 +706,9 @@ def rust_source(module: str, item: str | None) -> str:
         first -= 1
     out = _block(lines, first, start)
     if kind in ("struct", "enum"):
-        impl_re = re.compile(rf"\s*impl(<[^>]*>)? {re.escape(item)}\b")
+        impl_re = re.compile(
+            rf"\s*impl(<[^>]*>)?\s+(?:[\w:<>,\s]+\s+for\s+)?{re.escape(item)}(?:<[^>]*>)?(?:\s+where\b|\s*\{{)"
+        )
         i = first + len(out)
         while (j := next((k for k in range(i, len(lines)) if impl_re.match(lines[k])), None)) is not None:
             jf = j

@@ -170,6 +170,12 @@ jobs:
           DOCS_BASE: /aoc-lang
         run: npm run build
 
+      - name: Test profile switching on the built docs site
+        working-directory: devtools
+        run: |
+          npx playwright install chromium --only-shell
+          npx playwright test -c playwright.docs.config.ts
+
       - name: Upload GitHub Pages artifact
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
         uses: actions/upload-pages-artifact@v3

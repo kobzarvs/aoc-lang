@@ -362,6 +362,7 @@ const initialPart2Text =
     type ProgramProfile,
     type RunResult,
   } from '../lib/wasmRunner';
+  import { profileProjects } from '../lib/profileProjects';
   import { buildPresetHref, buildShareUrl, parseShareUrl } from '../lib/shareCodec';
   import {
     bindRovingTablist,
@@ -452,6 +453,7 @@ const initialPart2Text =
 
     let activePreset: PresetItem | undefined =
       presets.find((p) => p.id === presetSelect.value) || presets[0];
+    const projects = profileProjects(presets, activePreset);
     let currentBlockName = activePreset?.blockName || 'day01';
     let currentProfile: ProgramProfile = activePreset?.profile || 'aoc';
     let entryCode: string = activePreset?.code ?? codeInput.value;
@@ -829,7 +831,9 @@ const initialPart2Text =
     }
 
     function applyPreset(preset: PresetItem, updateHistory = false) {
-      activePreset = preset;
+      syncActiveBufferToState();
+      projects.select(preset, entryCode, puzzleInput.value, virtualFiles);
+      activePreset = presets.find(p => p.id === preset.id);
       currentBlockName = preset.blockName;
       currentProfile = preset.profile || 'aoc';
       entryCode = preset.code;
@@ -850,7 +854,13 @@ const initialPart2Text =
 
       if (updateHistory && mode === 'full') {
         try {
-          window.history.replaceState(null, '', buildPresetHref(playgroundUrl, preset.id));
+          const href = preset.id === '__custom__'
+            ? buildShareUrl(playgroundUrl, {
+                code: entryCode, input: puzzleInput.value, files: virtualFiles,
+                name: currentBlockName, profile: currentProfile, title: preset.title,
+              })
+            : buildPresetHref(playgroundUrl, preset.id);
+          window.history.replaceState(null, '', href);
         } catch {
           // ignore history restrictions
         }
@@ -864,6 +874,8 @@ const initialPart2Text =
     }
 
     function onCodeMutated() {
+      partsGrid.hidden = true;
+      timingBadge.textContent = '';
       syncActiveBufferToState();
       renderEditor();
       syncExpandLink();
@@ -946,12 +958,12 @@ const initialPart2Text =
       activeRunAbort = controller;
 
       // Clear stale gutter error highlights before starting a new run (NEW-W5)
-      lastDiagnostics = [];
-      errorLines.clear();
-      renderEditor();
       renderWarnings([]);
       clearRuntimeBanner();
 
+      partsGrid.hidden = true;
+      timingBadge.textContent = '';
+      renderDiagnostics([]);
       runBtn.disabled = true;
       stopBtn.hidden = false;
       setStatus('loading', 'Компиляция aoclang-core и выполнение…');
@@ -1040,26 +1052,14 @@ const initialPart2Text =
       if (!parsed) return false;
 
       if (parsed.kind === 'hash') {
-        activePreset = undefined;
-        currentProfile = parsed.profile || 'aoc';
-        entryCode = parsed.code;
-        virtualFiles = { ...(parsed.files || {}) };
-        activeCodeFile = '__entry__';
-        codeInput.value = entryCode;
-        puzzleInput.value = parsed.input ?? '';
-        currentBlockName = parsed.blockName;
-        presetSelect.value = '__custom__';
-        hintText.textContent = parsed.title
-          ? `Загружен пример «${parsed.title}». Редактируйте код или input.txt и нажмите Ctrl/⌘+Enter.`
-          : 'Загружен код по ссылке. Вы можете редактировать решение и входные данные прямо здесь.';
-        errorLines.clear();
-        updateProfileUi();
-        renderModuleTabs();
-        renderWarnings([]);
-        updateGeneratedRust('', PLACEHOLDER_RUST_INITIAL);
-        renderEditor();
-        updateInputBadge();
-        syncExpandLink();
+        applyPreset({
+          id: '__custom__', title: parsed.title, description: '', category: '',
+          blockName: parsed.blockName, profile: parsed.profile,
+          code: parsed.code, input: parsed.input ?? '', files: parsed.files,
+          hint: parsed.title
+            ? `Загружен пример «${parsed.title}». Редактируйте код или input.txt и нажмите Ctrl/⌘+Enter.`
+            : 'Загружен код по ссылке. Вы можете редактировать решение и входные данные прямо здесь.',
+        });
         return true;
       }
 
@@ -1085,14 +1085,10 @@ const initialPart2Text =
       btn.addEventListener('click', () => {
         const nextProfile: ProgramProfile = btn.dataset.profile === 'core' ? 'core' : 'aoc';
         if (nextProfile === currentProfile) return;
-        currentProfile = nextProfile;
-        updateProfileUi();
-        syncExpandLink();
-        if (mode === 'hero' && !hasExecutedOnce) {
-          void runCheckOnly();
-        } else {
-          void runCode();
-        }
+        const project = projects.restore(nextProfile);
+        if (!project) return;
+        applyPreset(project, true);
+        void runCode();
       });
     });
 
@@ -1128,7 +1124,8 @@ const initialPart2Text =
     });
 
     resetPresetBtn.addEventListener('click', () => {
-      const found = presets.find((p) => p.id === presetSelect.value) || presets[0];
+      const found = presets.find((p) => p.id === presetSelect.value)
+        ?? presets.find(p => (p.profile ?? 'aoc') === currentProfile);
       if (found) {
         applyPreset(found, true);
         void runCode();
@@ -1536,7 +1533,7 @@ const initialPart2Text =
     color: var(--aoc-chartreuse);
   }
 
-  .aoc-pg-tab {
+  .aoc-pg-tab-group :global(.aoc-pg-tab) {
     display: inline-flex;
     align-items: center;
     gap: 0.4rem;
@@ -1551,16 +1548,16 @@ const initialPart2Text =
     cursor: pointer;
   }
 
-  .aoc-pg-tab:hover {
+  .aoc-pg-tab-group :global(.aoc-pg-tab:hover) {
     color: #eef1e6;
   }
 
-  .aoc-pg-tab:focus-visible {
+  .aoc-pg-tab-group :global(.aoc-pg-tab:focus-visible) {
     outline: 2px solid var(--aoc-chartreuse);
     outline-offset: -2px;
   }
 
-  .aoc-pg-tab.is-active {
+  .aoc-pg-tab-group :global(.aoc-pg-tab.is-active) {
     color: var(--aoc-chartreuse);
     border-bottom-color: var(--aoc-chartreuse);
     background: rgba(218, 250, 123, 0.06);
@@ -1904,6 +1901,10 @@ const initialPart2Text =
     border-radius: 3px;
     cursor: pointer;
     flex-shrink: 0;
+  }
+
+  .aoc-pg-parts:has([data-role="part2-box"][hidden]) {
+    grid-template-columns: 1fr;
   }
 
   .aoc-pg-parts {

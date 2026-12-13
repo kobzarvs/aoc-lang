@@ -1394,7 +1394,7 @@ impl<'a> Infer<'a> {
                 }
             }
             Type::Var(_) => {
-                // тип получателя ещё неизвестен: следующий проход возьмёт его из прошлого результата
+                self.deferred_collection.get_or_insert(expr.line);
                 self.table.fresh()
             }
             Type::Set(_) => self.error(
@@ -2035,7 +2035,11 @@ impl<'a> Infer<'a> {
             Type::AABox(2) => Some(Iterable::Box2),
             Type::Bits => Some(Iterable::Bits),
             Type::Never => Some(Iterable::List(Type::Never)),
-            Type::Var(_) | Type::Error => None,
+            Type::Var(_) => {
+                self.deferred_collection.get_or_insert(iter.line);
+                None
+            }
+            Type::Error => None,
             other => {
                 let what = self.type_name(&other);
                 self.error(iter.line, format!("{what} нельзя перебрать в цикле: ожидается список, строка, словарь, множество или range(…)"));

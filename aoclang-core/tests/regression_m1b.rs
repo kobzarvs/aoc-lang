@@ -68,6 +68,19 @@ fn lang_dir() -> PathBuf {
         .to_path_buf()
 }
 
+fn probe_dir(name: &str) -> PathBuf {
+    for attempt in 0.. {
+        let dir =
+            std::env::temp_dir().join(format!("aoclang-{name}-{}-{attempt}", std::process::id()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return dir,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("{}: {e}", dir.display()),
+        }
+    }
+    unreachable!()
+}
+
 fn rustc_run_aoc_with_options(
     name: &str,
     aoc_src: &str,
@@ -75,8 +88,7 @@ fn rustc_run_aoc_with_options(
 ) -> std::process::Output {
     let art = compile_with_options(name, aoc_src, opts)
         .unwrap_or_else(|e| panic!("AoC compile failed for {name}: {e:?}"));
-    let dir = std::env::temp_dir().join(format!("aoclang-m1b-run-{name}"));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = probe_dir(name);
     std::fs::create_dir_all(dir.join("src")).expect("create tmp dir");
     let manifest = format!(
         "[package]\nname = \"probe-{name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n\n[dependencies]\naoclang = {{ path = {:?} }}\n",
@@ -86,7 +98,13 @@ fn rustc_run_aoc_with_options(
     std::fs::write(dir.join("src/main.rs"), &art.rust_code).expect("write main.rs");
     let out = Command::new(env!("CARGO"))
         .current_dir(&dir)
-        .env("CARGO_TARGET_DIR", lang_dir().join("target/e2e"))
+        .env(
+            "CARGO_TARGET_DIR",
+            std::env::var_os("CARGO_TARGET_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| lang_dir().join("target"))
+                .join("e2e"),
+        )
         .env("CARGO_TERM_COLOR", "never")
         .args(["run", "--offline", "--color", "never"])
         .output()
@@ -98,8 +116,7 @@ fn rustc_run_aoc_with_options(
 fn rustc_check_aoc(name: &str, aoc_src: &str) {
     let art = compile_with_options(name, aoc_src, &CompileOptions::default())
         .unwrap_or_else(|e| panic!("AoC compile failed for {name}: {e:?}"));
-    let dir = std::env::temp_dir().join(format!("aoclang-m1b-e2e-{name}"));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = probe_dir(name);
     std::fs::create_dir_all(dir.join("src")).expect("create tmp dir");
     let manifest = format!(
         "[package]\nname = \"probe-{name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n\n[dependencies]\naoclang = {{ path = {:?} }}\n",
@@ -109,7 +126,13 @@ fn rustc_check_aoc(name: &str, aoc_src: &str) {
     std::fs::write(dir.join("src/main.rs"), &art.rust_code).expect("write main.rs");
     let out = Command::new(env!("CARGO"))
         .current_dir(&dir)
-        .env("CARGO_TARGET_DIR", lang_dir().join("target/e2e"))
+        .env(
+            "CARGO_TARGET_DIR",
+            std::env::var_os("CARGO_TARGET_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| lang_dir().join("target"))
+                .join("e2e"),
+        )
         .env("CARGO_TERM_COLOR", "never")
         .args(["check", "--offline", "--color", "never"])
         .output()
@@ -797,5 +820,26 @@ part1:
     assert!(
         code188.contains("set_max_single_alloc_bytes(4096u64)"),
         "#188:\n{code188}"
+    );
+}
+
+#[test]
+fn nested_collection_inference_reaches_inner_loop() {
+    rustc_check_aoc(
+        "nested_loop",
+        r#"common:
+    fn first(xs):
+        for x in xs:
+            print(x)
+        return xs[0]
+    fn second(xs):
+        return first(xs[0])
+    fn third(xs):
+        return second(xs[0])
+    fn fourth(xs):
+        return third(xs[0])
+part1:
+    print(fourth([[[[1]]]]))
+"#,
     );
 }

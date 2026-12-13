@@ -1277,6 +1277,7 @@ pub struct FnInfo {
 #[derive(Debug)]
 pub struct Analysis {
     pub(crate) needs_aoc_runtime: bool,
+    deferred_collection: Option<u32>,
     /// Локальные имена пространства vis и типа VisScene, нужные в аннотациях Rust.
     pub(crate) vis_type_imports: HashMap<usize, Vec<(String, &'static str)>>,
     pub table: TypeTable,
@@ -1430,7 +1431,23 @@ pub fn analyze_with_host_properties(
 ) -> Result<Analysis, Vec<CompileError>> {
     let (first, _) = run(program, opts, module_graph, None, properties);
     let (second, _) = run(program, opts, module_graph, Some(&first), properties);
-    let (third, mut errors) = run(program, opts, module_graph, Some(&second), properties);
+    let (mut third, mut errors) = run(program, opts, module_graph, Some(&second), properties);
+    // Nested collection types can propagate through more than three function calls.
+    // Never lower an unanalysed loop body or an unresolved indexing operation.
+    for _ in 0..8 {
+        if third.deferred_collection.is_none() {
+            break;
+        }
+        (third, errors) = run(program, opts, module_graph, Some(&third), properties);
+    }
+    if errors.is_empty()
+        && let Some(line) = third.deferred_collection
+    {
+        errors.push(CompileError::new(
+            line,
+            "не удалось вывести тип коллекции, укажите его явно",
+        ));
+    }
     let taint_errors = web_taint::check_cross_boundary_leaks(
         program,
         &module_graph.modules,
@@ -1461,6 +1478,7 @@ fn run(
     Infer {
         host_properties: properties,
         needs_aoc_runtime: false,
+        deferred_collection: None,
         program,
         opts,
         modules: &module_graph.modules,
@@ -1791,6 +1809,7 @@ struct LetBinding {
 struct Infer<'a> {
     host_properties: &'a [HostProperty],
     needs_aoc_runtime: bool,
+    deferred_collection: Option<u32>,
     program: &'a Program,
     opts: &'a CompileOptions,
     modules: &'a [LoadedModule],
@@ -6517,6 +6536,7 @@ impl<'a> Infer<'a> {
                 |r| matches!(r, ResolvedRef::Builtin(name) if AOC_PRELUDE.contains(&name.as_str())),
             );
         let analysis = Analysis {
+            deferred_collection: self.deferred_collection,
             needs_aoc_runtime,
             vis_type_imports,
             table: self.table,

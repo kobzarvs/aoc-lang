@@ -657,7 +657,7 @@ pub fn median(xs: &mut [i64]) -> i64 {
 **Сигналы.** «Найдите наименьшее x, которое даёт остаток r1 по модулю m1, остаток r2 по модулю m2 и так далее»;
 расписание автобусов со смещениями.
 
-**Рецепт.** Соединяйте сравнения по одному: `crt(crt(r1, m1, r2, m2)?, m, r3, m3)?` — до полного решения.
+**Рецепт.** Соединяйте сравнения по одному: `let (r, m) = crt(r1, m1, r2, m2)?; crt(r, m, r3, m3)?` — до полного решения.
 
 **Подводные камни.** Условие «x плюс смещение делится на id» сначала приведите к виду `x ≡ −смещение (mod id)`.
 Модули не взаимно простые — решения может не быть (тогда `crt` вернёт `None`).
@@ -667,7 +667,7 @@ pub fn median(xs: &mut [i64]) -> i64 {
 /// Китайская теорема об остатках для двух сравнений `x ≡ r1 (mod m1)` и `x ≡ r2 (mod m2)`.
 /// Возвращает `(r, m)`: все решения имеют вид `x ≡ r (mod m)`; минимальное неотрицательное — `r`.
 /// `None`, если решения нет (модули не взаимно простые, а остатки несовместны).
-/// Результаты можно соединять последовательно: `crt(crt(r1, m1, r2, m2)?, m, r3, m3)?`.
+/// Результаты можно соединять последовательно: `let (r, m) = crt(r1, m1, r2, m2)?; crt(r, m, r3, m3)?`.
 pub fn crt(r1: i64, m1: i64, r2: i64, m2: i64) -> Option<(i64, i64)> {
     fn mul_mod_u128(mut a: u128, mut b: u128, m: u128) -> u128 {
         if m <= 1 {
@@ -837,10 +837,14 @@ pub fn solve_linear(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
         }
         m.swap(col, pivot);
         scales.swap(col, pivot);
+        let divisor = m[col][col];
+        for value in &mut m[col][col..] {
+            *value /= divisor;
+        }
         let (above, rest) = m.split_at_mut(col);
         let (pivot_row, below) = rest.split_first_mut()?;
         for row in above.iter_mut().chain(below) {
-            let f = row[col] / pivot_row[col];
+            let f = row[col];
             for (value, pivot_value) in row[col..].iter_mut().zip(&pivot_row[col..]) {
                 *value -= f * pivot_value;
             }

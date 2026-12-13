@@ -136,6 +136,14 @@ fn m5_64_direct_float_to_int_and_int_to_f32_casts() {
         res.part1.unwrap().output,
         format!("{} 127 255 -128 0\ntrue\n", i64::MAX)
     );
+    let literal = run_core(
+        "fn main():\n    n: f32 = 9007199791611905\n    print(n as i64)\n",
+        None,
+    );
+    assert_eq!(
+        literal.part1.unwrap().output,
+        format!("{}\n", 9007199791611905f32 as i64)
+    );
     let n: i64 = 9_007_199_791_611_905;
     assert_ne!((n as f32).to_bits(), ((n as f64) as f32).to_bits());
 }

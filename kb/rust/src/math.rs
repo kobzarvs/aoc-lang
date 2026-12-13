@@ -66,7 +66,7 @@ pub fn mod_inverse(a: i64, m: i64) -> Option<i64> {
 /// Китайская теорема об остатках для двух сравнений `x ≡ r1 (mod m1)` и `x ≡ r2 (mod m2)`.
 /// Возвращает `(r, m)`: все решения имеют вид `x ≡ r (mod m)`; минимальное неотрицательное — `r`.
 /// `None`, если решения нет (модули не взаимно простые, а остатки несовместны).
-/// Результаты можно соединять последовательно: `crt(crt(r1, m1, r2, m2)?, m, r3, m3)?`.
+/// Результаты можно соединять последовательно: `let (r, m) = crt(r1, m1, r2, m2)?; crt(r, m, r3, m3)?`.
 pub fn crt(r1: i64, m1: i64, r2: i64, m2: i64) -> Option<(i64, i64)> {
     fn mul_mod_u128(mut a: u128, mut b: u128, m: u128) -> u128 {
         if m <= 1 {
@@ -206,10 +206,14 @@ pub fn solve_linear(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
         }
         m.swap(col, pivot);
         scales.swap(col, pivot);
+        let divisor = m[col][col];
+        for value in &mut m[col][col..] {
+            *value /= divisor;
+        }
         let (above, rest) = m.split_at_mut(col);
         let (pivot_row, below) = rest.split_first_mut()?;
         for row in above.iter_mut().chain(below) {
-            let f = row[col] / pivot_row[col];
+            let f = row[col];
             for (value, pivot_value) in row[col..].iter_mut().zip(&pivot_row[col..]) {
                 *value -= f * pivot_value;
             }
@@ -470,6 +474,10 @@ mod tests {
 
     #[test]
     fn solves_linear_system() {
+        assert_eq!(
+            solve_linear(&[vec![1e-200, 0.0], vec![1e200, 2e200]], &[1e-200, 3e200]),
+            Some(vec![1.0, 1.0])
+        );
         let a = vec![vec![2.0, 1.0], vec![1.0, -1.0]];
         let x = solve_linear(&a, &[5.0, 0.0]).unwrap();
         assert!((x[0] - 5.0 / 3.0).abs() < 1e-9 && (x[1] - 5.0 / 3.0).abs() < 1e-9);

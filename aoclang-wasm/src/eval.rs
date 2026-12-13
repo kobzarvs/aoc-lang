@@ -3223,10 +3223,7 @@ impl<'a> Evaluator<'a> {
                 let f = if neg { -(mag as f64) } else { mag as f64 };
                 Value::Float(f)
             }
-            Some(Type::F32) => {
-                let f = if neg { -(mag as f64) } else { mag as f64 };
-                Value::F32(f as f32)
-            }
+            Some(Type::F32) => Value::F32(if neg { -(mag as f32) } else { mag as f32 }),
             Some(Type::I8) => Value::sized_int(SizedIntVal::from_lit(SizedIntKind::I8, neg, mag)),
             Some(Type::I16) => Value::sized_int(SizedIntVal::from_lit(SizedIntKind::I16, neg, mag)),
             Some(Type::I32) => Value::sized_int(SizedIntVal::from_lit(SizedIntKind::I32, neg, mag)),

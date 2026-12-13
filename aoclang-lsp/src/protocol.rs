@@ -178,7 +178,11 @@ fn parse_file_uri_to_path_str(uri: &str, windows: bool) -> Option<String> {
 }
 
 fn format_file_uri_from_path_str(raw_path: &str, windows: bool) -> String {
-    let norm = raw_path.replace('\\', "/");
+    let norm = if windows {
+        raw_path.replace('\\', "/")
+    } else {
+        raw_path.to_owned()
+    };
     let (is_unc, body) = if windows {
         if let Some(unc_tail) = strip_prefix_ignore_ascii_case(&norm, "//?/UNC/") {
             (true, unc_tail.to_string())
@@ -371,6 +375,17 @@ fn token_char_len(rest: &[char]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unix_backslash_is_part_of_filename() {
+        let path = r"/tmp/a\b.aoc";
+        let uri = format_file_uri_from_path_str(path, false);
+        assert_eq!(uri, "file:///tmp/a%5Cb.aoc");
+        assert_eq!(
+            parse_file_uri_to_path_str(&uri, false).as_deref(),
+            Some(path)
+        );
+    }
 
     #[test]
     fn windows_verbatim_and_unc_uri_roundtrip() {

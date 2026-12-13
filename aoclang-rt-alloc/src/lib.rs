@@ -69,6 +69,10 @@ pub fn try_vec_with_capacity<T>(cap: usize, op: &str) -> Result<Vec<T>, String> 
 // ---------------------------------------------------------------- Show (alloc)
 
 pub trait Show {
+    /// Borrow an already rendered top-level string without allocating a copy.
+    fn as_top_str(&self) -> Option<&str> {
+        None
+    }
     /// Представление внутри контейнера.
     fn show(&self, out: &mut String);
     /// Печать самого значения.
@@ -160,6 +164,9 @@ impl Show for char {
 }
 
 impl Show for String {
+    fn as_top_str(&self) -> Option<&str> {
+        Some(self)
+    }
     fn show(&self, out: &mut String) {
         quoted(self, '"', out);
     }
@@ -169,6 +176,9 @@ impl Show for String {
 }
 
 impl Show for str {
+    fn as_top_str(&self) -> Option<&str> {
+        Some(self)
+    }
     fn show(&self, out: &mut String) {
         quoted(self, '"', out);
     }
@@ -184,6 +194,9 @@ impl Show for () {
 }
 
 impl<T: Show + ?Sized> Show for &T {
+    fn as_top_str(&self) -> Option<&str> {
+        (**self).as_top_str()
+    }
     fn show(&self, out: &mut String) {
         (**self).show(out);
     }
@@ -193,6 +206,9 @@ impl<T: Show + ?Sized> Show for &T {
 }
 
 impl<T: Show + ?Sized> Show for &mut T {
+    fn as_top_str(&self) -> Option<&str> {
+        (**self).as_top_str()
+    }
     fn show(&self, out: &mut String) {
         (**self).show(out);
     }

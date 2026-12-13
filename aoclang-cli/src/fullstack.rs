@@ -64,6 +64,13 @@ pub fn prepare_fullstack_plan(
     cwd: &Path,
     opts: &DevOpts,
 ) -> Result<FullstackPlan, (ExitCode, String)> {
+    prepare_locked(cwd, opts).map(|(plan, _guard)| plan)
+}
+
+fn prepare_locked(
+    cwd: &Path,
+    opts: &DevOpts,
+) -> Result<(FullstackPlan, crate::build_dir::BuildDirGuard), (ExitCode, String)> {
     let manifest_path = find_fullstack_manifest(cwd, &opts.target)?;
     let project_root = manifest_path.parent().unwrap_or(cwd).to_path_buf();
     let manifest = manifest::load_manifest(&manifest_path).map_err(|e| (ExitCode::from(2), e))?;
@@ -161,7 +168,7 @@ pub fn prepare_fullstack_plan(
     crate::write_if_changed(&plan.build_dir.join("fullstack-plan.toml"), &plan_summary)
         .map_err(|e| (ExitCode::from(2), e))?;
 
-    Ok(plan)
+    Ok((plan, _guard))
 }
 
 pub(crate) fn check_server_addr_available(addr: &str) -> Result<(), (ExitCode, String)> {
@@ -188,7 +195,7 @@ pub(crate) fn check_server_addr_available(addr: &str) -> Result<(), (ExitCode, S
 }
 
 fn run_fullstack_dev(cwd: &Path, opts: &DevOpts) -> Result<(), (ExitCode, String)> {
-    let plan = prepare_fullstack_plan(cwd, opts)?;
+    let (plan, _guard) = prepare_locked(cwd, opts)?;
 
     if opts.dry_run {
         println!(

@@ -1970,18 +1970,31 @@ pub fn join_any_policy<T: crate::Show>(
         return String::new();
     }
     let mut out = String::new();
+    let mut scratch = String::new();
     for (i, item) in xs.iter().enumerate() {
-        if i > 0 {
-            let next_bytes = (out.len() as u128).saturating_add(sep.len() as u128);
-            if let Err(err) = try_check_alloc::<u8>(next_bytes, 0, "join") {
-                fail_alloc(policy, RuntimeErrorKind::AllocLimit, line, err);
+        let text = item.as_top_str().unwrap_or_else(|| {
+            scratch.clear();
+            item.show_top(&mut scratch);
+            &scratch
+        });
+        let separator = if i == 0 { "" } else { sep };
+        let total = out.len() as u128 + separator.len() as u128 + text.len() as u128;
+        let needed = try_check_alloc::<u8>(total, 0, "join")
+            .unwrap_or_else(|err| fail_alloc(policy, RuntimeErrorKind::AllocLimit, line, err));
+        if needed > out.capacity() {
+            let limit = crate::max_single_alloc_bytes().min(isize::MAX as u128) as usize;
+            let target = needed.max(out.capacity().saturating_mul(2).min(limit));
+            if out.try_reserve_exact(target - out.len()).is_err() {
+                fail_alloc(
+                    policy,
+                    RuntimeErrorKind::AllocLimit,
+                    line,
+                    "join: не удалось выделить память",
+                );
             }
-            out.push_str(sep);
         }
-        item.show_top(&mut out);
-        if let Err(err) = try_check_alloc::<u8>(out.len() as u128, 0, "join") {
-            fail_alloc(policy, RuntimeErrorKind::AllocLimit, line, err);
-        }
+        out.push_str(separator);
+        out.push_str(text);
     }
     out
 }

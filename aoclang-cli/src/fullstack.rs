@@ -694,7 +694,7 @@ fn prepare_side_crate(
         &opts.target.arch,
     );
     let base_cfg = ffi_build::render_cargo_config(&cargo_cfg_inputs);
-    let sys_cfg = targets_sys::render_sys_target_configs(Some(manifest));
+    let sys_cfg = targets_sys::render_selected_config(Some(manifest), Some(role));
     let cargo_cfg_path = crate_dir.join(".cargo").join("config.toml");
     if let Some(cfg_text) = targets_sys::merge_cargo_config(base_cfg, &sys_cfg) {
         crate::write_if_changed(&cargo_cfg_path, &cfg_text).map_err(|e| (ExitCode::from(2), e))?;

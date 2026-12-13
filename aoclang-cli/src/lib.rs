@@ -1461,7 +1461,8 @@ fn prepare_build_crate(
         &resolved.compile_opts.target.arch,
     );
     let base_cfg = ffi_build::render_cargo_config(&cargo_cfg_inputs);
-    let sys_cfg = targets_sys::render_sys_target_configs(resolved.manifest.as_ref());
+    let sys_cfg =
+        targets_sys::render_selected_config(resolved.manifest.as_ref(), target_key.as_deref());
     if let Some(manifest) = resolved.manifest.as_ref() {
         for (tname, tcfg) in manifest.all_target_configs() {
             if tcfg.driver_model.is_some() || targets_driver::is_fpu_isolated(manifest, Some(&tcfg))

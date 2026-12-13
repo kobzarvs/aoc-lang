@@ -76,6 +76,19 @@ pub(crate) fn render_blocks(target_blocks: TargetBlocks) -> String {
     out
 }
 
+/// Only the selected profile may contribute flags to a named build. Multiple
+/// profiles can share one target triple but disagree on its ABI and linker.
+pub(crate) fn render_selected_config(manifest: Option<&AocManifest>, key: Option<&str>) -> String {
+    if let (Some(mf), Some(key)) = (manifest, key)
+        && mf.targets.contains_key(key)
+    {
+        let mut selected = mf.clone();
+        selected.targets.retain(|name, _| name == key);
+        return render_sys_target_configs(Some(&selected));
+    }
+    render_sys_target_configs(manifest)
+}
+
 /// Генерирует `[target.<triple>]` (и `[env]` для статических `musl`-сборок) из `[targets.<triple>]`.
 pub fn render_sys_target_configs(manifest: Option<&AocManifest>) -> String {
     let Some(mf) = manifest else {
@@ -333,6 +346,26 @@ crt = \"dynamic\"
             "{sys_cfg}"
         );
         assert!(sys_cfg.contains("target-feature=-crt-static"), "{sys_cfg}");
+    }
+
+    #[test]
+    fn named_target_excludes_other_flags_for_the_same_triple() {
+        let mf: AocManifest = toml::from_str(
+            r#"
+[targets.restricted]
+triple = "x86_64-unknown-linux-gnu"
+fpu = "forbid"
+rustflags = ["--cfg=restricted"]
+[targets.normal]
+triple = "x86_64-unknown-linux-gnu"
+fpu = "enabled"
+rustflags = ["--cfg=normal"]
+"#,
+        )
+        .unwrap();
+        let cfg = render_selected_config(Some(&mf), Some("normal"));
+        assert!(cfg.contains("--cfg=normal"));
+        assert!(!cfg.contains("restricted") && !cfg.contains("-sse"));
     }
 
     #[test]
